@@ -48,11 +48,19 @@ cargo run --release --example solve -- FILE[.mps|.lp][.gz] [--time-limit S] [--t
   updates, hypersparse triangular solves (Suhl & Suhl 1990; Forrest & Tomlin
   1972; Gilbert & Peierls 1988; Hall & McKinnon 2005).
 - Power-of-two geometric/equilibration scaling; dual tolerances held in unscaled units.
+- Interior point (barrier): Mehrotra predictor–corrector with Gondzio
+  correctors on the bounded formulation, regularized normal equations with an
+  AMD ordering and a supernodal left-looking Cholesky (register-blocked
+  kernel, threaded dense updates), dense-column handling via
+  Sherman–Morrison–Woodbury + PCG, and crossover (Megiddo; Bixby & Saltzman)
+  to an optimal basis (Mehrotra 1992; Gondzio 1996; Altman & Gondzio 1999;
+  Amestoy, Davis & Duff 1996; Ng & Peyton 1993; Andersen & Ye 1996).
 - Presolve with full primal, dual and basis postsolve: empty/redundant/forcing
-  rows, singleton rows, fixed/empty/dominated columns, implied-free column
-  singletons, doubleton equations (Andersen & Andersen 1995).
-- Concurrent LP: several variants (presolve on/off, perturbation seeds) race
-  in parallel threads; the first result wins.
+  rows, singleton rows, fixed/empty/dominated columns (incl. domination via
+  implied dual bounds), implied-free column singletons, doubleton equations,
+  aggregation, duplicate columns (Andersen & Andersen 1995).
+- Concurrent LP: dual simplex, barrier + crossover and further simplex
+  variants race in parallel threads; the first result wins.
 
 **MIP**
 - Parallel branch-and-bound (all cores): shared best-bound node heap with
@@ -61,9 +69,14 @@ cargo run --release --example solve -- FILE[.mps|.lp][.gz] [--time-limit S] [--t
 - Pseudocost branching initialized by strong branching; domain propagation;
   reduced-cost fixing; conflict analysis by dual proofs (Witzig, Berthold &
   Heinz 2017).
-- Root cutting planes: Gomory mixed-integer cuts and complemented MIR with row
-  aggregation (Marchand & Wolsey 2001), parallelism filtering, purging of
-  non-binding cuts.
+- MIP presolve: activity-based bound tightening, coefficient tightening,
+  dual fixing and probing on binaries (Savelsbergh 1994).
+- Root cutting planes: Gomory mixed-integer, complemented MIR with row
+  aggregation and variable-bound substitution (Marchand & Wolsey 2001),
+  lifted knapsack covers (Gu, Nemhauser & Savelsbergh 1998), clique cuts from
+  a conflict graph (Atamtürk, Nemhauser & Savelsbergh 2000), zero-half cuts
+  (Caprara & Fischetti 1996); parallelism filtering, purging of non-binding
+  cuts (kept for propagation).
 - MIP starts (`Options::mip_start`): a known solution is completed by an LP
   and used as the initial incumbent / cutoff.
 - Primal heuristics: simple rounding, fractional diving, feasibility pump
