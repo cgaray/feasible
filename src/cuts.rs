@@ -165,6 +165,9 @@ pub(crate) fn gomory_cuts(
     cuts
 }
 
+/// Cuts from other divisors kept per c-MIR row (besides the best one).
+const MIR_EXTRA: usize = 2;
+
 /// Largest fractional part of the right-hand side accepted by c-MIR.
 const MIR_F0_MAX: f64 = 0.999;
 
@@ -291,7 +294,8 @@ pub(crate) fn mir_cuts(model: &crate::Model, x: &[f64], lb: &[f64], ub: &[f64], 
     let mut in_agg = vec![false; n];
     let mut touched: Vec<usize> = Vec::new();
     let mut used: Vec<usize> = Vec::new();
-    let mut scratch = MirScratch { coef: vec![0.0; n], mark: vec![false; n], list: Vec::new() };
+    let mut scratch = MirScratch { extra: Vec::new(), coef: vec![0.0; n], mark: vec![false; n], list: Vec::new() };
+    let mut primary = 0;
     for start in 0..m {
         let Some(side) = tight(start) else { continue };
         if !rows[start].iter().any(|&(j, _)| is_int[j] || vlb[j].is_some() || vub[j].is_some()) {
@@ -309,8 +313,11 @@ pub(crate) fn mir_cuts(model: &crate::Model, x: &[f64], lb: &[f64], ub: &[f64], 
             let mut rhs = add_row(&mut agg, &mut in_agg, &mut touched, &rows[start], model, start, sign);
             used.push(start);
             for _round in 0..6 {
+                scratch.extra.clear();
                 if let Some(cut) = mir_from(&agg, &touched, rhs, x, lb, ub, &is_int, &vlb, &vub, &mut scratch) {
                     cuts.push(cut);
+                    primary += 1;
+                    cuts.append(&mut scratch.extra);
                     break;
                 }
                 // eliminate the continuous variable farthest from its bounds
@@ -351,7 +358,7 @@ pub(crate) fn mir_cuts(model: &crate::Model, x: &[f64], lb: &[f64], ub: &[f64], 
                 used.push(i);
             }
         }
-        if cuts.len() >= 4 * max_cuts {
+        if primary >= 4 * max_cuts {
             break;
         }
     }
@@ -400,6 +407,8 @@ struct ITerm {
 }
 
 struct MirScratch {
+    /// Additional cuts from other divisors of the last row.
+    extra: Vec<Cut>,
     /// Integer coefficients after variable-bound substitution.
     coef: Vec<f64>,
     mark: Vec<bool>,
@@ -554,16 +563,19 @@ fn mir_inner(
     }
     deltas.push(1.0);
 
-    let mut best: Option<(Cut, f64)> = None;
+    let mut cands: Vec<(Cut, f64)> = Vec::new();
     let mut pi: Vec<(usize, f64)> = Vec::with_capacity(its.len() + 2 * cts.len());
     for &delta in &deltas {
-        if let Some(c) = mir_try(&its, &cts, b, delta, x, lb, ub, &mut pi)
-            && best.as_ref().is_none_or(|(bc, _)| c.efficacy > bc.efficacy)
-        {
-            best = Some((c, delta));
+        if let Some(c) = mir_try(&its, &cts, b, delta, x, lb, ub, &mut pi) {
+            cands.push((c, delta));
         }
     }
-    let (mut best, delta) = best?;
+    cands.sort_by(|p, q| q.0.efficacy.total_cmp(&p.0.efficacy));
+    let mut cands = cands.into_iter();
+    let (mut best, delta) = cands.next()?;
+    // further divisors give additional (different) cuts
+    // (ranked below the primary cuts in selection: efficacy halved)
+    s.extra.extend(cands.filter(|c| c.0.efficacy > 2e-4).take(MIR_EXTRA).map(|c| Cut { efficacy: 0.5 * c.0.efficacy, ..c.0 }));
     // Marchand & Wolsey: complement integer variables (closest to the middle
     // of their domains first) while that improves the efficacy
     let mut order: Vec<usize> = (0..its.len())
@@ -1713,22 +1725,451 @@ fn dicut_for_set(
     (efficacy > 1e-4).then_some(Cut { coefs, rhs: 1.0, efficacy })
 }
 
+/// Multi-commodity network with shared (modular) arc capacities:
+/// commodity node rows (as in [`FlowNetwork`]), capacity rows
+/// `sum_{x in F_a} x + (non-negative terms) - sum_t c_t y_t <= b_a` with
+/// general-integer `y >= 0`, and physical nodes (classes of commodity rows
+/// that are tails, or heads, of the same capacitated arc).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MultiNetwork {
+    /// Commodity node rows: model row, commodity, physical node, bounds.
+    rows: Vec<(usize, usize, usize, f64, f64)>,
+    ncom: usize,
+    nphys: usize,
+    /// Flow columns: (column, tail, head) as indices into `rows`
+    /// (`OUTSIDE` if none), and their capacity row index into `caps`.
+    flows: Vec<(usize, usize, usize, Option<usize>)>,
+    /// Capacity rows: right-hand side and integer terms `(y, c)` with c > 0.
+    caps: Vec<(f64, Vec<(usize, f64)>)>,
+}
+
+fn uf_find(p: &mut [usize], mut a: usize) -> usize {
+    while p[a] != a {
+        p[a] = p[p[a]];
+        a = p[a];
+    }
+    a
+}
+
+impl MultiNetwork {
+    pub fn from_model(model: &crate::Model, lb: &[f64]) -> Option<MultiNetwork> {
+        let m = model.rows.len();
+        let n = model.cols.len();
+        let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
+        let rows = row_lists(model, m);
+        let flow_col = |j: usize| !is_int[j] && lb[j] == 0.0;
+        let mut cand: Vec<bool> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                r.len() >= 2
+                    && (model.rows[i].lb.is_finite() || model.rows[i].ub.is_finite())
+                    && r.iter().all(|&(j, a)| flow_col(j) && a.abs() == 1.0)
+            })
+            .collect();
+        // remove conflicting rows (a column with two +1 or two -1 entries),
+        // largest first: aggregate rows like sum_k x_ka - t_a = 0
+        let mut pos: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut neg: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, r) in rows.iter().enumerate() {
+            if cand[i] {
+                for &(j, a) in r {
+                    if a > 0.0 { pos[j].push(i) } else { neg[j].push(i) }
+                }
+            }
+        }
+        loop {
+            let mut worst: Option<usize> = None;
+            for j in 0..n {
+                for list in [&pos[j], &neg[j]] {
+                    let live: Vec<usize> = list.iter().copied().filter(|&i| cand[i]).collect();
+                    if live.len() > 1 {
+                        for i in live {
+                            if worst.is_none_or(|w| rows[i].len() > rows[w].len()) {
+                                worst = Some(i);
+                            }
+                        }
+                    }
+                }
+            }
+            match worst {
+                Some(i) => cand[i] = false,
+                None => break,
+            }
+        }
+        let mut idx = vec![usize::MAX; m];
+        let mut crow: Vec<usize> = Vec::new();
+        for i in 0..m {
+            if cand[i] {
+                idx[i] = crow.len();
+                crow.push(i);
+            }
+        }
+        let nr = crow.len();
+        if nr < 2 {
+            return None;
+        }
+        let end = |list: &[usize]| list.iter().copied().find(|&i| cand[i]).map_or(OUTSIDE, |i| idx[i]);
+        let mut col_ends: Vec<Option<(usize, usize)>> = vec![None; n];
+        for j in 0..n {
+            let (t, h) = (end(&neg[j]), end(&pos[j]));
+            if t != OUTSIDE || h != OUTSIDE {
+                col_ends[j] = Some((t, h));
+            }
+        }
+        // capacity rows ("<=" form only)
+        let mut caps: Vec<(f64, Vec<(usize, f64)>)> = Vec::new();
+        let mut cap_of = vec![None; n];
+        let mut phys: Vec<usize> = (0..nr).collect();
+        for (i, r) in rows.iter().enumerate() {
+            if cand[i] {
+                continue;
+            }
+            for (sign, rhs) in [(1.0, model.rows[i].ub), (-1.0, -model.rows[i].lb)] {
+                if !rhs.is_finite() {
+                    continue;
+                }
+                let mut fl = Vec::new();
+                let mut ys = Vec::new();
+                let mut ok = true;
+                for &(j, a0) in r {
+                    let a = sign * a0;
+                    if is_int[j] {
+                        if a < 0.0 && lb[j] >= 0.0 {
+                            ys.push((j, -a));
+                        } else {
+                            ok = false;
+                        }
+                    } else if a == 1.0 && col_ends[j].is_some() {
+                        fl.push(j);
+                    } else if !(a >= 0.0 && lb[j] >= 0.0) {
+                        ok = false;
+                    }
+                }
+                if !ok || fl.is_empty() || ys.is_empty() || fl.iter().any(|&j| cap_of[j].is_some()) {
+                    continue;
+                }
+                // all flows of the arc share the physical tail and head
+                let (t0, h0) = col_ends[fl[0]].unwrap();
+                for &j in &fl[1..] {
+                    let (t, h) = col_ends[j].unwrap();
+                    for (p, q) in [(t0, t), (h0, h)] {
+                        if p != OUTSIDE && q != OUTSIDE {
+                            let (a, b) = (uf_find(&mut phys, p), uf_find(&mut phys, q));
+                            phys[a] = b;
+                        }
+                    }
+                }
+                for &j in &fl {
+                    cap_of[j] = Some(caps.len());
+                }
+                caps.push((rhs, ys));
+            }
+        }
+        if caps.is_empty() {
+            return None;
+        }
+        // commodities: components of commodity rows linked by flow columns
+        let mut com: Vec<usize> = (0..nr).collect();
+        for e in col_ends.iter().flatten() {
+            if e.0 != OUTSIDE && e.1 != OUTSIDE {
+                let (a, b) = (uf_find(&mut com, e.0), uf_find(&mut com, e.1));
+                com[a] = b;
+            }
+        }
+        let mut com_id = vec![usize::MAX; nr];
+        let mut phys_id = vec![usize::MAX; nr];
+        let (mut ncom, mut nphys) = (0, 0);
+        let mut out_rows = Vec::with_capacity(nr);
+        for r in 0..nr {
+            let c = uf_find(&mut com, r);
+            if com_id[c] == usize::MAX {
+                com_id[c] = ncom;
+                ncom += 1;
+            }
+            let p = uf_find(&mut phys, r);
+            if phys_id[p] == usize::MAX {
+                phys_id[p] = nphys;
+                nphys += 1;
+            }
+            let i = crow[r];
+            out_rows.push((i, com_id[c], phys_id[p], model.rows[i].lb, model.rows[i].ub));
+        }
+        let flows: Vec<(usize, usize, usize, Option<usize>)> =
+            (0..n).filter_map(|j| col_ends[j].map(|(t, h)| (j, t, h, cap_of[j]))).collect();
+        (nphys >= 2).then_some(MultiNetwork { rows: out_rows, ncom, nphys, flows, caps })
+    }
+}
+
+/// Cut-set MIR inequalities for capacitated multi-commodity network design
+/// (Magnanti, Mirchandani & Vachani 1995; Bienstock & Günlük 1996; Raack,
+/// Koster, Orlowski & Wessäly 2011). For a set S of physical nodes, summing
+/// each commodity's node rows over S gives `x_k(in(S)) >= D_k(S)`; adding
+/// the commodities with `D_k(S) > 0` and using the capacity rows of the
+/// arcs entering S gives the base inequality
+///   `sum_{a in in(S)} sum_t c_ta y_ta >= sum_k D_k(S)^+ - sum_a b_a - fixed inflow`,
+/// which is strengthened by c-MIR. Sets: all subsets when there are few
+/// physical nodes, otherwise connected sets of up to three nodes and their
+/// complements.
+pub(crate) fn cutset_mir_cuts(net: &MultiNetwork, x: &[f64], lb: &[f64], ub: &[f64], is_int: &[bool], max_cuts: usize) -> Vec<Cut> {
+    let n = x.len();
+    let np = net.nphys;
+    let mut sets: Vec<Vec<bool>> = Vec::new();
+    if np <= 10 {
+        for mask in 1u32..(1u32 << np) - 1 {
+            sets.push((0..np).map(|p| mask & (1 << p) != 0).collect());
+        }
+    } else {
+        // connected sets of up to SET_SIZE physical nodes and their complements
+        const SET_SIZE: usize = 3;
+        const MAX_SETS: usize = 600;
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); np];
+        for &(_, t, h, c) in &net.flows {
+            if c.is_some() && t != OUTSIDE && h != OUTSIDE {
+                let (a, b) = (net.rows[t].2, net.rows[h].2);
+                if a != b && !adj[a].contains(&b) {
+                    adj[a].push(b);
+                    adj[b].push(a);
+                }
+            }
+        }
+        let mut found: std::collections::HashSet<Vec<usize>> = std::collections::HashSet::new();
+        let mut frontier: Vec<Vec<usize>> = (0..np).map(|p| vec![p]).collect();
+        for size in 1..=SET_SIZE {
+            let mut next = Vec::new();
+            for set in frontier {
+                if found.len() >= MAX_SETS {
+                    break;
+                }
+                if !found.insert(set.clone()) {
+                    continue;
+                }
+                if size < SET_SIZE {
+                    for &p in &set {
+                        for &q in &adj[p] {
+                            if !set.contains(&q) {
+                                let mut s2 = set.clone();
+                                s2.push(q);
+                                s2.sort_unstable();
+                                next.push(s2);
+                            }
+                        }
+                    }
+                }
+            }
+            frontier = next;
+        }
+        let mut found: Vec<Vec<usize>> = found.into_iter().collect();
+        found.sort_unstable_by_key(|s| (s.len(), s.clone()));
+        for set in found {
+            let mask: Vec<bool> = (0..np).map(|q| set.contains(&q)).collect();
+            sets.push(mask.iter().map(|&b| !b).collect());
+            sets.push(mask);
+        }
+    }
+    let (vlb, vub) = (vec![None; n], vec![None; n]);
+    let mut scratch = MirScratch { extra: Vec::new(), coef: vec![0.0; n], mark: vec![false; n], list: Vec::new() };
+    let mut agg = vec![0.0; n];
+    let mut in_agg = vec![false; n];
+    let mut touched: Vec<usize> = Vec::new();
+    let mut dk = vec![0.0f64; net.ncom];
+    let mut arc_in = vec![false; net.caps.len()];
+    let mut cuts = Vec::new();
+    for set in &sets {
+        for reversed in [false, true] {
+            dk.fill(0.0);
+            for &(_, k, p, l, u) in &net.rows {
+                if set[p] {
+                    dk[k] += if reversed { -u } else { l };
+                }
+            }
+            let mut d: f64 = dk.iter().filter(|&&v| v > 1e-9).sum();
+            if !(d > 1e-9 && d.is_finite()) {
+                continue;
+            }
+            arc_in.fill(false);
+            let mut ok = true;
+            for &(j, t, h, c) in &net.flows {
+                let (t, h) = if reversed { (h, t) } else { (t, h) };
+                if h == OUTSIDE || !set[net.rows[h].2] || (t != OUTSIDE && set[net.rows[t].2]) {
+                    continue;
+                }
+                if dk[net.rows[h].1] <= 1e-9 {
+                    continue; // commodity not counted
+                }
+                match c {
+                    Some(a) => arc_in[a] = true,
+                    None if ub[j].is_finite() => d -= ub[j],
+                    None => ok = false,
+                }
+            }
+            if !ok {
+                continue;
+            }
+            for (a, &(b, ref ys)) in net.caps.iter().enumerate() {
+                if !arc_in[a] {
+                    continue;
+                }
+                d -= b;
+                for &(y, c) in ys {
+                    if !in_agg[y] {
+                        in_agg[y] = true;
+                        touched.push(y);
+                    }
+                    agg[y] -= c;
+                }
+            }
+            // the rounding can only cut off points where the base inequality
+            // has slack below the largest module (heuristic filter)
+            let slack: f64 = touched.iter().map(|&y| -agg[y] * x[y]).sum::<f64>() - d;
+            let cmax = touched.iter().fold(0.0f64, |a, &y| a.max(-agg[y]));
+            if d > 1e-9 && !touched.is_empty() && slack < cmax {
+                // "<=" form: -sum c y <= -d
+                if let Some(cut) = mir_from(&agg, &touched, -d, x, lb, ub, is_int, &vlb, &vub, &mut scratch) {
+                    cuts.push(cut);
+                }
+                cuts.append(&mut scratch.extra);
+            }
+            for &y in &touched {
+                agg[y] = 0.0;
+                in_agg[y] = false;
+            }
+            touched.clear();
+        }
+    }
+    cuts.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
+    cuts.truncate(max_cuts);
+    cuts
+}
+
+/// Mixed knapsack cover cuts for rows with continuous "overflow" columns,
+/// `sum w_j z_j - s <= b` with binaries (complemented as needed) and
+/// `s = sum sigma_k (x_k - l_k) >= 0` collecting the continuous columns with
+/// negative coefficients (Marchand & Wolsey 1999). For a cover `C` with
+/// excess `lambda = w(C) - b > 0`,
+///   `sum_{j in C} min(w_j, lambda) (1 - z_j) + s >= lambda`
+/// is valid: if an uncovered item `j in C` has `w_j >= lambda` its term
+/// alone gives `lambda` (and `s >= 0`); otherwise `s >= w(C \ T) - b =
+/// lambda - w(T)` for the uncovered items `T`. Other columns are relaxed by
+/// their bounds; the cover is grown by decreasing LP value and the most
+/// violated prefix is kept.
+pub(crate) fn mixed_cover_cuts(model: &crate::Model, nrows: usize, x: &[f64], lb: &[f64], ub: &[f64], max_cuts: usize) -> Vec<Cut> {
+    let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
+    let rows = row_lists(model, nrows);
+    let mut cuts = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        for (sign, rhs) in [(1.0, model.rows[i].ub), (-1.0, -model.rows[i].lb)] {
+            if !rhs.is_finite() {
+                continue;
+            }
+            if let Some(c) = mixed_cover(row, sign, rhs, x, lb, ub, &is_int) {
+                cuts.push(c);
+            }
+        }
+    }
+    cuts.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
+    cuts.truncate(max_cuts);
+    cuts
+}
+
+fn mixed_cover(row: &[(usize, f64)], sign: f64, rhs: f64, x: &[f64], lb: &[f64], ub: &[f64], is_int: &[bool]) -> Option<Cut> {
+    let mut b = rhs;
+    let mut items: Vec<(usize, f64, bool)> = Vec::new();
+    let mut conts: Vec<(usize, f64)> = Vec::new(); // (column, sigma > 0)
+    for &(j, a0) in row {
+        let a = sign * a0;
+        if a == 0.0 {
+            continue;
+        }
+        if lb[j] == ub[j] {
+            b -= a * lb[j];
+        } else if is_int[j] && lb[j] == 0.0 && ub[j] == 1.0 {
+            if a > 0.0 {
+                items.push((j, a, false));
+            } else {
+                b -= a;
+                items.push((j, -a, true));
+            }
+        } else if !is_int[j] && a < 0.0 && lb[j].is_finite() {
+            // a x = a l + a (x - l): sigma = -a on x - l >= 0
+            b -= a * lb[j];
+            conts.push((j, -a));
+        } else {
+            let mn = if a > 0.0 { a * lb[j] } else { a * ub[j] };
+            if !mn.is_finite() {
+                return None;
+            }
+            b -= mn;
+        }
+    }
+    if conts.is_empty() || items.len() < 2 || !b.is_finite() {
+        return None;
+    }
+    let z = |&(j, _, comp): &(usize, f64, bool)| if comp { 1.0 - x[j] } else { x[j] };
+    let s_val: f64 = conts.iter().map(|&(j, sg)| sg * (x[j] - lb[j])).sum();
+    items.sort_by(|p, q| z(q).total_cmp(&z(p)).then(q.1.total_cmp(&p.1)));
+    let mut best: Option<(usize, f64, f64)> = None; // (prefix length, lambda, violation / norm)
+    let mut wsum = 0.0;
+    for k in 0..items.len() {
+        wsum += items[k].1;
+        let lambda = wsum - b;
+        if lambda <= 1e-9 * (1.0 + b.abs()) {
+            continue;
+        }
+        let lhs: f64 = items[..=k].iter().map(|it| it.1.min(lambda) * (1.0 - z(it))).sum::<f64>() + s_val;
+        let norm2: f64 = items[..=k].iter().map(|it| it.1.min(lambda).powi(2)).sum::<f64>()
+            + conts.iter().map(|&(_, sg)| sg * sg).sum::<f64>();
+        let eff = (lambda - lhs) / norm2.sqrt();
+        if best.is_none_or(|bb| eff > bb.2) {
+            best = Some((k + 1, lambda, eff));
+        }
+        if z(&items[k]) < 1e-9 {
+            break;
+        }
+    }
+    let (len, lambda, eff) = best?;
+    if eff <= 1e-4 {
+        return None;
+    }
+    // sum_C m_j (1 - z_j) + sum sigma (x - l) >= lambda, in model columns
+    let mut rhs_c = lambda;
+    let mut coefs: Vec<(usize, f64)> = Vec::with_capacity(len + conts.len());
+    for &(j, w, comp) in &items[..len] {
+        let mj = w.min(lambda);
+        if comp {
+            // 1 - z = x
+            coefs.push((j, mj));
+        } else {
+            // 1 - z = 1 - x
+            coefs.push((j, -mj));
+            rhs_c -= mj;
+        }
+    }
+    for &(j, sg) in &conts {
+        coefs.push((j, sg));
+        rhs_c += sg * lb[j];
+    }
+    Some(Cut { coefs, rhs: rhs_c, efficacy: eff })
+}
+
 /// Structures built once at the root and reused by every separation round.
 pub(crate) struct SepData {
     pub cliques: CliqueTable,
     flow: Option<FlowNetwork>,
+    multi: Option<MultiNetwork>,
     round: usize,
 }
 
 impl SepData {
     pub fn new(model: &crate::Model, lb: &[f64], ub: &[f64]) -> SepData {
         let flow = FlowNetwork::from_model(model, lb, ub);
-        SepData { cliques: CliqueTable::from_model(model, lb, ub), flow, round: 0 }
+        let multi = MultiNetwork::from_model(model, lb);
+        SepData { cliques: CliqueTable::from_model(model, lb, ub), flow, multi, round: 0 }
     }
 }
 
 /// Whether a cut family is enabled: all are, unless the environment variable
-/// `GLPK_RS_CUTS` lists the enabled ones (e.g. `gmi,mir,cover,clique,zerohalf,dicut`; for
+/// `GLPK_RS_CUTS` lists the enabled ones (`gmi,mir,cover,mixedcover,clique,zerohalf,dicut,cutset`; for
 /// experiments).
 fn family_enabled(name: &str) -> bool {
     static SET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -1767,6 +2208,9 @@ pub(crate) fn separate(
     if family_enabled("cover") {
         new.extend(knapsack_cover_cuts(work, m0, x, lbm, ubm, cap));
     }
+    if family_enabled("mixedcover") {
+        new.extend(mixed_cover_cuts(work, m0, x, lbm, ubm, cap));
+    }
     if family_enabled("clique") {
         new.extend(clique_cuts(&sep.cliques, x, cap));
     }
@@ -1774,6 +2218,11 @@ pub(crate) fn separate(
         && family_enabled("dicut")
     {
         new.extend(dicut_cuts(net, x, round, cap));
+    }
+    if let Some(net) = &sep.multi
+        && family_enabled("cutset")
+    {
+        new.extend(cutset_mir_cuts(net, x, lbm, ubm, is_int, cap));
     }
     if family_enabled("zerohalf") {
         new.extend(zerohalf_cuts(work, m0, x, lbm, ubm, cap));
@@ -1867,7 +2316,8 @@ pub(crate) mod tests {
     }
 
     /// Small MIPs with knapsack (0), fixed-charge (1), parity (3), network
-    /// (4) and set-partitioning (other) structure.
+    /// (4), multi-commodity network loading (5), soft-capacity assignment (6)
+    /// and set-partitioning (other) structure.
     pub(crate) fn structured_mip(rng: &mut Rng, kind: usize) -> Model {
         let mut m = Model::new(if rng.chance(0.5) { Sense::Minimize } else { Sense::Maximize });
         match kind {
@@ -1934,6 +2384,105 @@ pub(crate) mod tests {
                     e2.add_term(xs[1], 1.0);
                     m.add_constr(e2, ..=rng.int(1, 8) as f64);
                 }
+            }
+            6 => {
+                // assignment with soft bin capacities (GAP-like):
+                // sum_b x_ib = 1, sum_i a_i x_ib - s_b <= cap_b, min sum s
+                let nitems = rng.int(3, 4) as usize;
+                let nbins = 2;
+                let x: Vec<Vec<Var>> =
+                    (0..nitems).map(|_| (0..nbins).map(|_| m.add_bin_var(rng.int(0, 2) as f64)).collect()).collect();
+                for it in &x {
+                    let mut e = LinExpr::new();
+                    for &v in it {
+                        e.add_term(v, 1.0);
+                    }
+                    m.add_constr(e, 1.0..=1.0);
+                }
+                for bin in 0..nbins {
+                    for _ in 0..rng.int(1, 2) {
+                        let s = m.add_var((rng.int(0, 1) as f64, if rng.chance(0.3) { 20.0 } else { f64::INFINITY }), rng.int(1, 3) as f64);
+                        let mut e = LinExpr::new();
+                        for it in &x {
+                            let a = rng.int(1, 9) as f64 + if rng.chance(0.3) { 0.3 } else { 0.0 };
+                            e.add_term(it[bin], a);
+                        }
+                        e.add_term(s, -rng.int(1, 2) as f64);
+                        m.add_constr(e, ..=rng.int(2, 12) as f64 + 0.5);
+                    }
+                }
+                m.set_sense(Sense::Minimize);
+            }
+            5 => {
+                // multi-commodity network loading: per-commodity node rows,
+                // shared capacity rows sum_k x_ka <= b + sum_t c_t y_ta with
+                // general-integer modules, optional aggregate rows
+                let nodes = 3;
+                let ncom = rng.int(1, 3) as usize;
+                let narcs = rng.int(2, 4) as usize;
+                let arcs: Vec<(usize, usize)> = (0..narcs)
+                    .map(|_| {
+                        let t = rng.int(0, 2) as usize;
+                        (t, (t + rng.int(1, 2) as usize) % nodes)
+                    })
+                    .collect();
+                let mut rows: Vec<Vec<LinExpr>> = (0..ncom).map(|_| (0..nodes).map(|_| LinExpr::new()).collect()).collect();
+                let mut flows: Vec<Vec<Var>> = vec![Vec::new(); narcs];
+                for (a, &(t, h)) in arcs.iter().enumerate() {
+                    for k in 0..ncom {
+                        let x = m.add_var(0.0.., rng.int(0, 2) as f64);
+                        rows[k][h].add_term(x, 1.0);
+                        rows[k][t].add_term(x, -1.0);
+                        flows[a].push(x);
+                    }
+                }
+                let mut nint = 0;
+                for a in 0..narcs {
+                    if rng.chance(0.15) {
+                        for &x in &flows[a] {
+                            m.set_bounds(x, (0.0, rng.int(1, 5) as f64));
+                        }
+                        continue;
+                    }
+                    let mut e = LinExpr::new();
+                    for &x in &flows[a] {
+                        e.add_term(x, 1.0);
+                    }
+                    if rng.chance(0.3) {
+                        let t = m.add_var(0.0.., 0.0);
+                        let mut agg = e.clone();
+                        agg.add_term(t, -1.0);
+                        m.add_constr(agg, 0.0..=0.0);
+                    }
+                    for _ in 0..rng.int(1, 2) {
+                        if nint >= 5 {
+                            break;
+                        }
+                        nint += 1;
+                        let c = rng.int(1, 7) as f64 + if rng.chance(0.2) { 0.5 } else { 0.0 };
+                        let y = m.add_int_var((0.0, rng.int(1, 2) as f64), rng.int(1, 9) as f64);
+                        e.add_term(y, -c);
+                    }
+                    let b = if rng.chance(0.2) { 1.0 } else { 0.0 };
+                    if rng.chance(0.5) {
+                        m.add_constr(e, ..=b);
+                    } else {
+                        m.add_constr(-1.0 * e, -b..);
+                    }
+                }
+                for k in 0..ncom {
+                    let (src, dst) = (rng.int(0, 2) as usize, rng.int(0, 2) as usize);
+                    let q = rng.int(1, 6) as f64;
+                    for (v, e) in std::mem::take(&mut rows[k]).into_iter().enumerate() {
+                        let d = if src == dst { 0.0 } else if v == dst { q } else if v == src { -q } else { 0.0 };
+                        match rng.int(0, 3) {
+                            0 if d > 0.0 => m.add_constr(e, d..),
+                            1 if d < 0.0 => m.add_constr(e, ..=d),
+                            _ => m.add_constr(e, d..=d),
+                        };
+                    }
+                }
+                m.set_sense(Sense::Minimize);
             }
             4 => {
                 // fixed-charge network: node rows in - out in [l, u], arcs
@@ -2143,13 +2692,15 @@ pub(crate) mod tests {
     #[test]
     fn separated_cuts_are_valid() {
         let mut rng = Rng(0x9e3779b97f4a7c15);
-        let mut counts = [0usize; 5];
-        for trial in 0..1500 {
-            let model = structured_mip(&mut rng, trial % 5);
+        let mut counts = [0usize; 7];
+        for trial in 0..2100 {
+            let model = structured_mip(&mut rng, trial % 7);
             let lb: Vec<f64> = model.cols.iter().map(|c| c.lb).collect();
             let ub: Vec<f64> = model.cols.iter().map(|c| c.ub).collect();
             let ct = CliqueTable::from_model(&model, &lb, &ub);
             let net = FlowNetwork::from_model(&model, &lb, &ub);
+            let multi = MultiNetwork::from_model(&model, &lb);
+            let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
             for x in lp_points(&model, &mut rng) {
                 for cut in knapsack_cover_cuts(&model, model.num_constrs(), &x, &lb, &ub, 50) {
                     assert!(cut.coefs.iter().map(|&(j, c)| c * x[j]).sum::<f64>() < cut.rhs);
@@ -2168,6 +2719,16 @@ pub(crate) mod tests {
                     assert_valid(&model, &cut, &format!("zerohalf trial {trial}"));
                     counts[3] += 1;
                 }
+                for cut in mixed_cover_cuts(&model, model.num_constrs(), &x, &lb, &ub, 50) {
+                    assert_valid(&model, &cut, &format!("mixed cover trial {trial}"));
+                    counts[6] += 1;
+                }
+                if let Some(mn) = &multi {
+                    for cut in cutset_mir_cuts(mn, &x, &lb, &ub, &is_int, 8) {
+                        assert_valid(&model, &cut, &format!("cutset trial {trial}"));
+                        counts[5] += 1;
+                    }
+                }
                 if let Some(net) = &net {
                     for round in 0..2 {
                         for cut in dicut_cuts(net, &x, round, 50) {
@@ -2178,7 +2739,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        eprintln!("cuts checked per family (cover, mir, clique, zerohalf, dicut): {counts:?}");
+        eprintln!("cuts checked per family (cover, mir, clique, zerohalf, dicut, cutset, mixed cover): {counts:?}");
         // the generators must actually exercise every family
         assert!(counts.iter().all(|&c| c >= 20), "cuts per family {counts:?}");
     }
