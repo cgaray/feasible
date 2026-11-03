@@ -212,6 +212,8 @@ pub(crate) struct Engine<'a, F: Factor> {
     /// Use a recomputation instead of a refactorization before terminal
     /// decisions (cheaper for short re-solves in branch-and-bound).
     pub cheap_terminal: bool,
+    /// Row multipliers of the last verified infeasibility proof (dense, m).
+    pub farkas: Option<Vec<f64>>,
     // work storage
     rho: WorkVec,
     col: WorkVec,
@@ -298,13 +300,14 @@ impl<'a, F: Factor> Engine<'a, F> {
             shifts: Vec::new(),
             allow_shift: true,
             perturb_scale: 1.0,
-            seed: 0x2545F4914F6CDD1D,
+            seed: params.seed,
             base_dtol: dtol.clone(),
             iter_cap: params.iteration_limit,
             iter_start: 0,
             factored: false,
             recomputes: 0,
             cheap_terminal: false,
+            farkas: None,
             rho: WorkVec::new(m),
             col: WorkVec::new(m),
             tau: WorkVec::new(m),
@@ -561,6 +564,9 @@ impl<'a, F: Factor> Engine<'a, F> {
                 if Instant::now() >= dl {
                     return Err(Stop::TimeLimit);
                 }
+            }
+            if self.params.interrupt.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(Stop::TimeLimit);
             }
         }
         Ok(())
@@ -866,6 +872,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
                 // No breakpoint limits the dual step: the dual is unbounded.
                 if self.verify_infeasible() {
+                    self.farkas = Some(self.rho.val.clone());
                     return Ok(End::Infeasible);
                 }
                 self.diag.rejected_certificates += 1;
@@ -1163,6 +1170,7 @@ impl<'a, F: Factor> Engine<'a, F> {
     ) -> Result<LpStatus, Stop> {
         let m = self.m;
         self.iter_start = self.iterations;
+        self.farkas = None;
         self.iter_cap = self.iterations.saturating_add(iteration_limit);
         // reset per-solve state
         self.cost.copy_from_slice(&self.data.c);
