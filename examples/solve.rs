@@ -47,6 +47,10 @@ fn main() -> ExitCode {
                 opts.threads = t;
                 opts.lp_threads = t;
             }
+            "--cutoff" => {
+                // objective cutoff (for experiments: e.g. the known optimum)
+                opts.cutoff = Some(it.next().and_then(|s| s.parse().ok()).expect("--cutoff needs a value"));
+            }
             "--fixed-mps" => fixed = true,
             "--verbose" => opts.verbose = true,
             "--print-solution" => print_solution = true,
