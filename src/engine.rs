@@ -178,6 +178,68 @@ impl WorkVec {
     }
 }
 
+/// `rho^T N_k` for column `k` of `[I -A]`.
+#[inline]
+fn dot_col(data: &LpData, rho: &[f64], k: usize) -> f64 {
+    let m = data.m;
+    if k < m {
+        rho[k]
+    } else {
+        let j = k - m;
+        let mut s = 0.0;
+        for p in data.col_start[j]..data.col_start[j + 1] {
+            s -= rho[data.row_idx[p]] * data.vals[p];
+        }
+        s
+    }
+}
+
+/// Pivot row `rho^T N` over the non-basic variables into `out` (dimension
+/// m + n), row-wise when `rho` is sparse enough, else column-wise. Returns
+/// true for the row-wise variant.
+fn price_into(data: &LpData, stat: &[St], rho: &WorkVec, out: &mut WorkVec) -> bool {
+    out.clear();
+    let m = data.m;
+    let nt = stat.len();
+    // row-wise cost: entries of the rows in rho's pattern; column-wise
+    // cost: all entries plus all columns
+    let row_cost: usize = if rho.sparse {
+        rho.idx.iter().map(|&i| data.row_start[i + 1] - data.row_start[i] + 1).sum()
+    } else {
+        usize::MAX
+    };
+    if row_cost < (data.row_idx.len() + nt) / 2 {
+        for &i in &rho.idx {
+            let r = rho.val[i];
+            if r == 0.0 {
+                continue;
+            }
+            if stat[i] != St::Basic {
+                out.add(i, r);
+            }
+            for p in data.row_start[i]..data.row_start[i + 1] {
+                let k = m + data.col_idx[p];
+                if stat[k] != St::Basic {
+                    out.add(k, -r * data.row_vals[p]);
+                }
+            }
+        }
+        true
+    } else {
+        for k in 0..nt {
+            if stat[k] == St::Basic {
+                continue;
+            }
+            let v = dot_col(data, &rho.val, k);
+            if v != 0.0 {
+                out.val[k] = v;
+                out.idx.push(k);
+            }
+        }
+        false
+    }
+}
+
 /// Basis factorization interface.
 pub(crate) trait Factor: Default + Send {
     /// Factorize the `m x m` basis given column-wise (CSC). On singularity,
@@ -375,9 +437,8 @@ pub(crate) struct Engine<'a, F: Factor> {
     col: WorkVec,
     tau: WorkVec,
     aux: WorkVec,
-    row_val: Vec<f64>,
-    row_idx: Vec<usize>,
-    row_mark: Vec<bool>,
+    /// Pivot row over all variables (non-zero only for non-basic ones).
+    row: WorkVec,
     bcol_start: Vec<usize>,
     bcol_idx: Vec<usize>,
     bcol_val: Vec<f64>,
@@ -475,9 +536,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             col: WorkVec::new(m),
             tau: WorkVec::new(m),
             aux: WorkVec::new(m),
-            row_val: vec![0.0; nt],
-            row_idx: Vec::new(),
-            row_mark: vec![false; nt],
+            row: WorkVec::new(nt),
             bcol_start: Vec::new(),
             bcol_idx: Vec::new(),
             bcol_val: Vec::new(),
@@ -673,67 +732,15 @@ impl<'a, F: Factor> Engine<'a, F> {
     }
 
     /// Compute the pivot row `alpha_r = rho^T N` for non-basic variables into
-    /// `row_val` / `row_idx`.
+    /// `row`.
     fn price(&mut self) {
-        for &k in &self.row_idx {
-            self.row_val[k] = 0.0;
-            self.row_mark[k] = false;
-        }
-        self.row_idx.clear();
-        let m = self.m;
-        let d = self.data;
-        // row-wise cost: entries of the rows in rho's pattern; column-wise
-        // cost: all entries plus all columns
-        let row_cost: usize = if self.rho.sparse {
-            self.rho.idx.iter().map(|&i| d.row_start[i + 1] - d.row_start[i] + 1).sum()
-        } else {
-            usize::MAX
-        };
         if self.prof_on {
-            self.diag.rho_nnz += if self.rho.sparse { self.rho.idx.len() as u64 } else { m as u64 };
+            self.diag.rho_nnz += if self.rho.sparse { self.rho.idx.len() as u64 } else { self.m as u64 };
         }
-        if row_cost < (d.row_idx.len() + self.nt) / 2 {
+        if price_into(self.data, &self.stat, &self.rho, &mut self.row) {
             self.diag.price_row += 1;
-            // row-wise
-            for t in 0..self.rho.idx.len() {
-                let i = self.rho.idx[t];
-                let r = self.rho.val[i];
-                if r == 0.0 {
-                    continue;
-                }
-                if self.stat[i] != St::Basic {
-                    if !self.row_mark[i] {
-                        self.row_mark[i] = true;
-                        self.row_idx.push(i);
-                    }
-                    self.row_val[i] += r;
-                }
-                for p in d.row_start[i]..d.row_start[i + 1] {
-                    let k = m + d.col_idx[p];
-                    if self.stat[k] == St::Basic {
-                        continue;
-                    }
-                    if !self.row_mark[k] {
-                        self.row_mark[k] = true;
-                        self.row_idx.push(k);
-                    }
-                    self.row_val[k] -= r * d.row_vals[p];
-                }
-            }
         } else {
-            // column-wise
             self.diag.price_col += 1;
-            for k in 0..self.nt {
-                if self.stat[k] == St::Basic {
-                    continue;
-                }
-                let v = self.dot_col(&self.rho.val, k);
-                if v != 0.0 {
-                    self.row_val[k] = v;
-                    self.row_mark[k] = true;
-                    self.row_idx.push(k);
-                }
-            }
         }
     }
 
@@ -1033,7 +1040,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
                 continue;
             }
-            let alpha_r = self.row_val[q];
+            let alpha_r = self.row.val[q];
             // A slightly dual infeasible (or free) entering variable would
             // make the dual step go backwards (or overshoot other
             // breakpoints): shift its cost so that the step is zero.
@@ -1060,7 +1067,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
             self.factor.ftran(&mut self.col, true);
             if self.prof_on {
-                self.diag.row_nnz += self.row_idx.len() as u64;
+                self.diag.row_nnz += self.row.idx.len() as u64;
                 self.diag.col_nnz += self.col.idx.len() as u64;
             }
             let alpha_c = self.col.val[p];
@@ -1138,8 +1145,8 @@ impl<'a, F: Factor> Engine<'a, F> {
             if theta_d.abs() < 1e-12 {
                 self.diag.degenerate_dual += 1;
             }
-            for &k in &self.row_idx {
-                self.d[k] -= theta_d * self.row_val[k];
+            for &k in &self.row.idx {
+                self.d[k] -= theta_d * self.row.val[k];
             }
             self.d[leaving] = -theta_d;
 
@@ -1182,16 +1189,16 @@ impl<'a, F: Factor> Engine<'a, F> {
         self.cands.clear();
         // pivot tolerance: absolute, and relative to the largest row entry
         let mut row_max = 0.0f64;
-        for &k in &self.row_idx {
+        for &k in &self.row.idx {
             if self.stat[k] != St::Fixed {
-                row_max = row_max.max(self.row_val[k].abs());
+                row_max = row_max.max(self.row.val[k].abs());
             }
         }
         let piv = tol_piv.max(1e-9 * row_max);
         let noise = 1e-9f64.max(1e-12 * row_max);
         let mut small_cands = 0usize;
-        for &k in &self.row_idx {
-            let a = self.row_val[k];
+        for &k in &self.row.idx {
+            let a = self.row.val[k];
             let beta = sigma * a;
             let right_sign = match self.stat[k] {
                 St::AtLower => beta > 0.0,
@@ -1406,15 +1413,15 @@ impl<'a, F: Factor> Engine<'a, F> {
             self.rho.add(p, 1.0);
             self.factor.btran(&mut self.rho);
             self.price();
-            let alpha_r = self.row_val[q];
+            let alpha_r = self.row.val[q];
             if (alpha_c - alpha_r).abs() > 1e-7 * (1.0 + alpha_r.abs()) && !self.fresh {
                 self.refactor();
                 continue;
             }
             let leaving = self.head[p];
             let theta_d = self.d[q] / alpha_c;
-            for &k in &self.row_idx {
-                self.d[k] -= theta_d * self.row_val[k];
+            for &k in &self.row.idx {
+                self.d[k] -= theta_d * self.row.val[k];
             }
             self.d[leaving] = -theta_d;
 
@@ -1911,7 +1918,7 @@ impl<'a, F: Factor> Engine<'a, F> {
         self.rho.add(p, 1.0);
         self.factor.btran(&mut self.rho);
         self.price();
-        let row = self.row_idx.iter().map(|&k| (k, self.row_val[k])).filter(|&(_, a)| a != 0.0).collect();
+        let row = self.row.idx.iter().map(|&k| (k, self.row.val[k])).filter(|&(_, a)| a != 0.0).collect();
         Some((self.x[var], row))
     }
 
