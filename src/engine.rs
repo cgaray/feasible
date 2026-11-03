@@ -1366,6 +1366,36 @@ impl<'a, F: Factor> Engine<'a, F> {
         }
     }
 
+    /// Prepare the engine for tableau queries on its starting basis
+    /// (factorize and compute primal values) without running the simplex.
+    pub fn init_tableau(&mut self) {
+        self.refactor();
+    }
+
+    /// Row of the simplex tableau for basic variable `var`: returns its value
+    /// and the coefficients `alpha_k` of the non-basic variables, where
+    /// `x_var = -sum_k alpha_k x_k`.
+    pub fn tableau_row(&mut self, var: usize) -> Option<(f64, Vec<(usize, f64)>)> {
+        let p = self.pos_of[var];
+        if p == NONE {
+            return None;
+        }
+        self.rho.clear();
+        self.rho.add(p, 1.0);
+        self.factor.btran(&mut self.rho);
+        self.price();
+        let row = self.row_idx.iter().map(|&k| (k, self.row_val[k])).filter(|&(_, a)| a != 0.0).collect();
+        Some((self.x[var], row))
+    }
+
+    pub fn status(&self, k: usize) -> St {
+        self.stat[k]
+    }
+
+    pub fn value(&self, k: usize) -> f64 {
+        self.x[k]
+    }
+
     /// Diagnostic summary of the final primal/dual infeasibilities.
     pub fn quality(&self) -> String {
         let (mut np, mut mp, mut nd, mut md) = (0, 0.0f64, 0, 0.0f64);

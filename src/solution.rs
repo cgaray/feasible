@@ -20,8 +20,10 @@ pub enum Method {
 pub enum Branching {
     FirstFractional,
     LastFractional,
-    #[default]
     MostFractional,
+    /// Pseudocost branching initialized by strong branching.
+    #[default]
+    Pseudocost,
 }
 
 /// Node selection for MIPs.
@@ -57,6 +59,8 @@ pub struct Options {
     pub relax_integrality: bool,
     /// Simplify the model before solving (skipped when warm starting).
     pub presolve: bool,
+    /// Add Gomory cuts at the root of the MIP search.
+    pub cuts: bool,
     /// Print progress to stderr.
     pub verbose: bool,
 }
@@ -77,6 +81,7 @@ impl Default for Options {
             warm_start: None,
             relax_integrality: false,
             presolve: true,
+            cuts: true,
             verbose: false,
         }
     }
