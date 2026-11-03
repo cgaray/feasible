@@ -9,15 +9,36 @@
 //!   equality at the bound the objective drives it to),
 //! * doubleton equations `a x_j + b x_k = c`, eliminating `x_k` (continuous
 //!   columns only),
-//! * dominated columns (dual fixing, and via implied bounds on the duals),
+//! * dominated columns: dual fixing, and bounds on the duals propagated over
+//!   the dual constraints of all continuous columns with an infinite bound
+//!   (a column whose reduced cost then has a fixed sign sits at a bound),
 //! * forcing rows (activity bound equal to a row bound fixes all columns),
-//! * duplicate columns `A_k = lambda A_j` with proportional costs, merged into
-//!   one column (continuous columns only),
-//! * aggregation: a continuous column implied free by an equality row is
-//!   substituted out of its other rows (bounded fill-in).
+//! * parallel columns `A_k = lambda A_j`: merged into one column when the
+//!   costs are proportional (continuous columns only), otherwise one of them
+//!   is dominated and fixed at a bound when the other has an infinite bound,
+//! * parallel rows `a_k = lambda a_i`, merged into one row with the
+//!   intersection of the bounds,
+//! * linearly dependent equality rows (sparse Gaussian elimination under a
+//!   work budget), removed,
+//! * aggregation: a continuous column implied free (by any of its rows) is
+//!   substituted out of its other rows through an equality row, limited by
+//!   the net change in non-zeros.
 //!
-//! Reference: E. D. Andersen and K. D. Andersen, "Presolving in linear
-//! programming", Mathematical Programming 71 (1995).
+//! Every reduction is recorded as an [`Op`]; postsolve undoes them in reverse
+//! order and restores primal values, duals and a basis (with the right
+//! number of basic variables) of the problem before the reduction.
+//!
+//! `GLPK_RS_DEBUG` prints reduction counts and timings;
+//! `GLPK_RS_PRESOLVE_OFF` switches rules off for testing (see `Work::off`).
+//!
+//! References: E. D. Andersen and K. D. Andersen, "Presolving in linear
+//! programming", Mathematical Programming 71 (1995); E. D. Andersen,
+//! "Finding all linearly dependent rows in large-scale linear programming",
+//! Optimization Methods and Software 6 (1995); J. Gondzio, "Presolve
+//! analysis of linear programs prior to applying an interior point method",
+//! INFORMS J. Computing 9 (1997); T. Achterberg, R. E. Bixby, Z. Gu,
+//! E. Rothberg and D. Weninger, "Presolve reductions in mixed integer
+//! programming", INFORMS J. Computing 32 (2020).
 //!
 //! If presolve detects infeasibility or unboundedness it gives up, and the
 //! original model is solved instead, so that such outcomes are always
@@ -32,6 +53,9 @@ const FEAS_TOL: f64 = 1e-9;
 enum Op {
     /// Row removed with zero dual and basic status.
     DropRow { i: usize },
+    /// Equality row linearly dependent on the remaining equality rows
+    /// (consistent right-hand side): removed with zero dual, basic.
+    DependentRow { i: usize },
     /// Column fixed at `v` and removed.
     FixCol { j: usize, v: f64, status: St },
     /// Singleton row `a x_j` in `[rl, ru]` turned into bounds on `x_j`.
@@ -67,6 +91,26 @@ enum Op {
     /// upper bound) or maximum activity equals a row bound, fixing every
     /// column `(j, a_ij, value, status, column snapshot)`.
     ForcingRow { i: usize, at_upper: bool, rl: f64, ru: f64, cols: Vec<(usize, f64, f64, St, Snapshot)> },
+    /// Row `k = lambda * row i` merged into row `i`; `bi` / `bk` are the
+    /// bounds of the two rows before the merge (`bk` in row `k`'s scale).
+    ParallelRow { i: usize, k: usize, lambda: f64, bi: (f64, f64), bk: (f64, f64) },
+}
+
+impl Op {
+    fn name(&self) -> &'static str {
+        match self {
+            Op::DropRow { .. } => "DropRow",
+            Op::DependentRow { .. } => "DependentRow",
+            Op::FixCol { .. } => "FixCol",
+            Op::SingletonRow { .. } => "SingletonRow",
+            Op::FreeColSingleton { .. } => "FreeColSingleton",
+            Op::Doubleton { .. } => "Doubleton",
+            Op::Aggregate { .. } => "Aggregate",
+            Op::DupCol { .. } => "DupCol",
+            Op::ForcingRow { .. } => "ForcingRow",
+            Op::ParallelRow { .. } => "ParallelRow",
+        }
+    }
 }
 
 /// A column as it was when a reduction was applied: its entries and its
@@ -99,6 +143,13 @@ pub(crate) struct Restored {
 }
 
 struct Work {
+    /// Rules switched off (`GLPK_RS_PRESOLVE_OFF` bit mask, for testing):
+    /// 1 parallel rows, 2 dependent equations, 4 dual bound propagation,
+    /// 8 parallel column dominance.
+    off: u32,
+    /// Time spent per rule group (debug statistics) and passes run.
+    times: [f64; 8],
+    passes: usize,
     rows: Vec<Vec<(usize, f64)>>,
     cols: Vec<Vec<(usize, f64)>>,
     row_alive: Vec<bool>,
@@ -144,10 +195,17 @@ impl Work {
         self.remove_col(j);
     }
 
-    /// Bound the duals (row types; singleton columns, whose reduced cost
-    /// sign is known at an optimum) and fix columns whose reduced cost is
-    /// then strictly positive (at lower bound) or negative (at upper bound)
-    /// in every optimal solution (minimization sense).
+    /// Bound the duals and fix columns whose reduced cost is then strictly
+    /// positive (at lower bound) or negative (at upper bound) in every dual
+    /// feasible solution (minimization sense). Dual bounds start from the
+    /// row types (`<=` rows have `y <= 0`, `>=` rows `y >= 0`) and are
+    /// propagated over the dual constraints of the continuous columns
+    /// (`c_j - a_j^T y >= 0` if `u_j = inf`, `<= 0` if `l_j = -inf`) exactly
+    /// like primal bound propagation (Andersen & Andersen 1995, Sec. 3.3;
+    /// Achterberg et al. 2020, Sec. 4.4). Integer columns are not used as
+    /// supports (their dual constraints do not hold for the MIP), but may be
+    /// fixed: with the other integers at their values in an optimal MIP
+    /// solution, the remaining LP fixes the column at its (integral) bound.
     fn dual_bound_domination(&mut self) -> bool {
         let m = self.rows.len();
         let inf = f64::INFINITY;
@@ -165,41 +223,108 @@ impl Work {
                 ylo[i] = 0.0;
             }
         }
-        for j in 0..self.cols.len() {
-            if !self.col_alive[j] || self.cols[j].len() != 1 {
-                continue;
+        // dual bounds beyond this magnitude are not trusted (round-off)
+        const YMAX: f64 = 1e7;
+        let support: Vec<usize> = (0..self.cols.len())
+            .filter(|&j| self.col_alive[j] && !self.integer[j] && !self.cols[j].is_empty() && self.cl[j] < self.cu[j] && (self.cl[j] == -inf || self.cu[j] == inf))
+            .collect();
+        // columns whose dual constraint tightened a bound: they are the
+        // exchange directions behind every fixing below, so they are not fixed
+        // themselves (two such columns supporting each other would otherwise
+        // both be fixed when the problem is unbounded)
+        let mut used = vec![false; self.cols.len()];
+        for _round in 0..if self.off & 4 != 0 { 0 } else { 4 } {
+            let mut tightened = 0usize;
+            for &j in &support {
+                let c = self.c[j];
+                // a^T y <= c (u = inf) and/or a^T y >= c (l = -inf)
+                for upper in [true, false] {
+                    if (upper && self.cu[j] != inf) || (!upper && self.cl[j] != -inf) {
+                        continue;
+                    }
+                    // with s = +1 for `<=`: s a^T y <= s c; min activity of s a^T y
+                    let s = if upper { 1.0 } else { -1.0 };
+                    let (mut act, mut ninf, mut mag) = (0.0, 0usize, c.abs());
+                    for &(i, a) in &self.cols[j] {
+                        let a = s * a;
+                        let b = if a > 0.0 { ylo[i] } else { yhi[i] };
+                        if b.is_finite() {
+                            act += a * b;
+                            mag += (a * b).abs();
+                        } else {
+                            ninf += 1;
+                        }
+                    }
+                    if ninf > 1 {
+                        continue;
+                    }
+                    for &(i, a) in &self.cols[j] {
+                        let a = s * a;
+                        let b = if a > 0.0 { ylo[i] } else { yhi[i] };
+                        let rest = if b.is_finite() {
+                            if ninf > 0 {
+                                continue;
+                            }
+                            act - a * b
+                        } else {
+                            act
+                        };
+                        // a y_i <= s c - rest
+                        let v = (s * c - rest) / a;
+                        if !v.is_finite() || v.abs() > YMAX {
+                            continue;
+                        }
+                        let slack = 1e-9 * (1.0 + mag / a.abs());
+                        if a > 0.0 {
+                            let nv = v + slack;
+                            if nv < yhi[i] - 1e-7 * (1.0 + nv.abs()) {
+                                yhi[i] = nv;
+                                tightened += 1;
+                                used[j] = true;
+                            }
+                        } else {
+                            let nv = v - slack;
+                            if nv > ylo[i] + 1e-7 * (1.0 + nv.abs()) {
+                                ylo[i] = nv;
+                                tightened += 1;
+                                used[j] = true;
+                            }
+                        }
+                    }
+                }
             }
-            let (i, a) = self.cols[j][0];
-            let c = self.c[j];
-            let (l, u) = (self.cl[j], self.cu[j]);
-            // d_j = c - a y_i >= 0 when x_j cannot be at an upper bound,
-            // <= 0 when it cannot be at a lower bound
-            if u == inf {
-                // a y <= c
-                if a > 0.0 { yhi[i] = yhi[i].min(c / a) } else { ylo[i] = ylo[i].max(c / a) }
+            if tightened == 0 {
+                break;
             }
-            if l == -inf {
-                // a y >= c
-                if a > 0.0 { ylo[i] = ylo[i].max(c / a) } else { yhi[i] = yhi[i].min(c / a) }
-            }
+        }
+        if (0..m).any(|i| ylo[i] > yhi[i] + 1e-9 * (1.0 + ylo[i].abs())) {
+            // the dual is infeasible: the problem is unbounded or infeasible
+            return false;
         }
         let mut changed = false;
         for j in 0..self.cols.len() {
-            if !self.col_alive[j] || self.cols[j].is_empty() || self.cl[j] == self.cu[j] {
+            if !self.col_alive[j] || self.cols[j].is_empty() || self.cl[j] == self.cu[j] || used[j] {
                 continue;
             }
             // range of d_j = c_j - sum a_ij y_i
             let (mut dmin, mut dmax) = (self.c[j], self.c[j]);
+            let mut mag = self.c[j].abs();
             for &(i, a) in &self.cols[j] {
+                let (lo, hi) = (ylo[i], yhi[i]);
                 if a > 0.0 {
-                    dmin -= a * yhi[i];
-                    dmax -= a * ylo[i];
+                    dmin -= a * hi;
+                    dmax -= a * lo;
                 } else {
-                    dmin -= a * ylo[i];
-                    dmax -= a * yhi[i];
+                    dmin -= a * lo;
+                    dmax -= a * hi;
+                }
+                for b in [lo, hi] {
+                    if b.is_finite() {
+                        mag += (a * b).abs();
+                    }
                 }
             }
-            let tol = 1e-9 * (1.0 + self.c[j].abs());
+            let tol = 1e-9 * (1.0 + self.c[j].abs()) + 1e-12 * mag;
             let (l, u) = if self.integer[j] {
                 ((self.cl[j] - 1e-6).ceil(), (self.cu[j] + 1e-6).floor())
             } else {
@@ -220,31 +345,57 @@ impl Work {
     /// their other rows (bounded fill-in).
     fn aggregate(&mut self) -> bool {
         let mut changed = false;
+        let params: Vec<f64> = std::env::var("GLPK_RS_AGG").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+        // Fill control by the net change in non-zeros (Achterberg et al.
+        // 2020, Sec. 3.3; Gurobi's AggFill): substituting x_j out of its
+        // other rows adds the entries of row i missing there and removes
+        // row i and column j. Small pivots can make ill-conditioned models
+        // (pilot*) harder for the simplex.
+        let max_row = params.first().map_or(32, |&v| v as usize);
+        let max_fill = params.get(1).map_or(16, |&v| v as i64);
+        let min_piv = 0.1;
+        let mut mark = vec![false; self.cols.len()];
         for i in 0..self.rows.len() {
-            // conservative limits: substitution fill-in and small pivots can
-            // make ill-conditioned models (pilot*) harder for the simplex
-            let (max_row, max_fill, min_piv) = (16, 64, 0.1);
             if !self.row_alive[i] || self.rl[i] != self.ru[i] || self.rows[i].len() < 2 || self.rows[i].len() > max_row {
                 continue;
             }
             let amax = self.rows[i].iter().fold(0.0f64, |m, &(_, a)| m.max(a.abs()));
-            // pick the column with the fewest entries among the stable candidates
-            let mut pick: Option<(usize, f64)> = None;
+            for &(k, _) in &self.rows[i] {
+                mark[k] = true;
+            }
+            // pick the stable candidate with the smallest net fill
+            let mut pick: Option<(usize, f64, i64)> = None;
+            let rlen = self.rows[i].len() as i64;
             for &(j, a) in &self.rows[i] {
                 if self.integer[j] || a.abs() < min_piv * amax {
                     continue;
                 }
                 let len = self.cols[j].len();
-                if len < 2 || (len - 1) * (self.rows[i].len() - 1) > max_fill {
+                if len < 2 || len > 64 {
+                    continue;
+                }
+                // net fill: new entries in the other rows minus removed ones
+                let mut fill = -(rlen + len as i64 - 1);
+                for &(r, _) in &self.cols[j] {
+                    if r != i {
+                        let overlap = self.rows[r].iter().filter(|&&(k, _)| mark[k]).count() as i64;
+                        // row r contains j itself (marked, but not in rest)
+                        fill += (rlen - 1) - (overlap - 1);
+                    }
+                }
+                if fill > max_fill || pick.is_some_and(|p| fill >= p.2) {
                     continue;
                 }
                 if !self.implied_free_by(j, i, a) {
                     continue;
                 }
-                if pick.is_none_or(|(pj, _)| len < self.cols[pj].len()) {
-                    pick = Some((j, a));
-                }
+                pick = Some((j, a, fill));
             }
+            for &(k, _) in &self.rows[i] {
+                mark[k] = false;
+            }
+            let Some((j, a, _)) = pick else { continue };
+            let pick = Some((j, a));
             let Some((j, a)) = pick else { continue };
             let b = self.rl[i];
             let rest: Vec<(usize, f64)> = self.rows[i].iter().copied().filter(|&(k, _)| k != j).collect();
@@ -272,43 +423,96 @@ impl Work {
         changed
     }
 
-    /// Merge duplicate continuous columns (`A_k = lambda A_j`, `c_k = lambda c_j`).
+    /// Parallel columns `A_k = lambda A_j` (Andersen & Andersen 1995,
+    /// Sec. 3.5; Achterberg et al. 2020, Sec. 5.2). With proportional costs
+    /// two continuous columns are merged into one. Otherwise
+    /// `d_k = (c_k - lambda c_j) + lambda d_j`: when the sign of `d_j` is
+    /// known from the bounds of a continuous `x_j` (`d_j >= 0` if
+    /// `u_j = inf`, `<= 0` if `l_j = -inf`), `x_k` is dominated and fixed at
+    /// a bound (and symmetrically with the roles swapped).
     fn duplicate_columns(&mut self) -> bool {
         use std::collections::HashMap;
         let n = self.cols.len();
-        let mut groups: HashMap<Vec<(usize, u64)>, Vec<usize>> = HashMap::new();
+        let mut groups: HashMap<Vec<(usize, i64)>, Vec<usize>> = HashMap::new();
         for j in 0..n {
-            if !self.col_alive[j] || self.integer[j] || self.cols[j].len() < 2 {
+            if !self.col_alive[j] || self.cols[j].is_empty() || self.cl[j] == self.cu[j] {
                 continue;
             }
-            let mut e = self.cols[j].clone();
-            e.sort_unstable_by_key(|&(i, _)| i);
-            let v0 = e[0].1;
+            self.cols[j].sort_unstable_by_key(|&(i, _)| i);
+            let v0 = self.cols[j][0].1;
             // key: pattern with values normalized by the first entry (rounded)
-            let key: Vec<(usize, u64)> = e.iter().map(|&(i, v)| (i, ((v / v0) * 1e9).round() as i64 as u64)).collect();
+            let key: Vec<(usize, i64)> = self.cols[j].iter().map(|&(i, v)| (i, ((v / v0) * 1e9).round() as i64)).collect();
             groups.entry(key).or_default().push(j);
         }
+        let mut groups: Vec<Vec<usize>> = groups.into_values().filter(|g| g.len() > 1).collect();
+        groups.sort_unstable();
+        let inf = f64::INFINITY;
         let mut changed = false;
-        for (_, cols) in groups {
-            if cols.len() < 2 {
-                continue;
-            }
-            let j = cols[0];
+        for cols in groups {
+            // `j` is the representative; it may be replaced when fixed
+            let mut j = cols[0];
             for &k in &cols[1..] {
-                if !self.col_alive[j] || !self.col_alive[k] {
+                if !self.col_alive[j] {
+                    j = k;
+                    continue;
+                }
+                if !self.col_alive[k] || self.cols[j].len() != self.cols[k].len() {
                     continue;
                 }
                 // exact check of proportionality
-                let mut ej = self.cols[j].clone();
-                let mut ek = self.cols[k].clone();
-                if ej.len() != ek.len() {
+                let lambda = self.cols[k][0].1 / self.cols[j][0].1;
+                let ok = self.cols[j]
+                    .iter()
+                    .zip(&self.cols[k])
+                    .all(|(a, b)| a.0 == b.0 && (b.1 - lambda * a.1).abs() <= 1e-12 * b.1.abs().max(1.0));
+                if !ok {
                     continue;
                 }
-                ej.sort_unstable_by_key(|&(i, _)| i);
-                ek.sort_unstable_by_key(|&(i, _)| i);
-                let lambda = ek[0].1 / ej[0].1;
-                let ok = ej.iter().zip(&ek).all(|(a, b)| a.0 == b.0 && (b.1 - lambda * a.1).abs() <= 1e-12 * b.1.abs().max(1.0));
-                if !ok || (self.c[k] - lambda * self.c[j]).abs() > 1e-12 * (1.0 + self.c[k].abs()) {
+                let delta = self.c[k] - lambda * self.c[j];
+                if delta.abs() > 1e-12 * (1.0 + self.c[k].abs()) {
+                    if self.off & 8 != 0 {
+                        continue;
+                    }
+                    let tol = 1e-9 * (1.0 + self.c[k].abs() + (lambda * self.c[j]).abs());
+                    // sign of d_j (+1: d_j >= 0, -1: d_j <= 0, 0: unknown)
+                    let dsign = |w: &Work, j: usize| -> f64 {
+                        if w.integer[j] {
+                            0.0
+                        } else if w.cl[j] == -inf && w.cu[j] == inf {
+                            2.0
+                        } else if w.cu[j] == inf {
+                            1.0
+                        } else if w.cl[j] == -inf {
+                            -1.0
+                        } else {
+                            0.0
+                        }
+                    };
+                    // fix `k` given d_k = delta + mu d_j
+                    let try_fix = |w: &mut Work, k: usize, j: usize, delta: f64, mu: f64| -> bool {
+                        let sj = dsign(w, j);
+                        let nonneg = sj == 2.0 || sj * mu > 0.0; // mu d_j >= 0
+                        let nonpos = sj == 2.0 || sj * mu < 0.0;
+                        let (l, u) = w.round_int(k, w.cl[k], w.cu[k]);
+                        if delta > tol && nonneg && l.is_finite() {
+                            w.fix_col(k, l, St::AtLower);
+                            true
+                        } else if delta < -tol && nonpos && u.is_finite() {
+                            w.fix_col(k, u, St::AtUpper);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if try_fix(self, k, j, delta, lambda) {
+                        changed = true;
+                    } else if try_fix(self, j, k, -delta / lambda, 1.0 / lambda) {
+                        changed = true;
+                        j = k;
+                    }
+                    continue;
+                }
+                if self.integer[j] || self.integer[k] {
                     continue;
                 }
                 let bj = (self.cl[j], self.cu[j]);
@@ -331,6 +535,167 @@ impl Work {
             }
         }
         changed
+    }
+
+    /// Merge parallel rows `a_k = lambda a_i` into one row with the
+    /// intersection of their bounds (Andersen & Andersen 1995, Sec. 4.3).
+    fn parallel_rows(&mut self) -> Result<bool, Abandon> {
+        use std::collections::HashMap;
+        let mut groups: HashMap<Vec<(usize, i64)>, Vec<usize>> = HashMap::new();
+        for i in 0..self.rows.len() {
+            if !self.row_alive[i] || self.rows[i].len() < 2 {
+                continue;
+            }
+            self.rows[i].sort_unstable_by_key(|&(j, _)| j);
+            let v0 = self.rows[i][0].1;
+            let key: Vec<(usize, i64)> = self.rows[i].iter().map(|&(j, v)| (j, ((v / v0) * 1e9).round() as i64)).collect();
+            groups.entry(key).or_default().push(i);
+        }
+        let mut changed = false;
+        let mut groups: Vec<Vec<usize>> = groups.into_values().filter(|g| g.len() > 1).collect();
+        groups.sort_unstable();
+        if self.off & 1 != 0 {
+            return Ok(false);
+        }
+        for g in groups {
+            // keep an equality row if there is one
+            let i = g.iter().copied().find(|&r| self.rl[r] == self.ru[r]).unwrap_or(g[0]);
+            for &k in &g {
+                if k == i || !self.row_alive[k] || self.rows[k].len() != self.rows[i].len() {
+                    continue;
+                }
+                let lambda = self.rows[k][0].1 / self.rows[i][0].1;
+                let ok = self.rows[i]
+                    .iter()
+                    .zip(&self.rows[k])
+                    .all(|(a, b)| a.0 == b.0 && (b.1 - lambda * a.1).abs() <= 1e-11 * b.1.abs().max(1e-300));
+                if !ok {
+                    continue;
+                }
+                let bi = (self.rl[i], self.ru[i]);
+                let bk = (self.rl[k], self.ru[k]);
+                let (ml, mu) = if lambda > 0.0 { (bk.0 / lambda, bk.1 / lambda) } else { (bk.1 / lambda, bk.0 / lambda) };
+                let (mut l, mut u) = (bi.0.max(ml), bi.1.min(mu));
+                let tol = FEAS_TOL * (1.0 + l.abs().min(u.abs()));
+                if l > u + tol {
+                    return Err(Abandon);
+                }
+                if l > u {
+                    // equal within tolerance: keep row i's value if it is one side
+                    if bi.0 == l || bi.1 == u { (l, u) = if bi.0 == l { (l, l) } else { (u, u) } } else { u = l }
+                }
+                self.rl[i] = l;
+                self.ru[i] = u;
+                self.ops.push(Op::ParallelRow { i, k, lambda, bi, bk });
+                self.remove_row(k);
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Remove equality rows that are linear combinations of other equality
+    /// rows (Andersen 1995, "Finding all linearly dependent rows in
+    /// large-scale linear programming"): row-wise sparse Gaussian
+    /// elimination with threshold pivoting under a work budget. Rows whose
+    /// right-hand side is inconsistent are kept (the simplex then reports
+    /// infeasibility).
+    fn dependent_equations(&mut self) -> bool {
+        let n = self.cols.len();
+        let mut eq: Vec<usize> = (0..self.rows.len()).filter(|&i| self.row_alive[i] && self.rl[i] == self.ru[i] && self.rows[i].len() >= 2).collect();
+        if eq.len() < 2 || self.off & 2 != 0 {
+            return false;
+        }
+        eq.sort_by_key(|&i| self.rows[i].len());
+        let mut cnt = vec![0u32; n];
+        for &i in &eq {
+            for &(j, _) in &self.rows[i] {
+                cnt[j] += 1;
+            }
+        }
+        // pivot rows in insertion order: (pivot column, entries, rhs)
+        let mut piv: Vec<(usize, Vec<(usize, f64)>, f64)> = Vec::new();
+        let mut piv_of = vec![usize::MAX; n];
+        let mut work = vec![0.0f64; n];
+        let mut mark = vec![false; n];
+        let mut touched: Vec<usize> = Vec::new();
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut budget: i64 = 30_000_000;
+        let mut stored: usize = 0;
+        let mut dependent = Vec::new();
+        for &i in &eq {
+            if budget <= 0 || stored > 20_000_000 {
+                break;
+            }
+            let scale = self.rows[i].iter().fold(0.0f64, |m, &(_, a)| m.max(a.abs()));
+            let mut rhs = self.rl[i];
+            let mut rhs_scale = rhs.abs();
+            touched.clear();
+            for &(j, a) in &self.rows[i] {
+                work[j] = a;
+                mark[j] = true;
+                touched.push(j);
+                if piv_of[j] != usize::MAX {
+                    heap.push(std::cmp::Reverse(piv_of[j]));
+                }
+            }
+            while let Some(std::cmp::Reverse(t)) = heap.pop() {
+                while heap.peek() == Some(&std::cmp::Reverse(t)) {
+                    heap.pop();
+                }
+                let (p, ref prow, prhs) = piv[t];
+                let v = work[p];
+                if v == 0.0 {
+                    continue;
+                }
+                let pv = prow.iter().find(|e| e.0 == p).unwrap().1;
+                let f = v / pv;
+                budget -= prow.len() as i64;
+                for &(q, aq) in prow {
+                    if q == p {
+                        continue;
+                    }
+                    if !mark[q] {
+                        mark[q] = true;
+                        touched.push(q);
+                    }
+                    let was = work[q];
+                    work[q] -= f * aq;
+                    if was == 0.0 && piv_of[q] != usize::MAX {
+                        heap.push(std::cmp::Reverse(piv_of[q]));
+                    }
+                }
+                work[p] = 0.0;
+                rhs -= f * prhs;
+                rhs_scale = rhs_scale.max((f * prhs).abs());
+            }
+            let tol = 1e-9 * scale;
+            let mut entries: Vec<(usize, f64)> = Vec::new();
+            for &q in &touched {
+                let v = work[q];
+                if v.abs() > tol {
+                    entries.push((q, v));
+                }
+                work[q] = 0.0;
+                mark[q] = false;
+            }
+            if entries.is_empty() {
+                if rhs.abs() <= 1e-9 * (1.0 + rhs_scale) {
+                    dependent.push(i);
+                }
+                continue;
+            }
+            let vmax = entries.iter().fold(0.0f64, |m, e| m.max(e.1.abs()));
+            let &(p, _) = entries.iter().filter(|e| e.1.abs() >= 0.1 * vmax).min_by_key(|e| cnt[e.0]).unwrap();
+            piv_of[p] = piv.len();
+            stored += entries.len();
+            piv.push((p, entries, rhs));
+        }
+        for &i in &dependent {
+            self.ops.push(Op::DependentRow { i });
+            self.remove_row(i);
+        }
+        !dependent.is_empty()
     }
 
     /// Row `i` is forcing: every column sits at the bound that attains the
@@ -470,6 +835,7 @@ impl Work {
     }
 
     fn pass(&mut self) -> Result<bool, Abandon> {
+        let t0 = std::time::Instant::now();
         let mut changed = false;
         let m = self.rows.len();
         let n = self.cols.len();
@@ -646,12 +1012,27 @@ impl Work {
             self.remove_col(k);
             changed = true;
         }
-        // duplicate columns
-        changed |= self.duplicate_columns();
+        self.times[0] += t0.elapsed().as_secs_f64();
+        let mut t = std::time::Instant::now();
+        let mut lap = |w: &mut Work, k: usize| {
+            w.times[k] += t.elapsed().as_secs_f64();
+            t = std::time::Instant::now();
+        };
         // aggregation of implied free columns through equality rows
         changed |= self.aggregate();
+        lap(self, 3);
         // columns dominated through implied dual bounds
         changed |= self.dual_bound_domination();
+        lap(self, 4);
+        // The hashing rules (parallel columns and rows) cost a sweep over all
+        // non-zeros: run them when the cheap rules stall, and now and then.
+        if !changed || self.passes % 8 == 0 {
+            changed |= self.duplicate_columns();
+            lap(self, 1);
+            changed |= self.parallel_rows()?;
+            lap(self, 2);
+        }
+        self.passes += 1;
         Ok(changed)
     }
 }
@@ -667,7 +1048,11 @@ pub(crate) fn presolve(model: &Model) -> Option<Presolved> {
             rows[i].push((j, a));
         }
     }
+    let off = std::env::var("GLPK_RS_PRESOLVE_OFF").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut w = Work {
+        off,
+        times: [0.0; 8],
+        passes: 0,
         rows,
         cols: model.cols.iter().map(|c| c.coefs.clone()).collect(),
         row_alive: vec![true; m],
@@ -681,10 +1066,19 @@ pub(crate) fn presolve(model: &Model) -> Option<Presolved> {
         offset: 0.0,
         ops: Vec::new(),
     };
-    for _ in 0..50 {
+    let t0 = std::time::Instant::now();
+    let mut dependent_done = false;
+    for _ in 0..200 {
         match w.pass() {
             Ok(true) => {}
-            Ok(false) => break,
+            Ok(false) => {
+                // once the cheap reductions are exhausted, look for linearly
+                // dependent equations (once: the search is the most expensive)
+                if dependent_done || !w.dependent_equations() {
+                    break;
+                }
+                dependent_done = true;
+            }
             Err(Abandon) => return None,
         }
     }
@@ -692,11 +1086,16 @@ pub(crate) fn presolve(model: &Model) -> Option<Presolved> {
         return None;
     }
     if std::env::var_os("GLPK_RS_DEBUG").is_some() {
+        let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+        let dump = std::env::var_os("GLPK_RS_PRESOLVE_OPS").is_some();
         for op in &w.ops {
-            if !matches!(op, Op::DropRow { .. } | Op::FixCol { .. }) {
+            *counts.entry(op.name()).or_default() += 1;
+            if dump && !matches!(op, Op::DropRow { .. } | Op::FixCol { .. }) {
                 eprintln!("presolve op: {op:?}");
             }
         }
+        eprintln!("presolve ops: {counts:?} ({:.2} s)", t0.elapsed().as_secs_f64());
+        eprintln!("presolve passes {}, times basic/dupcol/parrow/aggr/dualdom: {:.2?}", w.passes, &w.times[..5]);
         let rows = w.row_alive.iter().filter(|&&a| a).count();
         let cols = w.col_alive.iter().filter(|&&a| a).count();
         let nnz: usize = (0..n).filter(|&j| w.col_alive[j]).map(|j| w.cols[j].len()).sum();
@@ -722,6 +1121,9 @@ pub(crate) fn presolve(model: &Model) -> Option<Presolved> {
         red.cols[v.0].coefs = coefs;
     }
     red.set_obj_offset(model.obj_offset + sign * w.offset);
+    if let Some(path) = std::env::var_os("GLPK_RS_PRESOLVE_DUMP") {
+        let _ = std::fs::write(path, crate::io::mps::to_string(&red, crate::io::mps::MpsFormat::Free));
+    }
     Some(Presolved { model: red, row_map, col_map, ops: w.ops, m, n })
 }
 
@@ -784,7 +1186,7 @@ impl Presolved {
 
         for op in self.ops.iter().rev() {
             match *op {
-                Op::DropRow { i } => {
+                Op::DropRow { i } | Op::DependentRow { i } => {
                     y[i] = 0.0;
                     rstat[i] = St::Basic;
                 }
@@ -943,6 +1345,30 @@ impl Presolved {
                         } else {
                             St::AtLower
                         };
+                    }
+                }
+                Op::ParallelRow { i, k, lambda, bi, bk } => {
+                    y[k] = 0.0;
+                    rstat[k] = St::Basic;
+                    if !(with_duals || with_basis) || rstat[i] == St::Basic {
+                        continue;
+                    }
+                    // the merged row is at a bound: give it to the row that owns it
+                    let lower = match rstat[i] {
+                        St::AtLower => true,
+                        St::AtUpper => false,
+                        _ => sense_sign * y[i] >= 0.0,
+                    };
+                    let (ml, mu) = if lambda > 0.0 { (bk.0 / lambda, bk.1 / lambda) } else { (bk.1 / lambda, bk.0 / lambda) };
+                    let i_owns = if lower { bi.0 >= ml } else { bi.1 <= mu };
+                    let stat = |b: (f64, f64), low: bool| if b.0 == b.1 { St::Fixed } else if low { St::AtLower } else { St::AtUpper };
+                    if i_owns {
+                        rstat[i] = stat(bi, lower);
+                    } else {
+                        y[k] = y[i] / lambda;
+                        y[i] = 0.0;
+                        rstat[k] = stat(bk, lower == (lambda > 0.0));
+                        rstat[i] = St::Basic;
                     }
                 }
                 Op::Doubleton { i, j, k, a, b, c, before, after, kb, ref colj, ref colk } => {

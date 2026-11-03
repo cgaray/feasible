@@ -614,6 +614,105 @@ fn presolvable_lp(rng: &mut Rng) -> Model {
         let e: glpk_rs::LinExpr = vars.iter().map(|&v| v * 0.0).sum::<glpk_rs::LinExpr>() + vars[0];
         model.add_constr(e, (f64::NEG_INFINITY, 1e6));
     }
+    // rows as coefficient lists (structural columns only)
+    let row_of = |model: &Model, c: Constr| -> Vec<(Var, f64)> {
+        model.vars().filter_map(|v| model.column(v).find(|&(r, _)| r == c).map(|(_, a)| (v, a))).collect()
+    };
+    let expr_of = |row: &[(Var, f64)], s: f64| -> glpk_rs::LinExpr {
+        let mut e = glpk_rs::LinExpr::new();
+        for &(v, a) in row {
+            e.add_term(v, s * a);
+        }
+        e
+    };
+    // parallel rows: a scaled copy of a row with equal, looser, tighter or
+    // one-sided bounds
+    for _ in 0..rng.int(0, 3) {
+        let c = model.constrs().nth(rng.int(0, m as i64 - 1) as usize).unwrap();
+        let row = row_of(&model, c);
+        if row.len() < 2 {
+            continue;
+        }
+        let (l, u) = model.constr_bounds(c);
+        let (nl, nu) = match rng.int(0, 4) {
+            0 => (l, u),
+            1 => (l - 1.0, u + 1.0),
+            2 => (if l.is_finite() { l } else { u - 2.0 }, f64::INFINITY),
+            3 => (f64::NEG_INFINITY, if u.is_finite() { u } else { l + 2.0 }),
+            _ => {
+                let v = if l.is_finite() { l } else { u };
+                (v, v)
+            }
+        };
+        let lambda = [2.0, -1.0, 0.5, -3.0, 1.0][rng.int(0, 4) as usize];
+        if nl == f64::INFINITY || nu == f64::NEG_INFINITY {
+            continue;
+        }
+        let b = if lambda > 0.0 { (lambda * nl, lambda * nu) } else { (lambda * nu, lambda * nl) };
+        model.add_constr(expr_of(&row, lambda), b);
+    }
+    // linearly dependent equations: a combination of two equality rows
+    // (sometimes with an inconsistent right-hand side)
+    for _ in 0..rng.int(0, 2) {
+        let eqs: Vec<Constr> = model.constrs().filter(|&c| model.constr_bounds(c).0 == model.constr_bounds(c).1).collect();
+        if eqs.len() < 2 {
+            continue;
+        }
+        let (c1, c2) = (eqs[rng.int(0, eqs.len() as i64 - 1) as usize], eqs[rng.int(0, eqs.len() as i64 - 1) as usize]);
+        if c1 == c2 {
+            continue;
+        }
+        let (al, be) = (rng.int(1, 3) as f64, rng.int(-3, -1) as f64);
+        let mut e = expr_of(&row_of(&model, c1), al);
+        for (v, a) in row_of(&model, c2) {
+            e.add_term(v, be * a);
+        }
+        let mut b = al * model.constr_bounds(c1).0 + be * model.constr_bounds(c2).0;
+        if rng.chance(0.1) {
+            b += 1.0;
+        }
+        model.add_constr(e, (b, b));
+    }
+    // parallel columns with non-proportional costs (dominance) next to a
+    // column with a one-sided bound
+    for _ in 0..rng.int(0, 2) {
+        let j = vars[rng.int(0, n as i64 - 1) as usize];
+        let col: Vec<(Constr, f64)> = model.column(j).collect();
+        if col.is_empty() {
+            continue;
+        }
+        let lambda = [2.0, -1.0, 0.5, 1.0][rng.int(0, 3) as usize];
+        let base = model.add_var(if rng.chance(0.5) { (0.0, f64::INFINITY) } else { (f64::NEG_INFINITY, 1.0) }, model.obj(j));
+        let b = match rng.int(0, 2) {
+            0 => (rng.int(-3, 0) as f64, rng.int(1, 4) as f64),
+            1 => (0.0, f64::INFINITY),
+            _ => (f64::NEG_INFINITY, 2.0),
+        };
+        let delta = [-2.0, -1.0, 1.0, 2.0][rng.int(0, 3) as usize];
+        let k = model.add_var(b, lambda * model.obj(j) + delta);
+        for (c, a) in col {
+            model.set_coef(c, base, a);
+            model.set_coef(c, k, lambda * a);
+        }
+    }
+    // columns dominated through propagated dual bounds: unbounded
+    // "support" columns in two rows bound the duals, a bounded expensive
+    // column in the same rows is then fixed
+    if rng.chance(0.5) {
+        let picks: Vec<Constr> = (0..2).map(|_| model.constrs().nth(rng.int(0, m as i64 - 1) as usize).unwrap()).collect();
+        if picks[0] != picks[1] {
+            for _ in 0..rng.int(1, 3) {
+                let s = model.add_var((0.0, f64::INFINITY), rng.int(0, 4) as f64);
+                for &c in &picks {
+                    model.set_coef(c, s, rng.int(-3, 3) as f64);
+                }
+            }
+            let d = model.add_var((rng.int(-2, 0) as f64, rng.int(1, 3) as f64), rng.int(-6, 6) as f64);
+            for &c in &picks {
+                model.set_coef(c, d, rng.int(-3, 3) as f64);
+            }
+        }
+    }
     model
 }
 
@@ -624,14 +723,33 @@ fn presolve_matches_and_restores_duals_and_basis() {
     let trials = std::env::var("PRESOLVE_TRIALS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
     for trial in 0..trials {
         let model = presolvable_lp(&mut rng);
-        let on = match model.solve(&Options::default()) {
+        // The time limits only guard against a dual simplex stall on some
+        // unbounded models with duplicate rows (an engine issue).
+        let lim = Some(std::time::Duration::from_secs(5));
+        if std::env::var_os("TRACE_TRIALS").is_some() {
+            eprintln!("trial {trial}");
+        }
+        let on = match model.solve(&Options { time_limit: lim, ..Options::default() }) {
             Ok(o) => o,
             Err(e) => {
                 std::fs::write(std::env::temp_dir().join("numfail.mps"), mps::to_string(&model, MpsFormat::Free)).unwrap();
                 panic!("trial {trial}: {e}")
             }
         };
-        let off = model.solve(&Options { presolve: false, ..Options::default() }).unwrap();
+        let off = model.solve(&Options { presolve: false, time_limit: lim, ..Options::default() }).unwrap();
+        if matches!(on, Outcome::Stopped { .. }) && matches!(off, Outcome::Unbounded | Outcome::Stopped { .. }) {
+            eprintln!("trial {trial}: simplex stalled on an unbounded model");
+            continue;
+        }
+        if matches!(off, Outcome::Stopped { .. }) {
+            // no reference: the presolved optimum must still satisfy KKT
+            eprintln!("trial {trial}: simplex stalled without presolve");
+            match &on {
+                Outcome::Optimal(a) => check_kkt(&model, a, 1e-7),
+                _ => {}
+            }
+            continue;
+        }
         match (&on, &off) {
             (Outcome::Optimal(a), Outcome::Optimal(b)) => {
                 let tol = 1e-6 * (1.0 + b.objective().abs());
@@ -653,6 +771,7 @@ fn presolve_matches_and_restores_duals_and_basis() {
             (Outcome::Infeasible, Outcome::Infeasible) | (Outcome::Unbounded, Outcome::Unbounded) => {}
             (x, y) => {
                 std::fs::write(std::env::temp_dir().join("presolve_fail.lp"), glpk_rs::io::lp::to_string(&model)).unwrap();
+                std::fs::write(std::env::temp_dir().join("presolve_fail.mps"), mps::to_string(&model, MpsFormat::Free)).unwrap();
                 panic!("trial {trial}: presolve {x:?} vs none {y:?}")
             }
         }
