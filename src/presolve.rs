@@ -21,8 +21,11 @@
 //! * linearly dependent equality rows (sparse Gaussian elimination under a
 //!   work budget), removed,
 //! * aggregation: a continuous column implied free (by any of its rows) is
-//!   substituted out of its other rows through an equality row, limited by
-//!   the net change in non-zeros.
+//!   substituted out of its other rows through an equality row, candidates
+//!   in Markowitz order, with a threshold pivot test and a limit on the net
+//!   change in non-zeros (counting overlaps and cancellations exactly),
+//! * non-zero cancellation: a multiple of an equality row is added to a row
+//!   sharing much of its support when that removes more entries than it adds.
 //!
 //! Every reduction is recorded as an [`Op`]; postsolve undoes them in reverse
 //! order and restores primal values, duals and a basis (with the right
@@ -38,7 +41,9 @@
 //! analysis of linear programs prior to applying an interior point method",
 //! INFORMS J. Computing 9 (1997); T. Achterberg, R. E. Bixby, Z. Gu,
 //! E. Rothberg and D. Weninger, "Presolve reductions in mixed integer
-//! programming", INFORMS J. Computing 32 (2020).
+//! programming", INFORMS J. Computing 32 (2020); S. F. Chang and
+//! S. T. McCormick, "A hierarchical algorithm for making sparse matrices
+//! sparser", Mathematical Programming 56 (1992).
 //!
 //! If presolve detects infeasibility or unboundedness it gives up, and the
 //! original model is solved instead, so that such outcomes are always
@@ -94,6 +99,9 @@ enum Op {
     /// Row `k = lambda * row i` merged into row `i`; `bi` / `bk` are the
     /// bounds of the two rows before the merge (`bk` in row `k`'s scale).
     ParallelRow { i: usize, k: usize, lambda: f64, bi: (f64, f64), bk: (f64, f64) },
+    /// Row `r` replaced by `r - s q` for an equality row `q` (non-zero
+    /// cancellation): the duals map back as `y_q -= s y_r`.
+    Sparsify { q: usize, r: usize, s: f64 },
 }
 
 impl Op {
@@ -109,6 +117,7 @@ impl Op {
             Op::DupCol { .. } => "DupCol",
             Op::ForcingRow { .. } => "ForcingRow",
             Op::ParallelRow { .. } => "ParallelRow",
+            Op::Sparsify { .. } => "Sparsify",
         }
     }
 }
@@ -145,11 +154,13 @@ pub(crate) struct Restored {
 struct Work {
     /// Rules switched off (`GLPK_RS_PRESOLVE_OFF` bit mask, for testing):
     /// 1 parallel rows, 2 dependent equations, 4 dual bound propagation,
-    /// 8 parallel column dominance.
+    /// 8 parallel column dominance, 16 non-zero cancellation.
     off: u32,
     /// Time spent per rule group (debug statistics) and passes run.
     times: [f64; 8],
     passes: usize,
+    /// The last aggregator call found (almost) nothing.
+    agg_idle: bool,
     rows: Vec<Vec<(usize, f64)>>,
     cols: Vec<Vec<(usize, f64)>>,
     row_alive: Vec<bool>,
@@ -342,77 +353,124 @@ impl Work {
     }
 
     /// Substitute continuous columns implied free by an equality row out of
-    /// their other rows (bounded fill-in).
-    fn aggregate(&mut self) -> bool {
-        let mut changed = false;
+    /// their other rows (Achterberg et al. 2020, Sec. 4.5).
+    ///
+    /// Candidates `(i, j)` are processed in increasing Markowitz order
+    /// `(|row i| - 1) (|col j| - 1)`, re-queued when that changed. A pivot
+    /// must pass a threshold test against the largest entry of its row or
+    /// of its column, and the substitution must not add more than
+    /// `max_fill` non-zeros net: entries of row `i` that appear in another
+    /// row of `x_j`, or cancel there, cost nothing (counted exactly).
+    /// Returns the number of substitutions.
+    fn aggregate(&mut self) -> usize {
+        use std::cmp::Reverse;
         let params: Vec<f64> = std::env::var("GLPK_RS_AGG").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
-        // Fill control by the net change in non-zeros (Achterberg et al.
-        // 2020, Sec. 3.3; Gurobi's AggFill): substituting x_j out of its
-        // other rows adds the entries of row i missing there and removes
-        // row i and column j. Small pivots can make ill-conditioned models
-        // (pilot*) harder for the simplex.
         let max_row = params.first().map_or(32, |&v| v as usize);
         let max_fill = params.get(1).map_or(16, |&v| v as i64);
-        let min_piv = 0.1;
-        let mut mark = vec![false; self.cols.len()];
+        let min_piv = params.get(2).copied().unwrap_or(0.01);
+        let max_col = params.get(3).map_or(64, |&v| v as usize);
+        let n = self.cols.len();
+        let markowitz = |w: &Work, i: usize, j: usize| (w.rows[i].len() - 1) * (w.cols[j].len() - 1);
+        let mut heap = std::collections::BinaryHeap::new();
+        let push_row = |w: &Work, heap: &mut std::collections::BinaryHeap<Reverse<(usize, usize, usize)>>, i: usize| {
+            if !w.row_alive[i] || w.rl[i] != w.ru[i] || w.rows[i].len() < 2 || w.rows[i].len() > max_row {
+                return;
+            }
+            for &(j, _) in &w.rows[i] {
+                let len = w.cols[j].len();
+                if !w.integer[j] && len >= 2 && len <= max_col {
+                    heap.push(Reverse((markowitz(w, i, j), i, j)));
+                }
+            }
+        };
         for i in 0..self.rows.len() {
-            if !self.row_alive[i] || self.rl[i] != self.ru[i] || self.rows[i].len() < 2 || self.rows[i].len() > max_row {
+            push_row(self, &mut heap, i);
+        }
+        let mut val = vec![0.0f64; n];
+        // implied freeness of a column (over all its rows, so independent of
+        // the pivot row); reset when one of its rows changes
+        let mut free: Vec<Option<bool>> = vec![None; n];
+        let mut subs = 0;
+        // work limit (exact fill counts) proportional to the problem size
+        let nnz: usize = self.rows.iter().map(|r| r.len()).sum();
+        let mut budget: i64 = 20 * nnz as i64 + 100_000;
+        while let Some(Reverse((score, i, j))) = heap.pop() {
+            if budget <= 0 {
+                break;
+            }
+            if !self.row_alive[i] || !self.col_alive[j] || self.rl[i] != self.ru[i] {
                 continue;
             }
-            let amax = self.rows[i].iter().fold(0.0f64, |m, &(_, a)| m.max(a.abs()));
-            for &(k, _) in &self.rows[i] {
-                mark[k] = true;
+            let (rlen, clen) = (self.rows[i].len(), self.cols[j].len());
+            if rlen < 2 || rlen > max_row || clen < 2 || clen > max_col {
+                continue;
             }
-            // pick the stable candidate with the smallest net fill
-            let mut pick: Option<(usize, f64, i64)> = None;
-            let rlen = self.rows[i].len() as i64;
-            for &(j, a) in &self.rows[i] {
-                if self.integer[j] || a.abs() < min_piv * amax {
+            let now = markowitz(self, i, j);
+            if now != score {
+                heap.push(Reverse((now, i, j)));
+                continue;
+            }
+            if free[j] == Some(false) {
+                continue;
+            }
+            let Some(&(_, a)) = self.rows[i].iter().find(|e| e.0 == j) else { continue };
+            // threshold pivoting: large relative to its row or its column
+            let rmax = self.rows[i].iter().fold(0.0f64, |m, e| m.max(e.1.abs()));
+            let cmax = self.cols[j].iter().fold(0.0f64, |m, e| m.max(e.1.abs()));
+            if a.abs() < min_piv * rmax && a.abs() < min_piv * cmax {
+                continue;
+            }
+            // net change in non-zeros: the bound without overlaps first, the
+            // exact count (overlaps and cancellations) only when needed
+            let removed = (rlen + clen - 1) as i64;
+            let mut fill = (clen as i64 - 1) * (rlen as i64 - 1) - removed;
+            if fill > max_fill {
+                let work: usize = self.cols[j].iter().map(|&(r, _)| self.rows[r].len()).sum();
+                budget -= (work + rlen) as i64;
+                if work > 4096 {
                     continue;
                 }
-                let len = self.cols[j].len();
-                if len < 2 || len > 64 {
-                    continue;
+                for &(k, v) in &self.rows[i] {
+                    val[k] = v;
                 }
-                // net fill: new entries in the other rows minus removed ones
-                // (the bound without cancellations first: counting the
-                // overlaps scans the other rows)
-                let removed = rlen + len as i64 - 1;
-                let mut fill = (len as i64 - 1) * (rlen - 1) - removed;
-                if fill > max_fill && pick.is_none_or(|p| fill > p.2) {
-                    let work: usize = self.cols[j].iter().map(|&(r, _)| self.rows[r].len()).sum();
-                    if work > 4096 {
+                fill = -removed;
+                for &(r, arj) in &self.cols[j] {
+                    if r == i {
                         continue;
                     }
-                    fill = -removed;
-                    for &(r, _) in &self.cols[j] {
-                        if r != i {
-                            let overlap = self.rows[r].iter().filter(|&&(k, _)| mark[k]).count() as i64;
-                            // row r contains j itself (marked, but not in rest)
-                            fill += (rlen - 1) - (overlap - 1);
+                    let f = arj / a;
+                    let mut added = rlen as i64 - 1;
+                    for &(k, ark) in &self.rows[r] {
+                        let v = val[k];
+                        if k == j || v == 0.0 {
+                            continue;
+                        }
+                        added -= 1;
+                        // same drop rule as `add_coef`
+                        let d = -f * v;
+                        if (ark + d).abs() <= 1e-12 * (1.0 + d.abs()) {
+                            added -= 1;
                         }
                     }
+                    fill += added;
                 }
-                if fill > max_fill || pick.is_some_and(|p| fill >= p.2) {
-                    continue;
+                for &(k, _) in &self.rows[i] {
+                    val[k] = 0.0;
                 }
-                if !self.implied_free_by(j, i, a) {
-                    continue;
-                }
-                pick = Some((j, a, fill));
             }
-            for &(k, _) in &self.rows[i] {
-                mark[k] = false;
+            if fill > max_fill {
+                continue;
             }
-            let Some((j, a, _)) = pick else { continue };
-            let pick = Some((j, a));
-            let Some((j, a)) = pick else { continue };
+            let is_free = *free[j].get_or_insert_with(|| self.implied_free_by(j, i, a));
+            if !is_free {
+                continue;
+            }
             let b = self.rl[i];
             let rest: Vec<(usize, f64)> = self.rows[i].iter().copied().filter(|&(k, _)| k != j).collect();
             let col = Snapshot { entries: self.cols[j].clone(), cost: self.c[j] };
             // substitute x_j = (b - sum rest) / a into the other rows of x_j
             let others: Vec<(usize, f64)> = self.cols[j].iter().copied().filter(|&(r, _)| r != i).collect();
-            for (r, arj) in others {
+            for &(r, arj) in &others {
                 let f = arj / a;
                 self.rl[r] -= f * b;
                 self.ru[r] -= f * b;
@@ -425,12 +483,29 @@ impl Work {
                 self.c[k] -= cj * aik / a;
             }
             self.offset += cj * b / a;
+            // row i no longer bounds the columns it contained
+            for &(k, _) in &rest {
+                free[k] = None;
+            }
             self.ops.push(Op::Aggregate { i, j, a, b, rest, col });
             self.remove_row(i);
             self.remove_col(j);
-            changed = true;
+            // the modified rows offer new (cheaper or newly filled) candidates
+            for &(r, _) in &others {
+                for &(k, _) in &self.rows[r] {
+                    free[k] = None;
+                }
+                push_row(self, &mut heap, r);
+            }
+            subs += 1;
         }
-        changed
+        subs
+    }
+
+    fn run_aggregate(&mut self) -> bool {
+        let subs = self.aggregate();
+        self.agg_idle = subs < 16;
+        subs > 0
     }
 
     /// Parallel columns `A_k = lambda A_j` (Andersen & Andersen 1995,
@@ -542,6 +617,96 @@ impl Work {
                 self.ops.push(Op::DupCol { j, k, lambda, bj, bk });
                 self.remove_col(k);
                 changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Non-zero cancellation (Chang & McCormick 1992; Achterberg et al.
+    /// 2020, Sec. 5.3): add `-s` times an equality row `q` to another row
+    /// `r` (whose bounds shift by `-s b_q`) when that cancels more entries
+    /// of `r` than it creates. `s` is chosen to cancel the entry of one of
+    /// the two shortest columns of `q`; `|s| <= 1000`.
+    fn sparsify(&mut self) -> bool {
+        let n = self.cols.len();
+        let m = self.rows.len();
+        let mut val = vec![0.0f64; n];
+        let mut seen = vec![usize::MAX; m];
+        // work limit proportional to the size of the problem
+        let nnz: usize = self.rows.iter().map(|r| r.len()).sum();
+        let mut budget: i64 = 20 * nnz as i64 + 100_000;
+        let mut changed = false;
+        for q in 0..m {
+            if budget <= 0 {
+                break;
+            }
+            let len = self.rows[q].len();
+            if !self.row_alive[q] || self.rl[q] != self.ru[q] || !(2..=64).contains(&len) {
+                continue;
+            }
+            // the two shortest columns of q (pivot candidates)
+            let mut keys: Vec<(usize, usize)> = self.rows[q].iter().map(|&(k, _)| (self.cols[k].len(), k)).collect();
+            keys.sort_unstable();
+            let piv: Vec<usize> = keys.iter().take(2).map(|e| e.1).collect();
+            if self.cols[piv[0]].len() > 200 {
+                continue;
+            }
+            for &(k, v) in &self.rows[q] {
+                val[k] = v;
+            }
+            let mut cand: Vec<usize> = Vec::new();
+            for &k in &piv {
+                for &(r, _) in &self.cols[k] {
+                    if r != q && seen[r] != q {
+                        seen[r] = q;
+                        cand.push(r);
+                    }
+                }
+            }
+            let bq = self.rl[q];
+            for r in cand {
+                if !self.row_alive[r] {
+                    continue;
+                }
+                let mut best: Option<(f64, i64)> = None;
+                budget -= self.rows[r].len() as i64;
+                for &k in &piv {
+                    let Some(&(_, ark)) = self.rows[r].iter().find(|e| e.0 == k) else { continue };
+                    let s = ark / val[k];
+                    if !(s.abs() <= 1000.0 && s.abs() >= 1e-3) {
+                        continue;
+                    }
+                    let (mut overlap, mut cancel) = (0i64, 0i64);
+                    budget -= self.rows[r].len() as i64;
+                    for &(j, arj) in &self.rows[r] {
+                        let v = val[j];
+                        if v == 0.0 {
+                            continue;
+                        }
+                        overlap += 1;
+                        // same drop rule as `add_coef`
+                        let d = -s * v;
+                        if (arj + d).abs() <= 1e-12 * (1.0 + d.abs()) {
+                            cancel += 1;
+                        }
+                    }
+                    let gain = cancel - (len as i64 - overlap);
+                    if gain > 0 && best.is_none_or(|b| gain > b.1) {
+                        best = Some((s, gain));
+                    }
+                }
+                let Some((s, _)) = best else { continue };
+                let entries = self.rows[q].clone();
+                for (k, v) in entries {
+                    self.add_coef(r, k, -s * v);
+                }
+                self.rl[r] -= s * bq;
+                self.ru[r] -= s * bq;
+                self.ops.push(Op::Sparsify { q, r, s });
+                changed = true;
+            }
+            for &(k, _) in &self.rows[q] {
+                val[k] = 0.0;
             }
         }
         changed
@@ -1028,8 +1193,13 @@ impl Work {
             w.times[k] += t.elapsed().as_secs_f64();
             t = std::time::Instant::now();
         };
-        // aggregation of implied free columns through equality rows
-        changed |= self.aggregate();
+        // aggregation of implied free columns through equality rows; after an
+        // (almost) unproductive call only now and then, or when all other
+        // rules stall (below)
+        let agg_now = !self.agg_idle || self.passes % 8 == 0;
+        if agg_now {
+            changed |= self.run_aggregate();
+        }
         lap(self, 3);
         // columns dominated through implied dual bounds
         changed |= self.dual_bound_domination();
@@ -1041,6 +1211,10 @@ impl Work {
             lap(self, 1);
             changed |= self.parallel_rows()?;
             lap(self, 2);
+        }
+        if !changed && !agg_now {
+            changed |= self.run_aggregate();
+            lap(self, 3);
         }
         self.passes += 1;
         Ok(changed)
@@ -1063,6 +1237,7 @@ pub(crate) fn presolve(model: &Model) -> Option<Presolved> {
         off,
         times: [0.0; 8],
         passes: 0,
+        agg_idle: false,
         rows,
         cols: model.cols.iter().map(|c| c.coefs.clone()).collect(),
         row_alive: vec![true; m],
@@ -1082,16 +1257,24 @@ pub(crate) fn presolve(model: &Model) -> Option<Presolved> {
     // look for and opens further aggregations (n5-3, fiber and misc07 got
     // 2x-10x slower in the measurements).
     let mut dependent_done = w.integer.iter().any(|&b| b);
+    let mut sparsify_done = false;
     for _ in 0..200 {
         match w.pass() {
             Ok(true) => {}
             Ok(false) => {
                 // once the cheap reductions are exhausted, look for linearly
                 // dependent equations (once: the search is the most expensive)
-                if dependent_done || !w.dependent_equations() {
+                if !dependent_done {
+                    dependent_done = true;
+                    if w.dependent_equations() {
+                        continue;
+                    }
+                }
+                // then cancel non-zeros (again only once)
+                if sparsify_done || w.off & 16 != 0 || !w.sparsify() {
                     break;
                 }
-                dependent_done = true;
+                sparsify_done = true;
             }
             Err(Abandon) => return None,
         }
@@ -1200,6 +1383,10 @@ impl Presolved {
 
         for op in self.ops.iter().rev() {
             match *op {
+                Op::Sparsify { q, r, s } => {
+                    // A' = A with row r - s q: y_r = y'_r, y_q = y'_q - s y'_r
+                    y[q] -= s * y[r];
+                }
                 Op::DropRow { i } | Op::DependentRow { i } => {
                     y[i] = 0.0;
                     rstat[i] = St::Basic;

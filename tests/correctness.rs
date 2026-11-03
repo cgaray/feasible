@@ -614,6 +614,40 @@ fn presolvable_lp(rng: &mut Rng) -> Model {
             model.add_constr(s + k * rng.int(1, 3) as f64, b);
         }
     }
+    // aggregation: a (implied) free column in an equality row with two or
+    // three other columns that also appears in other rows (substituted out
+    // of them; sometimes with a small pivot or cancelling entries)
+    for _ in 0..rng.int(0, 3) {
+        let picks: Vec<Var> = (0..rng.int(2, 3)).map(|_| vars[rng.int(0, n as i64 - 1) as usize]).collect();
+        if picks.iter().enumerate().any(|(t, v)| picks[..t].contains(v)) {
+            continue;
+        }
+        let free = rng.chance(0.5);
+        if !free && !picks.iter().all(|&v| model.bounds(v).0.is_finite() && model.bounds(v).1.is_finite()) {
+            continue;
+        }
+        let s = if free { model.add_var(.., rng.int(-3, 3) as f64) } else { model.add_var((-1e3, 1e3), rng.int(-3, 3) as f64) };
+        let piv = [1.0, 2.0, -1.0, 0.5][rng.int(0, 3) as usize];
+        let mut e = glpk_rs::LinExpr::new();
+        e.add_term(s, piv);
+        let coefs: Vec<f64> = picks.iter().map(|_| rng.int(-3, 3) as f64).collect();
+        for (&v, &a) in picks.iter().zip(&coefs) {
+            e.add_term(v, a);
+        }
+        model.add_constr(e, rng.int(-4, 4) as f64);
+        for _ in 0..rng.int(1, 3) {
+            let c = model.constrs().nth(rng.int(0, m as i64 - 1) as usize).unwrap();
+            let f = rng.int(-2, 2) as f64;
+            if f == 0.0 {
+                continue;
+            }
+            model.set_coef(c, s, f);
+            if rng.chance(0.5) {
+                // an entry that cancels exactly when s is substituted
+                model.set_coef(c, picks[0], f * coefs[0] / piv);
+            }
+        }
+    }
     // forcing rows: activity bound equal to a finite row bound
     for _ in 0..rng.int(0, 2) {
         let picks: Vec<Var> = (0..3).map(|_| vars[rng.int(0, n as i64 - 1) as usize]).collect();
@@ -702,6 +736,33 @@ fn presolvable_lp(rng: &mut Rng) -> Model {
         }
         let b = if lambda > 0.0 { (lambda * nl, lambda * nu) } else { (lambda * nu, lambda * nl) };
         model.add_constr(expr_of(&row, lambda), b);
+    }
+    // non-zero cancellation: a row that is a multiple of an equality row
+    // plus a few other entries (subtracting the equality cancels most of it)
+    for _ in 0..rng.int(0, 3) {
+        let eqs: Vec<Constr> = model.constrs().filter(|&c| model.constr_bounds(c).0 == model.constr_bounds(c).1).collect();
+        if eqs.is_empty() {
+            continue;
+        }
+        let q = eqs[rng.int(0, eqs.len() as i64 - 1) as usize];
+        let row = row_of(&model, q);
+        if row.len() < 2 {
+            continue;
+        }
+        let lambda = [2.0, -1.0, 0.5, -3.0, 1.0][rng.int(0, 4) as usize];
+        let mut e = expr_of(&row, lambda);
+        for _ in 0..rng.int(1, 2) {
+            e.add_term(vars[rng.int(0, n as i64 - 1) as usize], rng.int(-3, 3) as f64);
+        }
+        let b = lambda * model.constr_bounds(q).0;
+        let w = rng.int(1, 6) as f64;
+        let bounds = match rng.int(0, 3) {
+            0 => (f64::NEG_INFINITY, b + w),
+            1 => (b - w, f64::INFINITY),
+            2 => (b - w, b + w),
+            _ => (b + 1.0, b + 1.0),
+        };
+        model.add_constr(e, bounds);
     }
     // linearly dependent equations: a combination of two equality rows
     // (sometimes with an inconsistent right-hand side)
