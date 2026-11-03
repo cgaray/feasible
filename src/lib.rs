@@ -36,6 +36,7 @@ mod presolve;
 mod simplex;
 mod solution;
 mod solve;
+mod symmetry;
 
 pub use model::{Constr, IntoBounds, LinExpr, Model, Sense, Var};
 pub use solution::{

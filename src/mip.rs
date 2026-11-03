@@ -86,6 +86,8 @@ struct Ctx<'a> {
     is_int: Vec<bool>,
     int_cols: Vec<usize>,
     obj_integral: bool,
+    /// Symmetry handling propagated at every node (see `symmetry.rs`).
+    sym: Option<&'a crate::symmetry::Symmetry>,
 }
 
 /// Pool entry ordered by bound (smallest first), then depth (deepest first).
@@ -237,14 +239,28 @@ pub(crate) fn solve(
     params: &LpParams,
     start: Instant,
 ) -> Result<Outcome, SolveError> {
+    // Formulation symmetry: detected before the cut loop; the fixings it
+    // implies at the root tighten the searched model (binaries are never
+    // scaled, so the internal bounds are set directly).
+    let sym = crate::symmetry::detect_for_mip(model, opts, params.deadline);
+    let fixed = sym.as_ref().map(|s| s.root_fixings(model)).filter(|f| !f.is_empty()).map(|f| {
+        let (mut m2, mut d2) = (model.clone(), data.clone());
+        for (j, l, u) in f {
+            m2.set_bounds(crate::Var(j), (l, u));
+            (d2.lb[d2.m + j], d2.ub[d2.m + j]) = (l, u);
+        }
+        (m2, d2)
+    });
+    let (orig, (model, data)) = (model, fixed.as_ref().map_or((model, data), |(m, d)| (m, d)));
+    let sym = sym.as_ref();
     if opts.cuts && data.c.iter().any(|&c| c != 0.0) {
         if let Some((work, basis, pool)) = root_cuts(model, opts, params)? {
             let wdata = LpData::from_model_scaled(&work);
-            return branch_and_bound(&work, model, &wdata, opts, params, start, basis, pool);
+            return branch_and_bound(&work, orig, &wdata, opts, params, start, basis, pool, sym);
         }
     }
     let warm = opts.warm_start.as_ref().and_then(|b| internal_basis(model, b));
-    branch_and_bound(model, model, data, opts, params, start, warm, Vec::new())
+    branch_and_bound(model, orig, data, opts, params, start, warm, Vec::new(), sym)
 }
 
 /// Rounds of Gomory cuts at the root. Returns the model with the cuts that
@@ -386,6 +402,7 @@ fn branch_and_bound(
     start: Instant,
     warm: Option<Vec<St>>,
     cut_pool: Vec<crate::cuts::Cut>,
+    sym: Option<&crate::symmetry::Symmetry>,
 ) -> Result<Outcome, SolveError> {
     let (m, n) = (data.m, data.n);
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
@@ -421,6 +438,7 @@ fn branch_and_bound(
         int_cols: (0..n).filter(|&j| is_int[j]).collect(),
         is_int,
         obj_integral,
+        sym,
     };
     let mut pool = Pool {
         heap: BinaryHeap::new(),
@@ -496,6 +514,11 @@ fn branch_and_bound(
         None => Outcome::Infeasible,
     })
 }
+
+/// Root restarts per solve. Up to 3 restarts at a 5% threshold measured
+/// neutral on the MIPLIB subset (within run-to-run noise; neos-911970 still
+/// unsolved), so one restart at 10% stays the default.
+const MAX_RESTARTS: u8 = 1;
 
 /// Solve again from scratch on the model with the tightened global bounds,
 /// starting from the incumbent.
@@ -706,6 +729,12 @@ impl<'a> Worker<'a> {
                 }
                 let r = d.row_start[i]..d.row_start[i + 1];
                 match self.propagate_row(&d.col_idx[r.clone()], &d.row_vals[r], rl, ru, lb, ub) {
+                    None => return false,
+                    Some(c) => changed |= c,
+                }
+            }
+            if let Some(s) = self.sym {
+                match s.propagate(lb, ub) {
                     None => return false,
                     Some(c) => changed |= c,
                 }
@@ -1408,7 +1437,7 @@ impl<'a> Worker<'a> {
         // many integer columns, so presolve and cut again on the smaller
         // problem. Checked at the root and periodically, at most once.
         let check_restart = is_root || (self.id == 0 && self.local_nodes % 1000 == 0);
-        if check_restart && self.opts.restart_depth == 0 && self.opts.heuristic_depth == 0 && self.sh.incumbent.lock().unwrap().is_some() {
+        if check_restart && self.opts.restart_depth < MAX_RESTARTS && self.opts.heuristic_depth == 0 && self.sh.incumbent.lock().unwrap().is_some() {
             let fixed = {
                 let b = self.sh.bounds.read().unwrap();
                 self.int_cols.iter().filter(|&&j| b.0[j] == b.1[j]).count()
