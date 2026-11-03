@@ -29,16 +29,13 @@ use crate::simplex::{LpParams, LpResult, LpStatus, solve_lp};
 use crate::solution::{BasisStatus as St, Branching, Limit, NodeSelection, Options, Outcome, Solution, SolveError, Stats};
 use crate::solve::internal_basis;
 
-fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-}
-
 /// Branching observations before a pseudocost is trusted.
-static RELIABILITY: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| env_or("SB_REL", 4));
-/// Strong branching candidates evaluated per node.
-static SB_CANDIDATES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| env_or("SB_CANDS", 8));
+const RELIABILITY: u32 = 4;
+/// Strong branching candidates evaluated per node (tuned: 4/30, 16/100/8 and
+/// 8/200 were all slower on the MIPLIB subset).
+const SB_CANDIDATES: usize = 8;
 /// Dual simplex iterations per strong branching child.
-static SB_ITERATIONS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| env_or("SB_ITERS", 60));
+const SB_ITERATIONS: u64 = 60;
 
 /// Branching decisions from the root as a shared linked list (siblings
 /// share their common prefix): `(col, lb, ub)` to intersect with the global
@@ -156,7 +153,7 @@ impl Pc {
         }
     }
     fn reliable(&self, j: usize) -> bool {
-        self.cnt[0][j] >= *RELIABILITY && self.cnt[1][j] >= *RELIABILITY
+        self.cnt[0][j] >= RELIABILITY && self.cnt[1][j] >= RELIABILITY
     }
     fn record(&mut self, j: usize, up: bool, dist: f64, gain: f64) {
         if dist > 1e-9 && gain.is_finite() {
@@ -1095,7 +1092,7 @@ impl<'a> Worker<'a> {
         // strong branching on the most promising unreliable candidates
         let mut evaluated = 0;
         for &(j, _, reliable) in &scored {
-            if reliable || evaluated >= *SB_CANDIDATES || self.timed_out() {
+            if reliable || evaluated >= SB_CANDIDATES || self.timed_out() {
                 continue;
             }
             evaluated += 1;
@@ -1108,7 +1105,7 @@ impl<'a> Worker<'a> {
                 } else {
                     ub[j] = x[j].floor();
                 }
-                let r = self.lp(lb, ub, Some(basis), Some(*SB_ITERATIONS));
+                let r = self.lp(lb, ub, Some(basis), Some(SB_ITERATIONS));
                 lb[j] = ol;
                 ub[j] = ou;
                 // a failed strong-branching LP just provides no information
