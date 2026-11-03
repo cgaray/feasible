@@ -29,7 +29,10 @@ fn main() -> ExitCode {
                 opts.time_limit = Some(Duration::from_secs_f64(secs));
             }
             "--relax" => opts.relax_integrality = true,
-            "--barrier" => opts.method = Method::Barrier,
+            "--barrier" => {
+                opts.method = Method::Barrier;
+                opts.concurrent = false;
+            }
             "--no-presolve" => opts.presolve = false,
             "--no-concurrent" => opts.concurrent = false,
             "--threads" => {

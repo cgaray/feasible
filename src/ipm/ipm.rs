@@ -60,6 +60,7 @@ struct Ipm<'a> {
     /// Largest relative residual of the normal equations solves in the
     /// current iteration (diagnostics).
     max_res: f64,
+    factor_time: f64,
 }
 
 fn inf_norm(v: &[f64]) -> f64 {
@@ -69,6 +70,9 @@ fn inf_norm(v: &[f64]) -> f64 {
 pub(crate) fn run(p: &Problem, params: &LpParams, verbose: bool) -> IpmResult {
     let t0 = Instant::now();
     let ne = Normal::new(p);
+    if std::env::var_os("GEMM_STATS").is_some() {
+        super::chol::STATS_ON.with(|c| c.set(true));
+    }
     if verbose {
         let s = &ne.fac.sym;
         eprintln!(
@@ -98,9 +102,14 @@ pub(crate) fn run(p: &Problem, params: &LpParams, verbose: bool) -> IpmResult {
         rhs: vec![0.0; m],
         wn: vec![0.0; n],
         max_res: 0.0,
+        factor_time: 0.0,
     };
     ipm.starting_point();
     let status = ipm.iterate(params, verbose);
+    if verbose {
+        super::chol::STATS.with(|c| eprintln!("gemm stats [q<4, mr<8, kd<8, small, big]: {:?}", c.borrow()));
+        eprintln!("ipm: factorization time {:.3}s", ipm.factor_time);
+    }
     IpmResult { status: status.0, x: ipm.x, y: ipm.y, iterations: status.1 }
 }
 
@@ -350,7 +359,9 @@ impl<'a> Ipm<'a> {
         let mut small_steps = 0;
         let mut last_improve = 0;
         for iter in 0..MAX_ITER {
-            if params.deadline.is_some_and(|d| Instant::now() >= d) {
+            if params.deadline.is_some_and(|d| Instant::now() >= d)
+                || params.interrupt.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+            {
                 return (Status::TimeLimit, iter);
             }
             // residuals
@@ -422,7 +433,9 @@ impl<'a> Ipm<'a> {
 
             // factorize
             self.update_theta();
+            let tf = Instant::now();
             self.ne.factor(p, &self.theta, REG_D);
+            self.factor_time += tf.elapsed().as_secs_f64();
 
             // predictor
             for j in 0..n {

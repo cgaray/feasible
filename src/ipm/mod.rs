@@ -207,8 +207,32 @@ pub(crate) fn solve(
             start.elapsed().as_secs_f64()
         );
     }
+    if res.status == ipm::Status::TimeLimit {
+        return Ok(LpResult {
+            status: LpStatus::TimeLimit,
+            obj: f64::NAN,
+            x: vec![0.0; m0 + n0],
+            d: vec![0.0; m0 + n0],
+            stat: (0..m0 + n0)
+                .map(|k| {
+                    if k < m0 {
+                        crate::solution::BasisStatus::Basic
+                    } else {
+                        crate::simplex::nonbasic_status(lb[k], ub[k], crate::solution::BasisStatus::AtLower)
+                    }
+                })
+                .collect(),
+            iterations: res.iterations as u64,
+        });
+    }
     if res.status == ipm::Status::Failed {
-        return simplex(data, params, col_bounds, None, res.iterations as u64);
+        let r = simplex(data, params, col_bounds, None, res.iterations as u64);
+        if verbose {
+            if let Ok(r) = &r {
+                eprintln!("simplex fallback: {:?}", r.status);
+            }
+        }
+        return r;
     }
     // map to the internal space
     let mut x = vec![0.0; m0 + n0];

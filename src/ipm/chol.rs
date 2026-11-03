@@ -550,32 +550,91 @@ fn gemm_nt_sub(a: &[f64], lda: usize, ar: usize, mr: usize, br: usize, q: usize,
     if mr == 0 || q == 0 || kd == 0 {
         return;
     }
+    if STATS_ON.with(|c| c.get()) {
+        let f = 2.0 * (mr * q * kd) as f64;
+        let b = if q < 4 { 0 } else if mr < 8 { 1 } else if kd < 8 { 2 } else if q * kd < 1024 { 3 } else { 4 };
+        STATS.with(|c| {
+            let mut v = c.borrow_mut();
+            v[b].0 += 1;
+            v[b].1 += f;
+        });
+    }
     assert!(ar + mr <= lda && br + q <= lda && a.len() >= lda * kd);
     assert!(c.len() >= ldc * (q - 1) + mr);
     const MR: usize = 8;
     const NR: usize = 4;
-    let mut j = 0;
-    while j + NR <= q {
-        let mut i = 0;
-        while i + MR <= mr {
-            // SAFETY: indices bounded by the assertions above.
-            unsafe { kernel_8x4(a.as_ptr().add(ar + i), a.as_ptr().add(br + j), lda, kd, c.as_mut_ptr().add(i + j * ldc), ldc) };
-            i += MR;
-        }
-        if i < mr {
-            for jj in j..j + NR {
-                for ii in i..mr {
-                    let mut s = 0.0;
-                    for k in 0..kd {
-                        s += a[ar + ii + k * lda] * a[br + jj + k * lda];
-                    }
-                    c[ii + jj * ldc] -= s;
+    let qb = q / NR * NR;
+    let mb = mr / MR * MR;
+    if qb > 0 && mb > 0 {
+        PACK.with(|cell| {
+            let (bp, ap) = &mut *cell.borrow_mut();
+            // pack B: for each block of 4 columns, kd x 4 contiguous
+            bp.clear();
+            bp.resize(qb * kd, 0.0);
+            for jb in 0..qb / NR {
+                let dst = &mut bp[jb * kd * NR..(jb + 1) * kd * NR];
+                for k in 0..kd {
+                    let src = &a[br + jb * NR + k * lda..br + jb * NR + k * lda + NR];
+                    dst[k * NR..k * NR + NR].copy_from_slice(src);
                 }
             }
-        }
-        j += NR;
+            let nblk = mb / MR;
+            let flops = 2.0 * (mb * qb * kd) as f64;
+            let nt = if flops > 4e6 { threads().min(nblk / 4).max(1) } else { 1 };
+            let cp = SendPtr(c.as_mut_ptr());
+            let run = |b0: usize, b1: usize, ap: &mut Vec<f64>| {
+                ap.clear();
+                ap.resize(MR * kd, 0.0);
+                for blk in b0..b1 {
+                    let i = blk * MR;
+                    for k in 0..kd {
+                        let src = &a[ar + i + k * lda..ar + i + k * lda + MR];
+                        ap[k * MR..k * MR + MR].copy_from_slice(src);
+                    }
+                    for jb in 0..qb / NR {
+                        // SAFETY: packed buffers have kd*MR / kd*NR entries,
+                        // the C block lies within the asserted bounds, and
+                        // concurrent calls write disjoint row blocks.
+                        unsafe {
+                            let cp = cp;
+                            kernel_8x4(ap.as_ptr(), bp.as_ptr().add(jb * kd * NR), kd, cp.0.add(i + jb * NR * ldc), ldc)
+                        };
+                    }
+                }
+            };
+            if nt <= 1 {
+                run(0, nblk, ap);
+            } else {
+                let chunk = nblk.div_ceil(nt);
+                std::thread::scope(|sc| {
+                    for t in 1..nt {
+                        let (b0, b1) = (t * chunk, ((t + 1) * chunk).min(nblk));
+                        if b0 < b1 {
+                            let run = &run;
+                            sc.spawn(move || {
+                                let mut ap = Vec::new();
+                                run(b0, b1, &mut ap)
+                            });
+                        }
+                    }
+                    run(0, chunk.min(nblk), ap);
+                });
+            }
+        });
     }
-    for jj in j..q {
+    // remaining rows of the 4-column blocks
+    if mb < mr {
+        for jj in 0..qb {
+            for ii in mb..mr {
+                let mut s = 0.0;
+                for k in 0..kd {
+                    s += a[ar + ii + k * lda] * a[br + jj + k * lda];
+                }
+                c[ii + jj * ldc] -= s;
+            }
+        }
+    }
+    for jj in qb..q {
         // single column: axpy form
         let col = &mut c[jj * ldc..jj * ldc + mr];
         for k in 0..kd {
@@ -588,6 +647,29 @@ fn gemm_nt_sub(a: &[f64], lda: usize, ar: usize, mr: usize, br: usize, q: usize,
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct SendPtr(*mut f64);
+// SAFETY: used only to write disjoint blocks from scoped threads.
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+
+/// Worker threads for large dense updates.
+fn threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        if let Some(n) = std::env::var("GLPK_RS_IPM_THREADS").ok().and_then(|s| s.parse().ok()) {
+            return n;
+        }
+        std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4)
+    })
+}
+
+thread_local! {
+    pub(crate) static STATS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static STATS: std::cell::RefCell<[(u64, f64); 5]> = const { std::cell::RefCell::new([(0, 0.0); 5]) };
+    static PACK: std::cell::RefCell<(Vec<f64>, Vec<f64>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
 #[inline(always)]
@@ -603,7 +685,7 @@ fn fma(a: f64, b: f64, c: f64) -> f64 {
 }
 
 #[inline(always)]
-unsafe fn kernel_8x4(a: *const f64, b: *const f64, lda: usize, kd: usize, c: *mut f64, ldc: usize) {
+unsafe fn kernel_8x4(a: *const f64, b: *const f64, kd: usize, c: *mut f64, ldc: usize) {
     let mut acc = [[0.0f64; 8]; 4];
     let mut ap = a;
     let mut bp = b;
@@ -615,8 +697,8 @@ unsafe fn kernel_8x4(a: *const f64, b: *const f64, lda: usize, kd: usize, c: *mu
                 acc[jj][ii] = fma(av[ii], bv[jj], acc[jj][ii]);
             }
         }
-        ap = unsafe { ap.add(lda) };
-        bp = unsafe { bp.add(lda) };
+        ap = unsafe { ap.add(8) };
+        bp = unsafe { bp.add(4) };
     }
     for jj in 0..4 {
         for ii in 0..8 {
@@ -705,6 +787,29 @@ mod tests {
                 let s: f64 = (0..n).map(|k| dense[i * n + k] * x[k]).sum();
                 assert!((s - b[i]).abs() < 1e-9, "trial {trial} row {i}: {s} vs {}", b[i]);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    #[test]
+    #[ignore]
+    fn gemm_speed() {
+        for &(mr, q, kd) in &[(400usize, 48usize, 48usize), (1000, 48, 200), (200, 16, 16), (2000, 100, 300)] {
+            let lda = mr + 10;
+            let a: Vec<f64> = (0..lda * kd).map(|i| (i % 7) as f64 * 0.1).collect();
+            let mut c = vec![0.0; mr * q];
+            let reps = (2e8 / (2.0 * (mr * q * kd) as f64)) as usize + 1;
+            let mut s = f64::INFINITY;
+            for _ in 0..15 {
+                let t = std::time::Instant::now();
+                for _ in 0..reps {
+                    super::gemm_nt_sub(&a, lda, 0, mr, 5, q, kd, &mut c, mr);
+                }
+                s = s.min(t.elapsed().as_secs_f64());
+            }
+            eprintln!("mr={mr} q={q} kd={kd}: {:.2} GFlop/s", 2.0 * (mr * q * kd * reps) as f64 / s / 1e9);
         }
     }
 }

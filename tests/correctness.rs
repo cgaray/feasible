@@ -225,6 +225,55 @@ fn random_lps_satisfy_kkt() {
     assert!(solved > 100, "too few bounded instances ({solved})");
 }
 
+#[test]
+fn barrier_random_lps_satisfy_kkt() {
+    let mut rng = Rng(0x5DEECE66D1234567);
+    let mut solved = 0;
+    for trial in 0..300 {
+        let (m, n) = if trial % 10 == 9 {
+            (rng.int(50, 200) as usize, rng.int(50, 200) as usize)
+        } else {
+            (rng.int(1, 30) as usize, rng.int(1, 30) as usize)
+        };
+        let density = if m > 30 { rng.range(0.02, 0.2) } else { rng.range(0.1, 0.6) };
+        let model = random_lp(&mut rng, m, n, density);
+        let simplex = model.solve(&Options::default()).unwrap();
+        for presolve in [true, false] {
+            let opts = Options { method: Method::Barrier, presolve, concurrent: false, ..Options::default() };
+            let barrier = model.solve(&opts).unwrap();
+            match (&simplex, &barrier) {
+                (Outcome::Optimal(a), Outcome::Optimal(b)) => {
+                    check_kkt(&model, b, 1e-7);
+                    assert!(b.basis().is_some(), "trial {trial}: barrier result has no basis");
+                    let tol = 1e-6 * (1.0 + a.objective().abs());
+                    assert!(
+                        (a.objective() - b.objective()).abs() < tol,
+                        "trial {trial}: simplex {} vs barrier {}",
+                        a.objective(),
+                        b.objective()
+                    );
+                    solved += 1;
+                }
+                (Outcome::Unbounded, Outcome::Unbounded) | (Outcome::Infeasible, Outcome::Infeasible) => {}
+                (a, b) => panic!("trial {trial} (presolve {presolve}): simplex {a:?} vs barrier {b:?}"),
+            }
+        }
+    }
+    assert!(solved > 200, "too few bounded instances ({solved})");
+    // infeasible and unbounded models are detected
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0.., 1.0);
+    m.add_constr(x + 0.0, 2.0..);
+    m.add_constr(x + 0.0, ..=1.0);
+    let opts = Options { method: Method::Barrier, presolve: false, concurrent: false, ..Options::default() };
+    assert!(matches!(m.solve(&opts).unwrap(), Outcome::Infeasible));
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0.., 1.0);
+    let y = m.add_var(.., 0.0);
+    m.add_constr(x - y, ..=1.0);
+    assert!(matches!(m.solve(&opts).unwrap(), Outcome::Unbounded));
+}
+
 /// Exhaustive search over a small pure-integer model.
 fn brute_force(model: &Model) -> Option<f64> {
     let n = model.num_vars();
