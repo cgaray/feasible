@@ -35,6 +35,18 @@ const NONE: usize = usize::MAX;
 const PAR_MIN_ROWS: usize = 200;
 /// ... and the DSE FTRAN overlaps PRICE/CHUZC once it averages this long.
 const PAR_MIN_TAU_SECS: f64 = 20e-6;
+/// The primal infeasibility list is maintained incrementally for update
+/// vectors with fewer than `m / INF_TRACK_DENSITY` entries, else rebuilt.
+const INF_TRACK_DENSITY: usize = 8;
+/// Every `TAU_PROBE` iterations the DSE FTRAN is solved in full (to keep
+/// the size estimate current); in between it is solved partially when the
+/// closure is estimated `TAU_PARTIAL_GAIN` times smaller than the result.
+const TAU_PROBE: u64 = 16;
+const TAU_PARTIAL_GAIN: f64 = 2.0;
+/// Smallest |pivot row entry| of a candidate that may bound the CHUZC
+/// step for pruning (above any noise level unless the row has entries
+/// beyond 1e5).
+const CHUZC_PRUNE_BETA: f64 = 1e-7;
 /// PAMI (suboptimization) from this many rows on, with this many candidates.
 const PAMI_MIN_ROWS: usize = 1000;
 const PAMI_CANDIDATES: usize = 4;
@@ -225,6 +237,18 @@ impl WorkVec {
     }
 }
 
+/// Signed bound violation of value `v` in `[l, u]` beyond tolerance `t`.
+#[inline(always)]
+fn infeasibility(v: f64, l: f64, u: f64, t: f64) -> f64 {
+    if v < l - t {
+        v - l
+    } else if v > u + t {
+        v - u
+    } else {
+        0.0
+    }
+}
+
 /// Threads a solve may use: `params.threads`, or the available parallelism.
 fn thread_budget(params: &LpParams) -> usize {
     let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -247,17 +271,110 @@ fn dot_col(data: &LpData, rho: &[f64], k: usize) -> f64 {
     }
 }
 
+/// Row-wise copy of `-A` whose rows keep the entries of non-basic columns
+/// first (Hall & McKinnon 2005; the "partitioned" row matrix of HiGHS), so
+/// that a row-wise PRICE touches only non-basic columns. Entry `t` of the
+/// column-wise matrix sits at position `pos[t]` of the row-wise one.
+#[derive(Default)]
+struct RowPart {
+    start: Vec<usize>,
+    /// Number of non-basic entries at the front of each row.
+    nb: Vec<u32>,
+    col: Vec<u32>,
+    val: Vec<f64>,
+    /// Column-wise index of each row-wise entry, and the inverse.
+    src: Vec<u32>,
+    pos: Vec<u32>,
+    ok: bool,
+}
+
+impl RowPart {
+    fn build(&mut self, data: &LpData, stat: &[St]) {
+        let (m, n) = (data.m, data.n);
+        let nnz = data.row_idx.len();
+        self.start.clear();
+        self.start.resize(m + 1, 0);
+        for &i in &data.row_idx {
+            self.start[i + 1] += 1;
+        }
+        for i in 0..m {
+            self.start[i + 1] += self.start[i];
+        }
+        self.nb.clear();
+        self.nb.resize(m, 0);
+        self.col.resize(nnz, 0);
+        self.val.resize(nnz, 0.0);
+        self.src.resize(nnz, 0);
+        self.pos.resize(nnz, 0);
+        // non-basic entries from the front, basic ones from the back
+        let mut back: Vec<usize> = self.start[1..].to_vec();
+        for j in 0..n {
+            let basic = stat[m + j] == St::Basic;
+            for t in data.col_start[j]..data.col_start[j + 1] {
+                let i = data.row_idx[t];
+                let q = if basic {
+                    back[i] -= 1;
+                    back[i]
+                } else {
+                    let q = self.start[i] + self.nb[i] as usize;
+                    self.nb[i] += 1;
+                    q
+                };
+                self.col[q] = j as u32;
+                self.val[q] = -data.vals[t];
+                self.src[q] = t as u32;
+                self.pos[t] = q as u32;
+            }
+        }
+        self.ok = true;
+    }
+
+    #[inline]
+    fn swap(&mut self, a: usize, b: usize) {
+        if a != b {
+            self.col.swap(a, b);
+            self.val.swap(a, b);
+            self.src.swap(a, b);
+            self.pos[self.src[a] as usize] = a as u32;
+            self.pos[self.src[b] as usize] = b as u32;
+        }
+    }
+
+    /// Column `j` became basic (`basic`) or non-basic.
+    fn set_basic(&mut self, data: &LpData, j: usize, basic: bool) {
+        if !self.ok {
+            return;
+        }
+        for t in data.col_start[j]..data.col_start[j + 1] {
+            let i = data.row_idx[t];
+            let q = self.pos[t] as usize;
+            if basic {
+                let last = self.start[i] + self.nb[i] as usize - 1;
+                debug_assert!(q <= last);
+                self.swap(q, last);
+                self.nb[i] -= 1;
+            } else {
+                let first = self.start[i] + self.nb[i] as usize;
+                debug_assert!(q >= first);
+                self.swap(q, first);
+                self.nb[i] += 1;
+            }
+        }
+    }
+}
+
 /// Pivot row `rho^T N` over the non-basic variables into `out` (dimension
 /// m + n), row-wise when `rho` is sparse enough, else column-wise. Returns
 /// true for the row-wise variant.
-fn price_into(data: &LpData, stat: &[St], rho: &WorkVec, out: &mut WorkVec) -> bool {
+fn price_into(data: &LpData, part: &RowPart, stat: &[St], rho: &WorkVec, out: &mut WorkVec) -> bool {
     out.clear();
     let m = data.m;
     let nt = stat.len();
-    // row-wise cost: entries of the rows in rho's pattern; column-wise
-    // cost: all entries plus all columns
+    debug_assert!(part.ok);
+    // row-wise cost: non-basic entries of the rows in rho's pattern;
+    // column-wise cost: all entries plus all columns
     let row_cost: usize = if rho.sparse {
-        rho.idx.iter().map(|&i| data.row_start[i + 1] - data.row_start[i] + 1).sum()
+        rho.idx.iter().map(|&i| part.nb[i] as usize + 1).sum()
     } else {
         usize::MAX
     };
@@ -270,11 +387,10 @@ fn price_into(data: &LpData, stat: &[St], rho: &WorkVec, out: &mut WorkVec) -> b
             if stat[i] != St::Basic {
                 out.add(i, r);
             }
-            for p in data.row_start[i]..data.row_start[i + 1] {
-                let k = m + data.col_idx[p];
-                if stat[k] != St::Basic {
-                    out.add(k, -r * data.row_vals[p]);
-                }
+            let s = part.start[i];
+            let e = s + part.nb[i] as usize;
+            for (&c, &a) in part.col[s..e].iter().zip(&part.val[s..e]) {
+                out.add(m + c as usize, r * a);
             }
         }
         true
@@ -328,6 +444,18 @@ pub(crate) trait Factor: Default + Send + Sync {
     fn fill(&self) -> (usize, usize, usize) {
         (0, 0, 0)
     }
+    /// Optionally renumber the basis positions after a factorization to
+    /// suit the factors: returns true and the old position of each new
+    /// position in `perm`, or false to keep the positions.
+    fn relabel_cols(&mut self, _perm: &mut Vec<usize>) -> bool {
+        false
+    }
+    /// `v <- B^{-1} v` computed only at the basis positions `targets` (other
+    /// entries undefined, but covered by the index list); returns the
+    /// number of entries solved for, or `None` if not supported.
+    fn ftran_partial(&mut self, _v: &mut WorkVec, _targets: &[usize]) -> Option<usize> {
+        None
+    }
 }
 
 impl Factor for crate::lu::LuFactor {
@@ -377,6 +505,15 @@ impl Factor for crate::lu::LuFactor {
         crate::lu::LuFactor::update_with_spike(self, p, spike, alpha_p).is_ok()
     }
 
+    fn relabel_cols(&mut self, perm: &mut Vec<usize>) -> bool {
+        crate::lu::LuFactor::relabel_cols(self, perm);
+        true
+    }
+
+    fn ftran_partial(&mut self, v: &mut WorkVec, targets: &[usize]) -> Option<usize> {
+        crate::lu::LuFactor::ftran_partial(self, v, targets)
+    }
+
     fn tighten(&mut self) -> bool {
         let p = &mut self.params;
         let next = match p.threshold {
@@ -418,6 +555,9 @@ pub(crate) struct Diag {
     pub rho_nnz: u64,
     pub row_nnz: u64,
     pub col_nnz: u64,
+    pub tau_nnz: u64,
+    pub tau_partial: u64,
+    pub aux_nnz: u64,
     pub t_factor: f64,
     pub majors: u64,
     pub new_cands: u64,
@@ -537,9 +677,23 @@ pub(crate) struct Engine<'a, F: Factor> {
     bcol_start: Vec<usize>,
     bcol_idx: Vec<usize>,
     bcol_val: Vec<f64>,
-    rcands: Vec<(usize, f64, f64)>,
     flips: Vec<usize>,
     bfrt: Vec<(f64, f64, usize, f64)>,
+    /// Primal infeasibilities of the basic variables (Hall & McKinnon 2005):
+    /// squared infeasibility per basis position, and a list containing every
+    /// infeasible position (possibly also some feasible ones, removed lazily
+    /// by CHUZR). Valid while `inf_ok`; x or bound changes that are not
+    /// tracked incrementally clear it.
+    inf_sq: Vec<f64>,
+    in_inf: Vec<bool>,
+    inf_list: Vec<usize>,
+    inf_ok: bool,
+    /// Partitioned row-wise matrix for PRICE.
+    part: RowPart,
+    /// Running averages of the full DSE FTRAN result size and of the
+    /// closure size of partial ones (see `Factor::ftran_partial`).
+    tau_avg: f64,
+    closure_avg: f64,
 }
 
 impl<'a, F: Factor> Engine<'a, F> {
@@ -572,7 +726,8 @@ impl<'a, F: Factor> Engine<'a, F> {
         for (p, &k) in head.iter().enumerate() {
             pos_of[k] = p;
         }
-        if std::env::var_os("GLPK_RS_DEBUG").is_some() {
+        let prof_on = std::env::var_os("GLPK_RS_DEBUG").is_some() || std::env::var_os("GLPK_RS_ENGINE_DEBUG").is_some();
+        if prof_on {
             eprintln!("engine: m {} n {} nnz {}", m, data.n, data.vals.len());
         }
         let mut dtol = vec![params.tol_dj; nt];
@@ -622,7 +777,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             recomputes: 0,
             cheap_terminal: false,
             art_active: false,
-            prof_on: std::env::var_os("GLPK_RS_DEBUG").is_some(),
+            prof_on,
             last_tick: Instant::now(),
             helper: None,
             par: m >= PAR_MIN_ROWS && thread_budget(params) >= 2,
@@ -646,9 +801,15 @@ impl<'a, F: Factor> Engine<'a, F> {
             bcol_start: Vec::new(),
             bcol_idx: Vec::new(),
             bcol_val: Vec::new(),
-            rcands: Vec::new(),
             flips: Vec::new(),
             bfrt: Vec::new(),
+            inf_sq: vec![0.0; m],
+            in_inf: vec![false; m],
+            inf_list: Vec::new(),
+            inf_ok: false,
+            part: RowPart::default(),
+            tau_avg: 0.0,
+            closure_avg: 0.0,
         }
     }
 
@@ -718,6 +879,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             match res {
                 Ok(()) => {
                     self.factored = true;
+                    self.relabel_positions();
                     let dold = if self.prof_on { self.d.clone() } else { Vec::new() };
                     self.compute_primal();
                     self.compute_dual();
@@ -739,6 +901,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                     }
                     let repl: Vec<usize> = free_rows.into_iter().filter(|&r| self.stat[r] != St::Basic).collect();
                     self.epoch += 1;
+                    self.part.ok = false;
                     for (pos, r) in bad.into_iter().zip(repl) {
                         let leaving = self.head[pos];
                         self.stat[leaving] = self.nearest_status(leaving);
@@ -764,7 +927,49 @@ impl<'a, F: Factor> Engine<'a, F> {
         self.head = (0..self.m).collect();
         self.w.fill(1.0);
         self.epoch += 1;
+        self.part.ok = false;
         self.refactor();
+    }
+
+    /// Let the factorization renumber the basis positions (so that its
+    /// solves skip a permutation) and reorder everything kept by position.
+    fn relabel_positions(&mut self) {
+        let mut perm = std::mem::take(&mut self.bcol_idx);
+        if self.factor.relabel_cols(&mut perm) {
+            let m = self.m;
+            debug_assert_eq!(perm.len(), m);
+            if (0..m).any(|k| perm[k] != k) {
+                // new position k holds the variable of old position perm[k]
+                let mut tmp = std::mem::take(&mut self.bcol_start);
+                tmp.clear();
+                tmp.extend(perm.iter().map(|&o| self.head[o]));
+                std::mem::swap(&mut self.head, &mut tmp);
+                for (k, &v) in self.head.iter().enumerate() {
+                    self.pos_of[v] = k;
+                }
+                // tmp = inverse permutation: old position -> new position
+                for (k, &o) in perm.iter().enumerate() {
+                    tmp[o] = k;
+                }
+                let wold = std::mem::take(&mut self.bcol_val);
+                let mut wnew = wold;
+                wnew.clear();
+                wnew.extend(perm.iter().map(|&o| self.w[o]));
+                std::mem::swap(&mut self.w, &mut wnew);
+                self.bcol_val = wnew;
+                for t in self.taboo_list.iter_mut() {
+                    self.taboo[*t] = false;
+                    *t = tmp[*t];
+                }
+                for &t in &self.taboo_list {
+                    self.taboo[t] = true;
+                }
+                self.bcol_start = tmp;
+                self.inf_ok = false;
+                self.epoch += 1;
+            }
+        }
+        self.bcol_idx = perm;
     }
 
     /// Recompute primal values and reduced costs from scratch with the
@@ -804,6 +1009,7 @@ impl<'a, F: Factor> Engine<'a, F> {
     }
 
     fn compute_primal(&mut self) {
+        self.inf_ok = false;
         let mut rhs = std::mem::replace(&mut self.aux, WorkVec::new(0));
         rhs.clear();
         for k in 0..self.nt {
@@ -845,7 +1051,10 @@ impl<'a, F: Factor> Engine<'a, F> {
         if self.prof_on {
             self.diag.rho_nnz += if self.rho.sparse { self.rho.idx.len() as u64 } else { self.m as u64 };
         }
-        if price_into(self.data, &self.stat, &self.rho, &mut self.row) {
+        if !self.part.ok {
+            self.part.build(self.data, &self.stat);
+        }
+        if price_into(self.data, &self.part, &self.stat, &self.rho, &mut self.row) {
             self.diag.price_row += 1;
         } else {
             self.diag.price_col += 1;
@@ -898,15 +1107,67 @@ impl<'a, F: Factor> Engine<'a, F> {
     }
 
     fn primal_infeasible(&self, k: usize) -> f64 {
-        let t = self.params.tol_bnd;
-        let v = self.x[k];
-        if v < self.lb[k] - t {
-            v - self.lb[k]
-        } else if v > self.ub[k] + t {
-            v - self.ub[k]
-        } else {
-            0.0
+        infeasibility(self.x[k], self.lb[k], self.ub[k], self.params.tol_bnd)
+    }
+
+    /// Rebuild the primal infeasibility list from scratch.
+    fn inf_rebuild(&mut self) {
+        for &p in &self.inf_list {
+            self.in_inf[p] = false;
         }
+        self.inf_list.clear();
+        for pos in 0..self.m {
+            let v = self.primal_infeasible(self.head[pos]);
+            self.inf_sq[pos] = v * v;
+            if v != 0.0 {
+                self.in_inf[pos] = true;
+                self.inf_list.push(pos);
+            }
+        }
+        self.inf_ok = true;
+    }
+
+    /// Refresh the infeasibility of basis position `pos` after its value,
+    /// bounds or variable changed.
+    #[inline]
+    fn inf_touch(&mut self, pos: usize) {
+        let v = self.primal_infeasible(self.head[pos]);
+        self.inf_sq[pos] = v * v;
+        if v != 0.0 && !self.in_inf[pos] {
+            self.in_inf[pos] = true;
+            self.inf_list.push(pos);
+        }
+    }
+
+    /// CHUZR (dual steepest edge) over the infeasibility list; drops
+    /// positions that became feasible.
+    fn chuzr_list(&mut self) -> usize {
+        if !self.inf_ok {
+            self.inf_rebuild();
+        }
+        let mut best = 0.0;
+        let mut p = NONE;
+        let mut t = 0;
+        while t < self.inf_list.len() {
+            let pos = self.inf_list[t];
+            let s = self.inf_sq[pos];
+            if s == 0.0 {
+                self.in_inf[pos] = false;
+                self.inf_list.swap_remove(t);
+                continue;
+            }
+            t += 1;
+            if self.taboo[pos] {
+                continue;
+            }
+            let score = s / self.w[pos];
+            // ties: lowest position (the order of a full scan)
+            if score > best || (score == best && pos < p) {
+                best = score;
+                p = pos;
+            }
+        }
+        p
     }
 
     fn dual_infeasible(&self, k: usize) -> bool {
@@ -977,6 +1238,15 @@ impl<'a, F: Factor> Engine<'a, F> {
         self.stat[q] = St::Basic;
         self.pos_of[q] = p;
         self.d[q] = 0.0;
+        if self.part.ok {
+            let m = self.m;
+            if leaving >= m {
+                self.part.set_basic(self.data, leaving - m, false);
+            }
+            if q >= m {
+                self.part.set_basic(self.data, q - m, true);
+            }
+        }
         self.iterations += 1;
         self.fresh = false;
         let ok = if self.use_spike {
@@ -1007,7 +1277,9 @@ impl<'a, F: Factor> Engine<'a, F> {
         let mut best_obj = f64::NEG_INFINITY;
         let mut last_progress = self.iterations;
         let mut seen_refactors = u64::MAX;
+        let obj_every: u64 = if self.nt > 100_000 { 32 } else { 8 };
         self.drop_cands();
+        self.inf_ok = false;
         self.pami_k = 0;
         if self.par && self.m >= PAMI_MIN_ROWS {
             self.pami_k = PAMI_CANDIDATES.min(thread_budget(self.params));
@@ -1019,7 +1291,9 @@ impl<'a, F: Factor> Engine<'a, F> {
                 seen_refactors = self.recomputes;
                 self.repair_dual();
             }
-            if self.iterations % 8 == 0 {
+            // the objective costs O(m + n): evaluate it less often on large
+            // problems (cutoff and stall detection only need a sample)
+            if self.iterations % obj_every == 0 {
                 let obj = self.objective();
                 // The dual objective is a valid bound only for the true costs.
                 if cutoff.is_finite() && !self.perturbed && obj > cutoff {
@@ -1057,26 +1331,13 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
             self.tick(0);
             // CHUZR: dual steepest edge
-            let mut p = NONE;
+            let p;
             let mut have_row = false;
             if self.pami_k > 1 && self.helper_ready() {
                 p = self.pami_chuzr();
                 have_row = p != NONE;
             } else {
-                let mut best = 0.0;
-                for pos in 0..self.m {
-                    if self.taboo[pos] {
-                        continue;
-                    }
-                    let inf = self.primal_infeasible(self.head[pos]);
-                    if inf != 0.0 {
-                        let score = inf * inf / self.w[pos];
-                        if score > best {
-                            best = score;
-                            p = pos;
-                        }
-                    }
-                }
+                p = self.chuzr_list();
             }
             if p == NONE {
                 if !self.fresh {
@@ -1100,6 +1361,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 self.rho.add(p, 1.0);
                 self.factor.btran(&mut self.rho);
             }
+            // exact DSE weight of the leaving row
             let mut wp = 0.0;
             self.rho.for_each(|_, v| wp += v * v);
             self.w[p] = wp.max(1e-12);
@@ -1253,7 +1515,9 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
 
             self.tick(5);
-            // DSE: tau = B^{-1} rho
+            // DSE: tau = B^{-1} rho. The weight update needs tau only on
+            // the pattern of the entering column: when that pattern's
+            // closure in U is much smaller than tau, solve for it alone.
             if !tau_done {
                 let t0 = self.par.then(Instant::now);
                 self.tau.clear();
@@ -1261,7 +1525,28 @@ impl<'a, F: Factor> Engine<'a, F> {
                     let (tau, rho) = (&mut self.tau, &self.rho);
                     rho.for_each(|i, v| tau.add(i, v));
                 }
-                self.factor.ftran(&mut self.tau, false);
+                let probe = self.iterations % TAU_PROBE == 0;
+                let partial = !probe && self.closure_avg * TAU_PARTIAL_GAIN < self.tau_avg;
+                let mut done = false;
+                if partial {
+                    if let Some(n) = self.factor.ftran_partial(&mut self.tau, &self.col.idx) {
+                        self.closure_avg = 0.9 * self.closure_avg + 0.1 * n as f64;
+                        self.diag.tau_partial += 1;
+                        done = true;
+                    }
+                }
+                if !done {
+                    self.factor.ftran(&mut self.tau, false);
+                    let n = self.tau.idx.len() as f64;
+                    self.tau_avg = 0.9 * self.tau_avg + 0.1 * n;
+                    if !partial && self.closure_avg == 0.0 {
+                        // first estimate of the closure: the column's pattern
+                        self.closure_avg = self.col.idx.len() as f64;
+                    }
+                    if self.prof_on {
+                        self.diag.tau_nnz += self.tau.idx.len() as u64;
+                    }
+                }
                 if let Some(t0) = t0 {
                     self.tau_time = 0.9 * self.tau_time + 0.1 * t0.elapsed().as_secs_f64();
                 }
@@ -1279,8 +1564,19 @@ impl<'a, F: Factor> Engine<'a, F> {
                 if !aux_done {
                     self.factor.ftran(&mut self.aux, false);
                 }
+                if self.prof_on {
+                    self.diag.aux_nnz += self.aux.idx.len() as u64;
+                }
                 let (aux, x, head) = (&self.aux, &mut self.x, &self.head);
                 aux.for_each(|i, v| x[head[i]] -= v);
+                if self.inf_ok && self.aux.idx.len() * INF_TRACK_DENSITY < self.m {
+                    for t in 0..self.aux.idx.len() {
+                        let i = self.aux.idx[t];
+                        self.inf_touch(i);
+                    }
+                } else {
+                    self.inf_ok = false;
+                }
             }
 
             self.tick(7);
@@ -1297,15 +1593,43 @@ impl<'a, F: Factor> Engine<'a, F> {
             // primal update
             let bound = if to_upper { self.ub[leaving] } else { self.lb[leaving] };
             let dq = (self.x[leaving] - bound) / alpha_c;
-            {
+            // DSE weight update (Forrest & Goldfarb 1992) fused with it
+            let wp = self.w[p];
+            if self.col.sparse {
+                // update x_B on the column's pattern, and its infeasibilities
+                let tol = self.params.tol_bnd;
+                // (for a dense column, rebuilding the list in the next
+                // CHUZR is cheaper than tracking it entry by entry)
+                let track = self.inf_ok && self.col.idx.len() * INF_TRACK_DENSITY < self.m;
+                if !track {
+                    self.inf_ok = false;
+                }
+                let (col, x, head, lb, ub) = (&self.col, &mut self.x, &self.head, &self.lb, &self.ub);
+                let (inf_sq, in_inf, inf_list) = (&mut self.inf_sq, &mut self.in_inf, &mut self.inf_list);
+                let (tau, w) = (&self.tau.val, &mut self.w);
+                for &i in &col.idx {
+                    let v = col.val[i];
+                    let k = head[i];
+                    let xn = x[k] - v * dq;
+                    x[k] = xn;
+                    if i == p {
+                        continue;
+                    }
+                    let ratio = v / alpha_c;
+                    w[i] = (w[i] - 2.0 * ratio * tau[i] + ratio * ratio * wp).max(1e-4);
+                    if track {
+                        let f = infeasibility(xn, lb[k], ub[k], tol);
+                        inf_sq[i] = f * f;
+                        if f != 0.0 && !in_inf[i] {
+                            in_inf[i] = true;
+                            inf_list.push(i);
+                        }
+                    }
+                }
+            } else {
                 let (col, x, head) = (&self.col, &mut self.x, &self.head);
                 col.for_each(|i, v| x[head[i]] -= v * dq);
-            }
-            self.x[q] += dq;
-
-            // DSE weight update
-            let wp = self.w[p];
-            {
+                self.inf_ok = false;
                 let (col, tau, w) = (&self.col, &self.tau, &mut self.w);
                 col.for_each(|i, a| {
                     if i != p {
@@ -1315,10 +1639,15 @@ impl<'a, F: Factor> Engine<'a, F> {
                     }
                 });
             }
+            self.x[q] += dq;
+
             self.w[p] = (wp / (alpha_c * alpha_c)).max(1e-4);
 
             self.tick(8);
             self.basis_change(p, q, to_upper);
+            if self.inf_ok {
+                self.inf_touch(p);
+            }
             self.tick(9);
             if !self.cands.is_empty() {
                 self.pami_update(q, leaving, alpha_r);
@@ -1383,6 +1712,9 @@ impl<'a, F: Factor> Engine<'a, F> {
     /// Choose up to `pami_k` rows by the DSE merit and compute their rows of
     /// the basis inverse and pivot rows in parallel.
     fn pami_major(&mut self) -> bool {
+        if !self.part.ok {
+            self.part.build(self.data, &self.stat);
+        }
         let k = self.pami_k;
         let mut top: Vec<(f64, usize)> = Vec::with_capacity(k + 1);
         for pos in 0..self.m {
@@ -1432,12 +1764,13 @@ impl<'a, F: Factor> Engine<'a, F> {
         if nthreads <= 1 {
             for c in newc.iter_mut() {
                 self.factor.btran_ws(&mut c.rho, &mut self.wss[0]);
-                price_into(self.data, &self.stat, &c.rho, &mut c.row);
+                price_into(self.data, &self.part, &self.stat, &c.rho, &mut c.row);
             }
         } else {
             let fac = &self.factor;
             let data = self.data;
             let stat = &self.stat[..];
+            let part = &self.part;
             let pool = self.helper.as_ref().unwrap();
             let nc = newc.len();
             let per = nc.div_ceil(nthreads);
@@ -1448,7 +1781,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                     move || {
                         for c in cs.iter_mut() {
                             fac.btran_ws(&mut c.rho, ws);
-                            price_into(data, stat, &c.rho, &mut c.row);
+                            price_into(data, part, stat, &c.rho, &mut c.row);
                         }
                     }
                 })
@@ -1546,51 +1879,77 @@ impl<'a, F: Factor> Engine<'a, F> {
     fn chuzc(&mut self, delta: f64, sigma: f64) -> (usize, usize) {
         let tol_piv = self.params.tol_piv;
         let tol_dj = self.params.tol_dj;
-        // CHUZC: bound-flipping ratio test
-        self.rcands.clear();
-        // pivot tolerance: absolute, and relative to the largest row entry
-        let mut row_max = 0.0f64;
-        for &k in &self.row.idx {
-            if self.stat[k] != St::Fixed {
-                row_max = row_max.max(self.row.val[k].abs());
+        // CHUZC: bound-flipping ratio test. One pass over the row collects
+        // the candidates with their ratios and the largest entry. A
+        // candidate that cannot flip (one infinite bound) ends the step at
+        // its relaxed ratio at the latest, so candidates with a larger ratio
+        // are never reached and need not be kept (`bound`; only candidates
+        // safely above the noise level set it).
+        let mut bf = std::mem::take(&mut self.bfrt);
+        let mut row_max: f64;
+        let mut prune = true;
+        loop {
+            bf.clear();
+            row_max = 0.0;
+            let mut bound = f64::INFINITY;
+            let (row, stat, d, lb, ub) = (&self.row, &self.stat, &self.d, &self.lb, &self.ub);
+            for &k in &row.idx {
+                let a = row.val[k];
+                let st = stat[k];
+                if st == St::Fixed {
+                    continue;
+                }
+                row_max = row_max.max(a.abs());
+                let beta = sigma * a;
+                let right_sign = match st {
+                    St::AtLower => beta > 0.0,
+                    St::AtUpper => beta < 0.0,
+                    St::Free => beta != 0.0,
+                    _ => false,
+                };
+                // Entries above the noise level limit the step; only those
+                // above the pivot tolerance may be chosen as the pivot.
+                if !right_sign || beta.abs() <= 1e-9 {
+                    continue;
+                }
+                let (r, h) = if st == St::Free {
+                    (0.0, 0.0)
+                } else {
+                    let dk = d[k];
+                    ((dk / beta).max(0.0), ((dk + tol_dj.copysign(beta)) / beta).max(0.0))
+                };
+                if r > bound {
+                    continue;
+                }
+                if prune && beta.abs() > CHUZC_PRUNE_BETA {
+                    let boxed = match st {
+                        St::AtLower => ub[k].is_finite(),
+                        St::AtUpper => lb[k].is_finite(),
+                        _ => false,
+                    };
+                    if !boxed {
+                        bound = bound.min(h);
+                    }
+                }
+                bf.push((r, h, k, beta));
             }
-        }
-        let piv = tol_piv.max(1e-9 * row_max);
-        let noise = 1e-9f64.max(1e-12 * row_max);
-        let mut small_cands = 0usize;
-        for &k in &self.row.idx {
-            let a = self.row.val[k];
-            let beta = sigma * a;
-            let right_sign = match self.stat[k] {
-                St::AtLower => beta > 0.0,
-                St::AtUpper => beta < 0.0,
-                St::Free => beta != 0.0,
-                _ => false,
-            };
-            if !right_sign {
+            if prune && 1e-12 * row_max >= CHUZC_PRUNE_BETA {
+                // the noise level could drop a bounding candidate: redo
+                prune = false;
                 continue;
             }
-            // Entries above the noise level limit the step; only those
-            // above the pivot tolerance may be chosen as the pivot.
-            if beta.abs() > noise {
-                self.rcands.push((k, self.d[k], beta));
-            }
+            break;
         }
+        // pivot tolerance: absolute, and relative to the largest row entry
+        let piv = tol_piv.max(1e-9 * row_max);
+        let noise = 1e-9f64.max(1e-12 * row_max);
+        if noise > 1e-9 {
+            bf.retain(|e| e.3.abs() > noise);
+        }
+        let mut small_cands = 0usize;
         let mut slope = delta.abs();
         self.flips.clear();
         let mut q = NONE;
-        // Sort candidates by ratio once; the Harris bound over the
-        // remaining candidates is a suffix minimum of the relaxed ratios.
-        let mut bf = std::mem::take(&mut self.bfrt);
-        bf.clear();
-        for &(k, dk, beta) in &self.rcands {
-            let (r, h) = if self.stat[k] == St::Free {
-                (0.0, 0.0)
-            } else {
-                ((dk / beta).max(0.0), ((dk + tol_dj.copysign(beta)) / beta).max(0.0))
-            };
-            bf.push((r, h, k, beta));
-        }
         // Passes over the remaining candidates (Maros 2003, Koberstein
         // 2005): the Harris bound tmax is the minimum relaxed ratio; the
         // group is every candidate with ratio <= tmax. A group is flipped
@@ -1614,7 +1973,9 @@ impl<'a, F: Factor> Engine<'a, F> {
                     reduction += beta.abs() * (self.ub[k] - self.lb[k]);
                     // largest pivot; among equal ones the smallest ratio
                     let b = beta.abs();
-                    if b > piv && (b > best_beta || (b == best_beta && r < best_r)) {
+                    // ties broken by index so that the choice does not
+                    // depend on the order of the row's entries
+                    if b > piv && (b > best_beta || (b == best_beta && (r < best_r || (r == best_r && k < best_k)))) {
                         best_beta = b;
                         best_r = r;
                         best_k = k;
@@ -1804,7 +2165,11 @@ impl<'a, F: Factor> Engine<'a, F> {
     /// termination of the dual simplex; it disables cost perturbation.
     pub fn run(&mut self, cutoff: f64) -> Result<LpStatus, Stop> {
         self.refactor();
-        self.run_core(cutoff)
+        let r = self.run_core(cutoff);
+        if std::env::var_os("GLPK_RS_ENGINE_DEBUG").is_some() {
+            eprintln!("engine: iterations={} {:?}", self.iterations, self.diag);
+        }
+        r
     }
 
     /// Re-solve with new column bounds, reusing the current factorization
@@ -1854,6 +2219,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                         self.pos_of[k] = p;
                     }
                     self.w.fill(1.0);
+                    self.part.ok = false;
                     need_refactor = true;
                 }
                 self.stat.copy_from_slice(b);
@@ -2126,6 +2492,7 @@ impl<'a, F: Factor> Engine<'a, F> {
 
     fn shift_bound(&mut self, k: usize) {
         self.diag.shifts += 1;
+        self.inf_ok = false;
         if !self.shifts.iter().any(|&(v, _, _)| v == k) {
             self.shifts.push((k, self.lb[k], self.ub[k]));
         }

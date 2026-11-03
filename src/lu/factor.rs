@@ -64,6 +64,11 @@ pub(super) struct FactorWork {
     pub(super) ut_val: Vec<f64>,
     pub(super) bad: Vec<usize>,
     pub(super) free: Vec<usize>,
+    /// Work of the last factorization beyond reading the basis: entries
+    /// touched by sparse eliminations, and dense-phase operations (much
+    /// cheaper each).
+    pub(super) ops: usize,
+    pub(super) dense_ops: usize,
 }
 
 fn reset<T: Clone>(v: &mut Vec<T>, n: usize, x: T) {
@@ -122,6 +127,8 @@ impl FactorWork {
         self.free.clear();
         self.ncols_alive = m;
         self.nrows_alive = m;
+        self.ops = 0;
+        self.dense_ops = 0;
 
         // active columns, merging duplicate entries and dropping zeros
         self.ac.reset(m, true);
@@ -610,6 +617,7 @@ impl FactorWork {
             self.ut_col.push(j as u32);
             self.ut_val.push(urj);
             if !lrows.is_empty() {
+                self.ops += self.ac.len[j] + lrows.len();
                 self.stamp = self.stamp.wrapping_add(1);
                 if self.stamp == 0 {
                     self.vis.fill(0);
@@ -734,6 +742,7 @@ impl FactorWork {
                 }
             }
             l.close(r);
+            self.dense_ops += (nc - jj) * (nr - np);
             let lcol = &col[np + 1..];
             for (k, ck) in right.chunks_exact_mut(nr).enumerate() {
                 let f = ck[np];

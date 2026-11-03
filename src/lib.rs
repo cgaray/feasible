@@ -33,6 +33,7 @@ mod lu;
 mod mip;
 mod mip_presolve;
 mod model;
+mod pdlp;
 mod presolve;
 mod simplex;
 mod solution;

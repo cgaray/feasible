@@ -32,7 +32,7 @@
 
 mod amd;
 mod chol;
-mod crossover;
+pub(crate) mod crossover;
 mod ipm;
 mod normal;
 
@@ -210,6 +210,9 @@ pub(crate) fn solve(
         );
     }
     if res.status == ipm::Status::Abandoned {
+        // Racing: step aside and leave the machine to the simplex. (Handing
+        // the slot to PDLP was measured ~50% slower on cuanza/neos-631710:
+        // both methods are memory bound and starve each other.)
         return Err(crate::SolveError::Numerical("barrier abandoned: normal-equations factor too large".into()));
     }
     if res.status == ipm::Status::TimeLimit {

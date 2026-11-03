@@ -16,6 +16,9 @@ pub enum Method {
     /// Interior point (barrier) method followed by crossover to an optimal
     /// basis. Falls back to the dual simplex when warm starting.
     Barrier,
+    /// First-order restarted PDHG (PDLP) followed by crossover to an
+    /// optimal basis. Falls back to the dual simplex when warm starting.
+    Pdlp,
 }
 
 /// Branching variable selection for MIPs.

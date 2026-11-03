@@ -1,7 +1,7 @@
 //! Command-line solver.
 //!
 //! ```text
-//! solve FILE [--time-limit SECS] [--relax] [--barrier] [--fixed-mps] [--verbose] [--print-solution]
+//! solve FILE [--time-limit SECS] [--relax] [--barrier] [--pdlp] [--fixed-mps] [--verbose] [--print-solution]
 //! ```
 //!
 //! FILE may be `.mps`, `.lp`, or either compressed with gzip (`.gz`).
@@ -33,6 +33,10 @@ fn main() -> ExitCode {
                 opts.method = Method::Barrier;
                 opts.concurrent = false;
             }
+            "--pdlp" => {
+                opts.method = Method::Pdlp;
+                opts.concurrent = false;
+            }
             "--no-presolve" => opts.presolve = false,
             "--no-concurrent" => opts.concurrent = false,
             "--no-symmetry" => opts.symmetry = false,
@@ -42,6 +46,10 @@ fn main() -> ExitCode {
                 let t: usize = it.next().and_then(|s| s.parse().ok()).expect("--threads needs a number");
                 opts.threads = t;
                 opts.lp_threads = t;
+            }
+            "--cutoff" => {
+                // objective cutoff (for experiments: e.g. the known optimum)
+                opts.cutoff = Some(it.next().and_then(|s| s.parse().ok()).expect("--cutoff needs a value"));
             }
             "--fixed-mps" => fixed = true,
             "--verbose" => opts.verbose = true,
@@ -55,7 +63,7 @@ fn main() -> ExitCode {
         }
     }
     let Some(file) = file else {
-        eprintln!("usage: solve FILE [--time-limit SECS] [--relax] [--barrier] [--fixed-mps] [--verbose] [--print-solution]");
+        eprintln!("usage: solve FILE [--time-limit SECS] [--relax] [--barrier] [--pdlp] [--fixed-mps] [--verbose] [--print-solution]");
         return ExitCode::from(2);
     };
 
