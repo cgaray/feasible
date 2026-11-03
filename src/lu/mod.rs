@@ -45,8 +45,12 @@ use std::collections::BinaryHeap;
 
 pub(crate) const NONE: usize = usize::MAX;
 /// Stand-in for an exact cancellation inside a solve so that "is non-zero"
-/// and "is in the index list" stay equivalent; removed by the final tidy.
+/// and "is in the index list" stay equivalent; dropped by the next stage.
 const TINY: f64 = 1e-50;
+
+/// Cost of a dense-phase factorization operation relative to a sparse one
+/// (for the refactorization trigger).
+const DENSE_OP_WEIGHT: f64 = 1.0 / 12.0;
 
 // ---------------------------------------------------------------------------
 // SparseVec
@@ -239,14 +243,25 @@ pub(crate) struct LuParams {
     pub(crate) dense_ratio: f64,
     /// ...and the active submatrix has at most this many cells.
     pub(crate) dense_max: usize,
-    /// Refactorization is requested after this many updates.
+    /// Refactorization is requested after this many updates...
     pub(crate) update_limit: usize,
+    /// ... or, after at least `update_min` updates, once the solve work
+    /// caused by the updates (R etas and moved U columns, counted in entries
+    /// visited) exceeds `refactor_ratio` times the work of the last
+    /// factorization (basis + L + U entries + m + elimination operations):
+    /// a deterministic stand-in for "the accumulated update overhead has
+    /// paid for a refactorization".
+    pub(crate) update_min: usize,
+    pub(crate) refactor_ratio: f64,
     /// Relative tolerance of the Forrest–Tomlin stability check.
     pub(crate) update_tol: f64,
     /// Use DFS solves when rhs nnz < `hyper_in * m` ...
     pub(crate) hyper_in: f64,
     /// ... and the historical result density is below `hyper_out`.
     pub(crate) hyper_out: f64,
+    /// Sweeps over all labels (instead of a bit set of candidates) when
+    /// the historical result density exceeds this.
+    pub(crate) dense_sweep: f64,
 }
 
 impl Default for LuParams {
@@ -258,10 +273,13 @@ impl Default for LuParams {
             drop_tol: 1e-14,
             dense_ratio: 0.3,
             dense_max: 4_000_000,
-            update_limit: 100,
+            update_limit: 1000,
+            update_min: 50,
+            refactor_ratio: 6.0,
             update_tol: 1e-7,
-            hyper_in: 0.10,
-            hyper_out: 0.10,
+            hyper_in: 0.05,
+            hyper_out: 0.05,
+            dense_sweep: 0.1,
         }
     }
 }
@@ -336,6 +354,8 @@ pub(crate) struct LuFactor {
     alpha: SparseVec,
     have_spike: bool,
     num_updates: usize,
+    /// `refactor_ratio` times the size of the last factorization.
+    fac_size: f64,
     u_nnz: usize,
     u_nnz0: usize,
     // workspace
@@ -343,6 +363,9 @@ pub(crate) struct LuFactor {
     list: Vec<usize>,
     upd_v: Vec<f64>,
     heap: BinaryHeap<Reverse<usize>>,
+    /// Labels and basis positions coincide (see [`LuFactor::relabel_cols`]):
+    /// the column permutations are skipped.
+    col_identity: bool,
 }
 
 /// Workspace of the triangular solves. Each thread solving with a shared
@@ -353,6 +376,14 @@ pub(crate) struct SolveWs {
     mark: Vec<bool>,
     stack: Vec<(usize, usize, usize)>,
     list: Vec<usize>,
+    /// Reach set (postorder) of a DFS solve.
+    order: Vec<usize>,
+    /// Bit set of candidate non-zeros for the sweeps (all zero between
+    /// solves).
+    bits: Vec<u64>,
+    /// Solve work attributable to the updates since the last factorization
+    /// (see [`LuParams::refactor_ratio`]).
+    upd_work: u64,
     /// Historical output densities of the ftran L / U and btran U / L stages.
     hist: [f64; 4],
     last_cnt: usize,
@@ -364,7 +395,26 @@ impl SolveWs {
             self.scratch.resize(m);
             self.mark.clear();
             self.mark.resize(m, false);
+            self.bits.clear();
+            self.bits.resize(m.div_ceil(64), 0);
             self.hist = [0.0; 4];
+        }
+    }
+
+    /// Mark the non-zeros of `x` in `bits`.
+    #[inline]
+    fn mark_bits(&mut self, x: &SparseVec) {
+        let bits = &mut self.bits;
+        if x.sparse {
+            for &i in &x.idx {
+                bits[i >> 6] |= 1u64 << (i & 63);
+            }
+        } else {
+            for (i, &v) in x.val.iter().enumerate() {
+                if v != 0.0 {
+                    bits[i >> 6] |= 1u64 << (i & 63);
+                }
+            }
         }
     }
 }
@@ -413,6 +463,9 @@ impl LuFactor {
         self.l.clear();
         self.fw.run(&self.params, m, col_start, row_idx, vals, &mut self.l);
         self.build();
+        self.ws.upd_work = 0;
+        let sparse_work = col_start[m] + self.l.idx.len() + self.u_nnz + m + self.fw.ops;
+        self.fac_size = self.params.refactor_ratio * (sparse_work as f64 + DENSE_OP_WEIGHT * self.fw.dense_ops as f64);
         if self.fw.bad.is_empty() {
             Ok(())
         } else {
@@ -542,16 +595,40 @@ impl LuFactor {
         self.r.clear();
         self.num_updates = 0;
         self.valid = true;
+        self.col_identity = false;
+    }
+
+    /// Renumber the basis positions so that position `k` is the column
+    /// with label `k`: afterwards FTRAN results and BTRAN inputs need no
+    /// column permutation. `perm[k]` receives the old position of the new
+    /// position `k`; the caller must reorder its basis accordingly.
+    pub(crate) fn relabel_cols(&mut self, perm: &mut Vec<usize>) {
+        assert!(self.valid);
+        perm.clear();
+        perm.extend_from_slice(&self.col_of_label);
+        for k in 0..self.m {
+            self.col_of_label[k] = k;
+            self.label_of_col[k] = k;
+        }
+        self.col_identity = true;
     }
 
     /// True when the caller should refactorize.
     pub(crate) fn needs_refactor(&self) -> bool {
         self.num_updates >= self.params.update_limit
+            || (self.num_updates >= self.params.update_min && self.ws.upd_work as f64 > self.fac_size)
             || self.u_nnz + self.r.idx.len() > 2 * (self.u_nnz0 + self.l.idx.len()) + self.m
     }
 
     // -----------------------------------------------------------------------
     // Solves
+    //
+    // Every triangular stage visits the entries in an order in which each
+    // value is final when visited (pivot order for the sweeps, topological
+    // order of the reach set for the DFS variant). Values of magnitude
+    // `<= drop_tol` are zeroed at that point, and the others are collected
+    // into the result's index list, so every stage returns an exact pattern
+    // without a separate O(m) pass (Hall & McKinnon 2005).
 
     /// Choose the DFS (hypersparse) variant for a stage with history slot `h`.
     #[inline]
@@ -561,6 +638,22 @@ impl LuFactor {
             && ws.hist[h] < self.params.hyper_out
     }
 
+    /// Solve variant for a stage: DFS for hypersparse results, a sweep
+    /// driven by a bit set of candidates for sparse ones, and a plain sweep
+    /// over all labels for dense ones (where the bit set would only add
+    /// work per operation).
+    #[inline]
+    fn mode(&self, ws: &mut SolveWs, x: &SparseVec, h: usize) -> Mode {
+        if self.use_hyper(ws, x, h) {
+            Mode::Hyper
+        } else if !x.sparse || ws.hist[h] > self.params.dense_sweep {
+            Mode::Dense
+        } else {
+            ws.mark_bits(x);
+            Mode::Bits
+        }
+    }
+
     #[inline]
     fn record(&self, ws: &mut SolveWs, h: usize, nnz: usize) {
         ws.last_cnt = nnz;
@@ -568,25 +661,7 @@ impl LuFactor {
         ws.hist[h] = 0.9 * ws.hist[h] + 0.1 * d;
     }
 
-    /// Finish a stage. After a DFS stage the index list (the reach set) is
-    /// made exact and its length recorded. Sweep stages record their own
-    /// count and leave the vector dense; it is re-indexed only if it came out
-    /// sparse and the next stage (history slot `next`) is expected to be
-    /// hypersparse.
-    #[inline]
-    fn end_stage(&self, ws: &mut SolveWs, x: &mut SparseVec, h: usize, next: Option<usize>) {
-        if x.sparse {
-            x.compact();
-            self.record(ws, h, x.idx.len());
-        } else if let Some(nh) = next {
-            let small = ws.last_cnt as f64 * 2.0 < self.params.hyper_in * self.m as f64;
-            if small && ws.hist[nh] < self.params.hyper_out {
-                x.rebuild_index();
-            }
-        }
-    }
-
-    /// Permute in place by `map`, going dense when the vector is not sparse.
+    /// Permute in place by `map`, keeping the index list when there is one.
     #[inline]
     fn permute(&self, ws: &mut SolveWs, x: &mut SparseVec, which: Perm) {
         let map = match which {
@@ -595,9 +670,6 @@ impl LuFactor {
             Perm::ColToLabel => &self.label_of_col,
             Perm::LabelToRow => &self.row_of_label,
         };
-        if x.sparse && (x.idx.len() as f64) >= self.params.hyper_in * self.m as f64 {
-            x.sparse = false;
-        }
         permute(x, map, &mut ws.scratch);
     }
 
@@ -633,7 +705,6 @@ impl LuFactor {
         self.permute(ws, x, Perm::RowToLabel);
         if self.l.len() > 0 {
             self.ftran_l(x, ws);
-            self.end_stage(ws, x, FL, Some(FU));
         }
         self.ftran_r(x, ws);
         if let Some(sp) = spike {
@@ -643,9 +714,63 @@ impl LuFactor {
             copy_vec(sp, x);
         }
         self.ftran_u(x, ws);
-        self.end_stage(ws, x, FU, None);
-        self.permute(ws, x, Perm::LabelToCol);
-        x.tidy(self.params.drop_tol);
+        if !self.col_identity {
+            self.permute(ws, x, Perm::LabelToCol);
+        }
+    }
+
+    /// Partial FTRAN: `x <- B^{-1} x`, but only the entries at the basis
+    /// positions `targets` are computed (the others hold intermediate
+    /// values; the index list covers every stored non-zero). After the L
+    /// and R stages, the U stage solves only for the closure of `targets`
+    /// in the row graph of U, in topological order. Returns the closure
+    /// size, or `None` (nothing done) when the column labels are not the
+    /// identity.
+    pub(crate) fn ftran_partial(&mut self, x: &mut SparseVec, targets: &[usize]) -> Option<usize> {
+        if !self.col_identity {
+            return None;
+        }
+        assert!(self.valid, "ftran on an unfactorized basis");
+        let mut ws = std::mem::take(&mut self.ws);
+        ws.ensure(self.m);
+        if x.sparse {
+            x.compact();
+        }
+        self.permute(&mut ws, x, Perm::RowToLabel);
+        if self.l.len() > 0 {
+            self.ftran_l(x, &mut ws);
+        }
+        self.ftran_r(x, &mut ws);
+        if !x.sparse {
+            x.rebuild_index();
+        }
+        // closure of the targets under "row j of U references label k"
+        let ur = &self.ur;
+        let diag = &self.diag;
+        reach(targets, |i| (ur.start[i], ur.start[i] + ur.len[i]), &ur.idx, &mut ws.mark, &mut ws.stack, &mut ws.order);
+        let val = &mut x.val;
+        for &i in &x.idx {
+            ws.bits[i >> 6] |= 1u64 << (i & 63);
+        }
+        // postorder: every label after the ones its row references
+        for &j in &ws.order {
+            let mut v = val[j];
+            let r = ur.range(j);
+            for (&k, &a) in ur.idx[r.clone()].iter().zip(&ur.val[r]) {
+                v -= a * val[k as usize];
+            }
+            let v = v / diag[j];
+            val[j] = if v.abs() <= self.params.drop_tol { 0.0 } else { v };
+            if ws.bits[j >> 6] & (1u64 << (j & 63)) == 0 && val[j] != 0.0 {
+                x.idx.push(j);
+            }
+        }
+        for &i in &x.idx {
+            ws.bits[i >> 6] = 0;
+        }
+        let n = ws.order.len();
+        self.ws = ws;
+        Some(n)
     }
 
     /// In place: `rhs <- B^{-T} rhs` (input by basis position, output by row).
@@ -663,57 +788,86 @@ impl LuFactor {
         if x.sparse {
             x.compact();
         }
-        self.permute(ws, x, Perm::ColToLabel);
+        if !self.col_identity {
+            self.permute(ws, x, Perm::ColToLabel);
+        }
         self.btran_u(x, ws);
-        self.end_stage(ws, x, BU, (self.l.len() > 0).then_some(BL));
         self.btran_r(x, ws);
         if self.l.len() > 0 {
             self.btran_l(x, ws);
-            self.end_stage(ws, x, BL, None);
+        } else if self.r.len() > 0 {
+            // the R stage may have left cancellations in the pattern
+            x.tidy(self.params.drop_tol);
         }
         self.permute(ws, x, Perm::LabelToRow);
-        x.tidy(self.params.drop_tol);
     }
 
     fn ftran_l(&self, x: &mut SparseVec, ws: &mut SolveWs) {
         let (ls, li, lv) = (&self.lc_start, &self.l.idx, &self.l.val);
-        if self.use_hyper(ws, x, FL) {
-            reach(&x.idx, |j| (ls[j], ls[j + 1]), li, &mut ws.mark, &mut ws.stack, &mut ws.list);
-            let val = &mut x.val;
-            for &j in ws.list.iter().rev() {
-                let xj = val[j];
-                if xj == 0.0 {
-                    continue;
-                }
-                for t in ls[j]..ls[j + 1] {
-                    val[li[t] as usize] -= lv[t] * xj;
-                }
-            }
-            std::mem::swap(&mut x.idx, &mut ws.list);
-        } else {
-            let val = &mut x.val;
-            let mut cnt = 0;
-            for j in 0..val.len() {
-                let xj = val[j];
-                if xj == 0.0 {
-                    continue;
-                }
-                cnt += 1;
-                for t in ls[j]..ls[j + 1] {
-                    val[li[t] as usize] -= lv[t] * xj;
-                }
-            }
-            x.sparse = false;
-            self.record(ws, FL, cnt);
+        let drop = self.params.drop_tol;
+        let mode = self.mode(ws, x, FL);
+        let val = &mut x.val[..];
+        let out = &mut ws.list;
+        macro_rules! visit {
+            ($v:expr, $j:expr, $o:expr) => {
+                eta_visit($v, $j, $o, &li[ls[$j]..ls[$j + 1]], &lv[ls[$j]..ls[$j + 1]], drop)
+            };
         }
+        if mode == Mode::Hyper {
+            reach(&x.idx, |j| (ls[j], ls[j + 1]), li, &mut ws.mark, &mut ws.stack, &mut ws.order);
+            out.clear();
+            for &j in ws.order.iter().rev() {
+                visit!(val, j, out);
+            }
+        } else if mode == Mode::Dense {
+            out.clear();
+            for j in 0..self.m {
+                if val[j] != 0.0 {
+                    visit!(val, j, out);
+                }
+            }
+        } else {
+            // increasing labels; the candidates are tracked in a bit set,
+            // so the sweep costs O(m / 64) plus the work done
+            out.clear();
+            let bits = &mut ws.bits;
+            for w in 0..bits.len() {
+                loop {
+                    let b = bits[w];
+                    if b == 0 {
+                        break;
+                    }
+                    let t = b.trailing_zeros() as usize;
+                    bits[w] = b & (b - 1);
+                    let j = (w << 6) | t;
+                    let xj = val[j];
+                    if xj.abs() <= drop {
+                        val[j] = 0.0;
+                        continue;
+                    }
+                    out.push(j);
+                    let (s, e) = (ls[j], ls[j + 1]);
+                    for (&i, &a) in li[s..e].iter().zip(&lv[s..e]) {
+                        let i = i as usize;
+                        val[i] -= a * xj;
+                        bits[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut x.idx, &mut ws.list);
+        x.sparse = true;
+        self.record(ws, FL, x.idx.len());
     }
 
-    fn ftran_r(&self, x: &mut SparseVec, _ws: &mut SolveWs) {
+    fn ftran_r(&self, x: &mut SparseVec, ws: &mut SolveWs) {
         let r = &self.r;
+        ws.upd_work += (r.idx.len() + r.len()) as u64;
         for e in 0..r.len() {
             let mut dot = 0.0;
-            for t in r.start[e]..r.start[e + 1] {
-                dot += r.val[t] * x.val[r.idx[t] as usize];
+            let (s, t) = (r.start[e], r.start[e + 1]);
+            for (&i, &a) in r.idx[s..t].iter().zip(&r.val[s..t]) {
+                dot += a * x.val[i as usize];
             }
             if dot != 0.0 {
                 let p = r.piv[e];
@@ -730,106 +884,216 @@ impl LuFactor {
     fn ftran_u(&self, x: &mut SparseVec, ws: &mut SolveWs) {
         let uc = &self.uc;
         let diag = &self.diag;
-        if self.use_hyper(ws, x, FU) {
+        let drop = self.params.drop_tol;
+        let m = self.m;
+        let mode = self.mode(ws, x, FU);
+        let val = &mut x.val[..];
+        let out = &mut ws.list;
+        macro_rules! visit {
+            ($v:expr, $j:expr, $o:expr) => {
+                tri_visit($v, $j, $o, uc, diag[$j], drop)
+            };
+        }
+        if mode == Mode::Dense {
+            out.clear();
+            for &j in self.u_order[m..].iter().rev() {
+                if j != NONE && val[j] != 0.0 {
+                    ws.upd_work += 1 + uc.len[j] as u64;
+                    visit!(val, j, out);
+                }
+            }
+            let moved = self.u_order.len() > m;
+            let u_pos = &self.u_pos;
+            for j in (0..m).rev() {
+                if val[j] != 0.0 && (!moved || u_pos[j] < m) {
+                    visit!(val, j, out);
+                }
+            }
+        } else if mode == Mode::Hyper {
             reach(
                 &x.idx,
                 |j| (uc.start[j], uc.start[j] + uc.len[j]),
                 &uc.idx,
                 &mut ws.mark,
                 &mut ws.stack,
-                &mut ws.list,
+                &mut ws.order,
             );
-            let val = &mut x.val;
-            for &j in ws.list.iter().rev() {
-                let xj = val[j];
-                if xj == 0.0 {
-                    continue;
-                }
-                let xj = xj / diag[j];
-                val[j] = xj;
-                for t in uc.range(j) {
-                    val[uc.idx[t] as usize] -= uc.val[t] * xj;
+            out.clear();
+            let u_pos = &self.u_pos;
+            let mut moved_work = 0;
+            for &j in ws.order.iter().rev() {
+                if val[j] != 0.0 {
+                    if u_pos[j] >= m {
+                        moved_work += 1 + uc.len[j] as u64;
+                    }
+                    visit!(val, j, out);
                 }
             }
-            std::mem::swap(&mut x.idx, &mut ws.list);
+            ws.upd_work += moved_work;
         } else {
-            let val = &mut x.val;
-            let mut cnt = 0;
-            for &j in self.u_order.iter().rev() {
-                if j == NONE {
-                    continue;
-                }
-                let xj = val[j];
-                if xj == 0.0 {
-                    continue;
-                }
-                cnt += 1;
-                let xj = xj / diag[j];
-                val[j] = xj;
-                for t in uc.range(j) {
-                    val[uc.idx[t] as usize] -= uc.val[t] * xj;
+            // reverse pivot order: the labels moved by updates (the tail of
+            // u_order, newest first), then the others by decreasing label
+            out.clear();
+            for &j in self.u_order[m..].iter().rev() {
+                if j != NONE && val[j] != 0.0 {
+                    ws.upd_work += 1 + uc.len[j] as u64;
+                    let xj = val[j] / diag[j];
+                    if xj.abs() <= drop {
+                        val[j] = 0.0;
+                        continue;
+                    }
+                    val[j] = xj;
+                    out.push(j);
+                    let r = uc.range(j);
+                    for (&i, &a) in uc.idx[r.clone()].iter().zip(&uc.val[r]) {
+                        let i = i as usize;
+                        val[i] -= a * xj;
+                        ws.bits[i >> 6] |= 1u64 << (i & 63);
+                    }
                 }
             }
-            x.sparse = false;
-            self.record(ws, FU, cnt);
+            // (unmoved columns only have entries in lower unmoved rows; the
+            // spikes of moved columns mark their rows when visited)
+            let u_pos = &self.u_pos;
+            let bits = &mut ws.bits;
+            for w in (0..bits.len()).rev() {
+                loop {
+                    let b = bits[w];
+                    if b == 0 {
+                        break;
+                    }
+                    let t = 63 - b.leading_zeros() as usize;
+                    bits[w] = b & !(1u64 << t);
+                    let j = (w << 6) | t;
+                    if u_pos[j] >= m || val[j] == 0.0 {
+                        continue; // moved (done above) or cancelled
+                    }
+                    let xj = val[j] / diag[j];
+                    if xj.abs() <= drop {
+                        val[j] = 0.0;
+                        continue;
+                    }
+                    val[j] = xj;
+                    out.push(j);
+                    let r = uc.range(j);
+                    for (&i, &a) in uc.idx[r.clone()].iter().zip(&uc.val[r]) {
+                        let i = i as usize;
+                        val[i] -= a * xj;
+                        bits[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+            }
         }
+        std::mem::swap(&mut x.idx, &mut ws.list);
+        x.sparse = true;
+        self.record(ws, FU, x.idx.len());
     }
 
     fn btran_u(&self, x: &mut SparseVec, ws: &mut SolveWs) {
         let ur = &self.ur;
         let diag = &self.diag;
-        if self.use_hyper(ws, x, BU) {
+        let drop = self.params.drop_tol;
+        let m = self.m;
+        let mode = self.mode(ws, x, BU);
+        let val = &mut x.val[..];
+        let out = &mut ws.list;
+        macro_rules! visit {
+            ($v:expr, $i:expr, $o:expr) => {
+                tri_visit($v, $i, $o, ur, diag[$i], drop)
+            };
+        }
+        if mode == Mode::Dense {
+            out.clear();
+            let moved = self.u_order.len() > m;
+            let u_pos = &self.u_pos;
+            for i in 0..m {
+                if val[i] != 0.0 && (!moved || u_pos[i] < m) {
+                    visit!(val, i, out);
+                }
+            }
+            for &i in &self.u_order[m..] {
+                if i != NONE && val[i] != 0.0 {
+                    ws.upd_work += 1 + ur.len[i] as u64;
+                    visit!(val, i, out);
+                }
+            }
+        } else if mode == Mode::Hyper {
             reach(
                 &x.idx,
                 |i| (ur.start[i], ur.start[i] + ur.len[i]),
                 &ur.idx,
                 &mut ws.mark,
                 &mut ws.stack,
-                &mut ws.list,
+                &mut ws.order,
             );
-            let val = &mut x.val;
-            for &i in ws.list.iter().rev() {
-                let xi = val[i];
-                if xi == 0.0 {
-                    continue;
-                }
-                let xi = xi / diag[i];
-                val[i] = xi;
-                for t in ur.range(i) {
-                    val[ur.idx[t] as usize] -= ur.val[t] * xi;
+            out.clear();
+            for &i in ws.order.iter().rev() {
+                if val[i] != 0.0 {
+                    visit!(val, i, out);
                 }
             }
-            std::mem::swap(&mut x.idx, &mut ws.list);
         } else {
-            let val = &mut x.val;
-            let mut cnt = 0;
-            for &i in &self.u_order {
-                if i == NONE {
-                    continue;
-                }
-                let xi = val[i];
-                if xi == 0.0 {
-                    continue;
-                }
-                cnt += 1;
-                let xi = xi / diag[i];
-                val[i] = xi;
-                for t in ur.range(i) {
-                    val[ur.idx[t] as usize] -= ur.val[t] * xi;
+            // pivot order: unmoved labels by increasing label, then the
+            // moved ones in the order of their moves
+            out.clear();
+            let u_pos = &self.u_pos;
+            {
+                let bits = &mut ws.bits;
+                for w in 0..bits.len() {
+                    loop {
+                        let b = bits[w];
+                        if b == 0 {
+                            break;
+                        }
+                        let t = b.trailing_zeros() as usize;
+                        bits[w] = b & (b - 1);
+                        let i = (w << 6) | t;
+                        if u_pos[i] >= m || val[i] == 0.0 {
+                            continue; // moved (done below) or cancelled
+                        }
+                        let xi = val[i] / diag[i];
+                        if xi.abs() <= drop {
+                            val[i] = 0.0;
+                            continue;
+                        }
+                        val[i] = xi;
+                        out.push(i);
+                        let r = ur.range(i);
+                        for (&j, &a) in ur.idx[r.clone()].iter().zip(&ur.val[r]) {
+                            let j = j as usize;
+                            val[j] -= a * xi;
+                            bits[j >> 6] |= 1u64 << (j & 63);
+                        }
+                    }
                 }
             }
-            x.sparse = false;
-            self.record(ws, BU, cnt);
+            // moved labels: their bits may have been set behind the sweep
+            for &i in &self.u_order[m..] {
+                if i != NONE {
+                    ws.bits[i >> 6] = 0;
+                }
+            }
+            for &i in &self.u_order[m..] {
+                if i != NONE && val[i] != 0.0 {
+                    ws.upd_work += 1 + ur.len[i] as u64;
+                    visit!(val, i, out);
+                }
+            }
         }
+        std::mem::swap(&mut x.idx, &mut ws.list);
+        x.sparse = true;
+        self.record(ws, BU, x.idx.len());
     }
 
-    fn btran_r(&self, x: &mut SparseVec, _ws: &mut SolveWs) {
+    fn btran_r(&self, x: &mut SparseVec, ws: &mut SolveWs) {
         let r = &self.r;
+        ws.upd_work += r.len() as u64;
         for e in (0..r.len()).rev() {
             let xp = x.val[r.piv[e]];
             if xp == 0.0 {
                 continue;
             }
+            ws.upd_work += (r.start[e + 1] - r.start[e]) as u64;
             for t in r.start[e]..r.start[e + 1] {
                 let j = r.idx[t] as usize;
                 let old = x.val[j];
@@ -844,35 +1108,60 @@ impl LuFactor {
 
     fn btran_l(&self, x: &mut SparseVec, ws: &mut SolveWs) {
         let (ls, li, lv) = (&self.lr_start, &self.lr_idx, &self.lr_val);
-        if self.use_hyper(ws, x, BL) {
-            reach(&x.idx, |i| (ls[i], ls[i + 1]), li, &mut ws.mark, &mut ws.stack, &mut ws.list);
-            let val = &mut x.val;
-            for &i in ws.list.iter().rev() {
-                let xi = val[i];
-                if xi == 0.0 {
-                    continue;
-                }
-                for t in ls[i]..ls[i + 1] {
-                    val[li[t] as usize] -= lv[t] * xi;
-                }
-            }
-            std::mem::swap(&mut x.idx, &mut ws.list);
-        } else {
-            let val = &mut x.val;
-            let mut cnt = 0;
-            for i in (0..val.len()).rev() {
-                let xi = val[i];
-                if xi == 0.0 {
-                    continue;
-                }
-                cnt += 1;
-                for t in ls[i]..ls[i + 1] {
-                    val[li[t] as usize] -= lv[t] * xi;
-                }
-            }
-            x.sparse = false;
-            self.record(ws, BL, cnt);
+        let drop = self.params.drop_tol;
+        let mode = self.mode(ws, x, BL);
+        let val = &mut x.val[..];
+        let out = &mut ws.list;
+        macro_rules! visit {
+            ($v:expr, $i:expr, $o:expr) => {
+                eta_visit($v, $i, $o, &li[ls[$i]..ls[$i + 1]], &lv[ls[$i]..ls[$i + 1]], drop)
+            };
         }
+        if mode == Mode::Hyper {
+            reach(&x.idx, |i| (ls[i], ls[i + 1]), li, &mut ws.mark, &mut ws.stack, &mut ws.order);
+            out.clear();
+            for &i in ws.order.iter().rev() {
+                if val[i] != 0.0 {
+                    visit!(val, i, out);
+                }
+            }
+        } else if mode == Mode::Dense {
+            out.clear();
+            for i in (0..self.m).rev() {
+                if val[i] != 0.0 {
+                    visit!(val, i, out);
+                }
+            }
+        } else {
+            out.clear();
+            let bits = &mut ws.bits;
+            for w in (0..bits.len()).rev() {
+                loop {
+                    let b = bits[w];
+                    if b == 0 {
+                        break;
+                    }
+                    let t = 63 - b.leading_zeros() as usize;
+                    bits[w] = b & !(1u64 << t);
+                    let i = (w << 6) | t;
+                    let xi = val[i];
+                    if xi.abs() <= drop {
+                        val[i] = 0.0;
+                        continue;
+                    }
+                    out.push(i);
+                    let (s, e) = (ls[i], ls[i + 1]);
+                    for (&j, &a) in li[s..e].iter().zip(&lv[s..e]) {
+                        let j = j as usize;
+                        val[j] -= a * xi;
+                        bits[j >> 6] |= 1u64 << (j & 63);
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut x.idx, &mut ws.list);
+        x.sparse = true;
+        self.record(ws, BL, x.idx.len());
     }
 
     // -----------------------------------------------------------------------
@@ -1015,6 +1304,13 @@ impl LuFactor {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Hyper,
+    Bits,
+    Dense,
+}
+
 #[derive(Clone, Copy)]
 enum Perm {
     RowToLabel,
@@ -1040,7 +1336,17 @@ fn copy_vec(dst: &mut SparseVec, src: &SparseVec) {
 /// `x[map[i]] <- x[i]` using `scratch` (all zero, same dimension) as the
 /// target buffer; requires `idx` to be duplicate-free when sparse.
 fn permute(x: &mut SparseVec, map: &[usize], scratch: &mut SparseVec) {
-    if x.sparse {
+    if x.sparse && x.idx.len() * 2 >= x.val.len() {
+        // dense scatter, index list mapped
+        for (i, &v) in x.val.iter().enumerate() {
+            scratch.val[map[i]] = v;
+        }
+        std::mem::swap(&mut x.val, &mut scratch.val);
+        scratch.val.fill(0.0);
+        for i in x.idx.iter_mut() {
+            *i = map[*i];
+        }
+    } else if x.sparse {
         for k in 0..x.idx.len() {
             let i = x.idx[k];
             let j = map[i];
@@ -1055,6 +1361,38 @@ fn permute(x: &mut SparseVec, map: &[usize], scratch: &mut SparseVec) {
         }
         std::mem::swap(&mut x.val, &mut scratch.val);
         scratch.val.fill(0.0);
+    }
+}
+
+/// Solve step of an L (or row-wise L) eta: entry `j` is final; drop it if
+/// negligible, else record it and eliminate it from the entries `idx`.
+#[inline(always)]
+fn eta_visit(val: &mut [f64], j: usize, out: &mut Vec<usize>, idx: &[u32], vals: &[f64], drop: f64) {
+    let xj = val[j];
+    if xj.abs() <= drop {
+        val[j] = 0.0;
+        return;
+    }
+    out.push(j);
+    for (&i, &a) in idx.iter().zip(vals) {
+        val[i as usize] -= a * xj;
+    }
+}
+
+/// Solve step of a triangular factor stored as lines of `pool` (columns of
+/// U for FTRAN, rows for BTRAN) with diagonal `d`.
+#[inline(always)]
+fn tri_visit(val: &mut [f64], j: usize, out: &mut Vec<usize>, pool: &Pool, d: f64, drop: f64) {
+    let xj = val[j] / d;
+    if xj.abs() <= drop {
+        val[j] = 0.0;
+        return;
+    }
+    val[j] = xj;
+    out.push(j);
+    let r = pool.range(j);
+    for (&i, &a) in pool.idx[r.clone()].iter().zip(&pool.val[r]) {
+        val[i as usize] -= a * xj;
     }
 }
 
