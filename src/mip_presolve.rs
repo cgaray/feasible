@@ -324,7 +324,10 @@ impl Work {
 
     /// Probing on binaries; returns the number of tightened bounds, or
     /// `Infeasible`.
-    fn probe(&mut self, deadline: Instant) -> Result<usize, ()> {
+    /// Implications found on binaries are reported in `conflicts` as pairs of
+    /// literals (`2k` is `x_k = 1`, `2k + 1` is `x_k = 0`) that cannot both
+    /// hold.
+    fn probe(&mut self, deadline: Instant, work_limit: u64, mut conflicts: Option<&mut Vec<(usize, usize)>>) -> Result<usize, ()> {
         let n = self.cols.len();
         let m = self.rows.len();
         let mut cands: Vec<usize> = (0..n).filter(|&j| self.is_binary(j, &self.lb, &self.ub)).collect();
@@ -339,7 +342,7 @@ impl Work {
         let mut ch0: Vec<usize> = Vec::new();
         let mut ch1: Vec<usize> = Vec::new();
         for (step, &j) in cands.iter().enumerate() {
-            if work > PROBE_WORK || (step % 16 == 0 && Instant::now() >= deadline) {
+            if work > work_limit || (step % 16 == 0 && Instant::now() >= deadline) {
                 break;
             }
             if !self.is_binary(j, &self.lb, &self.ub) {
@@ -377,6 +380,18 @@ impl Work {
                 }
                 count += 1;
             } else {
+                if let Some(cf) = conflicts.as_deref_mut() {
+                    // x_j = v implies binary x_k = w: literals (j = v) and
+                    // (k = 1 - w) conflict
+                    for (v, (lb, ub, ch)) in [(0, (&lb0, &ub0, &ch0)), (1, (&lb1, &ub1, &ch1))] {
+                        for &k in ch.iter() {
+                            if k != j && self.is_binary(k, &self.lb, &self.ub) && lb[k] == ub[k] {
+                                let w = lb[k] as usize;
+                                cf.push((2 * j + 1 - v, 2 * k + w));
+                            }
+                        }
+                    }
+                }
                 // bounds implied by both branches
                 for &k in &ch0 {
                     if k == j {
@@ -434,6 +449,20 @@ impl Work {
     }
 }
 
+/// Conflicts between binary literals implied by probing (see
+/// [`Work::probe`]), within a small work budget; empty if probing finds the
+/// model infeasible.
+pub(crate) fn probing_conflicts(model: &Model, deadline: Instant) -> Vec<(usize, usize)> {
+    let mut w = Work::new(model);
+    let mut out = Vec::new();
+    if w.tighten_all() == Prop::Infeasible || w.probe(deadline, PROBE_WORK / 4, Some(&mut out)).is_err() {
+        return Vec::new();
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Statistics of a MIP presolve run.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct MipPresolveStats {
@@ -466,7 +495,7 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
         let f = if on("dual") { w.dual_fixing() } else { 0 };
         stats.dual_fixed += f;
         if round == 0 && on("probe") {
-            match w.probe(probe_deadline) {
+            match w.probe(probe_deadline, PROBE_WORK, None) {
                 Ok(p) => stats.probed += p,
                 Err(()) => return None,
             }

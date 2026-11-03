@@ -124,7 +124,7 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
     let mut final_res = None;
     let mut cliques = None;
     let mut weak_prev = false;
-    for round in 0..20 {
+    for round in 0..30 {
         if params.deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
@@ -164,7 +164,7 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
         let mut new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, cliques);
         new.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
         let mut new = crate::cuts::filter_parallel(new, n);
-        new.truncate(80);
+        new.truncate(150);
         if new.is_empty() {
             break;
         }

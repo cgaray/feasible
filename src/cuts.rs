@@ -165,6 +165,9 @@ pub(crate) fn gomory_cuts(
     cuts
 }
 
+/// Largest fractional part of the right-hand side accepted by c-MIR.
+const MIR_F0_MAX: f64 = 0.999;
+
 /// Row-wise copy of the first `nrows` model rows.
 pub(crate) fn row_lists(model: &crate::Model, nrows: usize) -> Vec<Vec<(usize, f64)>> {
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nrows];
@@ -609,7 +612,7 @@ fn mir_try(
 ) -> Option<Cut> {
     let beta = b / delta;
     let f0 = beta - beta.floor();
-    if !(1e-4..=0.99).contains(&f0) || beta.abs() > 1e9 {
+    if !(1e-4..=MIR_F0_MAX).contains(&f0) || beta.abs() > 1e9 {
         return None;
     }
     // cut in x': sum F(a/delta) x'_int + sum min(0, c/delta)/(1-f0) s <= floor(beta)
@@ -973,6 +976,23 @@ impl CliqueTable {
                 ct.add_knapsack(&mut kn);
             }
         }
+        // implications from probing that are not already edges
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        let mut stamp = vec![usize::MAX; 2 * n];
+        let mut last = usize::MAX;
+        for (p, q) in crate::mip_presolve::probing_conflicts(model, deadline) {
+            if p != last {
+                last = p;
+                for &c in &ct.lit_cliques[p] {
+                    for &l in &ct.cliques[c] {
+                        stamp[l] = p;
+                    }
+                }
+            }
+            if stamp[q] != p && p / 2 != q / 2 {
+                ct.add(vec![p, q]);
+            }
+        }
         ct
     }
 
@@ -1119,17 +1139,18 @@ pub(crate) fn separate(
     cliques: &CliqueTable,
 ) -> Vec<Cut> {
     let mut new = Vec::new();
+    let cap = 100;
     if family_enabled("gmi") {
-        new.extend(gomory_cuts(data, params, lb, ub, basis, is_int, x, 50));
+        new.extend(gomory_cuts(data, params, lb, ub, basis, is_int, x, cap));
     }
     if family_enabled("mir") {
-        new.extend(mir_cuts(work, x, lbm, ubm, 50));
+        new.extend(mir_cuts(work, x, lbm, ubm, cap));
     }
     if family_enabled("cover") {
-        new.extend(knapsack_cover_cuts(work, m0, x, lbm, ubm, 50));
+        new.extend(knapsack_cover_cuts(work, m0, x, lbm, ubm, cap));
     }
     if family_enabled("clique") {
-        new.extend(clique_cuts(cliques, x, 50));
+        new.extend(clique_cuts(cliques, x, cap));
     }
     new
 }
