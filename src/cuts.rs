@@ -1111,8 +1111,245 @@ pub(crate) fn clique_cuts(ct: &CliqueTable, x: &[f64], max_cuts: usize) -> Vec<C
     cuts
 }
 
+/// {0, 1/2}-Chvátal-Gomory cuts (Caprara & Fischetti 1996), separated
+/// heuristically by Gaussian elimination over GF(2) (Koster, Zymolka &
+/// Kutschka 2009). Rows with only integer columns, integral coefficients and
+/// right-hand side and slack below one are combined with multipliers 1/2 so
+/// that all coefficients become even (odd ones are fixed with the closer
+/// bound) and the right-hand side odd; the cut is violated by
+/// `(1 - total slack) / 2`.
+pub(crate) fn zerohalf_cuts(
+    model: &crate::Model,
+    nrows: usize,
+    x: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    max_cuts: usize,
+) -> Vec<Cut> {
+    let n = model.cols.len();
+    let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
+    let integral = |v: f64| (v - v.round()).abs() <= 1e-9 * (1.0 + v.abs());
+    // bound distance (the cost of making a column even); integral bounds needed
+    let dist: Vec<f64> = (0..n)
+        .map(|j| {
+            let d = (x[j] - lb[j]).min(ub[j] - x[j]);
+            if is_int[j] && d.is_finite() && integral(lb[j].max(-1e15)) && integral(ub[j].min(1e15)) {
+                d.max(0.0)
+            } else {
+                f64::INFINITY
+            }
+        })
+        .collect();
+    let rows = row_lists(model, nrows);
+    // candidate "<=" rows: (row, sign, slack)
+    let mut cand: Vec<(usize, f64, f64)> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if row.is_empty() || !row.iter().all(|&(j, a)| is_int[j] && integral(a) && dist[j].is_finite()) {
+            continue;
+        }
+        let act: f64 = row.iter().map(|&(j, a)| a * x[j]).sum();
+        let (l, u) = (model.rows[i].lb, model.rows[i].ub);
+        if u.is_finite() && integral(u) && u - act < 1.0 - 1e-3 {
+            cand.push((i, 1.0, (u - act).max(0.0)));
+        }
+        if l.is_finite() && integral(l) && act - l < 1.0 - 1e-3 && l != u {
+            cand.push((i, -1.0, (act - l).max(0.0)));
+        }
+    }
+    if cand.is_empty() || cand.len() > 5000 {
+        return Vec::new();
+    }
+    // columns with odd coefficients and positive cost take part in the
+    // elimination; the others are even-ized for free
+    let mut col_idx = vec![usize::MAX; n];
+    let mut cols: Vec<usize> = Vec::new();
+    for &(i, _, _) in &cand {
+        for &(j, a) in &rows[i] {
+            if (a.round() as i64) % 2 != 0 && dist[j] > 1e-6 && col_idx[j] == usize::MAX {
+                col_idx[j] = cols.len();
+                cols.push(j);
+            }
+        }
+    }
+    let words = cols.len().div_ceil(64).max(1);
+    struct ZRow {
+        bits: Vec<u64>,
+        rhs: bool,
+        slack: f64,
+        rows: Vec<usize>, // indices into cand
+    }
+    let mut zr: Vec<ZRow> = cand
+        .iter()
+        .enumerate()
+        .map(|(k, &(i, sign, slack))| {
+            let mut bits = vec![0u64; words];
+            for &(j, a) in &rows[i] {
+                if (a.round() as i64) % 2 != 0 && col_idx[j] != usize::MAX {
+                    bits[col_idx[j] / 64] ^= 1 << (col_idx[j] % 64);
+                }
+            }
+            let b = if sign > 0.0 { model.rows[i].ub } else { -model.rows[i].lb };
+            ZRow { bits, rhs: (b.round() as i64).rem_euclid(2) == 1, slack, rows: vec![k] }
+        })
+        .collect();
+    let cost = |r: &ZRow| -> f64 {
+        let mut c = r.slack;
+        for (w, &word) in r.bits.iter().enumerate() {
+            let mut b = word;
+            while b != 0 {
+                let t = b.trailing_zeros() as usize;
+                c += dist[cols[w * 64 + t]];
+                b &= b - 1;
+            }
+        }
+        c
+    };
+    let mut found: Vec<Vec<usize>> = Vec::new();
+    let check = |zr: &[ZRow], found: &mut Vec<Vec<usize>>| {
+        for r in zr {
+            if r.rhs && r.slack < 1.0 - 1e-3 && cost(r) < 1.0 - 1e-3 && !found.contains(&r.rows) {
+                found.push(r.rows.clone());
+            }
+        }
+    };
+    check(&zr, &mut found);
+    // eliminate the most expensive columns first
+    let mut order: Vec<usize> = (0..cols.len()).collect();
+    order.sort_by(|&p, &q| dist[cols[q]].total_cmp(&dist[cols[p]]));
+    let mut alive = vec![true; zr.len()];
+    for (step, &c) in order.iter().enumerate() {
+        if found.len() >= 4 * max_cuts || step > 2000 {
+            break;
+        }
+        let (w, bit) = (c / 64, 1u64 << (c % 64));
+        let piv = (0..zr.len())
+            .filter(|&k| alive[k] && zr[k].bits[w] & bit != 0)
+            .min_by(|&p, &q| zr[p].slack.total_cmp(&zr[q].slack));
+        let Some(p) = piv else { continue };
+        alive[p] = false;
+        let (pbits, prhs, pslack, prows) = (zr[p].bits.clone(), zr[p].rhs, zr[p].slack, zr[p].rows.clone());
+        for k in 0..zr.len() {
+            if !alive[k] || zr[k].bits[w] & bit == 0 {
+                continue;
+            }
+            let r = &mut zr[k];
+            for (a, b) in r.bits.iter_mut().zip(&pbits) {
+                *a ^= b;
+            }
+            r.rhs ^= prhs;
+            r.slack += pslack;
+            // symmetric difference of the row sets
+            let mut merged = Vec::with_capacity(r.rows.len() + prows.len());
+            let (mut s, mut t) = (0, 0);
+            while s < r.rows.len() || t < prows.len() {
+                match (r.rows.get(s), prows.get(t)) {
+                    (Some(&a), Some(&b)) if a == b => {
+                        s += 1;
+                        t += 1;
+                    }
+                    (Some(&a), Some(&b)) if a < b => {
+                        merged.push(a);
+                        s += 1;
+                    }
+                    (Some(_), Some(&b)) => {
+                        merged.push(b);
+                        t += 1;
+                    }
+                    (Some(&a), None) => {
+                        merged.push(a);
+                        s += 1;
+                    }
+                    (None, Some(&b)) => {
+                        merged.push(b);
+                        t += 1;
+                    }
+                    (None, None) => unreachable!(),
+                }
+            }
+            r.rows = merged;
+            if r.slack >= 1.0 {
+                alive[k] = false;
+            }
+        }
+        let live: Vec<usize> = (0..zr.len()).filter(|&k| alive[k]).collect();
+        if live.is_empty() {
+            break;
+        }
+        // cheap check of the rows touched in this step
+        for &k in &live {
+            let r = &zr[k];
+            if r.rhs && r.slack < 1.0 - 1e-3 && cost(r) < 1.0 - 1e-3 && !found.contains(&r.rows) {
+                found.push(r.rows.clone());
+            }
+        }
+    }
+    // build the cuts
+    let mut cuts = Vec::new();
+    let mut dense = vec![0.0f64; n];
+    let mut mark = vec![false; n];
+    let mut touched: Vec<usize> = Vec::new();
+    for set in found {
+        if set.is_empty() {
+            continue;
+        }
+        let mut rhs = 0.0;
+        for &k in &set {
+            let (i, sign, _) = cand[k];
+            for &(j, a) in &rows[i] {
+                if !mark[j] {
+                    mark[j] = true;
+                    touched.push(j);
+                }
+                dense[j] += sign * a.round();
+            }
+            rhs += if sign > 0.0 { model.rows[i].ub.round() } else { -model.rows[i].lb.round() };
+        }
+        // make odd coefficients even with the closer bound
+        let mut ok = true;
+        for &j in &touched {
+            let c = dense[j].round() as i64;
+            if c % 2 != 0 {
+                if ub[j] - x[j] <= x[j] - lb[j] {
+                    // + x_j <= u_j
+                    dense[j] += 1.0;
+                    rhs += ub[j];
+                } else {
+                    // - x_j <= - l_j
+                    dense[j] -= 1.0;
+                    rhs -= lb[j];
+                }
+                if !rhs.is_finite() {
+                    ok = false;
+                }
+            }
+        }
+        let odd_rhs = (rhs.round() as i64).rem_euclid(2) == 1;
+        let coefs: Vec<(usize, f64)> =
+            touched.iter().filter(|&&j| dense[j] != 0.0).map(|&j| (j, dense[j] / 2.0)).collect();
+        for &j in &touched {
+            dense[j] = 0.0;
+            mark[j] = false;
+        }
+        touched.clear();
+        if !ok || !odd_rhs || coefs.is_empty() {
+            continue;
+        }
+        // (c/2) x <= floor(rhs / 2)
+        let r = ((rhs - 1.0) / 2.0).round();
+        let norm = coefs.iter().map(|&(_, c)| c * c).sum::<f64>().sqrt();
+        let lhs: f64 = coefs.iter().map(|&(j, c)| c * x[j]).sum();
+        let efficacy = (lhs - r) / norm;
+        if efficacy > 1e-4 {
+            cuts.push(Cut { coefs: coefs.into_iter().map(|(j, c)| (j, -c)).collect(), rhs: -r, efficacy });
+        }
+    }
+    cuts.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
+    cuts.truncate(max_cuts);
+    cuts
+}
+
 /// Whether a cut family is enabled: all are, unless the environment variable
-/// `GLPK_RS_CUTS` lists the enabled ones (e.g. `gmi,mir,cover,clique`; for
+/// `GLPK_RS_CUTS` lists the enabled ones (e.g. `gmi,mir,cover,clique,zerohalf`; for
 /// experiments).
 fn family_enabled(name: &str) -> bool {
     static SET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -1151,6 +1388,9 @@ pub(crate) fn separate(
     }
     if family_enabled("clique") {
         new.extend(clique_cuts(cliques, x, cap));
+    }
+    if family_enabled("zerohalf") {
+        new.extend(zerohalf_cuts(work, m0, x, lbm, ubm, cap));
     }
     new
 }
@@ -1210,8 +1450,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Small MIPs with knapsack (0), fixed-charge (1) and set-partitioning
-    /// (2) structure.
+    /// Small MIPs with knapsack (0), fixed-charge (1), parity (3) and
+    /// set-partitioning (other) structure.
     pub(crate) fn structured_mip(rng: &mut Rng, kind: usize) -> Model {
         let mut m = Model::new(if rng.chance(0.5) { Sense::Minimize } else { Sense::Maximize });
         match kind {
@@ -1277,6 +1517,35 @@ pub(crate) mod tests {
                     e2.add_term(xs[0], 1.0);
                     e2.add_term(xs[1], 1.0);
                     m.add_constr(e2, ..=rng.int(1, 8) as f64);
+                }
+            }
+            3 => {
+                // parity rows sum_S x - 2 z = b (lights-out like) and odd-cycle
+                // packing rows x_i + x_j <= 1
+                let nb = rng.int(4, 8) as usize;
+                let v: Vec<Var> = (0..nb).map(|_| m.add_bin_var(rng.int(-5, 9) as f64)).collect();
+                for _ in 0..rng.int(2, 4) {
+                    let mut e = LinExpr::new();
+                    let mut cnt = 0;
+                    for &x in &v {
+                        if rng.chance(0.5) {
+                            e.add_term(x, if rng.chance(0.2) { 3.0 } else { 1.0 });
+                            cnt += 1;
+                        }
+                    }
+                    let z = m.add_int_var((0.0, (cnt / 2 + 1) as f64), 0.0);
+                    e.add_term(z, -2.0);
+                    let b = rng.int(0, 1) as f64;
+                    if rng.chance(0.7) {
+                        m.add_constr(e, b..=b);
+                    } else {
+                        m.add_constr(e, ..=b);
+                    }
+                }
+                for k in 0..nb.min(5) {
+                    if rng.chance(0.5) {
+                        m.add_constr(v[k] + v[(k + 1) % nb.min(5)], ..=1.0);
+                    }
                 }
             }
             _ => {
@@ -1359,6 +1628,42 @@ pub(crate) mod tests {
         }
     }
 
+    /// Optimum and an optimal point by enumerating the integer columns (LP
+    /// over the continuous ones).
+    pub(crate) fn brute_force(model: &Model) -> Option<(f64, Vec<f64>)> {
+        let n = model.num_vars();
+        let ints: Vec<usize> = (0..n).filter(|&j| model.cols[j].integer).collect();
+        let max = model.sense == Sense::Maximize;
+        let mut x: Vec<f64> = ints.iter().map(|&j| model.cols[j].lb).collect();
+        let mut best: Option<(f64, Vec<f64>)> = None;
+        loop {
+            let mut fixed = model.clone();
+            for (k, &j) in ints.iter().enumerate() {
+                fixed.set_bounds(Var(j), (x[k], x[k]));
+                fixed.cols[j].integer = false;
+            }
+            let opts = Options { presolve: false, ..Options::default() };
+            if let Outcome::Optimal(s) = fixed.solve(&opts).unwrap() {
+                let z = s.objective();
+                if best.as_ref().is_none_or(|(b, _)| if max { z > *b } else { z < *b }) {
+                    best = Some((z, s.x.clone()));
+                }
+            }
+            let mut k = 0;
+            loop {
+                if k == ints.len() {
+                    return best;
+                }
+                if x[k] < model.cols[ints[k]].ub {
+                    x[k] += 1.0;
+                    break;
+                }
+                x[k] = model.cols[ints[k]].lb;
+                k += 1;
+            }
+        }
+    }
+
     /// Fractional points to separate: LP optima for random objectives.
     fn lp_points(model: &Model, rng: &mut Rng) -> Vec<Vec<f64>> {
         let mut pts = Vec::new();
@@ -1379,9 +1684,9 @@ pub(crate) mod tests {
     #[test]
     fn separated_cuts_are_valid() {
         let mut rng = Rng(0x9e3779b97f4a7c15);
-        let mut counts = [0usize; 3];
-        for trial in 0..900 {
-            let model = structured_mip(&mut rng, trial % 3);
+        let mut counts = [0usize; 4];
+        for trial in 0..1200 {
+            let model = structured_mip(&mut rng, trial % 4);
             let lb: Vec<f64> = model.cols.iter().map(|c| c.lb).collect();
             let ub: Vec<f64> = model.cols.iter().map(|c| c.ub).collect();
             let ct = CliqueTable::from_model(&model, &lb, &ub);
@@ -1399,9 +1704,13 @@ pub(crate) mod tests {
                     assert_valid(&model, &cut, &format!("clique trial {trial}"));
                     counts[2] += 1;
                 }
+                for cut in zerohalf_cuts(&model, model.num_constrs(), &x, &lb, &ub, 50) {
+                    assert_valid(&model, &cut, &format!("zerohalf trial {trial}"));
+                    counts[3] += 1;
+                }
             }
         }
-        eprintln!("cuts checked per family (cover, mir, clique): {counts:?}");
+        eprintln!("cuts checked per family (cover, mir, clique, zerohalf): {counts:?}");
         // the generators must actually exercise every family
         assert!(counts.iter().all(|&c| c >= 20), "cuts per family {counts:?}");
     }

@@ -151,6 +151,35 @@ fn set_partitioning(rng: &mut Rng) -> Model {
     m
 }
 
+/// Parity rows `sum_S x - 2 z = b` (lights-out like) plus a knapsack.
+fn parity(rng: &mut Rng) -> Model {
+    let mut m = Model::new(sense(rng));
+    let nb = rng.int(4, 8) as usize;
+    let v: Vec<Var> = (0..nb).map(|_| m.add_bin_var(rng.int(-5, 9) as f64)).collect();
+    for _ in 0..rng.int(2, 4) {
+        let mut e = LinExpr::new();
+        let mut cnt = 0;
+        for &x in &v {
+            if rng.chance(0.5) {
+                e.add_term(x, if rng.chance(0.2) { 3.0 } else { 1.0 });
+                cnt += 1;
+            }
+        }
+        let z = m.add_int_var((0.0, (cnt / 2 + 1) as f64), rng.int(-1, 1) as f64);
+        e.add_term(z, -2.0);
+        let b = rng.int(0, 1) as f64;
+        m.add_constr(e, b..=b);
+    }
+    if rng.chance(0.5) {
+        let mut e = LinExpr::new();
+        for &x in &v {
+            e.add_term(x, rng.int(1, 9) as f64);
+        }
+        m.add_constr(e, ..=rng.int(5, 20) as f64);
+    }
+    m
+}
+
 /// Optimum by enumerating the integer columns (LP over the continuous ones).
 fn brute_force(model: &Model) -> Option<f64> {
     let ints: Vec<Var> = model.vars().filter(|&v| model.is_integer(v)).collect();
@@ -209,6 +238,11 @@ fn check_family(name: &str, seed: u64, trials: usize, generate: fn(&mut Rng) -> 
     let mut rng = Rng(seed);
     for trial in 0..trials {
         let model = generate(&mut rng);
+        if let Ok(path) = std::env::var("DUMP_TRIAL") {
+            if path.ends_with(&format!("{name}-{trial}.mps")) {
+                std::fs::write(&path, glpk_rs::io::mps::to_string(&model, glpk_rs::io::MpsFormat::Free)).unwrap();
+            }
+        }
         let expected = brute_force(&model);
         for (cuts, presolve) in [(true, true), (false, true), (true, false), (false, false)] {
             let opts = Options { mip_gap: 0.0, cuts, presolve, ..Options::default() };
@@ -251,4 +285,9 @@ fn fixed_charge_mips_match_brute_force() {
 #[test]
 fn set_partitioning_mips_match_brute_force() {
     check_family("set partitioning", 37, 500, set_partitioning);
+}
+
+#[test]
+fn parity_mips_match_brute_force() {
+    check_family("parity", 41, 500, parity);
 }

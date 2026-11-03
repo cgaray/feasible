@@ -194,6 +194,11 @@ impl Work {
                 if !tightened {
                     continue;
                 }
+                // record before the emptiness check: probing resets the
+                // bounds of every recorded column
+                if let Some(ch) = changed.as_deref_mut() {
+                    ch.push(j);
+                }
                 if lb[j] > ub[j] {
                     if lb[j] > ub[j] + 1e-6 * (1.0 + ub[j].abs()) || self.is_int[j] {
                         result = Prop::Infeasible;
@@ -202,9 +207,6 @@ impl Work {
                     let mid = 0.5 * (lb[j] + ub[j]);
                     lb[j] = mid;
                     ub[j] = mid;
-                }
-                if let Some(ch) = changed.as_deref_mut() {
-                    ch.push(j);
                 }
                 for &(r, _) in &self.cols[j] {
                     if !in_queue[r] {
@@ -530,4 +532,39 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
         r.ub = w.ru[i];
     }
     changed.then_some((out, stats))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cuts::tests::{Rng, brute_force, structured_mip};
+
+    #[test]
+    fn presolve_keeps_optimum_and_feasibility() {
+        let mut rng = Rng(0x2545f4914f6cdd1d);
+        let mut changed = 0;
+        for trial in 0..1500 {
+            let model = structured_mip(&mut rng, trial % 4);
+            let Some((reduced, _)) = super::presolve(&model, None) else { continue };
+            changed += 1;
+            let what = format!("trial {trial}");
+            let orig = brute_force(&model);
+            let red = brute_force(&reduced);
+            match (&orig, &red) {
+                (None, None) => {}
+                (Some((z0, _)), Some((z1, x1))) => {
+                    assert!((z0 - z1).abs() <= 1e-6 * (1.0 + z0.abs()), "{what}: optimum {z0} became {z1}");
+                    // a solution of the reduced model solves the original
+                    let act = model.eval_activities(x1);
+                    for (i, r) in model.rows.iter().enumerate() {
+                        assert!(act[i] >= r.lb - 1e-6 && act[i] <= r.ub + 1e-6, "{what}: row {i} violated");
+                    }
+                    for (j, c) in model.cols.iter().enumerate() {
+                        assert!(x1[j] >= c.lb - 1e-6 && x1[j] <= c.ub + 1e-6, "{what}: bound {j} violated");
+                    }
+                }
+                _ => panic!("{what}: feasibility changed: {:?} vs {:?}", orig.map(|o| o.0), red.map(|o| o.0)),
+            }
+        }
+        assert!(changed > 300, "too few presolved models ({changed})");
+    }
 }
