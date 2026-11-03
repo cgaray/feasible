@@ -2,9 +2,10 @@
 """Download the benchmark instances into bench/data/ and (re)write bench/instances.csv.
 
 Usage (from the repo root):
-    python3 -I bench/fetch.py              # fetch Netlib LP + MIPLIB subset
-    python3 -I bench/fetch.py --lp         # Netlib only
-    python3 -I bench/fetch.py --mip        # MIPLIB subset only
+    python3 -I bench/fetch.py              # fetch everything (all sets)
+    python3 -I bench/fetch.py --lp         # Netlib LP only            (run.py --set lp)
+    python3 -I bench/fetch.py --lp-large   # Kennington + MIPLIB LP relaxations (--set lp-large)
+    python3 -I bench/fetch.py --mip        # MIPLIB subset only        (--set mip)
     python3 -I bench/fetch.py --force      # re-download even if present
     python3 -I bench/fetch.py --update-checksums   # rewrite bench/sha256sums.txt
 
@@ -17,8 +18,19 @@ Sources
     per-line checksums embedded in the files and produces exactly the text
     `emps -b` would (blanks inside names replaced by '_'), so the output is
     valid as both fixed and free MPS.
+  * Kennington LPs: https://www.netlib.org/lp/data/kennington/<name>.gz
+                 (gzipped emps files, decoded the same way; optima from the
+                 readme there, computed by ALPO, 8 significant digits)
   * MIPLIB 2017: https://miplib.zib.de/WebData/instances/<name>.mps.gz
                  https://miplib.zib.de/downloads/miplib2017-v31.solu (optima)
+  * LP relaxations of larger MIPLIB 2017 benchmark instances: the .mps.gz is
+    rewritten with integrality dropped (MARKER lines removed; BV -> [0,1],
+    UI/LI -> UP/LO).  There are no published optima for these, so the
+    reference values below were computed with HiGHS 1.15.1 (IPM+crossover and
+    dual simplex agreeing to <= 1e-9 relative); opt_source says so.
+
+instances.csv has a "group" column: netlib | kennington | miplib-relax | miplib.
+run.py maps netlib -> --set lp, kennington + miplib-relax -> --set lp-large.
 
 Downloaded files are treated as untrusted data: they only live under
 bench/data/ and are only ever parsed, never executed.
@@ -42,6 +54,7 @@ INSTANCES_CSV = os.path.join(BENCH, "instances.csv")
 CHECKSUMS = os.path.join(BENCH, "sha256sums.txt")
 
 NETLIB_BASE = "https://www.netlib.org/lp/data/"
+KENNINGTON_BASE = "https://www.netlib.org/lp/data/kennington/"
 MIPLIB_BASE = "https://miplib.zib.de/WebData/instances/"
 MIPLIB_SOLU = "https://miplib.zib.de/downloads/miplib2017-v31.solu"
 
@@ -70,6 +83,32 @@ NETLIB_OVERRIDES = {
     "FINNIS": 1.7279106559e+05,    # readme (MINOS) 1.7279096547E+05
     "PILOT87": 3.0171034733e+02,   # readme (MINOS) 3.0171072827E+02 (rel err 1.3e-6)
 }
+
+# All 16 problems in netlib lp/data/kennington.
+KENNINGTON_PROBLEMS = """
+cre-a cre-b cre-c cre-d ken-07 ken-11 ken-13 ken-18
+osa-07 osa-14 osa-30 osa-60 pds-02 pds-06 pds-10 pds-20
+""".split()
+
+# MIPLIB 2017 benchmark instances whose LP relaxation is used as a larger LP
+# test (instance name "<name>-relax").  Value = reference LP optimum computed
+# with HiGHS 1.15.1 on the relaxed file (see module docstring).
+MIPLIB_RELAX_REF = {
+    "nw04": 16310.6666667,
+    "rail507": 172.145566677,
+    "atlanta-ip": 81.2431988375,
+    "map10": -602.176180619,
+    "ex9": 81.0,
+    "dano3_3": 576.231620275,
+    "neos-5049753-cuanza": 464.0,
+    "neos-631710": 188.25,
+    "triptim1": 22.8680875,
+    "irish-electricity": 2546254.56332,
+    "ex10": 100.0,
+    "s250r10": -0.172677041906,
+    "buildingenergy": 33246.2150589,
+}
+RELAX_REF_SOURCE = "highs-1.15.1-lp(ipm+simplex agree)"
 
 # MIPLIB 2017 subset: instances tagged "easy" with a proven optimum (=opt= in
 # the solu file), small (<= ~60k nonzeros), and solved by HiGHS 1.15 in well
@@ -522,6 +561,44 @@ def mps_stats(path):
     return nrows, len(cols), nnz, obj_rhs
 
 
+def relax_mps(src, dst):
+    """Write the LP relaxation of a (gzipped) MPS file: drop integrality."""
+    opener = gzip.open if src.endswith(".gz") else open
+    section = None
+    tmp = dst + ".part"
+    with opener(src, "rt", encoding="latin-1") as fi, open(tmp, "w", encoding="latin-1") as fo:
+        for line in fi:
+            if line.strip() and not line[0].isspace() and not line.startswith("*"):
+                section = line.split()[0].upper()
+                fo.write(line)
+                continue
+            tok = line.split()
+            if section == "COLUMNS" and len(tok) >= 3 and tok[1].strip("'").upper() == "MARKER":
+                continue
+            if section == "BOUNDS" and tok:
+                bt = tok[0].upper()
+                if bt == "BV":
+                    fo.write(f" LO {tok[1]} {tok[2]} 0\n UP {tok[1]} {tok[2]} 1\n")
+                    continue
+                if bt in ("UI", "LI"):
+                    fo.write(f" {bt[0]}{'P' if bt == 'UI' else 'O'} {' '.join(tok[1:])}\n")
+                    continue
+                if bt == "SC":
+                    raise ValueError("semi-continuous bounds not supported")
+            fo.write(line)
+    os.replace(tmp, dst)
+
+
+def parse_kennington_readme(path):
+    opt = {}
+    with open(path, encoding="latin-1") as f:
+        for line in f:
+            m = re.match(r"^([A-Z]+-[A-Z0-9]+)\s+(\d+\s+){6}(-?\d\.\d+[eE][+-]\d+)\s*$", line)
+            if m:
+                opt[m.group(1)] = float(m.group(3))
+    return opt
+
+
 # --------------------------------------------------------------------------
 # known optima
 
@@ -573,14 +650,18 @@ def read_existing_instances():
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--lp", action="store_true", help="only Netlib LP")
-    ap.add_argument("--mip", action="store_true", help="only the MIPLIB subset")
+    ap.add_argument("--lp", action="store_true", help="Netlib LP")
+    ap.add_argument("--lp-large", action="store_true",
+                    help="Kennington LPs + MIPLIB LP relaxations")
+    ap.add_argument("--mip", action="store_true", help="the MIPLIB subset")
     ap.add_argument("--force", action="store_true", help="re-download and re-decode")
     ap.add_argument("--update-checksums", action="store_true",
                     help="write bench/sha256sums.txt from the downloaded files")
     args = ap.parse_args()
-    do_lp = args.lp or not args.mip
-    do_mip = args.mip or not args.lp
+    any_set = args.lp or args.lp_large or args.mip
+    do_lp = args.lp or not any_set
+    do_large = args.lp_large or not any_set
+    do_mip = args.mip or not any_set
 
     sums = load_checksums()
     new_sums = dict(sums)
@@ -637,7 +718,7 @@ def main():
                 # to the standard MPS convention (CPLEX/HiGHS): constant = -rhs.
                 opt = opt - obj_rhs
                 osrc += "+objconst"
-            instances[name] = dict(name=name, type="lp",
+            instances[name] = dict(name=name, type="lp", group="netlib",
                                    path=os.path.relpath(dst, BENCH),
                                    rows=r, cols=c, nnz=nnz,
                                    known_opt=repr(opt) if opt != "" else "",
@@ -655,19 +736,77 @@ def main():
                 log(f"miplib: downloaded {name}")
             check(dst)
             r, c, nnz, obj_rhs = mps_stats(dst)
-            instances[name] = dict(name=name, type="mip",
+            instances[name] = dict(name=name, type="mip", group="miplib",
                                    path=os.path.relpath(dst, BENCH),
                                    rows=r, cols=c, nnz=nnz,
                                    known_opt=solu.get(name, ""),
                                    opt_source="miplib2017-v31.solu" if name in solu else "",
                                    obj_rhs=repr(obj_rhs) if obj_rhs else "")
 
-    fields = ["name", "type", "path", "rows", "cols", "nnz", "known_opt", "opt_source", "obj_rhs"]
-    order = {n: i for i, n in enumerate(NETLIB_PROBLEMS + MIPLIB_INSTANCES)}
+    if do_large:
+        kd = os.path.join(DATA, "kennington")
+        readme = os.path.join(kd, "readme")
+        download(KENNINGTON_BASE + "readme", readme, args.force)
+        kopt = parse_kennington_readme(readme)
+        for name in KENNINGTON_PROBLEMS:
+            src = os.path.join(kd, "emps", name + ".gz")
+            dst = os.path.join(kd, name + ".mps")
+            if download(KENNINGTON_BASE + name + ".gz", src, args.force):
+                log(f"kennington: downloaded {name}")
+            check(src)
+            if args.force or not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(src):
+                try:
+                    with gzip.open(src, "rb") as f:
+                        text = f.read().decode("latin-1")
+                    mps = EmpsDecoder(text).decode()
+                    with open(dst + ".part", "w", encoding="latin-1") as f:
+                        f.write(mps)
+                    os.replace(dst + ".part", dst)
+                except (EmpsError, OSError) as e:
+                    log(f"kennington: FAILED to decode {name}: {e}")
+                    continue
+            r, c, nnz, obj_rhs = mps_stats(dst)
+            opt = kopt.get(name.upper(), "")
+            instances[name] = dict(name=name, type="lp", group="kennington",
+                                   path=os.path.relpath(dst, BENCH),
+                                   rows=r, cols=c, nnz=nnz,
+                                   known_opt=repr(opt) if opt != "" else "",
+                                   opt_source="kennington-readme-alpo" if opt != "" else "",
+                                   obj_rhs=repr(obj_rhs) if obj_rhs else "")
+        mp = os.path.join(DATA, "miplib")
+        rd = os.path.join(DATA, "miplib-relax")
+        os.makedirs(rd, exist_ok=True)
+        for base, ref in MIPLIB_RELAX_REF.items():
+            src = os.path.join(mp, base + ".mps.gz")
+            dst = os.path.join(rd, base + "-relax.mps")
+            if download(MIPLIB_BASE + base + ".mps.gz", src, args.force):
+                log(f"miplib: downloaded {base}")
+            check(src)
+            if args.force or not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(src):
+                relax_mps(src, dst)
+            r, c, nnz, obj_rhs = mps_stats(dst)
+            name = base + "-relax"
+            instances[name] = dict(name=name, type="lp", group="miplib-relax",
+                                   path=os.path.relpath(dst, BENCH),
+                                   rows=r, cols=c, nnz=nnz,
+                                   known_opt=repr(ref) if ref is not None else "",
+                                   opt_source=RELAX_REF_SOURCE if ref is not None else "",
+                                   obj_rhs=repr(obj_rhs) if obj_rhs else "")
+
+    fields = ["name", "type", "group", "path", "rows", "cols", "nnz", "known_opt",
+              "opt_source", "obj_rhs"]
+    order = {n: i for i, n in enumerate(NETLIB_PROBLEMS + KENNINGTON_PROBLEMS
+                                         + [b + "-relax" for b in MIPLIB_RELAX_REF]
+                                         + MIPLIB_INSTANCES)}
+    gorder = {"netlib": 0, "kennington": 1, "miplib-relax": 2, "miplib": 3}
+    for n, inst in instances.items():  # rows written by older versions
+        if not inst.get("group"):
+            inst["group"] = "miplib" if inst["type"] == "mip" else "netlib"
     with open(INSTANCES_CSV, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")
         w.writeheader()
-        for n in sorted(instances, key=lambda n: (instances[n]["type"], order.get(n, 1e9), n)):
+        for n in sorted(instances, key=lambda n: (gorder.get(instances[n]["group"], 9),
+                                                  order.get(n, 1e9), n)):
             w.writerow({k: instances[n].get(k, "") for k in fields})
     log(f"wrote {INSTANCES_CSV} ({len(instances)} instances)")
 
