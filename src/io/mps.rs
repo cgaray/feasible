@@ -1,0 +1,659 @@
+//! MPS format (fixed and free).
+//!
+//! Supported sections: `NAME`, `OBJSENSE`, `ROWS`, `COLUMNS` (with integer
+//! `MARKER` lines), `RHS`, `RANGES`, `BOUNDS` (`UP LO FX FR MI PL BV LI UI`)
+//! and `ENDATA`. The first `N` row is the objective; further `N` rows become
+//! free rows. An RHS entry on the objective row is the *negated* objective
+//! constant (the CPLEX/HiGHS convention). Only the first RHS, RANGES and
+//! BOUNDS vector is used.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use super::{Error, fmt_num, parse_err};
+use super::{Bnd, classify};
+use crate::model::{Constr, LinExpr, Model, Sense, Var};
+
+/// MPS dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MpsFormat {
+    /// Fixed (card image) format: fields at fixed columns, names may contain spaces.
+    Fixed,
+    /// Free format: whitespace-separated fields, names without spaces.
+    #[default]
+    Free,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Section {
+    None,
+    ObjSense,
+    Rows,
+    Columns,
+    Rhs,
+    Ranges,
+    Bounds,
+}
+
+struct RowInfo {
+    kind: char,
+    rhs: f64,
+    range: Option<f64>,
+}
+
+struct ColInfo {
+    name: String,
+    obj: f64,
+    coefs: Vec<(usize, f64)>,
+    int: bool,
+    lb: f64,
+    ub: f64,
+    lb_set: bool,
+}
+
+/// Split a fixed-format data line into its six fields.
+fn fixed_fields(line: &str) -> Vec<String> {
+    const SPANS: [(usize, usize); 6] = [(1, 3), (4, 12), (14, 22), (24, 36), (39, 47), (49, 61)];
+    let chars: Vec<char> = line.chars().collect();
+    SPANS
+        .iter()
+        .map(|&(a, b)| {
+            if a >= chars.len() {
+                String::new()
+            } else {
+                chars[a..b.min(chars.len())].iter().collect::<String>().trim().to_string()
+            }
+        })
+        .collect()
+}
+
+/// Parse an MPS document.
+pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
+    let mut name = String::new();
+    let mut dir = Sense::Minimize;
+    let mut obj_row: Option<String> = None;
+    let mut row_ix: HashMap<String, usize> = HashMap::new();
+    let mut rows: Vec<(String, RowInfo)> = Vec::new();
+    let mut col_ix: HashMap<String, usize> = HashMap::new();
+    let mut cols: Vec<ColInfo> = Vec::new();
+    let mut obj_const = 0.0;
+    let mut in_int = false;
+    let mut rhs_set: Option<String> = None;
+    let mut rng_set: Option<String> = None;
+    let mut bnd_set: Option<String> = None;
+    let mut section = Section::None;
+    let mut ended = false;
+
+    let num = |s: &str, ln: usize| -> Result<f64, Error> {
+        match s.parse::<f64>() {
+            Ok(v) if v.is_finite() => Ok(v),
+            _ => parse_err(ln, format!("invalid number '{s}'")),
+        }
+    };
+
+    for (idx, raw) in text.lines().enumerate() {
+        let ln = idx + 1;
+        let line = raw.trim_end();
+        if line.trim().is_empty() || line.starts_with('*') {
+            continue;
+        }
+        if !line.starts_with(|c: char| c.is_whitespace()) {
+            // section header
+            let mut it = line.split_whitespace();
+            let head = it.next().unwrap().to_ascii_uppercase();
+            let rest: Vec<&str> = it.collect();
+            section = match head.as_str() {
+                "NAME" => {
+                    name = match format {
+                        MpsFormat::Free => rest.join(" "),
+                        MpsFormat::Fixed => line.get(14..).unwrap_or("").trim().to_string(),
+                    };
+                    if name.is_empty() {
+                        name = rest.join(" ");
+                    }
+                    Section::None
+                }
+                "OBJSENSE" => {
+                    if let Some(s) = rest.first() {
+                        dir = parse_sense(s, ln)?;
+                        Section::None
+                    } else {
+                        Section::ObjSense
+                    }
+                }
+                "ROWS" => Section::Rows,
+                "COLUMNS" => Section::Columns,
+                "RHS" => Section::Rhs,
+                "RANGES" => Section::Ranges,
+                "BOUNDS" => Section::Bounds,
+                "ENDATA" => {
+                    ended = true;
+                    break;
+                }
+                other => return parse_err(ln, format!("unknown section '{other}'")),
+            };
+            continue;
+        }
+
+        // integer markers (both formats)
+        if section == Section::Columns && line.contains("'MARKER'") {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if toks.iter().any(|t| t.eq_ignore_ascii_case("'INTORG'")) {
+                in_int = true;
+            } else if toks.iter().any(|t| t.eq_ignore_ascii_case("'INTEND'")) {
+                in_int = false;
+            } else {
+                return parse_err(ln, "invalid MARKER line");
+            }
+            continue;
+        }
+
+        let f: Vec<String> = match format {
+            MpsFormat::Fixed => fixed_fields(line),
+            MpsFormat::Free => line.split_whitespace().map(str::to_string).collect(),
+        };
+        let field = |i: usize| f.get(i).map(String::as_str).unwrap_or("");
+
+        match section {
+            Section::None => return parse_err(ln, "data line outside of a section"),
+            Section::ObjSense => dir = parse_sense(line.trim(), ln)?,
+            Section::Rows => {
+                let (kind, rname) = match format {
+                    MpsFormat::Fixed => (field(0), field(1)),
+                    MpsFormat::Free => (field(0), field(1)),
+                };
+                let kind = kind.to_ascii_uppercase();
+                let k = match kind.as_str() {
+                    "N" | "L" | "G" | "E" => kind.chars().next().unwrap(),
+                    _ => return parse_err(ln, format!("invalid row type '{kind}'")),
+                };
+                if rname.is_empty() {
+                    return parse_err(ln, "missing row name");
+                }
+                if k == 'N' && obj_row.is_none() {
+                    obj_row = Some(rname.to_string());
+                    continue;
+                }
+                if row_ix.contains_key(rname) || obj_row.as_deref() == Some(rname) {
+                    return parse_err(ln, format!("duplicate row '{rname}'"));
+                }
+                row_ix.insert(rname.to_string(), rows.len());
+                rows.push((rname.to_string(), RowInfo { kind: k, rhs: 0.0, range: None }));
+            }
+            Section::Columns => {
+                let fs: Vec<&str> = match format {
+                    MpsFormat::Fixed => (1..6).map(field).collect(),
+                    MpsFormat::Free => f.iter().map(String::as_str).collect(),
+                };
+                let cname = fs.first().copied().unwrap_or("");
+                if cname.is_empty() {
+                    return parse_err(ln, "missing column name");
+                }
+                let j = match col_ix.get(cname) {
+                    Some(&j) if j == cols.len() - 1 => j,
+                    Some(_) => return parse_err(ln, format!("column '{cname}' is not contiguous")),
+                    None => {
+                        col_ix.insert(cname.to_string(), cols.len());
+                        cols.push(ColInfo {
+                            name: cname.to_string(),
+                            obj: 0.0,
+                            coefs: Vec::new(),
+                            int: in_int,
+                            lb: 0.0,
+                            ub: f64::INFINITY,
+                            lb_set: false,
+                        });
+                        cols.len() - 1
+                    }
+                };
+                for pair in fs[1..].chunks(2) {
+                    if pair.iter().all(|s| s.is_empty()) {
+                        continue;
+                    }
+                    if pair.len() != 2 || pair[1].is_empty() {
+                        return parse_err(ln, "row name without value");
+                    }
+                    let v = num(pair[1], ln)?;
+                    if obj_row.as_deref() == Some(pair[0]) {
+                        cols[j].obj = v;
+                    } else if let Some(&i) = row_ix.get(pair[0]) {
+                        if cols[j].coefs.iter().any(|&(r, _)| r == i) {
+                            return parse_err(ln, format!("duplicate coefficient in row '{}'", pair[0]));
+                        }
+                        if v != 0.0 {
+                            cols[j].coefs.push((i, v));
+                        }
+                    } else {
+                        return parse_err(ln, format!("unknown row '{}'", pair[0]));
+                    }
+                }
+            }
+            Section::Rhs | Section::Ranges => {
+                let (set, pairs): (&str, Vec<&str>) = match format {
+                    MpsFormat::Fixed => (field(1), (2..6).map(field).collect()),
+                    MpsFormat::Free => {
+                        if f.len() % 2 == 1 {
+                            (field(0), f[1..].iter().map(String::as_str).collect())
+                        } else {
+                            ("", f.iter().map(String::as_str).collect())
+                        }
+                    }
+                };
+                let chosen = if section == Section::Rhs { &mut rhs_set } else { &mut rng_set };
+                match chosen {
+                    None => *chosen = Some(set.to_string()),
+                    Some(s) if s != set => continue,
+                    _ => {}
+                }
+                for pair in pairs.chunks(2) {
+                    if pair.iter().all(|s| s.is_empty()) {
+                        continue;
+                    }
+                    if pair.len() != 2 || pair[1].is_empty() {
+                        return parse_err(ln, "row name without value");
+                    }
+                    let v = num(pair[1], ln)?;
+                    if obj_row.as_deref() == Some(pair[0]) {
+                        if section == Section::Rhs {
+                            obj_const = -v;
+                        } else {
+                            return parse_err(ln, "range on objective row");
+                        }
+                        continue;
+                    }
+                    let Some(&i) = row_ix.get(pair[0]) else {
+                        return parse_err(ln, format!("unknown row '{}'", pair[0]));
+                    };
+                    if section == Section::Rhs {
+                        rows[i].1.rhs = v;
+                    } else {
+                        if rows[i].1.kind == 'N' {
+                            return parse_err(ln, "range on free row");
+                        }
+                        rows[i].1.range = Some(v);
+                    }
+                }
+            }
+            Section::Bounds => {
+                let typ = field(0).to_ascii_uppercase();
+                let needs_value = matches!(typ.as_str(), "UP" | "LO" | "FX" | "LI" | "UI");
+                let (set, cname, val): (&str, &str, &str) = match format {
+                    MpsFormat::Fixed => (field(1), field(2), field(3)),
+                    MpsFormat::Free => match (f.len(), needs_value) {
+                        (4, _) => (field(1), field(2), field(3)),
+                        (3, true) => ("", field(1), field(2)),
+                        (3, false) => (field(1), field(2), ""),
+                        (2, false) => ("", field(1), ""),
+                        _ => return parse_err(ln, "invalid BOUNDS line"),
+                    },
+                };
+                match &bnd_set {
+                    None => bnd_set = Some(set.to_string()),
+                    Some(s) if s != set => continue,
+                    _ => {}
+                }
+                let Some(&j) = col_ix.get(cname) else {
+                    return parse_err(ln, format!("unknown column '{cname}'"));
+                };
+                let v = if needs_value || !val.is_empty() { num(val, ln)? } else { 0.0 };
+                let c = &mut cols[j];
+                match typ.as_str() {
+                    "UP" | "UI" => {
+                        c.ub = v;
+                        if v < 0.0 && c.lb == 0.0 && !c.lb_set {
+                            c.lb = f64::NEG_INFINITY;
+                        }
+                        if typ == "UI" {
+                            c.int = true;
+                        }
+                    }
+                    "LO" | "LI" => {
+                        c.lb = v;
+                        c.lb_set = true;
+                        if typ == "LI" {
+                            c.int = true;
+                        }
+                    }
+                    "FX" => {
+                        c.lb = v;
+                        c.ub = v;
+                        c.lb_set = true;
+                    }
+                    "FR" => {
+                        c.lb = f64::NEG_INFINITY;
+                        c.ub = f64::INFINITY;
+                        c.lb_set = true;
+                    }
+                    "MI" => {
+                        c.lb = f64::NEG_INFINITY;
+                        c.lb_set = true;
+                    }
+                    "PL" => c.ub = f64::INFINITY,
+                    "BV" => {
+                        c.int = true;
+                        c.lb = 0.0;
+                        c.ub = 1.0;
+                        c.lb_set = true;
+                    }
+                    other => return parse_err(ln, format!("unsupported bound type '{other}'")),
+                }
+            }
+        }
+    }
+    if !ended {
+        return parse_err(text.lines().count(), "missing ENDATA");
+    }
+
+    // build the model
+    let mut p = Model::new(dir);
+    if !name.is_empty() {
+        p.set_name(name);
+    }
+    if let Some(o) = &obj_row {
+        p.set_obj_name(o.clone());
+    }
+    p.set_obj_offset(obj_const);
+    for (rname, info) in &rows {
+        let r = info.rhs;
+        let (l, u) = match (info.kind, info.range) {
+            ('N', _) => (f64::NEG_INFINITY, f64::INFINITY),
+            ('L', None) => (f64::NEG_INFINITY, r),
+            ('G', None) => (r, f64::INFINITY),
+            ('E', None) => (r, r),
+            ('L', Some(rg)) => (r - rg.abs(), r),
+            ('G', Some(rg)) => (r, r + rg.abs()),
+            ('E', Some(rg)) if rg >= 0.0 => (r, r + rg),
+            ('E', Some(rg)) => (r + rg, r),
+            _ => unreachable!(),
+        };
+        let c = p.add_constr(LinExpr::new(), (l, u));
+        p.set_constr_name(c, rname.clone());
+    }
+    for c in cols {
+        if c.lb > c.ub {
+            return parse_err(0, format!("column '{}' has lower bound above upper bound", c.name));
+        }
+        let v = if c.int { p.add_int_var((c.lb, c.ub), c.obj) } else { p.add_var((c.lb, c.ub), c.obj) };
+        let mut coefs = c.coefs;
+        coefs.sort_unstable_by_key(|&(i, _)| i);
+        p.cols[v.0].coefs = coefs;
+        p.set_var_name(v, c.name);
+    }
+    Ok(p)
+}
+
+fn parse_sense(s: &str, ln: usize) -> Result<Sense, Error> {
+    match s.to_ascii_uppercase().as_str() {
+        "MAX" | "MAXIMIZE" => Ok(Sense::Maximize),
+        "MIN" | "MINIMIZE" => Ok(Sense::Minimize),
+        other => parse_err(ln, format!("invalid objective sense '{other}'")),
+    }
+}
+
+/// Names used when writing: the stored name if usable, else a generated one.
+fn names(stored: impl Iterator<Item = Option<String>>, prefix: char, fixed: bool) -> Vec<String> {
+    let stored: Vec<Option<String>> = stored.collect();
+    let ok = |s: &str| !s.is_empty() && !s.contains(char::is_whitespace) && (!fixed || s.len() <= 8);
+    let all_ok = stored.iter().all(|s| s.as_deref().is_some_and(ok));
+    stored
+        .iter()
+        .enumerate()
+        .map(|(i, s)| match s {
+            Some(s) if all_ok => s.clone(),
+            _ => format!("{prefix}{}", i + 1),
+        })
+        .collect()
+}
+
+fn fixed_num(v: f64) -> String {
+    let s = fmt_num(v);
+    if s.len() <= 12 {
+        return s;
+    }
+    for prec in (0..12).rev() {
+        let s = format!("{v:.prec$e}");
+        if s.len() <= 12 {
+            return s;
+        }
+    }
+    s
+}
+
+struct Writer {
+    out: String,
+    fixed: bool,
+}
+
+impl Writer {
+    /// Write a data line with fields 1-6 (type code, then up to five fields).
+    fn line(&mut self, fields: &[&str]) {
+        if self.fixed {
+            let mut l = String::new();
+            const STARTS: [usize; 6] = [1, 4, 14, 24, 39, 49];
+            for (k, fv) in fields.iter().enumerate() {
+                if fv.is_empty() {
+                    continue;
+                }
+                while l.len() < STARTS[k] {
+                    l.push(' ');
+                }
+                l.push_str(fv);
+            }
+            self.out.push_str(l.trim_end());
+        } else {
+            for fv in fields.iter().filter(|f| !f.is_empty()) {
+                self.out.push(' ');
+                self.out.push_str(fv);
+            }
+        }
+        self.out.push('\n');
+    }
+
+    fn num(&self, v: f64) -> String {
+        if self.fixed { fixed_num(v) } else { fmt_num(v) }
+    }
+}
+
+/// Serialize a problem in MPS format.
+pub fn to_string(p: &Model, format: MpsFormat) -> String {
+    let fixed = format == MpsFormat::Fixed;
+    let rnames = names((0..p.num_constrs()).map(|i| p.constr_name(Constr(i)).map(str::to_string)), 'R', fixed);
+    let cnames = names((0..p.num_vars()).map(|j| p.var_name(Var(j)).map(str::to_string)), 'C', fixed);
+    let mut obj = p.obj_name().unwrap_or("obj").to_string();
+    if (fixed && obj.len() > 8) || obj.contains(char::is_whitespace) || rnames.contains(&obj) {
+        obj = "obj".to_string();
+        while rnames.contains(&obj) {
+            obj.push('_');
+        }
+    }
+
+    let mut w = Writer { out: String::new(), fixed };
+    let _ = writeln!(w.out, "* Problem written by glpk_rs");
+    let _ = writeln!(w.out, "NAME          {}", p.name().unwrap_or(""));
+    if p.sense() == Sense::Maximize {
+        w.out.push_str("OBJSENSE\n    MAX\n");
+    }
+    w.out.push_str("ROWS\n");
+    w.line(&["N", &obj]);
+    for i in 0..p.num_constrs() {
+        let t = match classify(p.rows[i].lb, p.rows[i].ub) {
+            Bnd::Free => "N",
+            Bnd::Lower(_) | Bnd::Double(..) => "G",
+            Bnd::Upper(_) => "L",
+            Bnd::Fixed(_) => "E",
+        };
+        w.line(&[t, &rnames[i]]);
+    }
+
+    w.out.push_str("COLUMNS\n");
+    let mut in_int = false;
+    let mut marker = 0;
+    for j in 0..p.num_vars() {
+        let is_int = p.cols[j].integer;
+        if is_int != in_int {
+            let tag = if is_int { "'INTORG'" } else { "'INTEND'" };
+            let mname = format!("M{marker}");
+            marker += 1;
+            w.line(&["", &mname, "'MARKER'", "", tag]);
+            in_int = is_int;
+        }
+        let mut entries: Vec<(String, f64)> = Vec::new();
+        if p.cols[j].obj != 0.0 {
+            entries.push((obj.clone(), p.cols[j].obj));
+        }
+        for &(i, a) in &p.cols[j].coefs {
+            entries.push((rnames[i].clone(), a));
+        }
+        if entries.is_empty() {
+            entries.push((obj.clone(), 0.0));
+        }
+        for chunk in entries.chunks(2) {
+            let v0 = w.num(chunk[0].1);
+            match chunk.get(1) {
+                Some((r1, a1)) => {
+                    let v1 = w.num(*a1);
+                    w.line(&["", &cnames[j], &chunk[0].0, &v0, r1, &v1]);
+                }
+                None => w.line(&["", &cnames[j], &chunk[0].0, &v0]),
+            }
+        }
+    }
+    if in_int {
+        w.line(&["", &format!("M{marker}"), "'MARKER'", "", "'INTEND'"]);
+    }
+
+    w.out.push_str("RHS\n");
+    if p.obj_offset() != 0.0 {
+        let v = w.num(-p.obj_offset());
+        w.line(&["", "RHS", &obj, &v]);
+    }
+    let mut ranges = Vec::new();
+    for i in 0..p.num_constrs() {
+        let (rhs, range) = match classify(p.rows[i].lb, p.rows[i].ub) {
+            Bnd::Free => continue,
+            Bnd::Lower(v) | Bnd::Upper(v) | Bnd::Fixed(v) => (v, None),
+            Bnd::Double(l, u) => (l, Some(u - l)),
+        };
+        if rhs != 0.0 {
+            let v = w.num(rhs);
+            w.line(&["", "RHS", &rnames[i], &v]);
+        }
+        if let Some(r) = range {
+            ranges.push((i, r));
+        }
+    }
+    if !ranges.is_empty() {
+        w.out.push_str("RANGES\n");
+        for (i, r) in ranges {
+            let v = w.num(r);
+            w.line(&["", "RNG", &rnames[i], &v]);
+        }
+    }
+
+    let mut bounds = String::new();
+    std::mem::swap(&mut bounds, &mut w.out);
+    for j in 0..p.num_vars() {
+        let c = &cnames[j];
+        let (l, u) = (p.cols[j].lb, p.cols[j].ub);
+        match classify(p.cols[j].lb, p.cols[j].ub) {
+            Bnd::Lower(v) if v == 0.0 => {}
+            Bnd::Lower(v) => {
+                let s = w.num(v);
+                w.line(&["LO", "BND", c, &s]);
+            }
+            Bnd::Free => w.line(&["FR", "BND", c]),
+            Bnd::Fixed(v) => {
+                let s = w.num(v);
+                w.line(&["FX", "BND", c, &s]);
+            }
+            Bnd::Upper(v) => {
+                w.line(&["MI", "BND", c]);
+                let s = w.num(v);
+                w.line(&["UP", "BND", c, &s]);
+            }
+            Bnd::Double(..) => {
+                if l != 0.0 || u < 0.0 {
+                    let s = w.num(l);
+                    w.line(&["LO", "BND", c, &s]);
+                }
+                let s = w.num(u);
+                w.line(&["UP", "BND", c, &s]);
+            }
+        }
+    }
+    let body = std::mem::replace(&mut w.out, bounds);
+    if !body.is_empty() {
+        w.out.push_str("BOUNDS\n");
+        w.out.push_str(&body);
+    }
+    w.out.push_str("ENDATA\n");
+    w.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "\
+NAME          TESTLP
+ROWS
+ N  COST
+ L  LIM1
+ G  LIM2
+ E  MYEQN
+COLUMNS
+    X1        COST               1.0   LIM1               1.0
+    X1        LIM2               1.0
+    MARKER    'MARKER'                 'INTORG'
+    X2        COST               2.0   LIM1               1.0
+    X2        MYEQN             -1.0
+    MARKER    'MARKER'                 'INTEND'
+    X3        COST              -1.0   MYEQN              1.0
+RHS
+    RHS       COST              -2.5
+    RHS       LIM1               4.0   LIM2               1.0
+    RHS       MYEQN              7.0
+RANGES
+    RNG       LIM1               2.5
+BOUNDS
+ UP BND       X1                 4.0
+ LO BND       X2                -1.0
+ UP BND       X2                 1.0
+ MI BND       X3
+ENDATA
+";
+
+    fn check(p: &Model) {
+        let inf = f64::INFINITY;
+        assert_eq!(p.name(), Some("TESTLP"));
+        assert_eq!(p.num_constrs(), 3);
+        assert_eq!(p.num_vars(), 3);
+        assert_eq!(p.obj_offset(), 2.5);
+        assert_eq!(p.constr_bounds(Constr(0)), (1.5, 4.0));
+        assert_eq!(p.constr_bounds(Constr(1)), (1.0, inf));
+        assert_eq!(p.constr_bounds(Constr(2)), (7.0, 7.0));
+        assert_eq!(p.bounds(Var(0)), (0.0, 4.0));
+        assert_eq!(p.bounds(Var(1)), (-1.0, 1.0));
+        assert_eq!(p.bounds(Var(2)), (-inf, inf));
+        assert!(p.is_integer(Var(1)));
+        assert!(!p.is_integer(Var(2)));
+        assert_eq!(p.column(Var(1)).collect::<Vec<_>>(), vec![(Constr(0), 1.0), (Constr(2), -1.0)]);
+        assert_eq!(p.obj(Var(2)), -1.0);
+    }
+
+    #[test]
+    fn parse_fixed_and_free() {
+        check(&parse(SAMPLE, MpsFormat::Fixed).unwrap());
+        check(&parse(SAMPLE, MpsFormat::Free).unwrap());
+    }
+
+    #[test]
+    fn round_trip() {
+        let p = parse(SAMPLE, MpsFormat::Free).unwrap();
+        for fmt in [MpsFormat::Free, MpsFormat::Fixed] {
+            let s = to_string(&p, fmt);
+            let q = parse(&s, fmt).unwrap_or_else(|e| panic!("{e}\n{s}"));
+            check(&q);
+        }
+    }
+}

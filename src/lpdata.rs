@@ -1,0 +1,247 @@
+//! Contiguous snapshot of a model in the solver's internal form.
+
+use crate::model::{Model, Sense};
+
+/// Column-compressed constraint matrix with bounds and costs for the
+/// `m` row (auxiliary) variables followed by the `n` column variables.
+#[derive(Debug, Clone)]
+pub(crate) struct LpData {
+    pub m: usize,
+    pub n: usize,
+    pub col_start: Vec<usize>,
+    pub row_idx: Vec<usize>,
+    pub vals: Vec<f64>,
+    /// Bounds of all `m + n` variables.
+    pub lb: Vec<f64>,
+    pub ub: Vec<f64>,
+    /// Costs of all `m + n` variables in minimization sense.
+    pub c: Vec<f64>,
+    /// `+1` for minimization, `-1` for maximization.
+    pub sign: f64,
+    /// Row scale factors `r_i`: scaled row activity is `r_i * activity`.
+    pub row_scale: Vec<f64>,
+    /// Column scale factors `s_j`: scaled variable is `x_j / s_j`.
+    pub col_scale: Vec<f64>,
+    /// Row-wise copy of the (scaled) matrix.
+    pub row_start: Vec<usize>,
+    pub col_idx: Vec<usize>,
+    pub row_vals: Vec<f64>,
+}
+
+impl LpData {
+    pub fn from_model(model: &Model) -> LpData {
+        let m = model.rows.len();
+        let n = model.cols.len();
+        let sign = match model.sense {
+            Sense::Minimize => 1.0,
+            Sense::Maximize => -1.0,
+        };
+        let nnz = model.num_nonzeros();
+        let mut col_start = Vec::with_capacity(n + 1);
+        let mut row_idx = Vec::with_capacity(nnz);
+        let mut vals = Vec::with_capacity(nnz);
+        let mut lb = Vec::with_capacity(m + n);
+        let mut ub = Vec::with_capacity(m + n);
+        let mut c = vec![0.0; m + n];
+        for r in &model.rows {
+            lb.push(r.lb);
+            ub.push(r.ub);
+        }
+        col_start.push(0);
+        for (j, col) in model.cols.iter().enumerate() {
+            for &(i, a) in &col.coefs {
+                row_idx.push(i);
+                vals.push(a);
+            }
+            col_start.push(row_idx.len());
+            lb.push(col.lb);
+            ub.push(col.ub);
+            c[m + j] = sign * col.obj;
+        }
+        let mut d = LpData {
+            m,
+            n,
+            col_start,
+            row_idx,
+            vals,
+            lb,
+            ub,
+            c,
+            sign,
+            row_scale: vec![1.0; m],
+            col_scale: vec![1.0; n],
+            row_start: Vec::new(),
+            col_idx: Vec::new(),
+            row_vals: Vec::new(),
+        };
+        d.build_rows();
+        d
+    }
+
+    /// Rebuild the row-wise copy from the column-wise matrix.
+    fn build_rows(&mut self) {
+        let (m, n) = (self.m, self.n);
+        let mut count = vec![0usize; m + 1];
+        for &i in &self.row_idx {
+            count[i + 1] += 1;
+        }
+        for i in 0..m {
+            count[i + 1] += count[i];
+        }
+        let mut next = count.clone();
+        let nnz = self.row_idx.len();
+        let mut col_idx = vec![0; nnz];
+        let mut row_vals = vec![0.0; nnz];
+        for j in 0..n {
+            for p in self.col_start[j]..self.col_start[j + 1] {
+                let i = self.row_idx[p];
+                col_idx[next[i]] = j;
+                row_vals[next[i]] = self.vals[p];
+                next[i] += 1;
+            }
+        }
+        self.row_start = count;
+        self.col_idx = col_idx;
+        self.row_vals = row_vals;
+    }
+
+    /// Like [`LpData::from_model`], then scale the matrix. Integer columns are
+    /// never scaled so that integrality is preserved.
+    pub fn from_model_scaled(model: &Model) -> LpData {
+        let mut d = LpData::from_model(model);
+        let fixed: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
+        d.scale(&fixed);
+        d
+    }
+
+    /// Geometric-mean scaling followed by equilibration, with power-of-two
+    /// factors (exact in floating point).
+    fn scale(&mut self, keep_col: &[bool]) {
+        let (m, n) = (self.m, self.n);
+        if self.vals.is_empty() {
+            return;
+        }
+        let mut r = vec![1.0f64; m];
+        let mut s = vec![1.0f64; n];
+        let pow2 = |x: f64| if x.is_finite() && x > 0.0 { x.log2().round().exp2() } else { 1.0 };
+        let spread = |r: &[f64], s: &[f64], d: &LpData| {
+            let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+            for j in 0..n {
+                for p in d.col_start[j]..d.col_start[j + 1] {
+                    let a = (d.vals[p] * r[d.row_idx[p]] * s[j]).abs();
+                    lo = lo.min(a);
+                    hi = hi.max(a);
+                }
+            }
+            hi / lo
+        };
+        let initial = spread(&r, &s, self);
+        if initial < 10.0 {
+            return; // already well scaled
+        }
+        let mut rmin = vec![f64::INFINITY; m];
+        let mut rmax = vec![0.0f64; m];
+        for _pass in 0..6 {
+            // rows
+            rmin.fill(f64::INFINITY);
+            rmax.fill(0.0);
+            for j in 0..n {
+                for p in self.col_start[j]..self.col_start[j + 1] {
+                    let i = self.row_idx[p];
+                    let a = (self.vals[p] * s[j]).abs();
+                    rmin[i] = rmin[i].min(a);
+                    rmax[i] = rmax[i].max(a);
+                }
+            }
+            for i in 0..m {
+                if rmax[i] > 0.0 {
+                    r[i] = 1.0 / (rmin[i] * rmax[i]).sqrt();
+                }
+            }
+            // columns
+            for j in 0..n {
+                if keep_col[j] {
+                    continue;
+                }
+                let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+                for p in self.col_start[j]..self.col_start[j + 1] {
+                    let a = (self.vals[p] * r[self.row_idx[p]]).abs();
+                    lo = lo.min(a);
+                    hi = hi.max(a);
+                }
+                if hi > 0.0 {
+                    s[j] = 1.0 / (lo * hi).sqrt();
+                }
+            }
+        }
+        // equilibrate columns so the largest entry is ~1, then rows
+        for j in 0..n {
+            if keep_col[j] {
+                continue;
+            }
+            let hi = (self.col_start[j]..self.col_start[j + 1])
+                .map(|p| (self.vals[p] * r[self.row_idx[p]] * s[j]).abs())
+                .fold(0.0, f64::max);
+            if hi > 0.0 {
+                s[j] /= hi;
+            }
+        }
+        rmax.fill(0.0);
+        for j in 0..n {
+            for p in self.col_start[j]..self.col_start[j + 1] {
+                let i = self.row_idx[p];
+                rmax[i] = rmax[i].max((self.vals[p] * r[i] * s[j]).abs());
+            }
+        }
+        for i in 0..m {
+            if rmax[i] > 0.0 {
+                r[i] /= rmax[i];
+            }
+        }
+        for v in r.iter_mut() {
+            *v = pow2(*v);
+        }
+        for (j, v) in s.iter_mut().enumerate() {
+            *v = if keep_col[j] { 1.0 } else { pow2(*v) };
+        }
+        if spread(&r, &s, self) >= initial {
+            return;
+        }
+        // apply
+        for j in 0..n {
+            for p in self.col_start[j]..self.col_start[j + 1] {
+                self.vals[p] *= r[self.row_idx[p]] * s[j];
+            }
+        }
+        for i in 0..m {
+            self.lb[i] *= r[i];
+            self.ub[i] *= r[i];
+        }
+        for j in 0..n {
+            self.lb[m + j] /= s[j];
+            self.ub[m + j] /= s[j];
+            self.c[m + j] *= s[j];
+        }
+        self.row_scale = r;
+        self.col_scale = s;
+        self.build_rows();
+    }
+
+    /// Unscale an internal primal vector (rows then columns) into
+    /// `(activities, column values)`.
+    pub fn unscale_primal(&self, x: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let m = self.m;
+        let act = (0..m).map(|i| x[i] / self.row_scale[i]).collect();
+        let col = (0..self.n).map(|j| x[m + j] * self.col_scale[j]).collect();
+        (act, col)
+    }
+
+    /// Unscale internal reduced costs (rows then columns) into
+    /// `(row duals, column reduced costs)`, in the model's objective sense.
+    pub fn unscale_dual(&self, d: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let m = self.m;
+        let duals = (0..m).map(|i| self.sign * d[i] * self.row_scale[i]).collect();
+        let rc = (0..self.n).map(|j| self.sign * d[m + j] / self.col_scale[j]).collect();
+        (duals, rc)
+    }
+}

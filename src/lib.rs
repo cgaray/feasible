@@ -1,0 +1,38 @@
+//! A fast, pure-Rust linear and mixed-integer programming solver.
+//!
+//! ```
+//! use glpk_rs::{Model, Options, Outcome, Sense};
+//!
+//! // maximize 10x + 6y + 4z
+//! // subject to  x +  y +  z <= 100
+//! //            10x + 4y + 5z <= 600
+//! //             2x + 2y + 6z <= 300,   x, y, z >= 0
+//! let mut m = Model::new(Sense::Maximize);
+//! let x = m.add_var(0.0.., 10.0);
+//! let y = m.add_var(0.0.., 6.0);
+//! let z = m.add_var(0.0.., 4.0);
+//! let p = m.add_constr(x + y + z, ..=100.0);
+//! m.add_constr(10.0 * x + 4.0 * y + 5.0 * z, ..=600.0);
+//! m.add_constr(2.0 * x + 2.0 * y + 6.0 * z, ..=300.0);
+//!
+//! let Outcome::Optimal(sol) = m.solve(&Default::default()).unwrap() else { panic!() };
+//! assert!((sol.objective() - 2200.0 / 3.0).abs() < 1e-9);
+//! assert!((sol.dual(p).unwrap() - 10.0 / 3.0).abs() < 1e-9);
+//! ```
+
+mod basis;
+mod engine;
+pub mod io;
+mod lpdata;
+#[allow(dead_code)]
+mod lu;
+mod mip;
+mod model;
+mod simplex;
+mod solution;
+mod solve;
+
+pub use model::{Constr, IntoBounds, LinExpr, Model, Sense, Var};
+pub use solution::{
+    Basis, BasisStatus, Branching, Limit, Method, NodeSelection, Options, Outcome, Solution, SolveError, Stats,
+};
