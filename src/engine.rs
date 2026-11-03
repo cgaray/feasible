@@ -537,6 +537,7 @@ pub(crate) struct Diag {
     pub tiny_pivot: u64,
     pub perturb: u64,
     pub rejected_certificates: u64,
+    pub stalls: u64,
     pub refactor_needs: u64,
     pub shifts: u64,
     pub primal_iters: u64,
@@ -1276,6 +1277,8 @@ impl<'a, F: Factor> Engine<'a, F> {
         let tol_piv = self.params.tol_piv;
         let mut best_obj = f64::NEG_INFINITY;
         let mut last_progress = self.iterations;
+        // last real objective progress (not reset by perturbations)
+        let mut last_gain = self.iterations;
         let mut seen_refactors = u64::MAX;
         let obj_every: u64 = if self.nt > 100_000 { 32 } else { 8 };
         self.drop_cands();
@@ -1302,6 +1305,18 @@ impl<'a, F: Factor> Engine<'a, F> {
                 if obj > best_obj + 1e-9 * (1.0 + obj.abs()) {
                     best_obj = obj;
                     last_progress = self.iterations;
+                    last_gain = self.iterations;
+                } else if self.iterations - last_gain > 10_000 + 2 * self.nt as u64 {
+                    // Perturbations did not break the stall: typically
+                    // round-off at huge (artificial) bounds re-creating tiny
+                    // infeasibilities forever. With artificial bounds, let
+                    // the driver fall back to the auxiliary problem;
+                    // otherwise give up (the callers have fallbacks).
+                    self.diag.stalls += 1;
+                    if self.art_active {
+                        return Ok(End::Infeasible);
+                    }
+                    return Err(Stop::Numerical);
                 } else if self.iterations - last_progress > 100 {
                     // stalling on a degenerate vertex: perturb the costs,
                     // more strongly each time

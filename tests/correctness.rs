@@ -775,9 +775,8 @@ fn presolve_matches_and_restores_duals_and_basis() {
     let trials = std::env::var("PRESOLVE_TRIALS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
     for trial in 0..trials {
         let model = presolvable_lp(&mut rng);
-        // The time limits only guard against a dual simplex stall on some
-        // unbounded models with duplicate rows (an engine issue).
-        let lim = Some(std::time::Duration::from_secs(5));
+        // generous limit: a stall (no answer) is a failure, not a hang
+        let lim = Some(std::time::Duration::from_secs(20));
         if std::env::var_os("TRACE_TRIALS").is_some() {
             eprintln!("trial {trial}");
         }
@@ -789,18 +788,9 @@ fn presolve_matches_and_restores_duals_and_basis() {
             }
         };
         let off = model.solve(&Options { presolve: false, time_limit: lim, ..Options::default() }).unwrap();
-        if matches!(on, Outcome::Stopped { .. }) && matches!(off, Outcome::Unbounded | Outcome::Stopped { .. }) {
-            eprintln!("trial {trial}: simplex stalled on an unbounded model");
-            continue;
-        }
-        if matches!(off, Outcome::Stopped { .. }) {
-            // no reference: the presolved optimum must still satisfy KKT
-            eprintln!("trial {trial}: simplex stalled without presolve");
-            match &on {
-                Outcome::Optimal(a) => check_kkt(&model, a, 1e-7),
-                _ => {}
-            }
-            continue;
+        if matches!(on, Outcome::Stopped { .. }) || matches!(off, Outcome::Stopped { .. }) {
+            std::fs::write(std::env::temp_dir().join("stall.mps"), mps::to_string(&model, MpsFormat::Free)).unwrap();
+            panic!("trial {trial}: solve stopped (stall) with presolve {} / without {}", matches!(on, Outcome::Stopped { .. }), matches!(off, Outcome::Stopped { .. }));
         }
         match (&on, &off) {
             (Outcome::Optimal(a), Outcome::Optimal(b)) => {
