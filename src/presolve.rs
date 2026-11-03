@@ -9,7 +9,7 @@
 //!   equality at the bound the objective drives it to),
 //! * doubleton equations `a x_j + b x_k = c`, eliminating `x_k` (continuous
 //!   columns only),
-//! * dominated columns (dual fixing),
+//! * dominated columns (dual fixing, and via implied bounds on the duals),
 //! * forcing rows (activity bound equal to a row bound fixes all columns),
 //! * duplicate columns `A_k = lambda A_j` with proportional costs, merged into
 //!   one column (continuous columns only),
@@ -142,6 +142,78 @@ impl Work {
         self.offset += self.c[j] * v;
         self.ops.push(Op::FixCol { j, v, status });
         self.remove_col(j);
+    }
+
+    /// Bound the duals (row types; singleton columns, whose reduced cost
+    /// sign is known at an optimum) and fix columns whose reduced cost is
+    /// then strictly positive (at lower bound) or negative (at upper bound)
+    /// in every optimal solution (minimization sense).
+    fn dual_bound_domination(&mut self) -> bool {
+        let m = self.rows.len();
+        let inf = f64::INFINITY;
+        let mut ylo = vec![-inf; m];
+        let mut yhi = vec![inf; m];
+        for i in 0..m {
+            if !self.row_alive[i] {
+                continue;
+            }
+            // the row variable is at its upper bound (y <= 0) or lower (y >= 0)
+            if self.rl[i] == -inf {
+                yhi[i] = 0.0;
+            }
+            if self.ru[i] == inf {
+                ylo[i] = 0.0;
+            }
+        }
+        for j in 0..self.cols.len() {
+            if !self.col_alive[j] || self.cols[j].len() != 1 {
+                continue;
+            }
+            let (i, a) = self.cols[j][0];
+            let c = self.c[j];
+            let (l, u) = (self.cl[j], self.cu[j]);
+            // d_j = c - a y_i >= 0 when x_j cannot be at an upper bound,
+            // <= 0 when it cannot be at a lower bound
+            if u == inf {
+                // a y <= c
+                if a > 0.0 { yhi[i] = yhi[i].min(c / a) } else { ylo[i] = ylo[i].max(c / a) }
+            }
+            if l == -inf {
+                // a y >= c
+                if a > 0.0 { ylo[i] = ylo[i].max(c / a) } else { yhi[i] = yhi[i].min(c / a) }
+            }
+        }
+        let mut changed = false;
+        for j in 0..self.cols.len() {
+            if !self.col_alive[j] || self.cols[j].is_empty() || self.cl[j] == self.cu[j] {
+                continue;
+            }
+            // range of d_j = c_j - sum a_ij y_i
+            let (mut dmin, mut dmax) = (self.c[j], self.c[j]);
+            for &(i, a) in &self.cols[j] {
+                if a > 0.0 {
+                    dmin -= a * yhi[i];
+                    dmax -= a * ylo[i];
+                } else {
+                    dmin -= a * ylo[i];
+                    dmax -= a * yhi[i];
+                }
+            }
+            let tol = 1e-9 * (1.0 + self.c[j].abs());
+            let (l, u) = if self.integer[j] {
+                ((self.cl[j] - 1e-6).ceil(), (self.cu[j] + 1e-6).floor())
+            } else {
+                (self.cl[j], self.cu[j])
+            };
+            if dmin > tol && l.is_finite() {
+                self.fix_col(j, l, St::AtLower);
+                changed = true;
+            } else if dmax < -tol && u.is_finite() {
+                self.fix_col(j, u, St::AtUpper);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Substitute continuous columns implied free by an equality row out of
@@ -556,6 +628,8 @@ impl Work {
         changed |= self.duplicate_columns();
         // aggregation of implied free columns through equality rows
         changed |= self.aggregate();
+        // columns dominated through implied dual bounds
+        changed |= self.dual_bound_domination();
         Ok(changed)
     }
 }
