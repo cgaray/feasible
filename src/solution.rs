@@ -82,6 +82,9 @@ pub struct Options {
     /// External interruption flag (internal).
     #[doc(hidden)]
     pub interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Number of root restarts already performed (internal).
+    #[doc(hidden)]
+    pub restart_depth: u8,
     /// Nesting depth of sub-MIP heuristics (internal; leave at 0).
     #[doc(hidden)]
     pub heuristic_depth: u8,
@@ -108,6 +111,7 @@ impl Default for Options {
             cuts: true,
             threads: 0,
             heuristic_depth: 0,
+            restart_depth: 0,
             concurrent: true,
             mip_start: None,
             cutoff: None,

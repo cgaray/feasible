@@ -186,6 +186,10 @@ struct Shared {
     /// Early result (root infeasible/unbounded) or error.
     early: Mutex<Option<Result<Outcome, SolveError>>>,
     conflicts: RwLock<std::collections::VecDeque<Conflict>>,
+    /// Set when the root fixed enough columns to warrant a restart.
+    restart: AtomicBool,
+    /// Integer columns fixed in the global bounds before the search.
+    initially_fixed: usize,
 }
 
 impl Shared {
@@ -395,6 +399,7 @@ fn branch_and_bound(
         }
     }
     let obj_integral = (0..n).all(|j| data.c[m + j] == 0.0 || (is_int[j] && data.c[m + j].fract() == 0.0));
+    let (is_int_root, glb_root, gub_root) = (is_int.clone(), glb.clone(), gub.clone());
     let ctx = Ctx {
         model,
         orig,
@@ -432,6 +437,8 @@ fn branch_and_bound(
         stop: Mutex::new(None),
         stopping: AtomicBool::new(false),
         early: Mutex::new(None),
+        restart: AtomicBool::new(false),
+        initially_fixed: (0..n).filter(|&j| is_int_root[j] && glb_root[j] == gub_root[j]).count(),
         conflicts: RwLock::new(
             cut_pool
                 .into_iter()
@@ -464,6 +471,9 @@ fn branch_and_bound(
     if let Some(r) = sh.early.lock().unwrap().take() {
         return r;
     }
+    if sh.restart.load(AO::SeqCst) {
+        return restart(&ctx, &sh);
+    }
     let z_inc = f64::from_bits(sh.z_inc.load(AO::SeqCst));
     let incumbent = sh.incumbent.lock().unwrap().clone();
     let stats = Stats {
@@ -479,6 +489,42 @@ fn branch_and_bound(
     Ok(match incumbent {
         Some(x) => Outcome::Optimal(make(&x, z_inc)),
         None => Outcome::Infeasible,
+    })
+}
+
+/// Solve again from scratch on the model with the tightened global bounds,
+/// starting from the incumbent.
+fn restart(c: &Ctx, sh: &Shared) -> Result<Outcome, SolveError> {
+    let mut sub = c.model.clone();
+    {
+        let b = sh.bounds.read().unwrap();
+        for j in 0..c.n {
+            let s = c.data.col_scale[j];
+            let (l, u) = (b.0[j] * s, b.1[j] * s);
+            if l <= u {
+                sub.set_bounds(crate::Var(j), (l, u));
+            }
+        }
+    }
+    let start = sh.incumbent.lock().unwrap().as_ref().map(|x| (0..c.n).map(|j| x[j] * c.data.col_scale[j]).collect());
+    let time_limit = c.params.deadline.map(|d| d.saturating_duration_since(Instant::now()));
+    let opts = Options {
+        restart_depth: c.opts.restart_depth + 1,
+        mip_start: start,
+        warm_start: None,
+        time_limit,
+        ..c.opts.clone()
+    };
+    // report activities for the original model's rows
+    let fix = |sol: Solution| Solution {
+        objective: c.orig.eval_objective(&sol.x),
+        activities: c.orig.eval_activities(&sol.x),
+        ..sol
+    };
+    Ok(match sub.solve(&opts)? {
+        Outcome::Optimal(sol) => Outcome::Optimal(fix(sol)),
+        Outcome::Stopped { limit, best } => Outcome::Stopped { limit, best: best.map(fix) },
+        other => other,
     })
 }
 
@@ -1349,6 +1395,25 @@ impl<'a> Worker<'a> {
         // heuristics may have found an incumbent that prunes this node
         if z >= self.z_inc() - self.prune_tol() {
             return Ok(None);
+        }
+        // Restart: reduced-cost fixing (with improving incumbents) removed
+        // many integer columns, so presolve and cut again on the smaller
+        // problem. Checked at the root and periodically, at most once.
+        let check_restart = is_root || (self.id == 0 && self.local_nodes % 1000 == 0);
+        if check_restart && self.opts.restart_depth == 0 && self.opts.heuristic_depth == 0 && self.sh.incumbent.lock().unwrap().is_some() {
+            let fixed = {
+                let b = self.sh.bounds.read().unwrap();
+                self.int_cols.iter().filter(|&&j| b.0[j] == b.1[j]).count()
+            };
+            let newly = fixed.saturating_sub(self.sh.initially_fixed);
+            if newly as f64 >= (0.1 * self.int_cols.len() as f64).max(1.0) {
+                if self.opts.verbose {
+                    eprintln!("root restart: {newly} of {} integer columns fixed", self.int_cols.len());
+                }
+                self.sh.restart.store(true, AO::SeqCst);
+                self.sh.set_stop(Limit::Nodes);
+                return Ok(None);
+            }
         }
 
         let j = self.select_branch(&frac, &x, lb, ub, &r.stat, z)?;
