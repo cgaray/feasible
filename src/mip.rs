@@ -1406,7 +1406,9 @@ impl<'a> Worker<'a> {
                 self.int_cols.iter().filter(|&&j| b.0[j] == b.1[j]).count()
             };
             let newly = fixed.saturating_sub(self.sh.initially_fixed);
-            if newly as f64 >= (0.1 * self.int_cols.len() as f64).max(1.0) {
+            // (restarting costs presolve, cut rounds and a new root: only
+            // worth it when a substantial number of columns disappears)
+            if newly as f64 >= (0.1 * self.int_cols.len() as f64).max(10.0) {
                 if self.opts.verbose {
                     eprintln!("root restart: {newly} of {} integer columns fixed", self.int_cols.len());
                 }
