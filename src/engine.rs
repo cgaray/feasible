@@ -399,6 +399,7 @@ pub(crate) struct Diag {
     pub col_nnz: u64,
     pub t_factor: f64,
     pub majors: u64,
+    pub new_cands: u64,
 }
 
 /// Why an iteration loop stopped early.
@@ -493,6 +494,7 @@ pub(crate) struct Engine<'a, F: Factor> {
     pami_k: usize,
     cands: Vec<Cand>,
     cand_free: Vec<Cand>,
+    cand_new: Vec<Cand>,
     wss: Vec<F::Ws>,
     epoch: u64,
     cand_epoch: u64,
@@ -604,6 +606,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             pami_k: 0,
             cands: Vec::new(),
             cand_free: Vec::new(),
+            cand_new: Vec::new(),
             wss: Vec::new(),
             epoch: 0,
             cand_epoch: 0,
@@ -1171,9 +1174,27 @@ impl<'a, F: Factor> Engine<'a, F> {
                     }
                 }
             }
+            // right-hand side of the bound flips: sum N_j dx_j
+            self.aux.clear();
+            for t in 0..self.flips.len() {
+                let k = self.flips[t];
+                let dx = if self.stat[k] == St::AtLower { self.ub[k] - self.lb[k] } else { self.lb[k] - self.ub[k] };
+                let aux = &mut self.aux;
+                let (data, m) = (self.data, self.m);
+                if k < m {
+                    aux.add(k, dx);
+                } else {
+                    let j = k - m;
+                    for t2 in data.col_start[j]..data.col_start[j + 1] {
+                        aux.add(data.row_idx[t2], -data.vals[t2] * dx);
+                    }
+                }
+            }
+            let mut aux_done = false;
             if have_row && !tau_done {
                 self.ftran_concurrent();
                 tau_done = true;
+                aux_done = true;
             } else {
                 self.factor.ftran(&mut self.col, true);
             }
@@ -1220,35 +1241,17 @@ impl<'a, F: Factor> Engine<'a, F> {
             self.tick(6);
             // bound flips: x_B -= B^{-1} sum N_j dx_j
             if !self.flips.is_empty() {
-                self.aux.clear();
                 for t in 0..self.flips.len() {
                     let k = self.flips[t];
-                    let (from, to, st) = if self.stat[k] == St::AtLower {
-                        (self.lb[k], self.ub[k], St::AtUpper)
-                    } else {
-                        (self.ub[k], self.lb[k], St::AtLower)
-                    };
-                    let dx = to - from;
+                    let (to, st) = if self.stat[k] == St::AtLower { (self.ub[k], St::AtUpper) } else { (self.lb[k], St::AtLower) };
                     self.stat[k] = st;
                     self.x[k] = to;
-                    let aux = &mut self.aux;
-                    let (data, m) = (self.data, self.m);
-                    if k < m {
-                        aux.add(k, dx);
-                    } else {
-                        let j = k - m;
-                        for t2 in data.col_start[j]..data.col_start[j + 1] {
-                            aux.add(data.row_idx[t2], -data.vals[t2] * dx);
-                        }
-                    }
                 }
-                self.factor.ftran(&mut self.aux, false);
-                for i in 0..self.m {
-                    let v = self.aux.val[i];
-                    if v != 0.0 {
-                        self.x[self.head[i]] -= v;
-                    }
+                if !aux_done {
+                    self.factor.ftran(&mut self.aux, false);
                 }
+                let (aux, x, head) = (&self.aux, &mut self.x, &self.head);
+                aux.for_each(|i, v| x[head[i]] -= v);
             }
 
             self.tick(7);
@@ -1308,13 +1311,12 @@ impl<'a, F: Factor> Engine<'a, F> {
         if self.cand_epoch != self.epoch {
             self.drop_cands();
         }
-        let mut fresh_major = false;
+        let mut fresh_major = knob(21, 0.0) != 0.0 && !self.cands.is_empty();
         loop {
-            if self.cands.is_empty() {
+            if self.cands.is_empty() || fresh_major {
                 if !self.pami_major() {
                     return NONE;
                 }
-                fresh_major = true;
             }
             let mut best = 0.0;
             let mut bi = NONE;
@@ -1332,10 +1334,12 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
             }
             if bi == NONE || (!fresh_major && best < knob(20, 0.3) * self.major_best) {
-                self.drop_cands();
+                // new major iteration; still-wanted candidates are reused
                 if fresh_major {
+                    self.drop_cands();
                     return NONE;
                 }
+                fresh_major = true;
                 continue;
             }
             let mut c = self.cands.swap_remove(bi);
@@ -1369,12 +1373,19 @@ impl<'a, F: Factor> Engine<'a, F> {
         if top.is_empty() {
             return false;
         }
-        // keep only reasonably attractive candidates
+        // keep only reasonably attractive candidates; reuse the rows of
+        // current candidates that are chosen again
         self.major_best = top[0].0;
         let cut = top[0].0 * knob(18, 0.0);
+        let mut old = std::mem::take(&mut self.cands);
+        let mut newc = std::mem::take(&mut self.cand_new);
         for &(score, pos) in &top {
             if score < cut {
                 break;
+            }
+            if let Some(i) = old.iter().position(|c| c.p == pos) {
+                self.cands.push(old.swap_remove(i));
+                continue;
             }
             let mut c = self.cand_free.pop().unwrap_or_else(|| Cand { p: 0, rho: WorkVec::new(self.m), row: WorkVec::new(self.nt) });
             if c.rho.dim() != self.m {
@@ -1386,21 +1397,26 @@ impl<'a, F: Factor> Engine<'a, F> {
             c.p = pos;
             c.rho.clear();
             c.rho.add(pos, 1.0);
-            self.cands.push(c);
+            newc.push(c);
         }
-        let nthreads = self.helper.as_ref().map_or(0, |h| h.size()) + 1;
-        while self.wss.len() < nthreads {
+        self.cand_free.append(&mut old);
+        let nthreads = (self.helper.as_ref().map_or(0, |h| h.size()) + 1).min(newc.len());
+        while self.wss.len() < nthreads.max(1) {
             self.wss.push(F::Ws::default());
         }
-        {
+        if nthreads <= 1 {
+            for c in newc.iter_mut() {
+                self.factor.btran_ws(&mut c.rho, &mut self.wss[0]);
+                price_into(self.data, &self.stat, &c.rho, &mut c.row);
+            }
+        } else {
             let fac = &self.factor;
             let data = self.data;
             let stat = &self.stat[..];
             let pool = self.helper.as_ref().unwrap();
-            let nc = self.cands.len();
+            let nc = newc.len();
             let per = nc.div_ceil(nthreads);
-            let mut jobs: Vec<_> = self
-                .cands
+            let mut jobs: Vec<_> = newc
                 .chunks_mut(per)
                 .zip(self.wss.iter_mut())
                 .map(|(cs, ws)| {
@@ -1416,6 +1432,9 @@ impl<'a, F: Factor> Engine<'a, F> {
             let mut refs: Vec<&mut (dyn FnMut() + Send)> = rest.iter_mut().map(|j| j as &mut (dyn FnMut() + Send)).collect();
             pool.join(&mut refs, || first());
         }
+        self.diag.new_cands += newc.len() as u64;
+        self.cands.append(&mut newc);
+        self.cand_new = newc;
         self.cand_epoch = self.epoch;
         self.diag.majors += 1;
         true
@@ -1463,7 +1482,7 @@ impl<'a, F: Factor> Engine<'a, F> {
     /// nothing else concurrently.
     fn ftran_concurrent(&mut self) {
         let nthreads = self.helper.as_ref().map_or(0, |h| h.size()) + 1;
-        while self.wss.len() < nthreads.max(2) {
+        while self.wss.len() < nthreads.max(3) {
             self.wss.push(F::Ws::default());
         }
         self.tau.clear();
@@ -1473,12 +1492,26 @@ impl<'a, F: Factor> Engine<'a, F> {
         }
         let fac = &self.factor;
         let (ws0, ws1) = self.wss.split_at_mut(1);
-        let (ws0, ws1) = (&mut ws0[0], &mut ws1[0]);
+        let ws0 = &mut ws0[0];
         let tau = &mut self.tau;
         let col = &mut self.col;
         let spike = &mut self.spike;
         let pool = self.helper.as_ref().unwrap();
-        pool.join(&mut [&mut || fac.ftran_ws(tau, ws1, None)], || fac.ftran_ws(col, ws0, Some(spike)));
+        let aux = &mut self.aux;
+        if aux.idx.is_empty() {
+            pool.join(&mut [&mut || fac.ftran_ws(tau, &mut ws1[0], None)], || fac.ftran_ws(col, ws0, Some(spike)));
+        } else if pool.size() >= 2 {
+            let (ws1, ws2) = ws1.split_at_mut(1);
+            let (ws1, ws2) = (&mut ws1[0], &mut ws2[0]);
+            pool.join(&mut [&mut || fac.ftran_ws(tau, ws1, None), &mut || fac.ftran_ws(aux, ws2, None)], || {
+                fac.ftran_ws(col, ws0, Some(spike))
+            });
+        } else {
+            pool.join(&mut [&mut || fac.ftran_ws(tau, &mut ws1[0], None)], || {
+                fac.ftran_ws(col, ws0, Some(spike));
+                fac.ftran_ws(aux, ws0, None);
+            });
+        }
         self.use_spike = true;
     }
 
