@@ -140,6 +140,9 @@ pub(crate) struct Diag {
     pub threshold_raised: u64,
     pub max_alpha_err: f64,
     pub min_pivot: f64,
+    /// Seconds per dual iteration stage (GLPK_RS_DEBUG): top, CHUZR, BTRAN,
+    /// PRICE, CHUZC, FTRAN, DSE FTRAN, flips, updates, basis change.
+    pub time: [f64; 10],
 }
 
 /// Why an iteration loop stopped early.
@@ -220,6 +223,8 @@ pub(crate) struct Engine<'a, F: Factor> {
     /// Use a recomputation instead of a refactorization before terminal
     /// decisions (cheaper for short re-solves in branch-and-bound).
     pub cheap_terminal: bool,
+    prof_on: bool,
+    last_tick: Instant,
     // work storage
     rho: WorkVec,
     col: WorkVec,
@@ -234,7 +239,6 @@ pub(crate) struct Engine<'a, F: Factor> {
     cands: Vec<(usize, f64, f64)>,
     flips: Vec<usize>,
     bfrt: Vec<(f64, f64, usize, f64)>,
-    sufmin: Vec<f64>,
 }
 
 impl<'a, F: Factor> Engine<'a, F> {
@@ -316,6 +320,8 @@ impl<'a, F: Factor> Engine<'a, F> {
             factored: false,
             recomputes: 0,
             cheap_terminal: false,
+            prof_on: std::env::var_os("GLPK_RS_DEBUG").is_some(),
+            last_tick: Instant::now(),
             rho: WorkVec::new(m),
             col: WorkVec::new(m),
             tau: WorkVec::new(m),
@@ -329,7 +335,6 @@ impl<'a, F: Factor> Engine<'a, F> {
             cands: Vec::new(),
             flips: Vec::new(),
             bfrt: Vec::new(),
-            sufmin: Vec::new(),
         }
     }
 
@@ -569,6 +574,15 @@ impl<'a, F: Factor> Engine<'a, F> {
         }
     }
 
+    #[inline]
+    fn tick(&mut self, slot: usize) {
+        if self.prof_on {
+            let now = Instant::now();
+            self.diag.time[slot] += (now - self.last_tick).as_secs_f64();
+            self.last_tick = now;
+        }
+    }
+
     fn check_limits(&self) -> Result<(), Stop> {
         if self.iterations >= self.iter_cap {
             return Err(Stop::IterationLimit);
@@ -737,6 +751,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                     self.diag.refactors
                 );
             }
+            self.tick(0);
             // CHUZR: dual steepest edge
             let mut p = NONE;
             let mut best = 0.0;
@@ -764,6 +779,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
                 return Ok(End::Optimal);
             }
+            self.tick(1);
             let leaving = self.head[p];
             let delta = self.primal_infeasible(leaving);
             let to_upper = delta > 0.0;
@@ -776,9 +792,11 @@ impl<'a, F: Factor> Engine<'a, F> {
             self.rho.for_each(|_, v| wp += v * v);
             self.w[p] = wp.max(1e-12);
 
+            self.tick(2);
             // PRICE
             self.price();
 
+            self.tick(3);
             // CHUZC: bound-flipping ratio test
             let sigma = if to_upper { 1.0 } else { -1.0 };
             self.cands.clear();
@@ -825,32 +843,40 @@ impl<'a, F: Factor> Engine<'a, F> {
                 };
                 bf.push((r, h, k, beta));
             }
-            bf.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            let mut sufmin = std::mem::take(&mut self.sufmin);
-            sufmin.clear();
-            sufmin.resize(bf.len() + 1, f64::INFINITY);
-            for t in (0..bf.len()).rev() {
-                sufmin[t] = sufmin[t + 1].min(bf[t].1);
-            }
+            // Passes over the remaining candidates (Maros 2003, Koberstein
+            // 2005): the Harris bound tmax is the minimum relaxed ratio; the
+            // group is every candidate with ratio <= tmax. A group is flipped
+            // when the slope stays positive, otherwise the pivot is chosen in
+            // it. Usually only a few passes are needed, so no sort.
             let mut i = 0;
             while i < bf.len() {
-                let tmax = sufmin[i];
-                // group: candidates i..j with ratio <= tmax
+                let mut tmax = f64::INFINITY;
+                for t in i..bf.len() {
+                    tmax = tmax.min(bf[t].1);
+                }
+                // move the group to bf[i..j]
                 let mut j = i;
                 let mut reduction = 0.0;
                 let mut best_k = NONE;
                 let mut best_beta = 0.0;
-                while j < bf.len() && bf[j].0 <= tmax {
-                    let (_, _, k, beta) = bf[j];
-                    reduction += beta.abs() * (self.ub[k] - self.lb[k]);
-                    if beta.abs() > piv && beta.abs() > best_beta {
-                        best_beta = beta.abs();
-                        best_k = k;
+                let mut best_r = f64::INFINITY;
+                for t in i..bf.len() {
+                    if bf[t].0 <= tmax {
+                        let (r, _, k, beta) = bf[t];
+                        reduction += beta.abs() * (self.ub[k] - self.lb[k]);
+                        // largest pivot; among equal ones the smallest ratio
+                        let b = beta.abs();
+                        if b > piv && (b > best_beta || (b == best_beta && r < best_r)) {
+                            best_beta = b;
+                            best_r = r;
+                            best_k = k;
+                        }
+                        bf.swap(j, t);
+                        j += 1;
                     }
-                    j += 1;
                 }
                 if j == i {
-                    // cannot happen (tmax >= ratio of candidate i); guard anyway
+                    // cannot happen (tmax >= the smallest ratio); guard anyway
                     j = i + 1;
                 }
                 // Flip the group only if the leaving variable stays clearly
@@ -871,7 +897,6 @@ impl<'a, F: Factor> Engine<'a, F> {
                 break;
             }
             self.bfrt = bf;
-            self.sufmin = sufmin;
             if q == NONE {
                 if !self.fresh {
                     self.refresh();
@@ -908,6 +933,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 self.diag.cost_shifts += 1;
             }
 
+            self.tick(4);
             // FTRAN on the entering column
             self.col.clear();
             {
@@ -942,6 +968,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
             }
 
+            self.tick(5);
             // DSE: tau = B^{-1} rho
             self.tau.clear();
             {
@@ -950,6 +977,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
             self.factor.ftran(&mut self.tau, false);
 
+            self.tick(6);
             // bound flips: x_B -= B^{-1} sum N_j dx_j
             if !self.flips.is_empty() {
                 self.aux.clear();
@@ -983,6 +1011,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
             }
 
+            self.tick(7);
             // dual update
             let theta_d = self.d[q] / alpha_r;
             if theta_d.abs() < 1e-12 {
@@ -1016,7 +1045,9 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
             self.w[p] = (wp / (alpha_c * alpha_c)).max(1e-4);
 
+            self.tick(8);
             self.basis_change(p, q, to_upper);
+            self.tick(9);
         }
     }
 
