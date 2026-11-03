@@ -36,7 +36,11 @@ fn main() -> ExitCode {
             "--no-presolve" => opts.presolve = false,
             "--no-concurrent" => opts.concurrent = false,
             "--threads" => {
-                opts.threads = it.next().and_then(|s| s.parse().ok()).expect("--threads needs a number");
+                // total thread budget: MIP workers and the threads of one LP
+                // solve (PAMI helpers); 1 means fully serial
+                let t: usize = it.next().and_then(|s| s.parse().ok()).expect("--threads needs a number");
+                opts.threads = t;
+                opts.lp_threads = t;
             }
             "--fixed-mps" => fixed = true,
             "--verbose" => opts.verbose = true,

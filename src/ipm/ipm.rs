@@ -13,6 +13,9 @@ pub(crate) enum Status {
     Imprecise,
     Failed,
     TimeLimit,
+    /// Not attempted: the normal-equations factor would be too large to be
+    /// competitive while racing other methods.
+    Abandoned,
 }
 
 pub(crate) struct IpmResult {
@@ -20,6 +23,12 @@ pub(crate) struct IpmResult {
     pub x: Vec<f64>,
     pub y: Vec<f64>,
     pub iterations: usize,
+}
+
+impl IpmResult {
+    fn abandoned() -> IpmResult {
+        IpmResult { status: Status::Abandoned, x: Vec::new(), y: Vec::new(), iterations: 0 }
+    }
 }
 
 /// Search direction.
@@ -91,6 +100,15 @@ pub(crate) fn run(p: &Problem, params: &LpParams, verbose: bool) -> IpmResult {
             ne.num_dense(),
             t0.elapsed().as_secs_f64()
         );
+    }
+    // When racing (an interrupt flag is set), give up at once if the
+    // symbolic analysis predicts a factor far too expensive to win.
+    {
+        let s = &ne.fac.sym;
+        let too_big = s.nnz() as f64 > 1e8_f64.min(50.0 * p.ci.len() as f64).max(5e6) || s.flops > 1e11;
+        if params.interrupt.is_some() && too_big {
+            return IpmResult::abandoned();
+        }
     }
     let (m, n) = (p.m, p.n);
     let mut ipm = Ipm {

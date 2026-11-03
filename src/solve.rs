@@ -74,6 +74,7 @@ impl Model {
                         return Ok(Outcome::Stopped { limit, best: best.map(restore) });
                     }
                     Ok(other) => return Ok(other),
+                    Err(e) if opts.interrupt.is_some() => return Err(e),
                     // numerical trouble on the reduced model: solve the original
                     Err(_) => return self.solve(&Options { presolve: false, ..opts.clone() }),
                 }
@@ -100,6 +101,8 @@ impl Model {
         let basis = opts.warm_start.as_ref().and_then(|b| internal_basis(self, b));
         let res = match solve_lp(&data, &params, None, basis.as_deref(), f64::INFINITY) {
             Ok(r) => r,
+            // while racing, a failure just drops this variant
+            Err(e) if params.interrupt.is_some() => return Err(e),
             // numerical failure: retry from scratch with another perturbation
             // seed, then with the barrier (which crosses over to a basis)
             Err(_) => {
@@ -172,10 +175,15 @@ impl Model {
         let seeds = [0x2545F4914F6CDD1D_u64, 0x9E3779B97F4A7C15, 0xD1B54A32D192ED03, 0x8CB92BA72F3D8DD7];
         // variants: dual simplex; barrier + crossover; dual simplex without
         // presolve; dual simplex with another perturbation seed
+        let avail = std::thread::available_parallelism().map_or(1, |p| p.get());
         let variants: Vec<Options> = (0..k)
             .map(|v| Options {
                 concurrent: false,
                 method: if v == 1 { crate::Method::Barrier } else { opts.method },
+                // partition the cores: the barrier uses up to 4 threads for
+                // its dense updates, the simplex (PAMI) gets the rest, so the
+                // racers never oversubscribe the machine
+                lp_threads: if v == 1 { 4 } else { avail.saturating_sub(4).max(1) },
                 presolve: if v == 2 { false } else { opts.presolve },
                 lp_seed: seeds[v % seeds.len()],
                 interrupt: Some(flag.clone()),
@@ -218,6 +226,7 @@ pub(crate) fn lp_params(opts: &Options, start: Instant) -> LpParams {
         verbose: opts.verbose,
         seed: opts.lp_seed,
         interrupt: opts.interrupt.clone(),
+        threads: opts.lp_threads,
         ..LpParams::default()
     }
 }

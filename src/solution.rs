@@ -76,6 +76,9 @@ pub struct Options {
     /// Race several LP variants (presolve on/off, perturbation seeds) in
     /// parallel threads and return the first result (LPs only).
     pub concurrent: bool,
+    /// Thread budget of one LP solve (internal; 0 = all cores).
+    #[doc(hidden)]
+    pub lp_threads: usize,
     /// Perturbation seed of the simplex (internal).
     #[doc(hidden)]
     pub lp_seed: u64,
@@ -116,6 +119,7 @@ impl Default for Options {
             mip_start: None,
             cutoff: None,
             lp_seed: 0x2545F4914F6CDD1D,
+            lp_threads: 0,
             interrupt: None,
             verbose: false,
         }
