@@ -310,7 +310,7 @@ fn root_cuts(
     let mut final_res = None;
     let mut sep = None;
     let mut weak_prev = false;
-    for round in 0..30 {
+    for round in 0..60 {
         if params.deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
@@ -340,7 +340,7 @@ fn root_cuts(
             eprintln!("root lp bound {:+.10e} -> {:+.10e}", user(first_obj), user(obj));
         }
         // stop when the last two rounds contributed little to the total progress
-        let weak = gain <= 0.01 * total.max(1e-9 * (1.0 + obj.abs()));
+        let weak = gain <= 0.001 * total.max(1e-9 * (1.0 + obj.abs()));
         // With no progress at all yet (degenerate root LPs), keep separating
         // for a while: the bound often moves only after several rounds.
         let patience = 10;
@@ -358,7 +358,7 @@ fn root_cuts(
         let t_sep = Instant::now();
         let new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, sep);
         let sep_time = t_sep.elapsed();
-        let new = crate::cuts::select(new, n, model.num_nonzeros(), 150);
+        let new = crate::cuts::select(new, n, model.num_nonzeros(), 300);
         if new.is_empty() {
             break;
         }
