@@ -321,7 +321,7 @@ fn root_cuts(
             eprintln!("root lp bound {:+.10e} -> {:+.10e}", user(first_obj), user(obj));
         }
         // stop when the last two rounds contributed little to the total progress
-        let weak = gain <= 0.02 * total.max(1e-9 * (1.0 + obj.abs()));
+        let weak = gain <= 0.01 * total.max(1e-9 * (1.0 + obj.abs()));
         // With no progress at all yet (degenerate root LPs), keep separating
         // for a while: the bound often moves only after several rounds.
         let patience = 10;
