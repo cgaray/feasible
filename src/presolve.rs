@@ -375,12 +375,22 @@ impl Work {
                     continue;
                 }
                 // net fill: new entries in the other rows minus removed ones
-                let mut fill = -(rlen + len as i64 - 1);
-                for &(r, _) in &self.cols[j] {
-                    if r != i {
-                        let overlap = self.rows[r].iter().filter(|&&(k, _)| mark[k]).count() as i64;
-                        // row r contains j itself (marked, but not in rest)
-                        fill += (rlen - 1) - (overlap - 1);
+                // (the bound without cancellations first: counting the
+                // overlaps scans the other rows)
+                let removed = rlen + len as i64 - 1;
+                let mut fill = (len as i64 - 1) * (rlen - 1) - removed;
+                if fill > max_fill && pick.is_none_or(|p| fill > p.2) {
+                    let work: usize = self.cols[j].iter().map(|&(r, _)| self.rows[r].len()).sum();
+                    if work > 4096 {
+                        continue;
+                    }
+                    fill = -removed;
+                    for &(r, _) in &self.cols[j] {
+                        if r != i {
+                            let overlap = self.rows[r].iter().filter(|&&(k, _)| mark[k]).count() as i64;
+                            // row r contains j itself (marked, but not in rest)
+                            fill += (rlen - 1) - (overlap - 1);
+                        }
                     }
                 }
                 if fill > max_fill || pick.is_some_and(|p| fill >= p.2) {
@@ -1067,7 +1077,11 @@ pub(crate) fn presolve(model: &Model) -> Option<Presolved> {
         ops: Vec::new(),
     };
     let t0 = std::time::Instant::now();
-    let mut dependent_done = false;
+    // Dependent equations only for LPs: on MIPs a dropped (dependent) flow
+    // conservation row breaks the network structure the cut separators
+    // look for and opens further aggregations (n5-3, fiber and misc07 got
+    // 2x-10x slower in the measurements).
+    let mut dependent_done = w.integer.iter().any(|&b| b);
     for _ in 0..200 {
         match w.pass() {
             Ok(true) => {}
