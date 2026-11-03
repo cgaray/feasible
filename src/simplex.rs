@@ -36,6 +36,9 @@ pub(crate) struct LpParams {
     pub seed: u64,
     /// External interruption request (concurrent solves).
     pub interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Threads one dual simplex solve may use (helper threads for the
+    /// concurrent FTRANs and PAMI); 0 = automatic, 1 = serial.
+    pub threads: usize,
 }
 
 impl Default for LpParams {
@@ -51,6 +54,7 @@ impl Default for LpParams {
             verbose: false,
             seed: 0x2545F4914F6CDD1D,
             interrupt: None,
+            threads: 0,
         }
     }
 }

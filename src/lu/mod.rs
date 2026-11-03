@@ -339,15 +339,34 @@ pub(crate) struct LuFactor {
     u_nnz: usize,
     u_nnz0: usize,
     // workspace
+    ws: SolveWs,
+    list: Vec<usize>,
+    upd_v: Vec<f64>,
+    heap: BinaryHeap<Reverse<usize>>,
+}
+
+/// Workspace of the triangular solves. Each thread solving with a shared
+/// factorization needs its own (see [`LuFactor::ftran_ws`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SolveWs {
     scratch: SparseVec,
     mark: Vec<bool>,
     stack: Vec<(usize, usize, usize)>,
     list: Vec<usize>,
-    upd_v: Vec<f64>,
-    heap: BinaryHeap<Reverse<usize>>,
-    // historical output densities of the ftran L / U and btran U / L stages
+    /// Historical output densities of the ftran L / U and btran U / L stages.
     hist: [f64; 4],
     last_cnt: usize,
+}
+
+impl SolveWs {
+    fn ensure(&mut self, m: usize) {
+        if self.scratch.dim() != m || self.mark.len() != m {
+            self.scratch.resize(m);
+            self.mark.clear();
+            self.mark.resize(m, false);
+            self.hist = [0.0; 4];
+        }
+    }
 }
 
 const FL: usize = 0;
@@ -402,16 +421,13 @@ impl LuFactor {
     }
 
     fn resize(&mut self, m: usize) {
-        if self.m != m || self.scratch.dim() != m {
+        if self.m != m || self.ws.scratch.dim() != m {
             self.m = m;
             self.spike.resize(m);
             self.alpha.resize(m);
-            self.scratch.resize(m);
-            self.mark.clear();
-            self.mark.resize(m, false);
+            self.ws.ensure(m);
             self.upd_v.clear();
             self.upd_v.resize(m, 0.0);
-            self.hist = [0.0; 4];
         } else {
             self.spike.clear();
             self.alpha.clear();
@@ -539,17 +555,17 @@ impl LuFactor {
 
     /// Choose the DFS (hypersparse) variant for a stage with history slot `h`.
     #[inline]
-    fn use_hyper(&self, x: &SparseVec, h: usize) -> bool {
+    fn use_hyper(&self, ws: &SolveWs, x: &SparseVec, h: usize) -> bool {
         x.sparse
             && (x.idx.len() as f64) < self.params.hyper_in * self.m as f64
-            && self.hist[h] < self.params.hyper_out
+            && ws.hist[h] < self.params.hyper_out
     }
 
     #[inline]
-    fn record(&mut self, h: usize, nnz: usize) {
-        self.last_cnt = nnz;
+    fn record(&self, ws: &mut SolveWs, h: usize, nnz: usize) {
+        ws.last_cnt = nnz;
         let d = nnz as f64 / self.m.max(1) as f64;
-        self.hist[h] = 0.9 * self.hist[h] + 0.1 * d;
+        ws.hist[h] = 0.9 * ws.hist[h] + 0.1 * d;
     }
 
     /// Finish a stage. After a DFS stage the index list (the reach set) is
@@ -558,13 +574,13 @@ impl LuFactor {
     /// sparse and the next stage (history slot `next`) is expected to be
     /// hypersparse.
     #[inline]
-    fn end_stage(&mut self, x: &mut SparseVec, h: usize, next: Option<usize>) {
+    fn end_stage(&self, ws: &mut SolveWs, x: &mut SparseVec, h: usize, next: Option<usize>) {
         if x.sparse {
             x.compact();
-            self.record(h, x.idx.len());
+            self.record(ws, h, x.idx.len());
         } else if let Some(nh) = next {
-            let small = self.last_cnt as f64 * 2.0 < self.params.hyper_in * self.m as f64;
-            if small && self.hist[nh] < self.params.hyper_out {
+            let small = ws.last_cnt as f64 * 2.0 < self.params.hyper_in * self.m as f64;
+            if small && ws.hist[nh] < self.params.hyper_out {
                 x.rebuild_index();
             }
         }
@@ -572,7 +588,7 @@ impl LuFactor {
 
     /// Permute in place by `map`, going dense when the vector is not sparse.
     #[inline]
-    fn permute(&mut self, x: &mut SparseVec, which: Perm) {
+    fn permute(&self, ws: &mut SolveWs, x: &mut SparseVec, which: Perm) {
         let map = match which {
             Perm::RowToLabel => &self.label_of_row,
             Perm::LabelToCol => &self.col_of_label,
@@ -582,70 +598,89 @@ impl LuFactor {
         if x.sparse && (x.idx.len() as f64) >= self.params.hyper_in * self.m as f64 {
             x.sparse = false;
         }
-        permute(x, map, &mut self.scratch);
+        permute(x, map, &mut ws.scratch);
     }
 
     /// In place: `rhs <- B^{-1} rhs` (input by row, output by basis position).
     pub(crate) fn ftran(&mut self, rhs: &mut SparseVec) {
-        self.ftran_impl(rhs, false);
+        let mut ws = std::mem::take(&mut self.ws);
+        self.ftran_ws(rhs, &mut ws, None);
+        self.ws = ws;
     }
 
     /// Like [`ftran`](Self::ftran), but also keeps the partially transformed
     /// column (and the result) for the next [`update`](Self::update).
     pub(crate) fn ftran_for_update(&mut self, rhs: &mut SparseVec) {
-        self.ftran_impl(rhs, true);
+        let mut ws = std::mem::take(&mut self.ws);
+        let mut spike = std::mem::take(&mut self.spike);
+        self.ftran_ws(rhs, &mut ws, Some(&mut spike));
+        copy_vec(&mut self.alpha, rhs);
+        self.spike = spike;
+        self.have_spike = true;
+        self.ws = ws;
     }
 
-    fn ftran_impl(&mut self, x: &mut SparseVec, save: bool) {
+    /// FTRAN with a caller-provided workspace (so several threads can solve
+    /// with one factorization). With `spike`, the partially transformed
+    /// column is stored there for [`update_with_spike`](Self::update_with_spike).
+    pub(crate) fn ftran_ws(&self, x: &mut SparseVec, ws: &mut SolveWs, spike: Option<&mut SparseVec>) {
         assert!(self.valid, "ftran on an unfactorized basis");
         debug_assert_eq!(x.dim(), self.m);
+        ws.ensure(self.m);
         if x.sparse {
             x.compact();
         }
-        self.permute(x, Perm::RowToLabel);
+        self.permute(ws, x, Perm::RowToLabel);
         if self.l.len() > 0 {
-            self.ftran_l(x);
-            self.end_stage(x, FL, Some(FU));
+            self.ftran_l(x, ws);
+            self.end_stage(ws, x, FL, Some(FU));
         }
-        self.ftran_r(x);
-        if save {
-            copy_vec(&mut self.spike, x);
-            self.have_spike = true;
+        self.ftran_r(x, ws);
+        if let Some(sp) = spike {
+            if sp.dim() != self.m {
+                sp.resize(self.m);
+            }
+            copy_vec(sp, x);
         }
-        self.ftran_u(x);
-        self.end_stage(x, FU, None);
-        self.permute(x, Perm::LabelToCol);
+        self.ftran_u(x, ws);
+        self.end_stage(ws, x, FU, None);
+        self.permute(ws, x, Perm::LabelToCol);
         x.tidy(self.params.drop_tol);
-        if save {
-            copy_vec(&mut self.alpha, x);
-        }
     }
 
     /// In place: `rhs <- B^{-T} rhs` (input by basis position, output by row).
     pub(crate) fn btran(&mut self, x: &mut SparseVec) {
+        let mut ws = std::mem::take(&mut self.ws);
+        self.btran_ws(x, &mut ws);
+        self.ws = ws;
+    }
+
+    /// BTRAN with a caller-provided workspace.
+    pub(crate) fn btran_ws(&self, x: &mut SparseVec, ws: &mut SolveWs) {
         assert!(self.valid, "btran on an unfactorized basis");
         debug_assert_eq!(x.dim(), self.m);
+        ws.ensure(self.m);
         if x.sparse {
             x.compact();
         }
-        self.permute(x, Perm::ColToLabel);
-        self.btran_u(x);
-        self.end_stage(x, BU, (self.l.len() > 0).then_some(BL));
-        self.btran_r(x);
+        self.permute(ws, x, Perm::ColToLabel);
+        self.btran_u(x, ws);
+        self.end_stage(ws, x, BU, (self.l.len() > 0).then_some(BL));
+        self.btran_r(x, ws);
         if self.l.len() > 0 {
-            self.btran_l(x);
-            self.end_stage(x, BL, None);
+            self.btran_l(x, ws);
+            self.end_stage(ws, x, BL, None);
         }
-        self.permute(x, Perm::LabelToRow);
+        self.permute(ws, x, Perm::LabelToRow);
         x.tidy(self.params.drop_tol);
     }
 
-    fn ftran_l(&mut self, x: &mut SparseVec) {
+    fn ftran_l(&self, x: &mut SparseVec, ws: &mut SolveWs) {
         let (ls, li, lv) = (&self.lc_start, &self.l.idx, &self.l.val);
-        if self.use_hyper(x, FL) {
-            reach(&x.idx, |j| (ls[j], ls[j + 1]), li, &mut self.mark, &mut self.stack, &mut self.list);
+        if self.use_hyper(ws, x, FL) {
+            reach(&x.idx, |j| (ls[j], ls[j + 1]), li, &mut ws.mark, &mut ws.stack, &mut ws.list);
             let val = &mut x.val;
-            for &j in self.list.iter().rev() {
+            for &j in ws.list.iter().rev() {
                 let xj = val[j];
                 if xj == 0.0 {
                     continue;
@@ -654,7 +689,7 @@ impl LuFactor {
                     val[li[t] as usize] -= lv[t] * xj;
                 }
             }
-            std::mem::swap(&mut x.idx, &mut self.list);
+            std::mem::swap(&mut x.idx, &mut ws.list);
         } else {
             let val = &mut x.val;
             let mut cnt = 0;
@@ -669,11 +704,11 @@ impl LuFactor {
                 }
             }
             x.sparse = false;
-            self.record(FL, cnt);
+            self.record(ws, FL, cnt);
         }
     }
 
-    fn ftran_r(&mut self, x: &mut SparseVec) {
+    fn ftran_r(&self, x: &mut SparseVec, _ws: &mut SolveWs) {
         let r = &self.r;
         for e in 0..r.len() {
             let mut dot = 0.0;
@@ -692,20 +727,20 @@ impl LuFactor {
         }
     }
 
-    fn ftran_u(&mut self, x: &mut SparseVec) {
+    fn ftran_u(&self, x: &mut SparseVec, ws: &mut SolveWs) {
         let uc = &self.uc;
         let diag = &self.diag;
-        if self.use_hyper(x, FU) {
+        if self.use_hyper(ws, x, FU) {
             reach(
                 &x.idx,
                 |j| (uc.start[j], uc.start[j] + uc.len[j]),
                 &uc.idx,
-                &mut self.mark,
-                &mut self.stack,
-                &mut self.list,
+                &mut ws.mark,
+                &mut ws.stack,
+                &mut ws.list,
             );
             let val = &mut x.val;
-            for &j in self.list.iter().rev() {
+            for &j in ws.list.iter().rev() {
                 let xj = val[j];
                 if xj == 0.0 {
                     continue;
@@ -716,7 +751,7 @@ impl LuFactor {
                     val[uc.idx[t] as usize] -= uc.val[t] * xj;
                 }
             }
-            std::mem::swap(&mut x.idx, &mut self.list);
+            std::mem::swap(&mut x.idx, &mut ws.list);
         } else {
             let val = &mut x.val;
             let mut cnt = 0;
@@ -736,24 +771,24 @@ impl LuFactor {
                 }
             }
             x.sparse = false;
-            self.record(FU, cnt);
+            self.record(ws, FU, cnt);
         }
     }
 
-    fn btran_u(&mut self, x: &mut SparseVec) {
+    fn btran_u(&self, x: &mut SparseVec, ws: &mut SolveWs) {
         let ur = &self.ur;
         let diag = &self.diag;
-        if self.use_hyper(x, BU) {
+        if self.use_hyper(ws, x, BU) {
             reach(
                 &x.idx,
                 |i| (ur.start[i], ur.start[i] + ur.len[i]),
                 &ur.idx,
-                &mut self.mark,
-                &mut self.stack,
-                &mut self.list,
+                &mut ws.mark,
+                &mut ws.stack,
+                &mut ws.list,
             );
             let val = &mut x.val;
-            for &i in self.list.iter().rev() {
+            for &i in ws.list.iter().rev() {
                 let xi = val[i];
                 if xi == 0.0 {
                     continue;
@@ -764,7 +799,7 @@ impl LuFactor {
                     val[ur.idx[t] as usize] -= ur.val[t] * xi;
                 }
             }
-            std::mem::swap(&mut x.idx, &mut self.list);
+            std::mem::swap(&mut x.idx, &mut ws.list);
         } else {
             let val = &mut x.val;
             let mut cnt = 0;
@@ -784,11 +819,11 @@ impl LuFactor {
                 }
             }
             x.sparse = false;
-            self.record(BU, cnt);
+            self.record(ws, BU, cnt);
         }
     }
 
-    fn btran_r(&mut self, x: &mut SparseVec) {
+    fn btran_r(&self, x: &mut SparseVec, _ws: &mut SolveWs) {
         let r = &self.r;
         for e in (0..r.len()).rev() {
             let xp = x.val[r.piv[e]];
@@ -807,12 +842,12 @@ impl LuFactor {
         }
     }
 
-    fn btran_l(&mut self, x: &mut SparseVec) {
+    fn btran_l(&self, x: &mut SparseVec, ws: &mut SolveWs) {
         let (ls, li, lv) = (&self.lr_start, &self.lr_idx, &self.lr_val);
-        if self.use_hyper(x, BL) {
-            reach(&x.idx, |i| (ls[i], ls[i + 1]), li, &mut self.mark, &mut self.stack, &mut self.list);
+        if self.use_hyper(ws, x, BL) {
+            reach(&x.idx, |i| (ls[i], ls[i + 1]), li, &mut ws.mark, &mut ws.stack, &mut ws.list);
             let val = &mut x.val;
-            for &i in self.list.iter().rev() {
+            for &i in ws.list.iter().rev() {
                 let xi = val[i];
                 if xi == 0.0 {
                     continue;
@@ -821,7 +856,7 @@ impl LuFactor {
                     val[li[t] as usize] -= lv[t] * xi;
                 }
             }
-            std::mem::swap(&mut x.idx, &mut self.list);
+            std::mem::swap(&mut x.idx, &mut ws.list);
         } else {
             let val = &mut x.val;
             let mut cnt = 0;
@@ -836,7 +871,7 @@ impl LuFactor {
                 }
             }
             x.sparse = false;
-            self.record(BL, cnt);
+            self.record(ws, BL, cnt);
         }
     }
 
@@ -851,6 +886,19 @@ impl LuFactor {
         }
         let alpha_p = self.alpha.val[p];
         self.update_with_alpha(p, alpha_p)
+    }
+
+    /// Replace basis column `p` by the column whose [`ftran_ws`](Self::ftran_ws)
+    /// produced `spike` (and the result `alpha_p` at position `p`).
+    pub(crate) fn update_with_spike(&mut self, p: usize, spike: &SparseVec, alpha_p: f64) -> Result<(), UpdateError> {
+        copy_vec(&mut self.spike, spike);
+        self.have_spike = true;
+        let r = self.update_with_alpha(p, alpha_p);
+        if r.is_err() {
+            self.have_spike = false;
+            self.spike.clear();
+        }
+        r
     }
 
     /// As [`update`](Self::update), with the caller supplying `alpha_p`, the
