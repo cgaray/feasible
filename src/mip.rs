@@ -12,7 +12,9 @@
 
 use std::time::Instant;
 
+use crate::engine::{Engine, Stop};
 use crate::lpdata::LpData;
+use crate::lu::LuFactor;
 use crate::model::Model;
 use crate::simplex::{LpParams, LpResult, LpStatus, solve_lp};
 use crate::solution::{BasisStatus as St, Branching, Limit, NodeSelection, Options, Outcome, Solution, SolveError, Stats};
@@ -63,6 +65,8 @@ struct BranchAndBound<'a> {
     stats: Stats,
     dive_iterations: u64,
     pool: Vec<Node>,
+    /// Persistent LP engine reused across nodes.
+    eng: Engine<'a, LuFactor>,
 }
 
 pub(crate) fn solve(
@@ -221,7 +225,9 @@ fn branch_and_bound(
         stats: Stats::default(),
         dive_iterations: 0,
         pool: Vec::new(),
+        eng: Engine::new(data, params, LuFactor::new(), None, None),
     };
+    bb.eng.cheap_terminal = true;
     bb.run()
 }
 
@@ -242,10 +248,20 @@ impl<'a> BranchAndBound<'a> {
     }
 
     fn lp(&mut self, lb: &[f64], ub: &[f64], basis: Option<&[St]>, iter_limit: Option<u64>) -> Result<LpResult, SolveError> {
-        let mut p = self.params.clone();
         let left = self.params.iteration_limit.saturating_sub(self.stats.iterations);
-        p.iteration_limit = iter_limit.map_or(left, |l| l.min(left));
-        let r = solve_lp(self.data, &p, Some((lb, ub)), basis, self.cutoff())?;
+        let limit = iter_limit.map_or(left, |l| l.min(left));
+        let cutoff = self.cutoff();
+        let r = match self.eng.resolve(lb, ub, basis, cutoff, limit) {
+            Ok(status) => self.eng.result(status),
+            Err(Stop::IterationLimit) => self.eng.result(LpStatus::IterationLimit),
+            Err(Stop::TimeLimit) => self.eng.result(LpStatus::TimeLimit),
+            Err(Stop::Numerical) => {
+                // fall back to a fresh one-shot solve
+                let mut p = self.params.clone();
+                p.iteration_limit = limit;
+                solve_lp(self.data, &p, Some((lb, ub)), basis, cutoff)?
+            }
+        };
         self.stats.iterations += r.iterations;
         Ok(r)
     }

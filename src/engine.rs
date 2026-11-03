@@ -199,6 +199,19 @@ pub(crate) struct Engine<'a, F: Factor> {
     /// Magnitude multiplier and RNG state for cost perturbations.
     perturb_scale: f64,
     seed: u64,
+    /// Dual tolerances before polishing.
+    base_dtol: Vec<f64>,
+    /// Iteration count at which the current solve must stop.
+    iter_cap: u64,
+    /// Iteration count at the start of the current solve.
+    iter_start: u64,
+    /// Whether the factorization matches `head`.
+    factored: bool,
+    /// Number of from-scratch recomputations of x and d.
+    recomputes: u64,
+    /// Use a recomputation instead of a refactorization before terminal
+    /// decisions (cheaper for short re-solves in branch-and-bound).
+    pub cheap_terminal: bool,
     // work storage
     rho: WorkVec,
     col: WorkVec,
@@ -212,6 +225,8 @@ pub(crate) struct Engine<'a, F: Factor> {
     bcol_val: Vec<f64>,
     cands: Vec<(usize, f64, f64)>,
     flips: Vec<usize>,
+    bfrt: Vec<(f64, f64, usize, f64)>,
+    sufmin: Vec<f64>,
 }
 
 impl<'a, F: Factor> Engine<'a, F> {
@@ -256,7 +271,7 @@ impl<'a, F: Factor> Engine<'a, F> {
         Engine {
             data,
             params,
-            dtol,
+            dtol: dtol.clone(),
             m,
             nt,
             orig_lb: lb.clone(),
@@ -284,6 +299,12 @@ impl<'a, F: Factor> Engine<'a, F> {
             allow_shift: true,
             perturb_scale: 1.0,
             seed: 0x2545F4914F6CDD1D,
+            base_dtol: dtol.clone(),
+            iter_cap: params.iteration_limit,
+            iter_start: 0,
+            factored: false,
+            recomputes: 0,
+            cheap_terminal: false,
             rho: WorkVec::new(m),
             col: WorkVec::new(m),
             tau: WorkVec::new(m),
@@ -296,6 +317,8 @@ impl<'a, F: Factor> Engine<'a, F> {
             bcol_val: Vec::new(),
             cands: Vec::new(),
             flips: Vec::new(),
+            bfrt: Vec::new(),
+            sufmin: Vec::new(),
         }
     }
 
@@ -355,9 +378,11 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
             match self.factor.factorize(self.m, &self.bcol_start, &self.bcol_idx, &self.bcol_val) {
                 Ok(()) => {
+                    self.factored = true;
                     self.compute_primal();
                     self.compute_dual();
                     self.fresh = true;
+                    self.recomputes += 1;
                     return;
                 }
                 Err((bad, free_rows)) => {
@@ -391,6 +416,20 @@ impl<'a, F: Factor> Engine<'a, F> {
         self.head = (0..self.m).collect();
         self.w.fill(1.0);
         self.refactor();
+    }
+
+    /// Recompute primal values and reduced costs from scratch with the
+    /// current factors (which are stability-checked on every update); a
+    /// cheaper alternative to refactoring before a terminal decision.
+    fn refresh(&mut self) {
+        if !self.cheap_terminal || self.factor.needs_refactor() {
+            self.refactor();
+            return;
+        }
+        self.compute_primal();
+        self.compute_dual();
+        self.fresh = true;
+        self.recomputes += 1;
     }
 
     fn nearest_status(&self, k: usize) -> St {
@@ -460,9 +499,15 @@ impl<'a, F: Factor> Engine<'a, F> {
         }
         self.row_idx.clear();
         let m = self.m;
-        let rho_nnz = if self.rho.sparse { self.rho.idx.len() } else { m };
         let d = self.data;
-        if self.rho.sparse && (rho_nnz as f64) < 0.1 * m as f64 {
+        // row-wise cost: entries of the rows in rho's pattern; column-wise
+        // cost: all entries plus all columns
+        let row_cost: usize = if self.rho.sparse {
+            self.rho.idx.iter().map(|&i| d.row_start[i + 1] - d.row_start[i] + 1).sum()
+        } else {
+            usize::MAX
+        };
+        if row_cost < (d.row_idx.len() + self.nt) / 2 {
             // row-wise
             for t in 0..self.rho.idx.len() {
                 let i = self.rho.idx[t];
@@ -506,7 +551,7 @@ impl<'a, F: Factor> Engine<'a, F> {
     }
 
     fn check_limits(&self) -> Result<(), Stop> {
-        if self.iterations >= self.params.iteration_limit {
+        if self.iterations >= self.iter_cap {
             return Err(Stop::IterationLimit);
         }
         let c = self.limit_checks.get().wrapping_add(1);
@@ -632,9 +677,9 @@ impl<'a, F: Factor> Engine<'a, F> {
         let mut seen_refactors = u64::MAX;
         loop {
             self.check_limits()?;
-            if self.diag.refactors != seen_refactors {
+            if self.recomputes != seen_refactors {
                 // fresh reduced costs: restore dual feasibility if it was lost
-                seen_refactors = self.diag.refactors;
+                seen_refactors = self.recomputes;
                 self.repair_dual();
             }
             if self.iterations % 8 == 0 {
@@ -691,7 +736,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
             if p == NONE {
                 if !self.fresh {
-                    self.refactor();
+                    self.refresh();
                     continue;
                 }
                 if !self.taboo_list.is_empty() {
@@ -749,44 +794,54 @@ impl<'a, F: Factor> Engine<'a, F> {
             let mut slope = delta.abs();
             self.flips.clear();
             let mut q = NONE;
-            let mut remaining: Vec<(usize, f64, f64)> = std::mem::take(&mut self.cands);
-            while !remaining.is_empty() {
-                // Harris bound over the remaining candidates
-                let mut tmax = f64::INFINITY;
-                for &(k, dk, beta) in &remaining {
-                    let r = if self.stat[k] == St::Free { 0.0 } else { (dk + tol_dj.copysign(beta)) / beta };
-                    tmax = tmax.min(r);
-                }
-                // dual infeasible candidates (beyond tolerance) give tmax < 0
-                let tmax = tmax.max(0.0);
-                // group of candidates with ratio <= tmax
+            // Sort candidates by ratio once; the Harris bound over the
+            // remaining candidates is a suffix minimum of the relaxed ratios.
+            let mut bf = std::mem::take(&mut self.bfrt);
+            bf.clear();
+            for &(k, dk, beta) in &self.cands {
+                let (r, h) = if self.stat[k] == St::Free {
+                    (0.0, 0.0)
+                } else {
+                    ((dk / beta).max(0.0), ((dk + tol_dj.copysign(beta)) / beta).max(0.0))
+                };
+                bf.push((r, h, k, beta));
+            }
+            bf.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut sufmin = std::mem::take(&mut self.sufmin);
+            sufmin.clear();
+            sufmin.resize(bf.len() + 1, f64::INFINITY);
+            for t in (0..bf.len()).rev() {
+                sufmin[t] = sufmin[t + 1].min(bf[t].1);
+            }
+            let mut i = 0;
+            while i < bf.len() {
+                let tmax = sufmin[i];
+                // group: candidates i..j with ratio <= tmax
+                let mut j = i;
                 let mut reduction = 0.0;
                 let mut best_k = NONE;
                 let mut best_beta = 0.0;
-                for &(k, dk, beta) in &remaining {
-                    let ratio = if self.stat[k] == St::Free { 0.0 } else { (dk / beta).max(0.0) };
-                    if ratio <= tmax {
-                        reduction += beta.abs() * (self.ub[k] - self.lb[k]);
-                        if beta.abs() > piv && beta.abs() > best_beta {
-                            best_beta = beta.abs();
-                            best_k = k;
-                        }
+                while j < bf.len() && bf[j].0 <= tmax {
+                    let (_, _, k, beta) = bf[j];
+                    reduction += beta.abs() * (self.ub[k] - self.lb[k]);
+                    if beta.abs() > piv && beta.abs() > best_beta {
+                        best_beta = beta.abs();
+                        best_k = k;
                     }
+                    j += 1;
+                }
+                if j == i {
+                    // cannot happen (tmax >= ratio of candidate i); guard anyway
+                    j = i + 1;
                 }
                 // Flip the group only if the leaving variable stays clearly
                 // infeasible afterwards; otherwise pivot within the group.
                 if slope - reduction > self.params.tol_bnd && reduction.is_finite() {
-                    // flip the whole group and continue
                     slope -= reduction;
-                    remaining.retain(|&(k, dk, beta)| {
-                        let ratio = if self.stat[k] == St::Free { 0.0 } else { (dk / beta).max(0.0) };
-                        if ratio <= tmax {
-                            self.flips.push(k);
-                            false
-                        } else {
-                            true
-                        }
-                    });
+                    for t in i..j {
+                        self.flips.push(bf[t].2);
+                    }
+                    i = j;
                     continue;
                 }
                 if best_k == NONE {
@@ -796,10 +851,11 @@ impl<'a, F: Factor> Engine<'a, F> {
                 q = best_k;
                 break;
             }
-            self.cands = remaining;
+            self.bfrt = bf;
+            self.sufmin = sufmin;
             if q == NONE {
                 if !self.fresh {
-                    self.refactor();
+                    self.refresh();
                     continue;
                 }
                 if small_cands > 0 {
@@ -954,7 +1010,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
             if q == NONE {
                 if !self.fresh {
-                    self.refactor();
+                    self.refresh();
                     continue;
                 }
                 if !self.ptaboo_list.is_empty() {
@@ -1044,7 +1100,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
             if p == NONE {
                 if !self.fresh {
-                    self.refactor();
+                    self.refresh();
                     continue;
                 }
                 if self.verify_unbounded(q, dir) {
@@ -1092,7 +1148,77 @@ impl<'a, F: Factor> Engine<'a, F> {
     /// termination of the dual simplex; it disables cost perturbation.
     pub fn run(&mut self, cutoff: f64) -> Result<LpStatus, Stop> {
         self.refactor();
+        self.run_core(cutoff)
+    }
 
+    /// Re-solve with new column bounds, reusing the current factorization
+    /// unless `basis` has a different set of basic variables.
+    pub fn resolve(
+        &mut self,
+        col_lb: &[f64],
+        col_ub: &[f64],
+        basis: Option<&[St]>,
+        cutoff: f64,
+        iteration_limit: u64,
+    ) -> Result<LpStatus, Stop> {
+        let m = self.m;
+        self.iter_start = self.iterations;
+        self.iter_cap = self.iterations.saturating_add(iteration_limit);
+        // reset per-solve state
+        self.cost.copy_from_slice(&self.data.c);
+        self.perturbed = false;
+        self.perturb_scale = 1.0;
+        self.dtol.copy_from_slice(&self.base_dtol);
+        self.shifts.clear();
+        for &t in &self.taboo_list {
+            self.taboo[t] = false;
+        }
+        self.taboo_list.clear();
+        for &t in &self.ptaboo_list {
+            self.ptaboo[t] = false;
+        }
+        self.ptaboo_list.clear();
+        // bounds
+        self.orig_lb[..m].copy_from_slice(&self.data.lb[..m]);
+        self.orig_ub[..m].copy_from_slice(&self.data.ub[..m]);
+        self.orig_lb[m..].copy_from_slice(col_lb);
+        self.orig_ub[m..].copy_from_slice(col_ub);
+        self.lb.copy_from_slice(&self.orig_lb);
+        self.ub.copy_from_slice(&self.orig_ub);
+        // basis
+        let mut need_refactor = !self.factored;
+        if let Some(b) = basis {
+            if b.len() == self.nt && b.iter().filter(|&&s| s == St::Basic).count() == m {
+                let same = (0..self.nt).all(|k| (b[k] == St::Basic) == (self.stat[k] == St::Basic));
+                if !same {
+                    self.head = (0..self.nt).filter(|&k| b[k] == St::Basic).collect();
+                    self.pos_of.fill(NONE);
+                    for (p, &k) in self.head.iter().enumerate() {
+                        self.pos_of[k] = p;
+                    }
+                    self.w.fill(1.0);
+                    need_refactor = true;
+                }
+                self.stat.copy_from_slice(b);
+            }
+        }
+        for k in 0..self.nt {
+            if self.stat[k] != St::Basic {
+                self.stat[k] = nonbasic_status(self.lb[k], self.ub[k], self.stat[k]);
+            }
+        }
+        if need_refactor {
+            self.refactor();
+        } else {
+            self.compute_primal();
+            self.compute_dual();
+            self.fresh = false;
+            self.recomputes += 1;
+        }
+        self.run_core(cutoff)
+    }
+
+    fn run_core(&mut self, cutoff: f64) -> Result<LpStatus, Stop> {
         if !self.flip_to_dual_feasible() {
             match self.dual_phase1()? {
                 true => {}
@@ -1416,6 +1542,19 @@ impl<'a, F: Factor> Engine<'a, F> {
 
     pub fn iterations(&self) -> u64 {
         self.iterations
+    }
+
+    /// Result of the last solve (iterations counted since its start).
+    pub fn result(&self, status: LpStatus) -> LpResult {
+        let mut x = self.x.clone();
+        let mut d = self.d.clone();
+        for v in x.iter_mut().chain(d.iter_mut()) {
+            if v.abs() < 1e-12 {
+                *v = 0.0;
+            }
+        }
+        let obj = (0..self.nt).map(|k| self.data.c[k] * x[k]).sum();
+        LpResult { status, obj, x, d, stat: self.stat.clone(), iterations: self.iterations - self.iter_start }
     }
 
     pub fn into_result(self, status: LpStatus) -> LpResult {
