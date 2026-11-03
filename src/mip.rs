@@ -1233,7 +1233,72 @@ impl<'a> Worker<'a> {
         self.sh.cv.notify_one();
     }
 
+    /// Feasibility Jump on a spare worker while the root is processed;
+    /// after each feasible point, search again with an objective cutoff.
+    fn run_fj(&mut self) {
+        let limit = self.opts.time_limit.map_or(40.0, |t| t.as_secs_f64());
+        let budget = std::time::Duration::from_secs_f64((0.05 * limit).clamp(0.3, 2.0));
+        let mut deadline = Instant::now() + budget;
+        if let Some(d) = self.params.deadline {
+            deadline = deadline.min(d);
+        }
+        let mut model = self.orig.clone();
+        let obj: crate::LinExpr = (0..self.n).map(|j| crate::Var(j) * self.orig.cols[j].obj).sum();
+        let mut cut_row: Option<crate::Constr> = None;
+        for round in 0..20u64 {
+            if Instant::now() >= deadline {
+                return;
+            }
+            let seed = 0x9E37_79B9 ^ (self.id as u64) ^ (round << 32);
+            let Some(x) = crate::fj::feasibility_jump(&model, deadline, 20_000_000, seed) else { return };
+            // complete the point: fix the integers, solve the LP over the rest
+            let mut sub = self.orig.clone();
+            for j in 0..self.n {
+                if self.is_int[j] {
+                    sub.set_bounds(crate::Var(j), x[j]);
+                }
+            }
+            let o = Options {
+                relax_integrality: true,
+                mip_start: None,
+                warm_start: None,
+                threads: 1,
+                lp_threads: 1,
+                concurrent: false,
+                verbose: false,
+                time_limit: Some(budget),
+                ..self.opts.clone()
+            };
+            let xm = match sub.solve(&o) {
+                Ok(crate::Outcome::Optimal(sol)) => sol.values().to_vec(),
+                _ => x,
+            };
+            let xi: Vec<f64> = (0..self.n).map(|j| xm[j] / self.data.col_scale[j]).collect();
+            if self.try_incumbent(&xi) && self.opts.verbose {
+                eprintln!("feasibility jump found an incumbent");
+            }
+            // ask for a strictly better objective next time
+            let z = self.to_user(self.z_inc());
+            if !z.is_finite() {
+                return;
+            }
+            let delta = 1e-4 * z.abs().max(1.0);
+            let off = self.orig.obj_offset;
+            let b = match self.orig.sense {
+                crate::Sense::Minimize => (f64::NEG_INFINITY, z - delta - off),
+                crate::Sense::Maximize => (z + delta - off, f64::INFINITY),
+            };
+            match cut_row {
+                Some(c) => model.set_constr_bounds(c, b),
+                None => cut_row = Some(model.add_constr(obj.clone(), b)),
+            }
+        }
+    }
+
     fn run(&mut self) {
+        if self.id == 1 && self.opts.heuristic_depth == 0 && !self.has_incumbent() {
+            self.run_fj();
+        }
         let mut lb = vec![0.0; self.n];
         let mut ub = vec![0.0; self.n];
         let mut next: Option<Node> = None;
