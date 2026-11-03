@@ -40,7 +40,11 @@ fn main() -> ExitCode {
             "--no-presolve" => opts.presolve = false,
             "--no-concurrent" => opts.concurrent = false,
             "--threads" => {
-                opts.threads = it.next().and_then(|s| s.parse().ok()).expect("--threads needs a number");
+                // total thread budget: MIP workers and the threads of one LP
+                // solve (PAMI helpers); 1 means fully serial
+                let t: usize = it.next().and_then(|s| s.parse().ok()).expect("--threads needs a number");
+                opts.threads = t;
+                opts.lp_threads = t;
             }
             "--fixed-mps" => fixed = true,
             "--verbose" => opts.verbose = true,
@@ -201,5 +205,9 @@ fn report_violations(model: &glpk_rs::Model, sol: &glpk_rs::Solution) {
             gap_terms = gap_terms.max((d * xv).abs());
         }
         println!("check_dual_viol: {dv:.3e}");
+        if let Some(b) = sol.certified_bound() {
+            let gap = (sol.objective() - b).abs() / (1.0 + sol.objective().abs());
+            println!("certified_bound: {b:.15e} (relative gap to objective {gap:.2e})");
+        }
     }
 }

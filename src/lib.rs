@@ -21,6 +21,7 @@
 //! ```
 
 mod basis;
+mod certify;
 mod cuts;
 mod engine;
 pub mod io;

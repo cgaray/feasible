@@ -209,6 +209,9 @@ pub(crate) fn solve(
             start.elapsed().as_secs_f64()
         );
     }
+    if res.status == ipm::Status::Abandoned {
+        return Err(crate::SolveError::Numerical("barrier abandoned: normal-equations factor too large".into()));
+    }
     if res.status == ipm::Status::TimeLimit {
         return Ok(LpResult {
             status: LpStatus::TimeLimit,
