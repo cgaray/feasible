@@ -64,6 +64,8 @@ cargo run --release --example solve -- FILE[.mps|.lp][.gz] [--time-limit S] [--t
 - Root cutting planes: Gomory mixed-integer cuts and complemented MIR with row
   aggregation (Marchand & Wolsey 2001), parallelism filtering, purging of
   non-binding cuts.
+- MIP starts (`Options::mip_start`): a known solution is completed by an LP
+  and used as the initial incumbent / cutoff.
 - Primal heuristics: simple rounding, fractional diving, feasibility pump
   (Fischetti, Glover & Lodi 2005), RINS (Danna, Rothberg & Le Pape 2005),
   RENS (Berthold 2014).

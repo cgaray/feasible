@@ -63,6 +63,13 @@ pub struct Options {
     pub cuts: bool,
     /// Worker threads for the MIP tree search (0 = number of cores, max 16).
     pub threads: usize,
+    /// A known solution (values for all variables, model order) to start the
+    /// MIP search from. Its integer values are fixed and the remaining LP is
+    /// solved to complete it; if feasible, it serves as the initial incumbent.
+    pub mip_start: Option<Vec<f64>>,
+    /// Objective cutoff for the MIP search, in the model's sense (internal).
+    #[doc(hidden)]
+    pub cutoff: Option<f64>,
     /// Race several LP variants (presolve on/off, perturbation seeds) in
     /// parallel threads and return the first result (LPs only).
     pub concurrent: bool,
@@ -99,6 +106,8 @@ impl Default for Options {
             threads: 0,
             heuristic_depth: 0,
             concurrent: true,
+            mip_start: None,
+            cutoff: None,
             lp_seed: 0x2545F4914F6CDD1D,
             interrupt: None,
             verbose: false,

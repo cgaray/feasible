@@ -419,7 +419,10 @@ fn branch_and_bound(
         pool: Mutex::new(pool),
         cv: Condvar::new(),
         incumbent: Mutex::new(None),
-        z_inc: AtomicU64::new(f64::INFINITY.to_bits()),
+        // an objective cutoff (MIP start) acts as the initial incumbent value
+        z_inc: AtomicU64::new(
+            opts.cutoff.map_or(f64::INFINITY, |c| data.sign * (c - model.obj_offset) + 1e-9 * (1.0 + c.abs())).to_bits(),
+        ),
         bounds: RwLock::new((glb, gub)),
         pc: Mutex::new(Pc { sum: [vec![0.0; n], vec![0.0; n]], cnt: [vec![0; n], vec![0; n]], tot: [0.0; 2], tot_cnt: [0; 2] }),
         root: Mutex::new(None),

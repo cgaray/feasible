@@ -21,6 +21,11 @@ impl Model {
             t => t,
         };
         let is_lp = !self.has_integers() || opts.relax_integrality;
+        if !is_lp {
+            if let Some(start) = opts.mip_start.as_ref() {
+                return self.solve_from_start(start, opts);
+            }
+        }
         if opts.concurrent && is_lp && threads > 1 && opts.warm_start.is_none() && self.num_constrs() + self.num_vars() >= 1000 {
             return self.solve_concurrent(opts, threads.min(4));
         }
@@ -109,6 +114,34 @@ impl Model {
 }
 
 impl Model {
+    /// MIP solve from a user-provided start: complete it by fixing its
+    /// integer values and solving the LP, then search with its objective as
+    /// cutoff; the start is returned if nothing better exists.
+    fn solve_from_start(&self, start: &[f64], opts: &Options) -> Result<Outcome, SolveError> {
+        let base = Options { mip_start: None, ..opts.clone() };
+        if start.len() != self.num_vars() {
+            return self.solve(&base);
+        }
+        let mut fixed = self.clone();
+        for v in self.vars() {
+            if self.is_integer(v) {
+                let (l, u) = self.bounds(v);
+                fixed.set_bounds(v, start[v.0].round().clamp(l, u));
+            }
+        }
+        let lp_opts = Options { relax_integrality: true, ..base.clone() };
+        let start_sol = match fixed.solve(&lp_opts)? {
+            Outcome::Optimal(sol) => sol,
+            _ => return self.solve(&base), // infeasible start: ignore it
+        };
+        let search = Options { cutoff: Some(start_sol.objective()), ..base };
+        Ok(match self.solve(&search)? {
+            Outcome::Infeasible => Outcome::Optimal(start_sol),
+            Outcome::Stopped { limit, best: None } => Outcome::Stopped { limit, best: Some(start_sol) },
+            other => other,
+        })
+    }
+
     /// Race LP variants in parallel; the first finished result wins and the
     /// others are interrupted.
     fn solve_concurrent(&self, opts: &Options, k: usize) -> Result<Outcome, SolveError> {

@@ -595,3 +595,31 @@ fn presolve_matches_and_restores_duals_and_basis() {
     }
     assert!(compared > 100, "only {compared} optimal instances");
 }
+
+#[test]
+fn mip_start_keeps_optimum() {
+    let mut rng = Rng(4242);
+    for trial in 0..150 {
+        let n = rng.int(2, 6) as usize;
+        let sense = if rng.chance(0.5) { Sense::Minimize } else { Sense::Maximize };
+        let mut model = Model::new(sense);
+        let vars: Vec<Var> = (0..n).map(|_| model.add_int_var((-2.0, 4.0), rng.int(-5, 5) as f64)).collect();
+        let c = model.add_var((0.0, 10.0), rng.int(-3, 3) as f64);
+        for _ in 0..rng.int(1, 4) {
+            let mut e = glpk_rs::LinExpr::new();
+            for &v in &vars {
+                e.add_term(v, rng.int(-4, 4) as f64);
+            }
+            e.add_term(c, 1.0);
+            model.add_constr(e, (f64::NEG_INFINITY, rng.int(0, 12) as f64));
+        }
+        let base = Options { mip_gap: 0.0, ..Options::default() };
+        let Outcome::Optimal(opt) = model.solve(&base).unwrap() else { continue };
+        // start from the optimum and from an arbitrary (maybe infeasible) point
+        for start in [opt.values().to_vec(), vec![1.0; n + 1]] {
+            let o = Options { mip_start: Some(start), ..base.clone() };
+            let s = model.solve(&o).unwrap().into_optimal().unwrap_or_else(|| panic!("trial {trial}: not optimal"));
+            assert!((s.objective() - opt.objective()).abs() < 1e-6, "trial {trial}: {} vs {}", s.objective(), opt.objective());
+        }
+    }
+}
