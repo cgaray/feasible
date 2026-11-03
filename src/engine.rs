@@ -11,7 +11,14 @@
 //! * row-wise PRICE that exploits a sparse pivot row,
 //! * a dual phase 1 on an auxiliary boxed problem, and
 //! * cost perturbation against degeneracy, followed by a primal phase 2
-//!   clean-up once the perturbation is removed.
+//!   clean-up once the perturbation is removed,
+//! * a dual phase 1 by artificial bounds, with the auxiliary problem as
+//!   fallback, and
+//! * for large problems, std-thread parallelism: the DSE, entering-column
+//!   and bound-flip FTRANs run concurrently, and with >= 1000 rows the dual
+//!   simplex works with suboptimization (PAMI, Huangfu & Hall 2018): several
+//!   candidate rows are BTRANed and PRICEd in parallel per major iteration
+//!   and pivoted on in minor iterations. `LpParams::threads = 1` is serial.
 //!
 //! The basis factorization is accessed through the [`Factor`] trait.
 
@@ -23,13 +30,21 @@ use crate::solution::BasisStatus as St;
 
 const NONE: usize = usize::MAX;
 
-/// Temporary tuning knobs (env `GLPK_RS_K<i>`), for experiments.
-pub(crate) fn knob(i: usize, default: f64) -> f64 {
-    use std::sync::OnceLock;
-    static K: OnceLock<Vec<Option<f64>>> = OnceLock::new();
-    let k = K.get_or_init(|| (0..32).map(|i| std::env::var(format!("GLPK_RS_K{i}")).ok().and_then(|v| v.parse().ok())).collect());
-    k[i].unwrap_or(default)
-}
+/// Problems with at least this many rows use the helper threads for the
+/// DSE FTRAN (when it is slow enough) ...
+const PAR_MIN_ROWS: usize = 200;
+/// ... and the DSE FTRAN overlaps PRICE/CHUZC once it averages this long.
+const PAR_MIN_TAU_SECS: f64 = 20e-6;
+/// PAMI (suboptimization) from this many rows on, with this many candidates.
+const PAMI_MIN_ROWS: usize = 1000;
+const PAMI_CANDIDATES: usize = 4;
+/// A minor iteration needs a candidate merit of at least this fraction of
+/// the best merit of its major iteration.
+const PAMI_MINOR_MERIT: f64 = 0.3;
+/// Update the candidates' pivot rows in parallel above this row length.
+const PAMI_PAR_UPDATE_NNZ: usize = 2000;
+/// Helper threads spin this long (microseconds) for the next job, then park.
+const HELPER_SPIN_US: u64 = 500;
 
 /// Persistent helper threads that run borrowed jobs while the calling
 /// thread does other work (fork-join; std threads only).
@@ -149,7 +164,7 @@ mod helper {
                     _ => {}
                 }
                 n += 1;
-                if n % 64 == 0 && t0.elapsed() > Duration::from_micros(super::knob(15, 500.0) as u64) {
+                if n % 64 == 0 && t0.elapsed() > Duration::from_micros(super::HELPER_SPIN_US) {
                     std::thread::park_timeout(Duration::from_millis(20));
                 } else {
                     std::hint::spin_loop();
@@ -607,7 +622,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             prof_on: std::env::var_os("GLPK_RS_DEBUG").is_some(),
             last_tick: Instant::now(),
             helper: None,
-            par: m >= 200 && knob(13, 1.0) != 0.0 && thread_budget(params) >= 2,
+            par: m >= PAR_MIN_ROWS && thread_budget(params) >= 2,
             tau_time: 0.0,
             pami_k: 0,
             cands: Vec::new(),
@@ -991,8 +1006,8 @@ impl<'a, F: Factor> Engine<'a, F> {
         let mut seen_refactors = u64::MAX;
         self.drop_cands();
         self.pami_k = 0;
-        if self.par && self.m >= knob(17, 1000.0) as usize {
-            self.pami_k = (knob(16, 4.0) as usize).min(thread_budget(self.params));
+        if self.par && self.m >= PAMI_MIN_ROWS {
+            self.pami_k = PAMI_CANDIDATES.min(thread_budget(self.params));
         }
         loop {
             self.check_limits()?;
@@ -1020,7 +1035,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
             }
 
-            if self.params.verbose && self.iterations % (knob(6, 1000.0) as u64) == 0 {
+            if self.params.verbose && self.iterations % 1000 == 0 {
                 let (mut ninf, mut sinf) = (0, 0.0);
                 for pos in 0..self.m {
                     let v = self.primal_infeasible(self.head[pos]);
@@ -1095,7 +1110,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             let (q, small_cands) = if have_row {
                 self.tick(3);
                 self.chuzc(delta, sigma)
-            } else if self.par && self.tau_time > knob(14, 20e-6) && self.helper_ready() {
+            } else if self.par && self.tau_time > PAR_MIN_TAU_SECS && self.helper_ready() {
                 self.tau.clear();
                 {
                     let (tau, rho) = (&mut self.tau, &self.rho);
@@ -1316,7 +1331,7 @@ impl<'a, F: Factor> Engine<'a, F> {
         if self.cand_epoch != self.epoch {
             self.drop_cands();
         }
-        let mut fresh_major = knob(21, 0.0) != 0.0 && !self.cands.is_empty();
+        let mut fresh_major = false;
         loop {
             if self.cands.is_empty() || fresh_major {
                 if !self.pami_major() {
@@ -1338,7 +1353,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                     }
                 }
             }
-            if bi == NONE || (!fresh_major && best < knob(20, 0.3) * self.major_best) {
+            if bi == NONE || (!fresh_major && best < PAMI_MINOR_MERIT * self.major_best) {
                 // new major iteration; still-wanted candidates are reused
                 if fresh_major {
                     self.drop_cands();
@@ -1381,13 +1396,9 @@ impl<'a, F: Factor> Engine<'a, F> {
         // keep only reasonably attractive candidates; reuse the rows of
         // current candidates that are chosen again
         self.major_best = top[0].0;
-        let cut = top[0].0 * knob(18, 0.0);
         let mut old = std::mem::take(&mut self.cands);
         let mut newc = std::mem::take(&mut self.cand_new);
-        for &(score, pos) in &top {
-            if score < cut {
-                break;
-            }
+        for &(_, pos) in &top {
             if let Some(i) = old.iter().position(|c| c.p == pos) {
                 self.cands.push(old.swap_remove(i));
                 continue;
@@ -1470,7 +1481,7 @@ impl<'a, F: Factor> Engine<'a, F> {
         };
         let nthreads = self.helper.as_ref().map_or(0, |h| h.size()) + 1;
         let nc = self.cands.len();
-        if nc > 1 && nthreads > 1 && row.idx.len() > knob(19, 2000.0) as usize {
+        if nc > 1 && nthreads > 1 && row.idx.len() > PAMI_PAR_UPDATE_NNZ {
             let per = nc.div_ceil(nthreads);
             let pool = self.helper.as_ref().unwrap();
             let upd = &upd;
@@ -2226,7 +2237,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 seed ^= seed << 17;
                 (seed >> 11) as f64 / (1u64 << 53) as f64
             };
-            let xi = scale * (knob(3, 1e-7) + knob(4, 1e-7) * self.cost[k].abs()) * (1.0 + rand);
+            let xi = scale * (1e-7 + 1e-7 * self.cost[k].abs()) * (1.0 + rand);
             match self.stat[k] {
                 St::AtLower => self.cost[k] += xi,
                 St::AtUpper => self.cost[k] -= xi,
