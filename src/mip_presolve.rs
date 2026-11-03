@@ -1,0 +1,504 @@
+//! MIP presolve: reductions that keep the column and row spaces, changing
+//! only bounds, row sides and coefficients, so every solution of the reduced
+//! model is a solution of the original one with the same objective value
+//! (postsolve is the identity). Fixed columns and redundant rows are then
+//! removed by the LP presolve.
+//!
+//! * bound tightening from row activities (with integer rounding),
+//! * coefficient tightening for binaries in one-sided rows (Savelsbergh
+//!   1994): `a x + c y <= b` with `y` binary becomes `a x + (c - d) y <= b - d`
+//!   when the row is redundant for `y = 0`, the integer hull of the row is
+//!   unchanged while big-M coefficients shrink,
+//! * dual fixing: a column whose objective and all row locks agree on a
+//!   direction is fixed at that bound,
+//! * probing on binaries (Savelsbergh 1994): both values are propagated;
+//!   a value that propagates to infeasibility fixes the binary, and bounds
+//!   implied by both values are tightened.
+
+use std::time::{Duration, Instant};
+
+use crate::model::{Model, Sense};
+
+/// Work budget of probing (non-zeros visited).
+const PROBE_WORK: u64 = 30_000_000;
+/// Time budget of probing.
+const PROBE_TIME: Duration = Duration::from_millis(1500);
+
+struct Work {
+    rows: Vec<Vec<(usize, f64)>>,
+    /// Rows of each column, with the position of the column in the row.
+    cols: Vec<Vec<(usize, usize)>>,
+    rl: Vec<f64>,
+    ru: Vec<f64>,
+    lb: Vec<f64>,
+    ub: Vec<f64>,
+    is_int: Vec<bool>,
+    /// Costs in minimization sense.
+    cost: Vec<f64>,
+}
+
+/// Activity bounds of a row: finite parts and numbers of infinite terms.
+#[derive(Clone, Copy)]
+struct Act {
+    min: f64,
+    min_inf: u32,
+    max: f64,
+    max_inf: u32,
+}
+
+fn activity(row: &[(usize, f64)], lb: &[f64], ub: &[f64]) -> Act {
+    let mut a = Act { min: 0.0, min_inf: 0, max: 0.0, max_inf: 0 };
+    for &(j, c) in row {
+        let (lo, hi) = if c > 0.0 { (c * lb[j], c * ub[j]) } else { (c * ub[j], c * lb[j]) };
+        if lo.is_finite() {
+            a.min += lo;
+        } else {
+            a.min_inf += 1;
+        }
+        if hi.is_finite() {
+            a.max += hi;
+        } else {
+            a.max_inf += 1;
+        }
+    }
+    a
+}
+
+/// Outcome of propagation.
+#[derive(PartialEq, Eq)]
+enum Prop {
+    Ok,
+    Infeasible,
+}
+
+impl Work {
+    fn new(model: &Model) -> Work {
+        let m = model.rows.len();
+        let n = model.cols.len();
+        let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
+        let mut cols: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+        for (j, col) in model.cols.iter().enumerate() {
+            for &(i, a) in &col.coefs {
+                if a != 0.0 {
+                    cols[j].push((i, rows[i].len()));
+                    rows[i].push((j, a));
+                }
+            }
+        }
+        let sign = if model.sense == Sense::Maximize { -1.0 } else { 1.0 };
+        let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
+        let mut lb: Vec<f64> = model.cols.iter().map(|c| c.lb).collect();
+        let mut ub: Vec<f64> = model.cols.iter().map(|c| c.ub).collect();
+        for j in 0..n {
+            if is_int[j] {
+                lb[j] = (lb[j] - 1e-6).ceil();
+                ub[j] = (ub[j] + 1e-6).floor();
+            }
+        }
+        Work {
+            rows,
+            cols,
+            rl: model.rows.iter().map(|r| r.lb).collect(),
+            ru: model.rows.iter().map(|r| r.ub).collect(),
+            lb,
+            ub,
+            is_int,
+            cost: model.cols.iter().map(|c| sign * c.obj).collect(),
+        }
+    }
+
+    fn is_binary(&self, j: usize, lb: &[f64], ub: &[f64]) -> bool {
+        self.is_int[j] && lb[j] == 0.0 && ub[j] == 1.0
+    }
+
+    /// Propagate row activities from the rows in `queue` on bounds `lb`/`ub`;
+    /// newly changed columns are appended to `changed` (if given). Returns
+    /// `Infeasible` if a row or a column domain becomes empty.
+    #[allow(clippy::too_many_arguments)]
+    fn propagate(
+        &self,
+        lb: &mut [f64],
+        ub: &mut [f64],
+        queue: &mut Vec<usize>,
+        in_queue: &mut [bool],
+        mut changed: Option<&mut Vec<usize>>,
+        work: &mut u64,
+        work_limit: u64,
+    ) -> Prop {
+        let mut head = 0;
+        let mut result = Prop::Ok;
+        while head < queue.len() {
+            let i = queue[head];
+            head += 1;
+            in_queue[i] = false;
+            if result == Prop::Infeasible || *work > work_limit {
+                continue;
+            }
+            let row = &self.rows[i];
+            *work += 2 * row.len() as u64;
+            let act = activity(row, lb, ub);
+            let (rl, ru) = (self.rl[i], self.ru[i]);
+            let scale = 1.0 + rl.abs().min(ru.abs()).min(1e6);
+            if act.min_inf == 0 && act.min > ru + 1e-6 * scale || act.max_inf == 0 && act.max < rl - 1e-6 * scale {
+                result = Prop::Infeasible;
+                continue;
+            }
+            let useful_u = ru.is_finite() && act.min_inf <= 1;
+            let useful_l = rl.is_finite() && act.max_inf <= 1;
+            if !useful_u && !useful_l {
+                continue;
+            }
+            for &(j, a) in row {
+                if a.abs() < 1e-7 {
+                    continue;
+                }
+                let (lo, hi) = if a > 0.0 { (a * lb[j], a * ub[j]) } else { (a * ub[j], a * lb[j]) };
+                let mut nl = f64::NEG_INFINITY;
+                let mut nu = f64::INFINITY;
+                if useful_u {
+                    // min activity of the rest
+                    let rest = if lo.is_finite() {
+                        (act.min_inf == 0).then(|| act.min - lo)
+                    } else {
+                        (act.min_inf == 1).then_some(act.min)
+                    };
+                    if let Some(r) = rest {
+                        let v = (ru - r) / a;
+                        if a > 0.0 { nu = nu.min(v) } else { nl = nl.max(v) }
+                    }
+                }
+                if useful_l {
+                    let rest = if hi.is_finite() {
+                        (act.max_inf == 0).then(|| act.max - hi)
+                    } else {
+                        (act.max_inf == 1).then_some(act.max)
+                    };
+                    if let Some(r) = rest {
+                        let v = (rl - r) / a;
+                        if a > 0.0 { nl = nl.max(v) } else { nu = nu.min(v) }
+                    }
+                }
+                let mut tightened = false;
+                if self.is_int[j] {
+                    nl = (nl - 1e-6).ceil();
+                    nu = (nu + 1e-6).floor();
+                }
+                if nl > lb[j] + 1e-6 * (1.0 + lb[j].abs()) && nl.abs() < 1e9 {
+                    lb[j] = nl;
+                    tightened = true;
+                }
+                if nu < ub[j] - 1e-6 * (1.0 + ub[j].abs()) && nu.abs() < 1e9 {
+                    ub[j] = nu;
+                    tightened = true;
+                }
+                if !tightened {
+                    continue;
+                }
+                if lb[j] > ub[j] {
+                    if lb[j] > ub[j] + 1e-6 * (1.0 + ub[j].abs()) || self.is_int[j] {
+                        result = Prop::Infeasible;
+                        break;
+                    }
+                    let mid = 0.5 * (lb[j] + ub[j]);
+                    lb[j] = mid;
+                    ub[j] = mid;
+                }
+                if let Some(ch) = changed.as_deref_mut() {
+                    ch.push(j);
+                }
+                for &(r, _) in &self.cols[j] {
+                    if !in_queue[r] {
+                        in_queue[r] = true;
+                        queue.push(r);
+                    }
+                }
+            }
+        }
+        for &i in &queue[head.min(queue.len())..] {
+            in_queue[i] = false;
+        }
+        queue.clear();
+        result
+    }
+
+    /// Bound tightening on all rows.
+    fn tighten_all(&mut self) -> Prop {
+        let m = self.rows.len();
+        let mut queue: Vec<usize> = (0..m).collect();
+        let mut in_queue = vec![true; m];
+        let (mut lb, mut ub) = (std::mem::take(&mut self.lb), std::mem::take(&mut self.ub));
+        let mut work = 0;
+        let r = self.propagate(&mut lb, &mut ub, &mut queue, &mut in_queue, None, &mut work, 50_000_000);
+        self.lb = lb;
+        self.ub = ub;
+        r
+    }
+
+    /// Coefficient tightening of binaries in one-sided rows; returns the
+    /// number of changed coefficients.
+    fn tighten_coefficients(&mut self) -> usize {
+        let mut count = 0;
+        for i in 0..self.rows.len() {
+            let (rl, ru) = (self.rl[i], self.ru[i]);
+            // "<=" form: sign * row <= rhs
+            let (sign, rhs) = match (rl.is_finite(), ru.is_finite()) {
+                (false, true) => (1.0, ru),
+                (true, false) => (-1.0, -rl),
+                _ => continue,
+            };
+            let mut rhs = rhs;
+            let mut act = activity(&self.rows[i], &self.lb, &self.ub);
+            for k in 0..self.rows[i].len() {
+                let (j, a0) = self.rows[i][k];
+                if !self.is_binary(j, &self.lb, &self.ub) {
+                    continue;
+                }
+                // max activity of sign * row
+                let (maxact, inf) = if sign > 0.0 { (act.max, act.max_inf) } else { (-act.min, act.min_inf) };
+                if inf > 0 {
+                    break;
+                }
+                let eps = 1e-9 * (1.0 + rhs.abs());
+                if maxact <= rhs + eps {
+                    break; // redundant row
+                }
+                let a = sign * a0;
+                let (new_a, new_rhs) = if a > 0.0 {
+                    let rest = maxact - a;
+                    if rest >= rhs - 1e-7 * (1.0 + rhs.abs()) {
+                        continue;
+                    }
+                    let d = rhs - rest;
+                    (a - d, rhs - d)
+                } else {
+                    let rest = maxact + a;
+                    if rest >= rhs - 1e-7 * (1.0 + rhs.abs()) {
+                        continue;
+                    }
+                    let d = rhs - rest;
+                    (a + d, rhs)
+                };
+                rhs = new_rhs;
+                self.rows[i][k].1 = sign * new_a;
+                count += 1;
+                act = activity(&self.rows[i], &self.lb, &self.ub);
+            }
+            if sign > 0.0 {
+                self.ru[i] = rhs;
+            } else {
+                self.rl[i] = -rhs;
+            }
+        }
+        count
+    }
+
+    /// Dual fixing; returns the number of fixed columns.
+    fn dual_fixing(&mut self) -> usize {
+        let mut count = 0;
+        for j in 0..self.cols.len() {
+            if self.lb[j] == self.ub[j] {
+                continue;
+            }
+            let (mut down, mut up) = (0, 0);
+            for &(i, p) in &self.cols[j] {
+                let a = self.rows[i][p].1;
+                let (l_fin, u_fin) = (self.rl[i].is_finite(), self.ru[i].is_finite());
+                if (a > 0.0 && l_fin) || (a < 0.0 && u_fin) {
+                    down += 1;
+                }
+                if (a > 0.0 && u_fin) || (a < 0.0 && l_fin) {
+                    up += 1;
+                }
+            }
+            let c = self.cost[j];
+            if c >= 0.0 && down == 0 && self.lb[j].is_finite() {
+                self.ub[j] = self.lb[j];
+                count += 1;
+            } else if c <= 0.0 && up == 0 && self.ub[j].is_finite() {
+                self.lb[j] = self.ub[j];
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Probing on binaries; returns the number of tightened bounds, or
+    /// `Infeasible`.
+    fn probe(&mut self, deadline: Instant) -> Result<usize, ()> {
+        let n = self.cols.len();
+        let m = self.rows.len();
+        let mut cands: Vec<usize> = (0..n).filter(|&j| self.is_binary(j, &self.lb, &self.ub)).collect();
+        // most connected first
+        cands.sort_by_key(|&j| std::cmp::Reverse(self.cols[j].len()));
+        let mut queue = Vec::new();
+        let mut in_queue = vec![false; m];
+        let mut work = 0u64;
+        let mut count = 0;
+        let (mut lb0, mut ub0) = (self.lb.clone(), self.ub.clone());
+        let (mut lb1, mut ub1) = (self.lb.clone(), self.ub.clone());
+        let mut ch0: Vec<usize> = Vec::new();
+        let mut ch1: Vec<usize> = Vec::new();
+        for (step, &j) in cands.iter().enumerate() {
+            if work > PROBE_WORK || (step % 16 == 0 && Instant::now() >= deadline) {
+                break;
+            }
+            if !self.is_binary(j, &self.lb, &self.ub) {
+                continue;
+            }
+            let mut results = [Prop::Ok, Prop::Ok];
+            for v in 0..2 {
+                let (lb, ub, ch) = if v == 0 { (&mut lb0, &mut ub0, &mut ch0) } else { (&mut lb1, &mut ub1, &mut ch1) };
+                lb[j] = v as f64;
+                ub[j] = v as f64;
+                ch.push(j);
+                for &(r, _) in &self.cols[j] {
+                    if !in_queue[r] {
+                        in_queue[r] = true;
+                        queue.push(r);
+                    }
+                }
+                results[v] = self.propagate(lb, ub, &mut queue, &mut in_queue, Some(ch), &mut work, u64::MAX);
+            }
+            let mut fixed_to = None;
+            match (&results[0], &results[1]) {
+                (Prop::Infeasible, Prop::Infeasible) => return Err(()),
+                (Prop::Infeasible, Prop::Ok) => fixed_to = Some(1),
+                (Prop::Ok, Prop::Infeasible) => fixed_to = Some(0),
+                _ => {}
+            }
+            let mut tightened: Vec<usize> = Vec::new();
+            if let Some(v) = fixed_to {
+                // adopt the feasible branch's bounds
+                let (lb, ub, ch) = if v == 0 { (&lb0, &ub0, &ch0) } else { (&lb1, &ub1, &ch1) };
+                for &k in ch {
+                    self.lb[k] = self.lb[k].max(lb[k]);
+                    self.ub[k] = self.ub[k].min(ub[k]);
+                    tightened.push(k);
+                }
+                count += 1;
+            } else {
+                // bounds implied by both branches
+                for &k in &ch0 {
+                    if k == j {
+                        continue;
+                    }
+                    let l = lb0[k].min(lb1[k]);
+                    let u = ub0[k].max(ub1[k]);
+                    if l > self.lb[k] + 1e-6 * (1.0 + self.lb[k].abs()) {
+                        self.lb[k] = l;
+                        tightened.push(k);
+                    }
+                    if u < self.ub[k] - 1e-6 * (1.0 + self.ub[k].abs()) {
+                        self.ub[k] = u;
+                        tightened.push(k);
+                    }
+                }
+                count += tightened.len();
+            }
+            // reset the branch bounds to the (possibly tightened) global ones
+            for &k in ch0.iter().chain(&ch1).chain(&tightened) {
+                lb0[k] = self.lb[k];
+                ub0[k] = self.ub[k];
+                lb1[k] = self.lb[k];
+                ub1[k] = self.ub[k];
+            }
+            ch0.clear();
+            ch1.clear();
+            if !tightened.is_empty() {
+                // propagate the global changes
+                for &k in &tightened {
+                    for &(r, _) in &self.cols[k] {
+                        if !in_queue[r] {
+                            in_queue[r] = true;
+                            queue.push(r);
+                        }
+                    }
+                }
+                let (mut lb, mut ub) = (std::mem::take(&mut self.lb), std::mem::take(&mut self.ub));
+                let mut ch = Vec::new();
+                let r = self.propagate(&mut lb, &mut ub, &mut queue, &mut in_queue, Some(&mut ch), &mut work, u64::MAX);
+                self.lb = lb;
+                self.ub = ub;
+                if r == Prop::Infeasible {
+                    return Err(());
+                }
+                for &k in &ch {
+                    lb0[k] = self.lb[k];
+                    ub0[k] = self.ub[k];
+                    lb1[k] = self.lb[k];
+                    ub1[k] = self.ub[k];
+                }
+            }
+        }
+        Ok(count)
+    }
+}
+
+/// Statistics of a MIP presolve run.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct MipPresolveStats {
+    pub bounds: usize,
+    pub coefs: usize,
+    pub dual_fixed: usize,
+    pub probed: usize,
+}
+
+/// Apply the MIP reductions; `None` if nothing changed or the model was
+/// found infeasible (left to the solver to establish).
+pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Model, MipPresolveStats)> {
+    // experiment switch: GLPK_RS_MIP_PRESOLVE lists the enabled reductions
+    // (bounds, coefs, dual, probe); unset enables all
+    let env = std::env::var("GLPK_RS_MIP_PRESOLVE").ok();
+    let on = |f: &str| env.as_deref().is_none_or(|s| s.split(',').any(|x| x == f));
+    if !model.has_integers() || !on("bounds") {
+        return None;
+    }
+    let mut w = Work::new(model);
+    let mut stats = MipPresolveStats::default();
+    let probe_deadline = Instant::now() + PROBE_TIME;
+    let probe_deadline = deadline.map_or(probe_deadline, |d| d.min(probe_deadline));
+    for round in 0..4 {
+        if w.tighten_all() == Prop::Infeasible {
+            return None;
+        }
+        let c = if on("coefs") { w.tighten_coefficients() } else { 0 };
+        stats.coefs += c;
+        let f = if on("dual") { w.dual_fixing() } else { 0 };
+        stats.dual_fixed += f;
+        if round == 0 && on("probe") {
+            match w.probe(probe_deadline) {
+                Ok(p) => stats.probed += p,
+                Err(()) => return None,
+            }
+        } else if c + f == 0 {
+            break;
+        }
+    }
+    if w.tighten_all() == Prop::Infeasible {
+        return None;
+    }
+    let mut out = model.clone();
+    let mut changed = stats.coefs > 0;
+    for (j, col) in out.cols.iter_mut().enumerate() {
+        if w.lb[j] > col.lb || w.ub[j] < col.ub {
+            if w.lb[j] > w.ub[j] {
+                return None;
+            }
+            stats.bounds += 1;
+            changed = true;
+            col.lb = col.lb.max(w.lb[j]);
+            col.ub = col.ub.min(w.ub[j]);
+        }
+        for &(i, p) in &w.cols[j] {
+            let a = w.rows[i][p].1;
+            if let Ok(q) = col.coefs.binary_search_by_key(&i, |&(r, _)| r) {
+                col.coefs[q].1 = a;
+            }
+        }
+    }
+    for (i, r) in out.rows.iter_mut().enumerate() {
+        r.lb = w.rl[i];
+        r.ub = w.ru[i];
+    }
+    changed.then_some((out, stats))
+}
