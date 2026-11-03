@@ -1,0 +1,105 @@
+# glpk_rs
+
+A fast, pure-Rust linear and mixed-integer programming solver. No dependencies,
+no unsafe C, MIT OR Apache-2.0.
+
+The project started as "port GLPK to Rust" and became an independent,
+clean-room solver: it is built from the published literature (references
+below) and contains no code from GLPK, HiGHS, CLP, SCIP or other solvers.
+
+```rust
+use glpk_rs::{Model, Options, Outcome, Sense};
+
+let mut m = Model::new(Sense::Maximize);
+let x = m.add_var(0.0.., 10.0);            // bounds as ranges, objective coefficient
+let y = m.add_int_var(0.0..=5.0, 6.0);
+let c = m.add_constr(x + 2.0 * y, ..=100.0);
+
+match m.solve(&Options::default())? {
+    Outcome::Optimal(sol) => println!("{} {} {:?}", sol.objective(), sol[x], sol.dual(c)),
+    Outcome::Infeasible => {}
+    Outcome::Unbounded => {}
+    Outcome::Stopped { limit, best } => {}
+}
+```
+
+Models can also be read from and written to MPS (fixed/free) and CPLEX LP files
+(`Model::read`, `read_mps`, `read_lp`, `write_mps`, `write_lp`).
+
+## Command line
+
+```
+cargo run --release --example solve -- FILE[.mps|.lp][.gz] [--time-limit S] [--threads N]
+    [--relax] [--no-presolve] [--no-concurrent] [--check] [--verbose] [--print-solution]
+```
+
+`--check` reports primal/dual violations measured on the original (unscaled) model.
+
+## What is inside
+
+**LP**
+- Dual simplex with dual steepest-edge pricing, bound-flipping ratio test with
+  Harris tolerances, cost perturbation, bound shifting, dual-feasibility repair,
+  dual phase 1 on an auxiliary boxed problem, primal clean-up and a polishing
+  pass with tightened dual tolerances (Koberstein 2005; Maros 2003).
+- Infeasibility and unboundedness are only reported with verified certificates
+  (Farkas proof / improving ray) — never on a tolerance guess.
+- Sparse LU: singleton passes, Markowitz threshold pivoting, Forrest–Tomlin
+  updates, hypersparse triangular solves (Suhl & Suhl 1990; Forrest & Tomlin
+  1972; Gilbert & Peierls 1988; Hall & McKinnon 2005).
+- Power-of-two geometric/equilibration scaling; dual tolerances held in unscaled units.
+- Interior point (barrier): Mehrotra predictor–corrector with Gondzio
+  correctors on the bounded formulation, regularized normal equations with an
+  AMD ordering and a supernodal left-looking Cholesky (register-blocked
+  kernel, threaded dense updates), dense-column handling via
+  Sherman–Morrison–Woodbury + PCG, and crossover (Megiddo; Bixby & Saltzman)
+  to an optimal basis (Mehrotra 1992; Gondzio 1996; Altman & Gondzio 1999;
+  Amestoy, Davis & Duff 1996; Ng & Peyton 1993; Andersen & Ye 1996).
+- Presolve with full primal, dual and basis postsolve: empty/redundant/forcing
+  rows, singleton rows, fixed/empty/dominated columns (incl. domination via
+  implied dual bounds), implied-free column singletons, doubleton equations,
+  aggregation, duplicate columns (Andersen & Andersen 1995).
+- Concurrent LP: dual simplex, barrier + crossover and further simplex
+  variants race in parallel threads; the first result wins.
+
+**MIP**
+- Parallel branch-and-bound (all cores): shared best-bound node heap with
+  plunging, shared incumbent, global bounds, pseudocosts and conflicts; one LP
+  engine per worker reused across nodes.
+- Pseudocost branching initialized by strong branching; domain propagation;
+  reduced-cost fixing; conflict analysis by dual proofs (Witzig, Berthold &
+  Heinz 2017).
+- MIP presolve: activity-based bound tightening, coefficient tightening,
+  dual fixing and probing on binaries (Savelsbergh 1994).
+- Root cutting planes: Gomory mixed-integer, complemented MIR with row
+  aggregation and variable-bound substitution (Marchand & Wolsey 2001),
+  lifted knapsack covers (Gu, Nemhauser & Savelsbergh 1998), clique cuts from
+  a conflict graph (Atamtürk, Nemhauser & Savelsbergh 2000), zero-half cuts
+  (Caprara & Fischetti 1996); parallelism filtering, purging of non-binding
+  cuts (kept for propagation).
+- MIP starts (`Options::mip_start`): a known solution is completed by an LP
+  and used as the initial incumbent / cutoff.
+- Primal heuristics: simple rounding, fractional diving, feasibility pump
+  (Fischetti, Glover & Lodi 2005), RINS (Danna, Rothberg & Le Pape 2005),
+  RENS (Berthold 2014).
+
+## Benchmarks
+
+`bench/` contains a reproducible harness (`python3 -I bench/fetch.py`, then
+`python3 -I bench/run.py --solvers ours,highs,glpk --set lp|mip`) for the 93
+Netlib LPs and 20 easy MIPLIB 2017 instances, checked against known optima.
+
+Status (Apple M5 Pro, wall time incl. process start):
+
+| set | ours | HiGHS 1.15 | GLPK 5.0 |
+|---|---|---|---|
+| Netlib LP (93) | 93 correct, SGM 0.11 s | 93, SGM 0.08 s (simplex) | 93, SGM 0.10 s |
+| MIPLIB subset (20, 30 s) | 12 solved, 0 wrong (16 threads) | 20 (1 thread) | 8 (60 s) |
+
+## Correctness testing
+
+`cargo test --release` runs, among others: KKT optimality certificates on
+random LPs (also badly scaled ones), brute-force enumeration of random MIPs
+(serial and parallel search), presolve on/off equivalence with dual and basis
+checks over thousands of random models with planted reducible structure, and
+differential tests against the HiGHS binary when it is installed.

@@ -24,10 +24,12 @@ mod basis;
 mod cuts;
 mod engine;
 pub mod io;
+mod ipm;
 mod lpdata;
 #[allow(dead_code)]
 mod lu;
 mod mip;
+mod mip_presolve;
 mod model;
 mod presolve;
 mod simplex;

@@ -1,7 +1,7 @@
 //! Command-line solver.
 //!
 //! ```text
-//! solve FILE [--time-limit SECS] [--relax] [--fixed-mps] [--verbose] [--print-solution]
+//! solve FILE [--time-limit SECS] [--relax] [--barrier] [--fixed-mps] [--verbose] [--print-solution]
 //! ```
 //!
 //! FILE may be `.mps`, `.lp`, or either compressed with gzip (`.gz`).
@@ -12,7 +12,7 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use glpk_rs::io::{MpsFormat, lp, mps};
-use glpk_rs::{Limit, Options, Outcome};
+use glpk_rs::{Limit, Method, Options, Outcome};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -29,6 +29,10 @@ fn main() -> ExitCode {
                 opts.time_limit = Some(Duration::from_secs_f64(secs));
             }
             "--relax" => opts.relax_integrality = true,
+            "--barrier" => {
+                opts.method = Method::Barrier;
+                opts.concurrent = false;
+            }
             "--no-presolve" => opts.presolve = false,
             "--no-concurrent" => opts.concurrent = false,
             "--threads" => {
@@ -46,7 +50,7 @@ fn main() -> ExitCode {
         }
     }
     let Some(file) = file else {
-        eprintln!("usage: solve FILE [--time-limit SECS] [--relax] [--fixed-mps] [--verbose] [--print-solution]");
+        eprintln!("usage: solve FILE [--time-limit SECS] [--relax] [--barrier] [--fixed-mps] [--verbose] [--print-solution]");
         return ExitCode::from(2);
     };
 

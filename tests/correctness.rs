@@ -225,6 +225,55 @@ fn random_lps_satisfy_kkt() {
     assert!(solved > 100, "too few bounded instances ({solved})");
 }
 
+#[test]
+fn barrier_random_lps_satisfy_kkt() {
+    let mut rng = Rng(0x5DEECE66D1234567);
+    let mut solved = 0;
+    for trial in 0..300 {
+        let (m, n) = if trial % 10 == 9 {
+            (rng.int(50, 200) as usize, rng.int(50, 200) as usize)
+        } else {
+            (rng.int(1, 30) as usize, rng.int(1, 30) as usize)
+        };
+        let density = if m > 30 { rng.range(0.02, 0.2) } else { rng.range(0.1, 0.6) };
+        let model = random_lp(&mut rng, m, n, density);
+        let simplex = model.solve(&Options::default()).unwrap();
+        for presolve in [true, false] {
+            let opts = Options { method: Method::Barrier, presolve, concurrent: false, ..Options::default() };
+            let barrier = model.solve(&opts).unwrap();
+            match (&simplex, &barrier) {
+                (Outcome::Optimal(a), Outcome::Optimal(b)) => {
+                    check_kkt(&model, b, 1e-7);
+                    assert!(b.basis().is_some(), "trial {trial}: barrier result has no basis");
+                    let tol = 1e-6 * (1.0 + a.objective().abs());
+                    assert!(
+                        (a.objective() - b.objective()).abs() < tol,
+                        "trial {trial}: simplex {} vs barrier {}",
+                        a.objective(),
+                        b.objective()
+                    );
+                    solved += 1;
+                }
+                (Outcome::Unbounded, Outcome::Unbounded) | (Outcome::Infeasible, Outcome::Infeasible) => {}
+                (a, b) => panic!("trial {trial} (presolve {presolve}): simplex {a:?} vs barrier {b:?}"),
+            }
+        }
+    }
+    assert!(solved > 200, "too few bounded instances ({solved})");
+    // infeasible and unbounded models are detected
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0.., 1.0);
+    m.add_constr(x + 0.0, 2.0..);
+    m.add_constr(x + 0.0, ..=1.0);
+    let opts = Options { method: Method::Barrier, presolve: false, concurrent: false, ..Options::default() };
+    assert!(matches!(m.solve(&opts).unwrap(), Outcome::Infeasible));
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0.., 1.0);
+    let y = m.add_var(.., 0.0);
+    m.add_constr(x - y, ..=1.0);
+    assert!(matches!(m.solve(&opts).unwrap(), Outcome::Unbounded));
+}
+
 /// Exhaustive search over a small pure-integer model.
 fn brute_force(model: &Model) -> Option<f64> {
     let n = model.num_vars();
@@ -528,6 +577,24 @@ fn presolvable_lp(rng: &mut Rng) -> Model {
             model.add_constr(e, (hi, f64::INFINITY));
         }
     }
+    // duplicate columns: k = lambda * j with proportional cost
+    for _ in 0..rng.int(0, 2) {
+        let j = vars[rng.int(0, n as i64 - 1) as usize];
+        let col: Vec<(Constr, f64)> = model.column(j).collect();
+        if col.len() < 2 {
+            continue;
+        }
+        let lambda = [2.0, -1.0, 0.5, -3.0][rng.int(0, 3) as usize];
+        let b = match rng.int(0, 2) {
+            0 => (rng.int(-3, 0) as f64, rng.int(1, 4) as f64),
+            1 => (0.0, f64::INFINITY),
+            _ => (f64::NEG_INFINITY, f64::INFINITY),
+        };
+        let k = model.add_var(b, lambda * model.obj(j));
+        for (c, a) in col {
+            model.set_coef(c, k, lambda * a);
+        }
+    }
     // dominated column: positive cost, only in <= rows with positive coefficients
     if rng.chance(0.5) {
         let d = model.add_var((0.0, 10.0), rng.int(0, 3) as f64);
@@ -576,4 +643,32 @@ fn presolve_matches_and_restores_duals_and_basis() {
         }
     }
     assert!(compared > 100, "only {compared} optimal instances");
+}
+
+#[test]
+fn mip_start_keeps_optimum() {
+    let mut rng = Rng(4242);
+    for trial in 0..150 {
+        let n = rng.int(2, 6) as usize;
+        let sense = if rng.chance(0.5) { Sense::Minimize } else { Sense::Maximize };
+        let mut model = Model::new(sense);
+        let vars: Vec<Var> = (0..n).map(|_| model.add_int_var((-2.0, 4.0), rng.int(-5, 5) as f64)).collect();
+        let c = model.add_var((0.0, 10.0), rng.int(-3, 3) as f64);
+        for _ in 0..rng.int(1, 4) {
+            let mut e = glpk_rs::LinExpr::new();
+            for &v in &vars {
+                e.add_term(v, rng.int(-4, 4) as f64);
+            }
+            e.add_term(c, 1.0);
+            model.add_constr(e, (f64::NEG_INFINITY, rng.int(0, 12) as f64));
+        }
+        let base = Options { mip_gap: 0.0, ..Options::default() };
+        let Outcome::Optimal(opt) = model.solve(&base).unwrap() else { continue };
+        // start from the optimum and from an arbitrary (maybe infeasible) point
+        for start in [opt.values().to_vec(), vec![1.0; n + 1]] {
+            let o = Options { mip_start: Some(start), ..base.clone() };
+            let s = model.solve(&o).unwrap().into_optimal().unwrap_or_else(|| panic!("trial {trial}: not optimal"));
+            assert!((s.objective() - opt.objective()).abs() < 1e-6, "trial {trial}: {} vs {}", s.objective(), opt.objective());
+        }
+    }
 }

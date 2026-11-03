@@ -9,8 +9,12 @@
 //!   equality at the bound the objective drives it to),
 //! * doubleton equations `a x_j + b x_k = c`, eliminating `x_k` (continuous
 //!   columns only),
-//! * dominated columns (dual fixing),
-//! * forcing rows (activity bound equal to a row bound fixes all columns).
+//! * dominated columns (dual fixing, and via implied bounds on the duals),
+//! * forcing rows (activity bound equal to a row bound fixes all columns),
+//! * duplicate columns `A_k = lambda A_j` with proportional costs, merged into
+//!   one column (continuous columns only),
+//! * aggregation: a continuous column implied free by an equality row is
+//!   substituted out of its other rows (bounded fill-in).
 //!
 //! Reference: E. D. Andersen and K. D. Andersen, "Presolving in linear
 //! programming", Mathematical Programming 71 (1995).
@@ -52,6 +56,13 @@ enum Op {
         colj: Snapshot,
         colk: Snapshot,
     },
+    /// Column `j`, implied free by equality row `i` (`a x_j + rest = b`), is
+    /// substituted out of its other rows; `col` is its snapshot.
+    Aggregate { i: usize, j: usize, a: f64, b: f64, rest: Vec<(usize, f64)>, col: Snapshot },
+    /// Column `k = lambda * column j` (same cost ratio) merged into `j`:
+    /// the new `x_j` stands for `x_j + lambda x_k`; `bj`/`bk` are the original
+    /// bounds of the two columns.
+    DupCol { j: usize, k: usize, lambda: f64, bj: (f64, f64), bk: (f64, f64) },
     /// Forcing row `i`: its minimum (`at_upper`: activity forced to the row
     /// upper bound) or maximum activity equals a row bound, fixing every
     /// column `(j, a_ij, value, status, column snapshot)`.
@@ -133,6 +144,195 @@ impl Work {
         self.remove_col(j);
     }
 
+    /// Bound the duals (row types; singleton columns, whose reduced cost
+    /// sign is known at an optimum) and fix columns whose reduced cost is
+    /// then strictly positive (at lower bound) or negative (at upper bound)
+    /// in every optimal solution (minimization sense).
+    fn dual_bound_domination(&mut self) -> bool {
+        let m = self.rows.len();
+        let inf = f64::INFINITY;
+        let mut ylo = vec![-inf; m];
+        let mut yhi = vec![inf; m];
+        for i in 0..m {
+            if !self.row_alive[i] {
+                continue;
+            }
+            // the row variable is at its upper bound (y <= 0) or lower (y >= 0)
+            if self.rl[i] == -inf {
+                yhi[i] = 0.0;
+            }
+            if self.ru[i] == inf {
+                ylo[i] = 0.0;
+            }
+        }
+        for j in 0..self.cols.len() {
+            if !self.col_alive[j] || self.cols[j].len() != 1 {
+                continue;
+            }
+            let (i, a) = self.cols[j][0];
+            let c = self.c[j];
+            let (l, u) = (self.cl[j], self.cu[j]);
+            // d_j = c - a y_i >= 0 when x_j cannot be at an upper bound,
+            // <= 0 when it cannot be at a lower bound
+            if u == inf {
+                // a y <= c
+                if a > 0.0 { yhi[i] = yhi[i].min(c / a) } else { ylo[i] = ylo[i].max(c / a) }
+            }
+            if l == -inf {
+                // a y >= c
+                if a > 0.0 { ylo[i] = ylo[i].max(c / a) } else { yhi[i] = yhi[i].min(c / a) }
+            }
+        }
+        let mut changed = false;
+        for j in 0..self.cols.len() {
+            if !self.col_alive[j] || self.cols[j].is_empty() || self.cl[j] == self.cu[j] {
+                continue;
+            }
+            // range of d_j = c_j - sum a_ij y_i
+            let (mut dmin, mut dmax) = (self.c[j], self.c[j]);
+            for &(i, a) in &self.cols[j] {
+                if a > 0.0 {
+                    dmin -= a * yhi[i];
+                    dmax -= a * ylo[i];
+                } else {
+                    dmin -= a * ylo[i];
+                    dmax -= a * yhi[i];
+                }
+            }
+            let tol = 1e-9 * (1.0 + self.c[j].abs());
+            let (l, u) = if self.integer[j] {
+                ((self.cl[j] - 1e-6).ceil(), (self.cu[j] + 1e-6).floor())
+            } else {
+                (self.cl[j], self.cu[j])
+            };
+            if dmin > tol && l.is_finite() {
+                self.fix_col(j, l, St::AtLower);
+                changed = true;
+            } else if dmax < -tol && u.is_finite() {
+                self.fix_col(j, u, St::AtUpper);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Substitute continuous columns implied free by an equality row out of
+    /// their other rows (bounded fill-in).
+    fn aggregate(&mut self) -> bool {
+        let mut changed = false;
+        for i in 0..self.rows.len() {
+            // conservative limits: substitution fill-in and small pivots can
+            // make ill-conditioned models (pilot*) harder for the simplex
+            let (max_row, max_fill, min_piv) = (8, 24, 0.1);
+            if !self.row_alive[i] || self.rl[i] != self.ru[i] || self.rows[i].len() < 2 || self.rows[i].len() > max_row {
+                continue;
+            }
+            let amax = self.rows[i].iter().fold(0.0f64, |m, &(_, a)| m.max(a.abs()));
+            // pick the column with the fewest entries among the stable candidates
+            let mut pick: Option<(usize, f64)> = None;
+            for &(j, a) in &self.rows[i] {
+                if self.integer[j] || a.abs() < min_piv * amax {
+                    continue;
+                }
+                let len = self.cols[j].len();
+                if len < 2 || (len - 1) * (self.rows[i].len() - 1) > max_fill {
+                    continue;
+                }
+                if !self.implied_free_by(j, i, a) {
+                    continue;
+                }
+                if pick.is_none_or(|(pj, _)| len < self.cols[pj].len()) {
+                    pick = Some((j, a));
+                }
+            }
+            let Some((j, a)) = pick else { continue };
+            let b = self.rl[i];
+            let rest: Vec<(usize, f64)> = self.rows[i].iter().copied().filter(|&(k, _)| k != j).collect();
+            let col = Snapshot { entries: self.cols[j].clone(), cost: self.c[j] };
+            // substitute x_j = (b - sum rest) / a into the other rows of x_j
+            let others: Vec<(usize, f64)> = self.cols[j].iter().copied().filter(|&(r, _)| r != i).collect();
+            for (r, arj) in others {
+                let f = arj / a;
+                self.rl[r] -= f * b;
+                self.ru[r] -= f * b;
+                for &(k, aik) in &rest {
+                    self.add_coef(r, k, -f * aik);
+                }
+            }
+            let cj = self.c[j];
+            for &(k, aik) in &rest {
+                self.c[k] -= cj * aik / a;
+            }
+            self.offset += cj * b / a;
+            self.ops.push(Op::Aggregate { i, j, a, b, rest, col });
+            self.remove_row(i);
+            self.remove_col(j);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Merge duplicate continuous columns (`A_k = lambda A_j`, `c_k = lambda c_j`).
+    fn duplicate_columns(&mut self) -> bool {
+        use std::collections::HashMap;
+        let n = self.cols.len();
+        let mut groups: HashMap<Vec<(usize, u64)>, Vec<usize>> = HashMap::new();
+        for j in 0..n {
+            if !self.col_alive[j] || self.integer[j] || self.cols[j].len() < 2 {
+                continue;
+            }
+            let mut e = self.cols[j].clone();
+            e.sort_unstable_by_key(|&(i, _)| i);
+            let v0 = e[0].1;
+            // key: pattern with values normalized by the first entry (rounded)
+            let key: Vec<(usize, u64)> = e.iter().map(|&(i, v)| (i, ((v / v0) * 1e9).round() as i64 as u64)).collect();
+            groups.entry(key).or_default().push(j);
+        }
+        let mut changed = false;
+        for (_, cols) in groups {
+            if cols.len() < 2 {
+                continue;
+            }
+            let j = cols[0];
+            for &k in &cols[1..] {
+                if !self.col_alive[j] || !self.col_alive[k] {
+                    continue;
+                }
+                // exact check of proportionality
+                let mut ej = self.cols[j].clone();
+                let mut ek = self.cols[k].clone();
+                if ej.len() != ek.len() {
+                    continue;
+                }
+                ej.sort_unstable_by_key(|&(i, _)| i);
+                ek.sort_unstable_by_key(|&(i, _)| i);
+                let lambda = ek[0].1 / ej[0].1;
+                let ok = ej.iter().zip(&ek).all(|(a, b)| a.0 == b.0 && (b.1 - lambda * a.1).abs() <= 1e-12 * b.1.abs().max(1.0));
+                if !ok || (self.c[k] - lambda * self.c[j]).abs() > 1e-12 * (1.0 + self.c[k].abs()) {
+                    continue;
+                }
+                let bj = (self.cl[j], self.cu[j]);
+                let bk = (self.cl[k], self.cu[k]);
+                let (kl, ku) = if lambda > 0.0 { (lambda * bk.0, lambda * bk.1) } else { (lambda * bk.1, lambda * bk.0) };
+                let nl = bj.0 + kl;
+                let nu = bj.1 + ku;
+                // a free merged column must come from free columns, otherwise a
+                // non-basic merged value cannot be split into non-basic parts
+                let merged_free = !(nl.is_finite() || nu.is_finite());
+                let parts_free = !(bj.0.is_finite() || bj.1.is_finite() || bk.0.is_finite() || bk.1.is_finite());
+                if merged_free && !parts_free {
+                    continue;
+                }
+                self.cl[j] = if nl.is_nan() { f64::NEG_INFINITY } else { nl };
+                self.cu[j] = if nu.is_nan() { f64::INFINITY } else { nu };
+                self.ops.push(Op::DupCol { j, k, lambda, bj, bk });
+                self.remove_col(k);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Row `i` is forcing: every column sits at the bound that attains the
     /// minimum activity (`at_upper`, activity equals the row upper bound) or
     /// the maximum activity. Fix them all and remove the row.
@@ -196,11 +396,17 @@ impl Work {
     /// Whether the bounds of singleton column `j` are implied by its row and
     /// the bounds of the other variables in that row.
     fn implied_free(&self, j: usize) -> bool {
+        let (i, a) = self.cols[j][0];
+        self.implied_free_by(j, i, a)
+    }
+
+    /// Whether the bounds of column `j` (coefficient `a` in row `i`) are
+    /// implied by row `i` and the bounds of its other variables.
+    fn implied_free_by(&self, j: usize, i: usize, a: f64) -> bool {
         let (l, u) = (self.cl[j], self.cu[j]);
         if !l.is_finite() && !u.is_finite() {
             return true;
         }
-        let (i, a) = self.cols[j][0];
         let (mut lo, mut hi) = (0.0, 0.0);
         for &(k, ak) in &self.rows[i] {
             if k == j {
@@ -421,6 +627,12 @@ impl Work {
             self.remove_col(k);
             changed = true;
         }
+        // duplicate columns
+        changed |= self.duplicate_columns();
+        // aggregation of implied free columns through equality rows
+        changed |= self.aggregate();
+        // columns dominated through implied dual bounds
+        changed |= self.dual_bound_domination();
         Ok(changed)
     }
 }
@@ -608,6 +820,74 @@ impl Presolved {
                     y[i] = sense_sign * cj / a;
                     cstat[j] = St::Basic;
                     rstat[i] = row_stat;
+                }
+                Op::Aggregate { i, j, a, b, ref rest, ref col } => {
+                    let s: f64 = rest.iter().map(|&(k, ak)| ak * x[k]).sum();
+                    x[j] = (b - s) / a;
+                    cstat[j] = St::Basic;
+                    rstat[i] = St::Fixed;
+                    y[i] = rc_snap(&y, col, i) / a;
+                }
+                Op::DupCol { j, k, lambda, bj, bk } => {
+                    let v = x[j];
+                    let st = cstat[j];
+                    let stat_of = |val: f64, b: (f64, f64)| {
+                        let tol = 1e-9 * (1.0 + val.abs());
+                        if b.0 == b.1 {
+                            St::Fixed
+                        } else if b.0.is_finite() && (val - b.0).abs() <= tol {
+                            St::AtLower
+                        } else if b.1.is_finite() && (val - b.1).abs() <= tol {
+                            St::AtUpper
+                        } else if !b.0.is_finite() && !b.1.is_finite() && val == 0.0 {
+                            St::Free
+                        } else {
+                            St::Basic
+                        }
+                    };
+                    if st == St::Basic {
+                        // put x_k on a bound that leaves x_j feasible; x_j stays basic
+                        let fits = |xk: f64| {
+                            let xj = v - lambda * xk;
+                            xj >= bj.0 - 1e-9 * (1.0 + xj.abs()) && xj <= bj.1 + 1e-9 * (1.0 + xj.abs())
+                        };
+                        if let Some(xk) = [bk.0, bk.1].into_iter().find(|&b| b.is_finite() && fits(b)) {
+                            x[k] = xk;
+                            x[j] = v - lambda * xk;
+                            cstat[k] = stat_of(xk, bk);
+                            cstat[j] = St::Basic;
+                        } else {
+                            // x_j on a bound (or 0 if free), x_k basic
+                            let xj = if bj.0.is_finite() {
+                                bj.0
+                            } else if bj.1.is_finite() {
+                                bj.1
+                            } else {
+                                0.0
+                            };
+                            x[j] = xj;
+                            x[k] = (v - xj) / lambda;
+                            cstat[j] = if bj.0.is_finite() || bj.1.is_finite() { stat_of(xj, bj) } else { St::Free };
+                            cstat[k] = St::Basic;
+                        }
+                    } else if st == St::Free {
+                        x[j] = 0.0;
+                        x[k] = 0.0;
+                        cstat[j] = St::Free;
+                        cstat[k] = St::Free;
+                    } else {
+                        // merged column at a bound: both parts at matching bounds
+                        let lower = st != St::AtUpper;
+                        let (xj, xk) = if lower {
+                            (bj.0, if lambda > 0.0 { bk.0 } else { bk.1 })
+                        } else {
+                            (bj.1, if lambda > 0.0 { bk.1 } else { bk.0 })
+                        };
+                        x[j] = xj;
+                        x[k] = xk;
+                        cstat[j] = stat_of(xj, bj);
+                        cstat[k] = stat_of(xk, bk);
+                    }
                 }
                 Op::ForcingRow { i, at_upper, rl, ru, ref cols } => {
                     for &(j, _, v, st, _) in cols {

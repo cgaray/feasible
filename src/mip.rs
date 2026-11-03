@@ -31,7 +31,8 @@ use crate::solve::internal_basis;
 
 /// Branching observations before a pseudocost is trusted.
 const RELIABILITY: u32 = 4;
-/// Strong branching candidates evaluated per node.
+/// Strong branching candidates evaluated per node (tuned: 4/30, 16/100/8 and
+/// 8/200 were all slower on the MIPLIB subset).
 const SB_CANDIDATES: usize = 8;
 /// Dual simplex iterations per strong branching child.
 const SB_ITERATIONS: u64 = 60;
@@ -233,19 +234,27 @@ pub(crate) fn solve(
     start: Instant,
 ) -> Result<Outcome, SolveError> {
     if opts.cuts && data.c.iter().any(|&c| c != 0.0) {
-        if let Some((work, basis)) = root_cuts(model, opts, params)? {
+        if let Some((work, basis, pool)) = root_cuts(model, opts, params)? {
             let wdata = LpData::from_model_scaled(&work);
-            return branch_and_bound(&work, model, &wdata, opts, params, start, basis);
+            return branch_and_bound(&work, model, &wdata, opts, params, start, basis, pool);
         }
     }
     let warm = opts.warm_start.as_ref().and_then(|b| internal_basis(model, b));
-    branch_and_bound(model, model, data, opts, params, start, warm)
+    branch_and_bound(model, model, data, opts, params, start, warm, Vec::new())
 }
 
 /// Rounds of Gomory cuts at the root. Returns the model with the cuts that
 /// are tight at the final root LP, plus a warm-start basis, or `None` if no
 /// useful cut was found.
-fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<(Model, Option<Vec<St>>)>, SolveError> {
+/// Root cutting-plane rounds. Returns the model with the cuts that are tight
+/// at the final root LP, a warm-start basis, and the sparse non-binding cuts
+/// (still globally valid; used in propagation).
+#[allow(clippy::type_complexity)]
+fn root_cuts(
+    model: &Model,
+    opts: &Options,
+    params: &LpParams,
+) -> Result<Option<(Model, Option<Vec<St>>, Vec<crate::cuts::Cut>)>, SolveError> {
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let m0 = model.num_constrs();
     let n = model.num_vars();
@@ -276,7 +285,9 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
     let mut first_obj = f64::NAN;
     let mut last_obj = f64::NEG_INFINITY;
     let mut final_res = None;
-    for round in 0..20 {
+    let mut cliques = None;
+    let mut weak_prev = false;
+    for round in 0..30 {
         if params.deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
@@ -300,19 +311,29 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
         let gain = obj - last_obj;
         let total = obj - first_obj;
         final_res = Some((res.stat.clone(), m, ()));
-        // stop when the last round contributed little to the total progress
-        if round >= 2 && gain <= 0.02 * total.max(1e-9 * (1.0 + obj.abs())) {
+        if opts.verbose {
+            let user = |z: f64| d.sign * z + model.obj_offset;
+            eprintln!("root lp bound {:+.10e} -> {:+.10e}", user(first_obj), user(obj));
+        }
+        // stop when the last two rounds contributed little to the total progress
+        let weak = gain <= 0.02 * total.max(1e-9 * (1.0 + obj.abs()));
+        // With no progress at all yet (degenerate root LPs), keep separating
+        // for a while: the bound often moves only after several rounds.
+        let patience = 10;
+        let stalled_from_start = total <= 1e-9 * (1.0 + obj.abs());
+        if round >= 2 && weak && weak_prev && (!stalled_from_start || round >= patience) {
             break;
         }
+        weak_prev = weak;
         last_obj = obj;
         let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * d.col_scale[j]).collect();
-        let mut new = crate::cuts::gomory_cuts(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, 50);
         let lbm: Vec<f64> = (0..n).map(|j| lb[j] * d.col_scale[j]).collect();
         let ubm: Vec<f64> = (0..n).map(|j| ub[j] * d.col_scale[j]).collect();
-        new.extend(crate::cuts::mir_cuts(&work, &x_model, &lbm, &ubm, 50));
+        let cliques = cliques.get_or_insert_with(|| crate::cuts::CliqueTable::from_model(model, &lbm, &ubm));
+        let mut new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, cliques);
         new.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
         let mut new = crate::cuts::filter_parallel(new, n);
-        new.truncate(80);
+        new.truncate(150);
         if new.is_empty() {
             break;
         }
@@ -335,6 +356,10 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
         return Ok(None);
     }
     let kept: Vec<crate::cuts::Cut> = tight.iter().map(|&k| cuts[k].clone()).collect();
+    let pool: Vec<crate::cuts::Cut> = (0..ncut_rows)
+        .filter(|&k| stat[m0 + k] == St::Basic && cuts[k].coefs.len() <= 20)
+        .map(|k| cuts[k].clone())
+        .collect();
     let mut nb = stat[..m0].to_vec();
     nb.extend(tight.iter().map(|&k| stat[m0 + k]));
     nb.extend_from_slice(&stat[m..]);
@@ -342,7 +367,7 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
     if opts.verbose {
         eprintln!("cuts: kept {} of {} (tight at the root)", kept.len(), cuts.len());
     }
-    Ok(Some((build(&kept), basis)))
+    Ok(Some((build(&kept), basis, pool)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -354,6 +379,7 @@ fn branch_and_bound(
     params: &LpParams,
     start: Instant,
     warm: Option<Vec<St>>,
+    cut_pool: Vec<crate::cuts::Cut>,
 ) -> Result<Outcome, SolveError> {
     let (m, n) = (data.m, data.n);
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
@@ -394,7 +420,10 @@ fn branch_and_bound(
         pool: Mutex::new(pool),
         cv: Condvar::new(),
         incumbent: Mutex::new(None),
-        z_inc: AtomicU64::new(f64::INFINITY.to_bits()),
+        // an objective cutoff (MIP start) acts as the initial incumbent value
+        z_inc: AtomicU64::new(
+            opts.cutoff.map_or(f64::INFINITY, |c| data.sign * (c - model.obj_offset) + 1e-9 * (1.0 + c.abs())).to_bits(),
+        ),
         bounds: RwLock::new((glb, gub)),
         pc: Mutex::new(Pc { sum: [vec![0.0; n], vec![0.0; n]], cnt: [vec![0; n], vec![0; n]], tot: [0.0; 2], tot_cnt: [0; 2] }),
         root: Mutex::new(None),
@@ -403,7 +432,18 @@ fn branch_and_bound(
         stop: Mutex::new(None),
         stopping: AtomicBool::new(false),
         early: Mutex::new(None),
-        conflicts: RwLock::new(std::collections::VecDeque::new()),
+        conflicts: RwLock::new(
+            cut_pool
+                .into_iter()
+                .map(|c| Conflict {
+                    // model space -> internal: x_model = s_j * x_internal
+                    idx: c.coefs.iter().map(|&(j, _)| j).collect(),
+                    val: c.coefs.iter().map(|&(j, v)| v * data.col_scale[j]).collect(),
+                    lo: c.rhs,
+                    hi: f64::INFINITY,
+                })
+                .collect(),
+        ),
     };
     let threads = match opts.threads {
         0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(16),
@@ -1065,9 +1105,14 @@ impl<'a> Worker<'a> {
                 } else {
                     ub[j] = x[j].floor();
                 }
-                let r = self.lp(lb, ub, Some(basis), Some(SB_ITERATIONS))?;
+                let r = self.lp(lb, ub, Some(basis), Some(SB_ITERATIONS));
                 lb[j] = ol;
                 ub[j] = ou;
+                // a failed strong-branching LP just provides no information
+                let Ok(r) = r else {
+                    gains[k] = 0.0;
+                    continue;
+                };
                 gains[k] = match r.status {
                     LpStatus::Infeasible | LpStatus::Cutoff => f64::INFINITY,
                     _ => (r.obj - z).max(0.0),
@@ -1204,7 +1249,31 @@ impl<'a> Worker<'a> {
             return Ok(None);
         }
 
-        let r = self.lp(lb, ub, node.basis.as_ref().map(|b| b.as_slice()), None)?;
+        let r = match self.lp(lb, ub, node.basis.as_ref().map(|b| b.as_slice()), None) {
+            Ok(r) => r,
+            Err(e) => {
+                // The node LP failed numerically. Keep the search complete by
+                // splitting the widest integer domain without LP information.
+                let Some(&j) = self.int_cols.iter().filter(|&&j| lb[j] < ub[j]).max_by(|&&a, &&b| {
+                    let wa = (ub[a] - lb[a]).min(1e9);
+                    let wb = (ub[b] - lb[b]).min(1e9);
+                    wa.total_cmp(&wb)
+                }) else {
+                    return Err(e);
+                };
+                let mid = if ub[j].is_finite() && lb[j].is_finite() { ((lb[j] + ub[j]) / 2.0).floor() } else if lb[j].is_finite() { lb[j] } else { ub[j] - 1.0 };
+                for bound in [(j, f64::NEG_INFINITY, mid), (j, mid + 1.0, f64::INFINITY)] {
+                    self.push(Node {
+                        changes: Some(std::sync::Arc::new(Path { bound, parent: node.changes.clone() })),
+                        basis: None,
+                        bound: node.bound,
+                        depth: node.depth + 1,
+                        branch: None,
+                    });
+                }
+                return Ok(None);
+            }
+        };
         if let Some((j, up, dist, parent_z)) = node.branch {
             if r.status == LpStatus::Optimal {
                 self.record_pc(j, up, dist, r.obj - parent_z);

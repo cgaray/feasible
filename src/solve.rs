@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use crate::lpdata::LpData;
 use crate::mip;
+use crate::mip_presolve;
 use crate::presolve;
 use crate::model::Model;
 use crate::simplex::{LpParams, LpResult, LpStatus, solve_lp};
@@ -20,16 +21,34 @@ impl Model {
             t => t,
         };
         let is_lp = !self.has_integers() || opts.relax_integrality;
+        if !is_lp {
+            if let Some(start) = opts.mip_start.as_ref() {
+                return self.solve_from_start(start, opts);
+            }
+        }
         if opts.concurrent && is_lp && threads > 1 && opts.warm_start.is_none() && self.num_constrs() + self.num_vars() >= 1000 {
             return self.solve_concurrent(opts, threads.min(4));
         }
         if opts.presolve && opts.warm_start.is_none() {
-            if let Some(pre) = presolve::presolve(self) {
-                let start = Instant::now();
-                let sub = Options { presolve: false, ..opts.clone() };
+            let start = Instant::now();
+            let sub = Options { presolve: false, ..opts.clone() };
+            // MIP reductions keep the variable space: solutions of the
+            // tightened model are solutions of this one
+            let tightened = if self.has_integers() && !opts.relax_integrality {
+                mip_presolve::presolve(self, opts.time_limit.map(|t| start + t / 10))
+            } else {
+                None
+            };
+            if let Some((_, st)) = &tightened
+                && opts.verbose
+            {
+                eprintln!("mip presolve: {st:?}");
+            }
+            let base = tightened.as_ref().map_or(self, |t| &t.0);
+            if let Some(pre) = presolve::presolve(base) {
                 let restore = |sol: Solution| {
                     let r = pre.postsolve(
-                        self,
+                        base,
                         &sol.x,
                         sol.duals.as_deref(),
                         sol.basis.as_ref().map(|b| (&b.constrs[..], &b.vars[..])),
@@ -47,6 +66,18 @@ impl Model {
                     }
                 };
                 return Ok(match pre.model.solve(&sub)? {
+                    Outcome::Optimal(sol) => Outcome::Optimal(restore(sol)),
+                    Outcome::Stopped { limit, best } => Outcome::Stopped { limit, best: best.map(restore) },
+                    other => other,
+                });
+            }
+            if tightened.is_some() {
+                let restore = |sol: Solution| Solution {
+                    objective: self.eval_objective(&sol.x),
+                    activities: self.eval_activities(&sol.x),
+                    ..sol
+                };
+                return Ok(match base.solve(&sub)? {
                     Outcome::Optimal(sol) => Outcome::Optimal(restore(sol)),
                     Outcome::Stopped { limit, best } => Outcome::Stopped { limit, best: best.map(restore) },
                     other => other,
@@ -83,6 +114,34 @@ impl Model {
 }
 
 impl Model {
+    /// MIP solve from a user-provided start: complete it by fixing its
+    /// integer values and solving the LP, then search with its objective as
+    /// cutoff; the start is returned if nothing better exists.
+    fn solve_from_start(&self, start: &[f64], opts: &Options) -> Result<Outcome, SolveError> {
+        let base = Options { mip_start: None, ..opts.clone() };
+        if start.len() != self.num_vars() {
+            return self.solve(&base);
+        }
+        let mut fixed = self.clone();
+        for v in self.vars() {
+            if self.is_integer(v) {
+                let (l, u) = self.bounds(v);
+                fixed.set_bounds(v, start[v.0].round().clamp(l, u));
+            }
+        }
+        let lp_opts = Options { relax_integrality: true, ..base.clone() };
+        let start_sol = match fixed.solve(&lp_opts)? {
+            Outcome::Optimal(sol) => sol,
+            _ => return self.solve(&base), // infeasible start: ignore it
+        };
+        let search = Options { cutoff: Some(start_sol.objective()), ..base };
+        Ok(match self.solve(&search)? {
+            Outcome::Infeasible => Outcome::Optimal(start_sol),
+            Outcome::Stopped { limit, best: None } => Outcome::Stopped { limit, best: Some(start_sol) },
+            other => other,
+        })
+    }
+
     /// Race LP variants in parallel; the first finished result wins and the
     /// others are interrupted.
     fn solve_concurrent(&self, opts: &Options, k: usize) -> Result<Outcome, SolveError> {
@@ -90,10 +149,13 @@ impl Model {
         use std::sync::atomic::{AtomicBool, Ordering};
         let flag = Arc::new(AtomicBool::new(false));
         let seeds = [0x2545F4914F6CDD1D_u64, 0x9E3779B97F4A7C15, 0xD1B54A32D192ED03, 0x8CB92BA72F3D8DD7];
+        // variants: dual simplex; barrier + crossover; dual simplex without
+        // presolve; dual simplex with another perturbation seed
         let variants: Vec<Options> = (0..k)
             .map(|v| Options {
                 concurrent: false,
-                presolve: if v == 1 { false } else { opts.presolve },
+                method: if v == 1 { crate::Method::Barrier } else { opts.method },
+                presolve: if v == 2 { false } else { opts.presolve },
                 lp_seed: seeds[v % seeds.len()],
                 interrupt: Some(flag.clone()),
                 threads: 1,
