@@ -149,10 +149,13 @@ impl Model {
         use std::sync::atomic::{AtomicBool, Ordering};
         let flag = Arc::new(AtomicBool::new(false));
         let seeds = [0x2545F4914F6CDD1D_u64, 0x9E3779B97F4A7C15, 0xD1B54A32D192ED03, 0x8CB92BA72F3D8DD7];
+        // variants: dual simplex; barrier + crossover; dual simplex without
+        // presolve; dual simplex with another perturbation seed
         let variants: Vec<Options> = (0..k)
             .map(|v| Options {
                 concurrent: false,
-                presolve: if v == 1 { false } else { opts.presolve },
+                method: if v == 1 { crate::Method::Barrier } else { opts.method },
+                presolve: if v == 2 { false } else { opts.presolve },
                 lp_seed: seeds[v % seeds.len()],
                 interrupt: Some(flag.clone()),
                 threads: 1,
