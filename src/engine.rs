@@ -379,8 +379,16 @@ impl<'a, F: Factor> Engine<'a, F> {
             match self.factor.factorize(self.m, &self.bcol_start, &self.bcol_idx, &self.bcol_val) {
                 Ok(()) => {
                     self.factored = true;
+                    let dold = if self.params.verbose { self.d.clone() } else { Vec::new() };
                     self.compute_primal();
                     self.compute_dual();
+                    if self.params.verbose {
+                        let (mut e, mut ke) = (0.0f64, 0);
+                        for k in 0..self.nt {
+                            if (self.d[k] - dold[k]).abs() > e { e = (self.d[k] - dold[k]).abs(); ke = k; }
+                        }
+                        if e > 1e-6 { eprintln!("refactor it {} d err {e:.2e} at {ke} (d {:.2e} cost {:.2e})", self.iterations, self.d[ke], self.cost[ke]); }
+                    }
                     self.fresh = true;
                     self.recomputes += 1;
                     return;
@@ -879,6 +887,15 @@ impl<'a, F: Factor> Engine<'a, F> {
                 continue;
             }
             let alpha_r = self.row_val[q];
+            // A slightly dual infeasible (or free) entering variable would
+            // make the dual step go backwards (or overshoot other
+            // breakpoints): shift its cost so that the step is zero.
+            if (sigma * alpha_r) * self.d[q] < 0.0 || (self.stat[q] == St::Free && self.d[q] != 0.0) {
+                self.cost[q] -= self.d[q];
+                self.d[q] = 0.0;
+                self.perturbed = true;
+                self.diag.cost_shifts += 1;
+            }
 
             // FTRAN on the entering column
             self.col.clear();
@@ -1285,6 +1302,9 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
         }
         self.compute_primal();
+        if self.params.verbose {
+            eprintln!("dual phase 1 start it {}", self.iterations);
+        }
         // The auxiliary problem is primal feasible (x = 0), so this ends optimal.
         self.dual_loop(f64::INFINITY)?;
         // restore bounds (this also discards any bound shifts)
@@ -1306,6 +1326,10 @@ impl<'a, F: Factor> Engine<'a, F> {
             };
         }
         self.compute_primal();
+        if self.params.verbose {
+            let nd = (0..self.nt).filter(|&k| self.dual_infeasible(k)).count();
+            eprintln!("dual phase 1 end it {} dinf {nd} fresh {}", self.iterations, self.fresh);
+        }
         Ok(!(0..self.nt).any(|k| self.dual_infeasible(k)))
     }
 
@@ -1336,19 +1360,26 @@ impl<'a, F: Factor> Engine<'a, F> {
     /// shifts are removed at the end like a cost perturbation).
     fn repair_dual(&mut self) {
         let mut flipped = false;
+        let (mut nsh, mut maxsh, mut nfl) = (0, 0.0f64, 0);
         for k in 0..self.nt {
             if !self.dual_infeasible(k) {
                 continue;
             }
             if self.lb[k].is_finite() && self.ub[k].is_finite() {
+                nfl += 1;
                 self.stat[k] = if self.d[k] < 0.0 { St::AtUpper } else { St::AtLower };
                 flipped = true;
             } else {
+                nsh += 1;
+                maxsh = maxsh.max(self.d[k].abs());
                 self.cost[k] -= self.d[k];
                 self.d[k] = 0.0;
                 self.perturbed = true;
                 self.diag.cost_shifts += 1;
             }
+        }
+        if self.params.verbose && (nsh > 0 || nfl > 0) {
+            eprintln!("repair_dual it {}: flips {nfl} shifts {nsh} max {maxsh:.2e}", self.iterations);
         }
         if flipped {
             self.compute_primal();
@@ -1467,6 +1498,9 @@ impl<'a, F: Factor> Engine<'a, F> {
 
     fn perturb_costs(&mut self) {
         self.diag.perturb += 1;
+        if self.params.verbose {
+            eprintln!("perturb_costs it {} scale {:.1e} fresh {}", self.iterations, self.perturb_scale, self.fresh);
+        }
         let mut seed = self.seed;
         let scale = self.perturb_scale;
         let mut changed = false;
