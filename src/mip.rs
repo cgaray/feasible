@@ -148,7 +148,13 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
         }
         last_obj = obj;
         let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * d.col_scale[j]).collect();
-        let new = crate::cuts::gomory_cuts(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, 50);
+        let mut new = crate::cuts::gomory_cuts(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, 50);
+        let lbm: Vec<f64> = (0..n).map(|j| lb[j] * d.col_scale[j]).collect();
+        let ubm: Vec<f64> = (0..n).map(|j| ub[j] * d.col_scale[j]).collect();
+        new.extend(crate::cuts::mir_cuts(&work, &x_model, &lbm, &ubm, 50));
+        new.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
+        let mut new = crate::cuts::filter_parallel(new, n);
+        new.truncate(80);
         if new.is_empty() {
             break;
         }
