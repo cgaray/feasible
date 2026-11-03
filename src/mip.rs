@@ -31,11 +31,12 @@ use crate::solve::internal_basis;
 
 /// Branching observations before a pseudocost is trusted.
 const RELIABILITY: u32 = 4;
-/// Strong branching candidates evaluated per node (tuned: 4/30, 16/100/8 and
-/// 8/200 were all slower on the MIPLIB subset).
+/// Maximum strong-branching candidates per node (16 hurt air05 in an A/B
+/// run; 8 was best in the earlier tuning sweep).
 const SB_CANDIDATES: usize = 8;
-/// Dual simplex iterations per strong branching child.
-const SB_ITERATIONS: u64 = 60;
+/// Look-ahead: stop strong branching after this many consecutive candidates
+/// without improving the best score (Achterberg, Koch & Martin 2005).
+const SB_LOOKAHEAD: usize = 8;
 
 /// Branching decisions from the root as a shared linked list (siblings
 /// share their common prefix): `(col, lb, ub)` to intersect with the global
@@ -188,6 +189,8 @@ struct Shared {
     /// Early result (root infeasible/unbounded) or error.
     early: Mutex<Option<Result<Outcome, SolveError>>>,
     conflicts: RwLock<std::collections::VecDeque<Conflict>>,
+    /// Set once the tree search is over (no more nodes).
+    finished: AtomicBool,
     /// Set when the root fixed enough columns to warrant a restart.
     restart: AtomicBool,
     /// Integer columns fixed in the global bounds before the search.
@@ -464,6 +467,7 @@ fn branch_and_bound(
         stop: Mutex::new(None),
         stopping: AtomicBool::new(false),
         early: Mutex::new(None),
+        finished: AtomicBool::new(false),
         restart: AtomicBool::new(false),
         initially_fixed: (0..n).filter(|&j| is_int_root[j] && glb_root[j] == gub_root[j]).count(),
         conflicts: RwLock::new(
@@ -1140,19 +1144,20 @@ impl<'a> Worker<'a> {
         ub: &mut [f64],
         basis: &[St],
         z: f64,
-    ) -> Result<usize, SolveError> {
+    ) -> Result<(usize, [f64; 2]), SolveError> {
+        let none = [0.0f64; 2];
         match self.opts.branching {
-            Branching::FirstFractional => return Ok(frac[0]),
-            Branching::LastFractional => return Ok(*frac.last().unwrap()),
+            Branching::FirstFractional => return Ok((frac[0], none)),
+            Branching::LastFractional => return Ok((*frac.last().unwrap(), none)),
             Branching::MostFractional => {
-                return Ok(*frac
+                return Ok((*frac
                     .iter()
                     .min_by(|&&a, &&b| {
                         let fa = (x[a] - x[a].floor() - 0.5).abs();
                         let fb = (x[b] - x[b].floor() - 0.5).abs();
                         fa.total_cmp(&fb)
                     })
-                    .unwrap());
+                    .unwrap(), none));
             }
             Branching::Pseudocost => {}
         }
@@ -1172,13 +1177,20 @@ impl<'a> Worker<'a> {
         if best_score > f64::NEG_INFINITY {
             best = scored.iter().find(|c| c.2 && c.1 == best_score).unwrap().0;
         }
-        // strong branching on the most promising unreliable candidates
+        let mut best_gains = none;
+        // strong branching on the most promising unreliable candidates, with
+        // look-ahead and an iteration limit relative to the average node LP
+        let nodes = self.sh.nodes.load(AO::Relaxed).max(1);
+        let avg = self.sh.iterations.load(AO::Relaxed) / nodes;
+        let sb_iters = (2 * avg).clamp(10, 500);
         let mut evaluated = 0;
+        let mut since_improve = 0;
         for &(j, _, reliable) in &scored {
-            if reliable || evaluated >= SB_CANDIDATES || self.timed_out() {
+            if reliable || evaluated >= SB_CANDIDATES || since_improve >= SB_LOOKAHEAD || self.timed_out() {
                 continue;
             }
             evaluated += 1;
+            since_improve += 1;
             let f = x[j] - x[j].floor();
             let mut gains = [0.0f64; 2];
             for (k, up) in [false, true].into_iter().enumerate() {
@@ -1188,7 +1200,7 @@ impl<'a> Worker<'a> {
                 } else {
                     ub[j] = x[j].floor();
                 }
-                let r = self.lp(lb, ub, Some(basis), Some(SB_ITERATIONS));
+                let r = self.lp(lb, ub, Some(basis), Some(sb_iters));
                 lb[j] = ol;
                 ub[j] = ou;
                 // a failed strong-branching LP just provides no information
@@ -1207,7 +1219,7 @@ impl<'a> Worker<'a> {
             }
             // a direction that is infeasible or cut off can be excluded at once
             match (gains[0].is_infinite(), gains[1].is_infinite()) {
-                (true, true) => return Ok(j), // both children will be pruned
+                (true, true) => return Ok((j, gains)), // both children will be pruned
                 (true, false) => lb[j] = x[j].ceil(),
                 (false, true) => ub[j] = x[j].floor(),
                 _ => {}
@@ -1216,9 +1228,13 @@ impl<'a> Worker<'a> {
             if s > best_score {
                 best_score = s;
                 best = j;
+                best_gains = gains;
+                since_improve = 0;
             }
         }
-        Ok(best)
+        // strong-branching objectives are valid child bounds (the dual
+        // objective of a dual feasible basis, costs unperturbed)
+        Ok((best, if best_gains.iter().any(|g| *g > 0.0) { best_gains } else { none }))
     }
 
     // ----- main loop ----------------------------------------------------------------
@@ -1237,6 +1253,7 @@ impl<'a> Worker<'a> {
             }
             if p.active == 0 {
                 p.done = true;
+                self.sh.finished.store(true, AO::SeqCst);
                 self.sh.cv.notify_all();
                 return None;
             }
@@ -1253,6 +1270,7 @@ impl<'a> Worker<'a> {
         p.active -= 1;
         if p.active == 0 && p.len() == 0 {
             p.done = true;
+            self.sh.finished.store(true, AO::SeqCst);
         }
         self.sh.cv.notify_all();
     }
@@ -1262,7 +1280,73 @@ impl<'a> Worker<'a> {
         self.sh.cv.notify_one();
     }
 
+    /// Feasibility Jump on a spare worker while the root is processed;
+    /// after each feasible point, search again with an objective cutoff.
+    fn run_fj(&mut self) {
+        let limit = self.opts.time_limit.map_or(40.0, |t| t.as_secs_f64());
+        let budget = std::time::Duration::from_secs_f64((0.05 * limit).clamp(0.3, 2.0));
+        let mut deadline = Instant::now() + budget;
+        if let Some(d) = self.params.deadline {
+            deadline = deadline.min(d);
+        }
+        let mut model = self.orig.clone();
+        let obj: crate::LinExpr = (0..self.n).map(|j| crate::Var(j) * self.orig.cols[j].obj).sum();
+        let mut cut_row: Option<crate::Constr> = None;
+        for round in 0..20u64 {
+            if Instant::now() >= deadline {
+                return;
+            }
+            let seed = 0x9E37_79B9 ^ (self.id as u64) ^ (round << 32);
+            let abort = || self.sh.finished.load(AO::Relaxed) || self.sh.stopping.load(AO::Relaxed);
+            let Some(x) = crate::fj::feasibility_jump(&model, deadline, 20_000_000, seed, &abort) else { return };
+            // complete the point: fix the integers, solve the LP over the rest
+            let mut sub = self.orig.clone();
+            for j in 0..self.n {
+                if self.is_int[j] {
+                    sub.set_bounds(crate::Var(j), x[j]);
+                }
+            }
+            let o = Options {
+                relax_integrality: true,
+                mip_start: None,
+                warm_start: None,
+                threads: 1,
+                lp_threads: 1,
+                concurrent: false,
+                verbose: false,
+                time_limit: Some(budget),
+                ..self.opts.clone()
+            };
+            let xm = match sub.solve(&o) {
+                Ok(crate::Outcome::Optimal(sol)) => sol.values().to_vec(),
+                _ => x,
+            };
+            let xi: Vec<f64> = (0..self.n).map(|j| xm[j] / self.data.col_scale[j]).collect();
+            if self.try_incumbent(&xi) && self.opts.verbose {
+                eprintln!("feasibility jump found an incumbent");
+            }
+            // ask for a strictly better objective next time
+            let z = self.to_user(self.z_inc());
+            if !z.is_finite() {
+                return;
+            }
+            let delta = 1e-4 * z.abs().max(1.0);
+            let off = self.orig.obj_offset;
+            let b = match self.orig.sense {
+                crate::Sense::Minimize => (f64::NEG_INFINITY, z - delta - off),
+                crate::Sense::Maximize => (z + delta - off, f64::INFINITY),
+            };
+            match cut_row {
+                Some(c) => model.set_constr_bounds(c, b),
+                None => cut_row = Some(model.add_constr(obj.clone(), b)),
+            }
+        }
+    }
+
     fn run(&mut self) {
+        if self.id == 1 && self.opts.heuristic_depth == 0 && !self.has_incumbent() {
+            self.run_fj();
+        }
         let mut lb = vec![0.0; self.n];
         let mut ub = vec![0.0; self.n];
         let mut next: Option<Node> = None;
@@ -1455,7 +1539,7 @@ impl<'a> Worker<'a> {
             }
         }
 
-        let j = self.select_branch(&frac, &x, lb, ub, &r.stat, z)?;
+        let (j, sb_gains) = self.select_branch(&frac, &x, lb, ub, &r.stat, z)?;
         if z >= self.z_inc() - self.prune_tol() {
             return Ok(None);
         }
@@ -1465,10 +1549,11 @@ impl<'a> Worker<'a> {
         let basis = (!large).then(|| std::sync::Arc::new(r.stat.clone()));
         let child = |bound: (usize, f64, f64), up: bool| {
             let changes = Some(std::sync::Arc::new(Path { bound, parent: node.changes.clone() }));
+            let g = sb_gains[up as usize];
             Node {
                 changes,
                 basis: basis.clone(),
-                bound: z,
+                bound: if g.is_finite() { z + g } else { f64::INFINITY },
                 depth: node.depth + 1,
                 branch: Some((j, up, if up { 1.0 - f } else { f }, r.obj)),
             }

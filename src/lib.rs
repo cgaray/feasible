@@ -24,6 +24,7 @@ mod basis;
 mod certify;
 mod cuts;
 mod engine;
+mod fj;
 pub mod io;
 mod ipm;
 mod lpdata;
