@@ -28,6 +28,37 @@ use crate::lpdata::LpData;
 use crate::simplex::{LpParams, LpResult, LpStatus, nonbasic_status};
 use crate::solution::BasisStatus as St;
 
+/// The LP an engine works on: borrowed from the caller, or shared ownership
+/// (branch-and-bound workers rebuild their engine on a copy of the model
+/// with cut rows appended and keep it alive this way).
+pub(crate) enum DataRef<'a> {
+    Borrowed(&'a LpData),
+    Shared(std::sync::Arc<LpData>),
+}
+
+impl std::ops::Deref for DataRef<'_> {
+    type Target = LpData;
+    #[inline]
+    fn deref(&self) -> &LpData {
+        match self {
+            DataRef::Borrowed(d) => d,
+            DataRef::Shared(d) => d,
+        }
+    }
+}
+
+impl<'a> From<&'a LpData> for DataRef<'a> {
+    fn from(d: &'a LpData) -> Self {
+        DataRef::Borrowed(d)
+    }
+}
+
+impl From<std::sync::Arc<LpData>> for DataRef<'_> {
+    fn from(d: std::sync::Arc<LpData>) -> Self {
+        DataRef::Shared(d)
+    }
+}
+
 const NONE: usize = usize::MAX;
 
 /// Problems with at least this many rows use the helper threads for the
@@ -583,7 +614,7 @@ enum End {
 }
 
 pub(crate) struct Engine<'a, F: Factor> {
-    data: &'a LpData,
+    data: DataRef<'a>,
     params: &'a LpParams,
     m: usize,
     nt: usize,
@@ -668,6 +699,9 @@ pub(crate) struct Engine<'a, F: Factor> {
     major_best: f64,
     /// Row multipliers of the last verified infeasibility proof (dense, m).
     pub farkas: Option<Vec<f64>>,
+    /// DSE weights by variable for the basis of the next `resolve` (used
+    /// once, when that basis differs from the current one).
+    seed_w: Option<Vec<f64>>,
     // work storage
     rho: WorkVec,
     col: WorkVec,
@@ -699,12 +733,13 @@ pub(crate) struct Engine<'a, F: Factor> {
 
 impl<'a, F: Factor> Engine<'a, F> {
     pub fn new(
-        data: &'a LpData,
+        data: impl Into<DataRef<'a>>,
         params: &'a LpParams,
         factor: F,
         col_bounds: Option<(&[f64], &[f64])>,
         basis: Option<&[St]>,
     ) -> Engine<'a, F> {
+        let data: DataRef<'a> = data.into();
         let m = data.m;
         let nt = m + data.n;
         let mut lb = data.lb.clone();
@@ -740,6 +775,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             // unscaled reduced cost = d_j / s_j
             dtol[m + j] = params.tol_dj * data.col_scale[j].min(1.0);
         }
+        let cost = data.c.clone();
         Engine {
             data,
             params,
@@ -750,7 +786,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             orig_ub: ub.clone(),
             lb,
             ub,
-            cost: data.c.clone(),
+            cost,
             x: vec![0.0; nt],
             d: vec![0.0; nt],
             stat,
@@ -794,6 +830,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             use_spike: false,
             major_best: 0.0,
             farkas: None,
+            seed_w: None,
             rho: WorkVec::new(m),
             col: WorkVec::new(m),
             tau: WorkVec::new(m),
@@ -823,7 +860,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             f(k, 1.0);
         } else {
             let j = k - self.m;
-            let d = self.data;
+            let d = &*self.data;
             for p in d.col_start[j]..d.col_start[j + 1] {
                 f(d.row_idx[p], -d.vals[p]);
             }
@@ -837,7 +874,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             rho[k]
         } else {
             let j = k - self.m;
-            let d = self.data;
+            let d = &*self.data;
             let mut s = 0.0;
             for p in d.col_start[j]..d.col_start[j + 1] {
                 s -= rho[d.row_idx[p]] * d.vals[p];
@@ -860,7 +897,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                     self.bcol_val.push(1.0);
                 } else {
                     let j = k - self.m;
-                    let d = self.data;
+                    let d = &*self.data;
                     for q in d.col_start[j]..d.col_start[j + 1] {
                         self.bcol_idx.push(d.row_idx[q]);
                         self.bcol_val.push(-d.vals[q]);
@@ -1053,9 +1090,9 @@ impl<'a, F: Factor> Engine<'a, F> {
             self.diag.rho_nnz += if self.rho.sparse { self.rho.idx.len() as u64 } else { self.m as u64 };
         }
         if !self.part.ok {
-            self.part.build(self.data, &self.stat);
+            self.part.build(&self.data, &self.stat);
         }
-        if price_into(self.data, &self.part, &self.stat, &self.rho, &mut self.row) {
+        if price_into(&self.data, &self.part, &self.stat, &self.rho, &mut self.row) {
             self.diag.price_row += 1;
         } else {
             self.diag.price_col += 1;
@@ -1242,10 +1279,10 @@ impl<'a, F: Factor> Engine<'a, F> {
         if self.part.ok {
             let m = self.m;
             if leaving >= m {
-                self.part.set_basic(self.data, leaving - m, false);
+                self.part.set_basic(&self.data, leaving - m, false);
             }
             if q >= m {
-                self.part.set_basic(self.data, q - m, true);
+                self.part.set_basic(&self.data, q - m, true);
             }
         }
         self.iterations += 1;
@@ -1470,7 +1507,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             // FTRAN on the entering column
             self.col.clear();
             {
-                let (col, data, m) = (&mut self.col, self.data, self.m);
+                let (col, data, m) = (&mut self.col, &*self.data, self.m);
                 if q < m {
                     col.add(q, 1.0);
                 } else {
@@ -1486,7 +1523,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 let k = self.flips[t];
                 let dx = if self.stat[k] == St::AtLower { self.ub[k] - self.lb[k] } else { self.lb[k] - self.ub[k] };
                 let aux = &mut self.aux;
-                let (data, m) = (self.data, self.m);
+                let (data, m) = (&*self.data, self.m);
                 if k < m {
                     aux.add(k, dx);
                 } else {
@@ -1728,7 +1765,7 @@ impl<'a, F: Factor> Engine<'a, F> {
     /// the basis inverse and pivot rows in parallel.
     fn pami_major(&mut self) -> bool {
         if !self.part.ok {
-            self.part.build(self.data, &self.stat);
+            self.part.build(&self.data, &self.stat);
         }
         let k = self.pami_k;
         let mut top: Vec<(f64, usize)> = Vec::with_capacity(k + 1);
@@ -1779,11 +1816,11 @@ impl<'a, F: Factor> Engine<'a, F> {
         if nthreads <= 1 {
             for c in newc.iter_mut() {
                 self.factor.btran_ws(&mut c.rho, &mut self.wss[0]);
-                price_into(self.data, &self.part, &self.stat, &c.rho, &mut c.row);
+                price_into(&self.data, &self.part, &self.stat, &c.rho, &mut c.row);
             }
         } else {
             let fac = &self.factor;
-            let data = self.data;
+            let data = &*self.data;
             let stat = &self.stat[..];
             let part = &self.part;
             let pool = self.helper.as_ref().unwrap();
@@ -2054,7 +2091,7 @@ impl<'a, F: Factor> Engine<'a, F> {
 
             self.col.clear();
             {
-                let (col, data, m) = (&mut self.col, self.data, self.m);
+                let (col, data, m) = (&mut self.col, &*self.data, self.m);
                 if q < m {
                     col.add(q, 1.0);
                 } else {
@@ -2233,7 +2270,14 @@ impl<'a, F: Factor> Engine<'a, F> {
                     for (p, &k) in self.head.iter().enumerate() {
                         self.pos_of[k] = p;
                     }
-                    self.w.fill(1.0);
+                    match self.seed_w.take() {
+                        Some(sw) if sw.len() == self.nt => {
+                            for (p, &k) in self.head.iter().enumerate() {
+                                self.w[p] = sw[k];
+                            }
+                        }
+                        _ => self.w.fill(1.0),
+                    }
                     self.part.ok = false;
                     need_refactor = true;
                 }
@@ -2666,6 +2710,22 @@ impl<'a, F: Factor> Engine<'a, F> {
         self.price();
         let row = self.row.idx.iter().map(|&k| (k, self.row.val[k])).filter(|&(_, a)| a != 0.0).collect();
         Some((self.x[var], row))
+    }
+
+    /// Dual steepest-edge weights of the basic variables, by variable
+    /// (1 for non-basic ones).
+    pub fn weights_by_var(&self) -> Vec<f64> {
+        let mut v = vec![1.0; self.nt];
+        for (p, &k) in self.head.iter().enumerate() {
+            v[k] = self.w[p];
+        }
+        v
+    }
+
+    /// Initial DSE weights (by variable) for the next `resolve` with a new
+    /// basis, e.g. after rebuilding the engine on a modified LP.
+    pub fn seed_weights(&mut self, w: Vec<f64>) {
+        self.seed_w = Some(w);
     }
 
     pub fn status(&self, k: usize) -> St {

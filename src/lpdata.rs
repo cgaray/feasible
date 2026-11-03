@@ -227,6 +227,85 @@ impl LpData {
         self.build_rows();
     }
 
+    /// Copy of `base` with rows `lo <= sum val x[idx] <= hi` (internal,
+    /// scaled column space) appended after its `m` rows; the new rows get
+    /// unit scale factors. Row variables of the new rows sit at indices
+    /// `base.m..base.m + rows.len()`, columns follow.
+    pub fn with_rows<'r>(base: &LpData, rows: impl ExactSizeIterator<Item = (&'r [usize], &'r [f64], f64, f64)> + Clone) -> LpData {
+        let (m0, n) = (base.m, base.n);
+        let k = rows.len();
+        let m = m0 + k;
+        let mut extra = vec![0usize; n];
+        let mut extra_nnz = 0;
+        for (idx, _, _, _) in rows.clone() {
+            for &j in idx {
+                extra[j] += 1;
+            }
+            extra_nnz += idx.len();
+        }
+        let nnz = base.vals.len() + extra_nnz;
+        let mut col_start = Vec::with_capacity(n + 1);
+        col_start.push(0);
+        for j in 0..n {
+            let c = base.col_start[j + 1] - base.col_start[j] + extra[j];
+            col_start.push(col_start[j] + c);
+        }
+        let mut row_idx = vec![0usize; nnz];
+        let mut vals = vec![0.0f64; nnz];
+        let mut next: Vec<usize> = col_start[..n].to_vec();
+        for j in 0..n {
+            for p in base.col_start[j]..base.col_start[j + 1] {
+                row_idx[next[j]] = base.row_idx[p];
+                vals[next[j]] = base.vals[p];
+                next[j] += 1;
+            }
+        }
+        let mut row_start = base.row_start.clone();
+        row_start.reserve(k);
+        let mut col_idx = Vec::with_capacity(nnz);
+        col_idx.extend_from_slice(&base.col_idx);
+        let mut row_vals = Vec::with_capacity(nnz);
+        row_vals.extend_from_slice(&base.row_vals);
+        let mut lb = Vec::with_capacity(m + n);
+        let mut ub = Vec::with_capacity(m + n);
+        lb.extend_from_slice(&base.lb[..m0]);
+        ub.extend_from_slice(&base.ub[..m0]);
+        for (r, (idx, val, lo, hi)) in rows.enumerate() {
+            for (&j, &a) in idx.iter().zip(val) {
+                row_idx[next[j]] = m0 + r;
+                vals[next[j]] = a;
+                next[j] += 1;
+                col_idx.push(j);
+                row_vals.push(a);
+            }
+            row_start.push(col_idx.len());
+            lb.push(lo);
+            ub.push(hi);
+        }
+        lb.extend_from_slice(&base.lb[m0..]);
+        ub.extend_from_slice(&base.ub[m0..]);
+        let mut c = vec![0.0; m];
+        c.extend_from_slice(&base.c[m0..]);
+        let mut row_scale = base.row_scale.clone();
+        row_scale.resize(m, 1.0);
+        LpData {
+            m,
+            n,
+            col_start,
+            row_idx,
+            vals,
+            lb,
+            ub,
+            c,
+            sign: base.sign,
+            row_scale,
+            col_scale: base.col_scale.clone(),
+            row_start,
+            col_idx,
+            row_vals,
+        }
+    }
+
     /// Unscale an internal primal vector (rows then columns) into
     /// `(activities, column values)`.
     pub fn unscale_primal(&self, x: &[f64]) -> (Vec<f64>, Vec<f64>) {

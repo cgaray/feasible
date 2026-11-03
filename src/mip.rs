@@ -10,7 +10,14 @@
 //!   global bounds and pseudocosts, each with its own LP engine,
 //! * conflict analysis by dual proofs: the Farkas certificate of an
 //!   infeasible node LP yields a globally valid constraint that is stored
-//!   and used in propagation (Witzig, Berthold & Heinz 2017).
+//!   and used in propagation (Witzig, Berthold & Heinz 2017),
+//! * cutting planes at tree nodes: at shallow nodes, globally valid cuts
+//!   (the row-based families with global bounds, and GMI cuts from the node
+//!   tableau complemented with global bounds) are separated and kept in a
+//!   shared cut pool; violated pool cuts re-enter node LPs, cuts that stay
+//!   slack leave them, and an adaptive rule stops separating while cut
+//!   passes gain less bound than branching does. Node LPs are the model
+//!   rows plus a per-node list of pool cuts (stored with the node basis).
 //!
 //! Everything works on the scaled internal form of [`LpData`]; integer
 //! columns are never scaled, so integrality is checked on internal values.
@@ -58,13 +65,183 @@ struct Conflict {
     hi: f64,
 }
 
+/// A globally valid cut `sum val x[idx] >= lo` over internal (scaled)
+/// columns, normalized to a largest coefficient of about 1.
+struct PoolCut {
+    id: u32,
+    hash: u64,
+    idx: Vec<usize>,
+    val: Vec<f64>,
+    lo: f64,
+    norm: f64,
+    /// Pool scans since the cut was last violated.
+    age: std::sync::atomic::AtomicU32,
+}
+
+impl PoolCut {
+    /// Relative violation by `x` (internal column values).
+    fn efficacy(&self, x: &[f64]) -> f64 {
+        let act: f64 = self.idx.iter().zip(&self.val).map(|(&j, &a)| a * x[j]).sum();
+        (self.lo - act) / self.norm
+    }
+}
+
+type CutRef = std::sync::Arc<PoolCut>;
+
+/// Global cut pool, deduplicated. Workers add pool cuts to their node LPs
+/// when violated and drop them again when they stay slack; cuts that have
+/// not been violated for a long time leave the pool (LPs and stored nodes
+/// that use them keep them alive) (Achterberg 2007, ch. 8).
+#[derive(Default)]
+struct CutPool {
+    cuts: Vec<CutRef>,
+    seen: std::collections::HashSet<u64>,
+    next_id: u32,
+}
+
+/// Maximum number of cuts in the global pool.
+const MAX_POOL_CUTS: usize = 5000;
+/// Pool scans without violation after which a cut leaves the pool.
+const POOL_AGE_LIMIT: u32 = 200;
+
+impl CutPool {
+    /// Add a model-space cut (`sum a x_model >= rhs`); returns it, or `None`
+    /// if it is a duplicate or numerically unsafe.
+    fn add(&mut self, cut: &crate::cuts::Cut, col_scale: &[f64]) -> Option<CutRef> {
+        if cut.coefs.is_empty() || !cut.rhs.is_finite() {
+            return None;
+        }
+        let mut t: Vec<(usize, f64)> = cut.coefs.iter().map(|&(j, a)| (j, a * col_scale[j])).filter(|&(_, a)| a != 0.0).collect();
+        if t.is_empty() {
+            return None;
+        }
+        t.sort_by_key(|&(j, _)| j);
+        let amax = t.iter().fold(0.0f64, |a, &(_, v)| a.max(v.abs()));
+        let amin = t.iter().fold(f64::INFINITY, |a, &(_, v)| a.min(v.abs()));
+        if !(amax.is_finite() && amax / amin <= 1e7) {
+            return None;
+        }
+        // power-of-two normalization keeps the coefficients exact
+        let f = amax.log2().round().exp2();
+        let (idx, val): (Vec<usize>, Vec<f64>) = t.iter().map(|&(j, a)| (j, a / f)).unzip();
+        let lo = cut.rhs / f;
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        idx.hash(&mut h);
+        for v in val.iter().chain(std::iter::once(&lo)) {
+            v.to_bits().hash(&mut h);
+        }
+        let hash = h.finish();
+        if !self.seen.insert(hash) {
+            return None;
+        }
+        if self.cuts.len() >= MAX_POOL_CUTS {
+            self.purge();
+        }
+        let norm = val.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let c = std::sync::Arc::new(PoolCut { id: self.next_id, hash, idx, val, lo, norm, age: Default::default() });
+        self.next_id += 1;
+        self.cuts.push(c.clone());
+        Some(c)
+    }
+
+    /// Remove old cuts: the ones over the age limit, and if the pool is
+    /// still full, the older half.
+    fn purge(&mut self) {
+        let age = |c: &CutRef| c.age.load(AO::Relaxed);
+        let mut limit = POOL_AGE_LIMIT;
+        if self.cuts.iter().filter(|c| age(c) < limit).count() > MAX_POOL_CUTS / 2 {
+            let mut ages: Vec<u32> = self.cuts.iter().map(age).collect();
+            let k = MAX_POOL_CUTS / 2;
+            ages.select_nth_unstable(k);
+            limit = limit.min(ages[k].max(1));
+        }
+        let seen = &mut self.seen;
+        self.cuts.retain(|c| {
+            let keep = age(c) < limit;
+            if !keep {
+                seen.remove(&c.hash);
+            }
+            keep
+        });
+    }
+}
+
+/// Node separation settings (overridable with `GLPK_RS_NODE_CUT_<NAME>`
+/// environment variables, for experiments).
+#[derive(Clone, Copy, Debug)]
+struct NodeCutCfg {
+    /// Separate at nodes up to this depth (0: never)...
+    depth: usize,
+    /// ... and at every `freq`-th node of a worker deeper down (0: never).
+    freq: u64,
+    /// Separation rounds per node.
+    rounds: usize,
+    /// Cuts added to the LP per round.
+    max_add: usize,
+    /// Node LPs a cut may stay slack before it leaves the LP.
+    age: u16,
+    /// Fraction of a worker's time that separation may use.
+    time_frac: f64,
+    /// GMI cuts from node tableaus (globally valid by complementing with
+    /// global bounds).
+    gmi: bool,
+    /// Leave out cuts that were slack at the parent when switching to a
+    /// stored node's LP.
+    drop_on_jump: bool,
+    /// Minimum number of aged cuts that triggers an LP rebuild to drop them.
+    drop_min: usize,
+    /// Keep separating while the average gain of a cut pass is at least
+    /// this multiple of the average gain of a branching.
+    gain_ratio: f64,
+    /// Cuts that are slack when a node separates leave the LP at once.
+    drop_slack: bool,
+    /// Node cuts in an LP: at most `max(max_active, max_active_pct% of m)`.
+    max_active: usize,
+    max_active_pct: usize,
+}
+
+fn node_cut_param(name: &str, default: f64) -> f64 {
+    std::env::var(format!("GLPK_RS_NODE_CUT_{name}")).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+impl NodeCutCfg {
+    fn from_env() -> NodeCutCfg {
+        NodeCutCfg {
+            depth: node_cut_param("DEPTH", 5.0) as usize,
+            freq: node_cut_param("FREQ", 0.0) as u64,
+            rounds: node_cut_param("ROUNDS", 3.0) as usize,
+            max_add: node_cut_param("MAX_ADD", 30.0) as usize,
+            age: node_cut_param("AGE", 5.0) as u16,
+            time_frac: node_cut_param("TIME_FRAC", 0.2),
+            gmi: node_cut_param("GMI", 1.0) != 0.0,
+            drop_on_jump: node_cut_param("DROP_ON_JUMP", 1.0) != 0.0,
+            drop_min: node_cut_param("DROP_MIN", 10.0) as usize,
+            gain_ratio: node_cut_param("GAIN_RATIO", 1.0),
+            drop_slack: node_cut_param("DROP_SLACK", 1.0) != 0.0,
+            max_active: node_cut_param("MAX_ACTIVE", 30.0) as usize,
+            max_active_pct: node_cut_param("MAX_ACTIVE_PCT", 20.0) as usize,
+        }
+    }
+}
+
+/// Smallest relative violation for a cut to enter a node LP.
+static NODE_CUT_MIN_EFFICACY: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| node_cut_param("MIN_EFF", 1e-3));
+
+fn cutoff_proofs() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("GLPK_RS_CUTOFF_PROOF").is_ok_and(|v| v != "0"));
+    *ON
+}
+
 /// Open nodes above which new nodes are stored without a basis.
 const POOL_BASIS_LIMIT: usize = 100_000;
 
 struct Node {
     changes: Option<std::sync::Arc<Path>>,
-    /// Starting basis, shared between siblings.
+    /// Starting basis, shared between siblings, and the pool cuts that
+    /// are rows of the LP it belongs to (in row order).
     basis: Option<std::sync::Arc<Vec<St>>>,
+    cuts: std::sync::Arc<Vec<CutRef>>,
     /// Lower bound on the internal (minimization) objective of this subtree.
     bound: f64,
     depth: usize,
@@ -89,6 +266,11 @@ struct Ctx<'a> {
     obj_integral: bool,
     /// Symmetry handling propagated at every node (see `symmetry.rs`).
     sym: Option<&'a crate::symmetry::Symmetry>,
+    /// Separation structures for cuts at tree nodes (None: no node cuts).
+    sep: Option<crate::cuts::SepData>,
+    /// Number of rows of `model` that are not root cuts.
+    m0: usize,
+    cut_cfg: NodeCutCfg,
 }
 
 /// Pool entry ordered by bound (smallest first), then depth (deepest first).
@@ -189,6 +371,17 @@ struct Shared {
     /// Early result (root infeasible/unbounded) or error.
     early: Mutex<Option<Result<Outcome, SolveError>>>,
     conflicts: RwLock<std::collections::VecDeque<Conflict>>,
+    /// Globally valid cuts for the node LPs.
+    cut_pool: RwLock<CutPool>,
+    /// Time spent in node separation (nanoseconds) and node cut rounds.
+    sep_nanos: AtomicU64,
+    sep_rounds: AtomicU64,
+    sep_calls: AtomicU64,
+    sep_added: AtomicU64,
+    sep_iters: AtomicU64,
+    /// Node cut passes so far and the running average of their bound gain.
+    cut_gain: Mutex<(u64, f64)>,
+    sb_iters: AtomicU64,
     /// Set once the tree search is over (no more nodes).
     finished: AtomicBool,
     /// Set when the root fixed enough columns to warrant a restart.
@@ -222,10 +415,21 @@ struct Worker<'a> {
     id: usize,
     /// Persistent LP engine reused across nodes.
     eng: Engine<'a, LuFactor>,
+    /// The LP of `eng`: the model rows plus the pool cuts `active`.
+    cur: std::sync::Arc<LpData>,
+    active: std::sync::Arc<Vec<CutRef>>,
+    /// Consecutive node LPs in which each active cut was slack (basic).
+    slack_age: Vec<u16>,
     dive_iterations: u64,
     /// Nodes between RINS calls (doubled after unsuccessful calls).
     rins_interval: u64,
     local_nodes: u64,
+    /// Node separation rounds done by this worker (varies the separators).
+    sep_round: usize,
+    /// Seconds this worker spent on node cuts (separation and re-solves).
+    sep_time: f64,
+    /// Node cut passes skipped by the adaptive rule (for occasional probes).
+    cut_skipped: u64,
 }
 
 impl<'a> std::ops::Deref for Worker<'a> {
@@ -257,13 +461,14 @@ pub(crate) fn solve(
     let (orig, (model, data)) = (model, fixed.as_ref().map_or((model, data), |(m, d)| (m, d)));
     let sym = sym.as_ref();
     if opts.cuts && data.c.iter().any(|&c| c != 0.0) {
-        if let Some((work, basis, pool)) = root_cuts(model, opts, params)? {
+        if let Some((work, basis, pool, sep)) = root_cuts(model, opts, params)? {
             let wdata = LpData::from_model_scaled(&work);
-            return branch_and_bound(&work, orig, &wdata, opts, params, start, basis, pool, sym);
+            let m0 = model.num_constrs();
+            return branch_and_bound(&work, orig, &wdata, opts, params, start, basis, pool, sym, sep, m0);
         }
     }
     let warm = opts.warm_start.as_ref().and_then(|b| internal_basis(model, b));
-    branch_and_bound(model, orig, data, opts, params, start, warm, Vec::new(), sym)
+    branch_and_bound(model, orig, data, opts, params, start, warm, Vec::new(), sym, None, model.num_constrs())
 }
 
 /// Rounds of Gomory cuts at the root. Returns the model with the cuts that
@@ -277,7 +482,7 @@ fn root_cuts(
     model: &Model,
     opts: &Options,
     params: &LpParams,
-) -> Result<Option<(Model, Option<Vec<St>>, Vec<crate::cuts::Cut>)>, SolveError> {
+) -> Result<Option<(Model, Option<Vec<St>>, Vec<crate::cuts::Cut>, Option<crate::cuts::SepData>)>, SolveError> {
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let m0 = model.num_constrs();
     let n = model.num_vars();
@@ -382,7 +587,7 @@ fn root_cuts(
     }
     let kept: Vec<crate::cuts::Cut> = tight.iter().map(|&k| cuts[k].clone()).collect();
     let pool: Vec<crate::cuts::Cut> = (0..ncut_rows)
-        .filter(|&k| stat[m0 + k] == St::Basic && cuts[k].coefs.len() <= 20)
+        .filter(|&k| stat[m0 + k] == St::Basic)
         .map(|k| cuts[k].clone())
         .collect();
     let mut nb = stat[..m0].to_vec();
@@ -392,7 +597,7 @@ fn root_cuts(
     if opts.verbose {
         eprintln!("cuts: kept {} of {} (tight at the root)", kept.len(), cuts.len());
     }
-    Ok(Some((build(&kept), basis, pool)))
+    Ok(Some((build(&kept), basis, pool, sep)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -406,6 +611,8 @@ fn branch_and_bound(
     warm: Option<Vec<St>>,
     cut_pool: Vec<crate::cuts::Cut>,
     sym: Option<&crate::symmetry::Symmetry>,
+    sep: Option<crate::cuts::SepData>,
+    m0: usize,
 ) -> Result<Outcome, SolveError> {
     let (m, n) = (data.m, data.n);
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
@@ -429,6 +636,16 @@ fn branch_and_bound(
     // with a parallel tree search, node LPs must not spawn helper threads
     let node_params = LpParams { threads: if threads > 1 { 1 } else { params.threads }, ..params.clone() };
     let params = &node_params;
+    // Separation at tree nodes (globally valid families, global bounds).
+    let cut_cfg = NodeCutCfg::from_env();
+    let node_cuts = opts.cuts && opts.heuristic_depth == 0 && (cut_cfg.depth > 0 || cut_cfg.freq > 0) && data.c.iter().any(|&c| c != 0.0);
+    let sep = node_cuts.then(|| {
+        sep.unwrap_or_else(|| {
+            let lbm: Vec<f64> = (0..n).map(|j| glb_root[j] * data.col_scale[j]).collect();
+            let ubm: Vec<f64> = (0..n).map(|j| gub_root[j] * data.col_scale[j]).collect();
+            crate::cuts::SepData::new(model, &lbm, &ubm)
+        })
+    });
     let ctx = Ctx {
         model,
         orig,
@@ -442,6 +659,9 @@ fn branch_and_bound(
         is_int,
         obj_integral,
         sym,
+        sep,
+        m0,
+        cut_cfg,
     };
     let mut pool = Pool {
         heap: BinaryHeap::new(),
@@ -450,7 +670,20 @@ fn branch_and_bound(
         active: 0,
         done: false,
     };
-    pool.push(Node { changes: None, basis: warm.map(std::sync::Arc::new), bound: f64::NEG_INFINITY, depth: 0, branch: None });
+    pool.push(Node {
+        changes: None,
+        basis: warm.map(std::sync::Arc::new),
+        cuts: Default::default(),
+        bound: f64::NEG_INFINITY,
+        depth: 0,
+        branch: None,
+    });
+    let mut cpool = CutPool::default();
+    if ctx.sep.is_some() {
+        for c in &cut_pool {
+            cpool.add(c, &data.col_scale);
+        }
+    }
     let sh = Shared {
         pool: Mutex::new(pool),
         cv: Condvar::new(),
@@ -470,9 +703,18 @@ fn branch_and_bound(
         finished: AtomicBool::new(false),
         restart: AtomicBool::new(false),
         initially_fixed: (0..n).filter(|&j| is_int_root[j] && glb_root[j] == gub_root[j]).count(),
+        cut_pool: RwLock::new(cpool),
+        sep_nanos: AtomicU64::new(0),
+        sep_rounds: AtomicU64::new(0),
+        sep_calls: AtomicU64::new(0),
+        sep_added: AtomicU64::new(0),
+        sep_iters: AtomicU64::new(0),
+        cut_gain: Mutex::new((0, 0.0)),
+        sb_iters: AtomicU64::new(0),
         conflicts: RwLock::new(
             cut_pool
                 .into_iter()
+                .filter(|c| c.coefs.len() <= 20)
                 .map(|c| Conflict {
                     // model space -> internal: x_model = s_j * x_internal
                     idx: c.coefs.iter().map(|&(j, _)| j).collect(),
@@ -489,12 +731,38 @@ fn branch_and_bound(
             scope.spawn(move || {
                 let mut eng = Engine::new(ctx.data, ctx.params, LuFactor::new(), None, None);
                 eng.cheap_terminal = true;
-                let mut w = Worker { c: ctx, sh, id, eng, dive_iterations: 0, rins_interval: 200, local_nodes: 0 };
+                let mut w = Worker {
+                    c: ctx,
+                    sh,
+                    id,
+                    eng,
+                    cur: std::sync::Arc::new(ctx.data.clone()),
+                    active: Default::default(),
+                    slack_age: Vec::new(),
+                    dive_iterations: 0,
+                    rins_interval: 200,
+                    local_nodes: 0,
+                    sep_round: 0,
+                    sep_time: 0.0,
+                    cut_skipped: 0,
+                };
                 w.run();
             });
         }
     });
 
+    if opts.verbose && ctx.sep.is_some() {
+        eprintln!(
+            "node cuts: {} nodes, {} rounds, {} cuts added, {:.2}s, pool {} cuts, {} sep its, {} sb its",
+            sh.sep_calls.load(AO::Relaxed),
+            sh.sep_rounds.load(AO::Relaxed),
+            sh.sep_added.load(AO::Relaxed),
+            sh.sep_nanos.load(AO::Relaxed) as f64 * 1e-9,
+            sh.cut_pool.read().unwrap().cuts.len(),
+            sh.sep_iters.load(AO::Relaxed),
+            sh.sb_iters.load(AO::Relaxed)
+        );
+    }
     if let Some(r) = sh.early.lock().unwrap().take() {
         return r;
     }
@@ -614,9 +882,9 @@ impl<'a> Worker<'a> {
                 // fall back to a fresh one-shot solve, then to the slack basis
                 let mut p = self.params.clone();
                 p.iteration_limit = limit;
-                match solve_lp(self.data, &p, Some((lb, ub)), basis, cutoff) {
+                match solve_lp(&self.cur, &p, Some((lb, ub)), basis, cutoff) {
                     Ok(r) => r,
-                    Err(_) => solve_lp(self.data, &p, Some((lb, ub)), None, cutoff)?,
+                    Err(_) => solve_lp(&self.cur, &p, Some((lb, ub)), None, cutoff)?,
                 }
             }
         };
@@ -762,9 +1030,10 @@ impl<'a> Worker<'a> {
     /// Store the dual proof `y^T A x in [L, U]` of an infeasible node LP
     /// (`rho` are the row multipliers of the engine's certificate).
     fn add_conflict(&self, rho: &[f64]) {
-        let d = self.data;
+        // the LP may contain pool cuts: they are globally valid rows too
+        let d = &*self.cur;
         let (mut lo, mut hi) = (0.0f64, 0.0f64);
-        for i in 0..self.m {
+        for i in 0..d.m {
             let r = rho[i];
             if r == 0.0 {
                 continue;
@@ -777,7 +1046,7 @@ impl<'a> Worker<'a> {
             return;
         }
         let mut beta = vec![0.0; self.n];
-        for i in 0..self.m {
+        for i in 0..d.m {
             if rho[i] != 0.0 {
                 for p in d.row_start[i]..d.row_start[i + 1] {
                     beta[d.col_idx[p]] += rho[i] * d.row_vals[p];
@@ -816,6 +1085,74 @@ impl<'a> Worker<'a> {
             pool.pop_front();
         }
         pool.push_back(Conflict { idx, val, lo, hi });
+    }
+
+    /// Store the dual proof of a node LP whose bound reached the cutoff
+    /// (Witzig, Berthold & Heinz 2017): with the row duals `y` of the final
+    /// basis, `c^T x = sum_j d_j x_j + sum_i d_i r_i` holds for every `x`
+    /// (`d = c - [I -A]^T y`), so every improving solution satisfies
+    /// `sum_j d_j x_j <= cutoff - min sum_i d_i r_i`. Terms of columns whose
+    /// node bounds equal the global bounds are relaxed with those bounds:
+    /// the proof stays exactly as strong at this node and becomes short.
+    fn add_cutoff_proof(&self, r: &LpResult, lb: &[f64], ub: &[f64]) {
+        let d = &*self.cur;
+        let cm = d.m;
+        let mut rhs = self.cutoff();
+        if !rhs.is_finite() || rhs == f64::MAX {
+            return;
+        }
+        for i in 0..cm {
+            let di = r.d[i];
+            if di == 0.0 {
+                continue;
+            }
+            let (l, u) = (d.lb[i], d.ub[i]);
+            let mn = if di > 0.0 { di * l } else { di * u };
+            if !mn.is_finite() {
+                return;
+            }
+            rhs -= mn;
+        }
+        // column multipliers recomputed from y = -d_rows
+        let mut beta: Vec<f64> = (0..self.n).map(|j| d.c[cm + j]).collect();
+        for i in 0..cm {
+            let y = -r.d[i];
+            if y != 0.0 {
+                for p in d.row_start[i]..d.row_start[i + 1] {
+                    beta[d.col_idx[p]] += y * d.row_vals[p];
+                }
+            }
+        }
+        let (glb, gub) = {
+            let b = self.sh.bounds.read().unwrap();
+            (b.0.clone(), b.1.clone())
+        };
+        let (mut idx, mut val) = (Vec::new(), Vec::new());
+        for j in 0..self.n {
+            let b = beta[j];
+            if b == 0.0 {
+                continue;
+            }
+            if lb[j] <= glb[j] && ub[j] >= gub[j] || b.abs() <= 1e-12 {
+                let mn = if b > 0.0 { b * glb[j] } else { b * gub[j] };
+                if mn.is_finite() {
+                    rhs -= mn;
+                    continue;
+                }
+            }
+            idx.push(j);
+            val.push(b);
+        }
+        if idx.is_empty() || idx.len() > (self.n / 5).max(20) || !rhs.is_finite() {
+            return;
+        }
+        // small safety margin against rounding in the multipliers
+        rhs += 1e-9 * (1.0 + rhs.abs());
+        let mut pool = self.sh.conflicts.write().unwrap();
+        if pool.len() >= MAX_CONFLICTS {
+            pool.pop_front();
+        }
+        pool.push_back(Conflict { idx, val, lo: f64::NEG_INFINITY, hi: rhs });
     }
 
     // ----- incumbents ---------------------------------------------------------------
@@ -959,7 +1296,7 @@ impl<'a> Worker<'a> {
             if r.status != LpStatus::Optimal {
                 return Ok(());
             }
-            x = r.x[self.m..].to_vec();
+            x = r.x[self.cur.m..].to_vec();
             basis = r.stat;
         }
         Ok(())
@@ -969,8 +1306,8 @@ impl<'a> Worker<'a> {
     /// an LP that minimizes the L1 distance to the rounded point (integer
     /// variables count when the rounded value is at one of their bounds).
     fn feasibility_pump(&mut self, lb: &[f64], ub: &[f64], basis: &[St], x: &[f64]) -> Result<(), SolveError> {
-        let m = self.m;
-        let mut fp = self.data.clone();
+        let m = self.cur.m;
+        let mut fp = (*self.cur).clone();
         let mut basis = basis.to_vec();
         let mut x = x.to_vec();
         let mut target: Vec<f64> = x.iter().map(|v| v.round()).collect();
@@ -1201,6 +1538,9 @@ impl<'a> Worker<'a> {
                     ub[j] = x[j].floor();
                 }
                 let r = self.lp(lb, ub, Some(basis), Some(sb_iters));
+                if let Ok(r) = &r {
+                    self.sh.sb_iters.fetch_add(r.iterations, AO::Relaxed);
+                }
                 lb[j] = ol;
                 ub[j] = ou;
                 // a failed strong-branching LP just provides no information
@@ -1235,6 +1575,240 @@ impl<'a> Worker<'a> {
         // strong-branching objectives are valid child bounds (the dual
         // objective of a dual feasible basis, costs unperturbed)
         Ok((best, if best_gains.iter().any(|g| *g > 0.0) { best_gains } else { none }))
+    }
+
+    // ----- cuts at tree nodes ----------------------------------------------------------
+
+    /// Make the engine's LP the model rows plus the pool cuts `ids` (rebuilds
+    /// the engine; the caller passes a matching basis to the next solve).
+    fn set_active(&mut self, ids: std::sync::Arc<Vec<CutRef>>) {
+        let same = std::sync::Arc::ptr_eq(&ids, &self.active)
+            || (ids.len() == self.active.len() && ids.iter().zip(self.active.iter()).all(|(a, b)| a.id == b.id));
+        if same {
+            self.active = ids;
+            return;
+        }
+        let rows = ids.iter().map(|c| (&c.idx[..], &c.val[..], c.lo, f64::INFINITY));
+        let data = std::sync::Arc::new(LpData::with_rows(self.c.data, rows));
+        self.eng = Engine::new(data.clone(), self.c.params, LuFactor::new(), None, None);
+        self.eng.cheap_terminal = true;
+        self.cur = data;
+        self.slack_age = vec![0; ids.len()];
+        self.active = ids;
+    }
+
+    /// Whether to separate at this node.
+    fn want_node_cuts(&mut self, depth: usize) -> bool {
+        let cfg = self.cut_cfg;
+        if self.sep.is_none() || depth == 0 {
+            return false;
+        }
+        if !(depth <= cfg.depth || (cfg.freq > 0 && self.local_nodes % cfg.freq == 0)) {
+            return false;
+        }
+        if self.sep_time > cfg.time_frac * self.start.elapsed().as_secs_f64() {
+            return false;
+        }
+        // Adaptive: once there is some history, separate only while a cut
+        // pass gains about as much bound as a branching does (pseudocosts),
+        // with an occasional probe to notice when that changes.
+        let (calls, avg_gain) = *self.sh.cut_gain.lock().unwrap();
+        if calls >= 10 {
+            let est = {
+                let pc = self.sh.pc.lock().unwrap();
+                if pc.tot_cnt[0] == 0 || pc.tot_cnt[1] == 0 {
+                    return true;
+                }
+                0.25 * (pc.tot[0] / pc.tot_cnt[0] as f64 + pc.tot[1] / pc.tot_cnt[1] as f64)
+            };
+            if avg_gain < cfg.gain_ratio * est {
+                self.cut_skipped += 1;
+                return self.cut_skipped % 64 == 0;
+            }
+        }
+        true
+    }
+
+    /// Record the bound gain of a cut pass.
+    fn record_cut_gain(&mut self, gain: f64) {
+        let mut g = self.sh.cut_gain.lock().unwrap();
+        g.0 += 1;
+        let a = 1.0 / (g.0.min(20) as f64);
+        g.1 += a * (gain - g.1);
+    }
+
+    /// Basis for the LP with cut rows `keep` (indices into the current
+    /// active list) followed by `added` new rows with basic slacks, from a
+    /// basis `stat` of the current LP. Dropped rows must be basic.
+    fn remap_basis<T: Copy>(&self, stat: &[T], keep: &[usize], added: usize, fill: T) -> Vec<T> {
+        let m = self.m;
+        let cm = self.cur.m;
+        let mut b = Vec::with_capacity(m + keep.len() + added + self.n);
+        b.extend_from_slice(&stat[..m]);
+        b.extend(keep.iter().map(|&k| stat[m + k]));
+        b.extend(std::iter::repeat_n(fill, added));
+        b.extend_from_slice(&stat[cm..]);
+        b
+    }
+
+    /// Switch to the LP with the kept cut rows `keep` plus `added` (new rows,
+    /// basic slacks), carrying the DSE weights over to the new engine.
+    fn switch_cuts(&mut self, keep: &[usize], added: Vec<CutRef>) {
+        let w = self.eng.weights_by_var();
+        let w = self.remap_basis(&w, keep, added.len(), 1.0);
+        let ages: Vec<u16> = keep.iter().map(|&k| self.slack_age[k]).chain(std::iter::repeat_n(0, added.len())).collect();
+        let mut ids: Vec<CutRef> = keep.iter().map(|&k| self.active[k].clone()).collect();
+        ids.extend(added);
+        self.set_active(std::sync::Arc::new(ids));
+        self.slack_age = ages;
+        self.eng.seed_weights(w);
+    }
+
+    /// Cut rounds at a node: violated pool cuts and newly separated globally
+    /// valid cuts enter the LP (cuts that stayed slack leave it), and the LP
+    /// is re-solved. Returns the final LP result, which belongs to the
+    /// (possibly changed) active cut set.
+    fn node_cuts(&mut self, lb: &[f64], ub: &[f64], mut r: LpResult) -> Result<LpResult, SolveError> {
+        let t0 = Instant::now();
+        self.sh.sep_calls.fetch_add(1, AO::Relaxed);
+        let cfg = self.cut_cfg;
+        let n = self.n;
+        for _ in 0..cfg.rounds {
+            if self.timed_out() {
+                break;
+            }
+            let cm = self.cur.m;
+            let x = &r.x[cm..];
+            let mut cands: Vec<(f64, CutRef)> = Vec::new();
+            {
+                let in_lp: std::collections::HashSet<u32> = self.active.iter().map(|c| c.id).collect();
+                let pool = self.sh.cut_pool.read().unwrap();
+                for c in &pool.cuts {
+                    if in_lp.contains(&c.id) {
+                        continue;
+                    }
+                    let e = c.efficacy(x);
+                    if e > *NODE_CUT_MIN_EFFICACY {
+                        c.age.store(0, AO::Relaxed);
+                        cands.push((e, c.clone()));
+                    } else {
+                        c.age.fetch_add(1, AO::Relaxed);
+                    }
+                }
+            }
+            let sep = self.c.sep.as_ref().unwrap();
+            let (lbm, ubm) = {
+                let b = self.sh.bounds.read().unwrap();
+                let s = &self.data.col_scale;
+                ((0..n).map(|j| b.0[j] * s[j]).collect::<Vec<f64>>(), (0..n).map(|j| b.1[j] * s[j]).collect::<Vec<f64>>())
+            };
+            let xm: Vec<f64> = (0..n).map(|j| x[j] * self.data.col_scale[j]).collect();
+            let mut new = crate::cuts::separate_global(sep, self.sep_round, &self.is_int, &xm, self.model, self.m0, &lbm, &ubm);
+            self.sep_round += 1;
+            // GMI from the node tableau, complemented with global bounds
+            let nt = cm + n;
+            if cfg.gmi && (0..nt).all(|k| self.eng.status(k) == r.stat[k]) {
+                let cur = self.cur.clone();
+                let mut clb = cur.lb.clone();
+                let mut cub = cur.ub.clone();
+                {
+                    let b = self.sh.bounds.read().unwrap();
+                    clb[cm..].copy_from_slice(&b.0);
+                    cub[cm..].copy_from_slice(&b.1);
+                }
+                new.extend(crate::cuts::gmi_from_engine(&mut self.eng, &cur, &clb, &cub, &self.c.is_int, &xm, 100));
+            }
+            let new = crate::cuts::select(new, n, self.model.num_nonzeros(), cfg.max_add);
+            self.sh.sep_rounds.fetch_add(1, AO::Relaxed);
+            // the best pool cuts and new cuts enter the LP (and new ones the pool)
+            cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+            cands.truncate(cfg.max_add);
+            if !new.is_empty() {
+                let mut pool = self.sh.cut_pool.write().unwrap();
+                let worst = if cands.len() >= cfg.max_add { cands.last().unwrap().0 } else { 0.0 };
+                for c in &new {
+                    if c.efficacy <= worst {
+                        continue;
+                    }
+                    if let Some(pc) = pool.add(c, &self.data.col_scale) {
+                        let e = pc.efficacy(x);
+                        if e > *NODE_CUT_MIN_EFFICACY {
+                            cands.push((e, pc));
+                        }
+                    }
+                }
+                cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+                cands.truncate(cfg.max_add);
+            }
+            // new LP: the old cuts that are binding, then the new ones, at
+            // most `max_active` in all
+            let keep: Vec<usize> = (0..self.active.len())
+                .filter(|&k| r.stat[self.m + k] != St::Basic || (!cfg.drop_slack && self.slack_age[k] < cfg.age))
+                .collect();
+            let max_active = cfg.max_active.max(self.m * cfg.max_active_pct / 100);
+            cands.truncate(max_active.saturating_sub(keep.len()));
+            if cands.is_empty() {
+                break;
+            }
+            self.sh.sep_added.fetch_add(cands.len() as u64, AO::Relaxed);
+            let basis = self.remap_basis(&r.stat, &keep, cands.len(), St::Basic);
+            let (old_ids, old_ages) = (self.active.clone(), self.slack_age.clone());
+            let ids_added = cands.len();
+            self.switch_cuts(&keep, cands.into_iter().map(|c| c.1).collect());
+            let r2 = match self.lp(lb, ub, Some(&basis), None) {
+                Ok(r2) => r2,
+                Err(_) => {
+                    // numerical trouble: go back to the LP we had
+                    self.set_active(old_ids);
+                    self.slack_age = old_ages;
+                    break;
+                }
+            };
+            self.sh.sep_iters.fetch_add(r2.iterations, AO::Relaxed);
+            if std::env::var_os("GLPK_RS_NODE_CUT_DEBUG").is_some() {
+                eprintln!("node cut round: +{} cuts, {} rows, {} its, {:?}, obj {:.6e} -> {:.6e}", ids_added, self.cur.m, r2.iterations, r2.status, r.obj, r2.obj);
+            }
+            if r2.status != LpStatus::Optimal {
+                self.sep_time += t0.elapsed().as_secs_f64();
+                return Ok(r2);
+            }
+            let gain = r2.obj - r.obj;
+            r = r2;
+            if gain <= 1e-6 * (1.0 + r.obj.abs()) || self.fractional(&r.x[self.cur.m..]).is_empty() {
+                break;
+            }
+        }
+        self.sep_time += t0.elapsed().as_secs_f64();
+        self.sh.sep_nanos.fetch_add(t0.elapsed().as_nanos() as u64, AO::Relaxed);
+        Ok(r)
+    }
+
+    /// Age the active cuts by the final LP of a node and drop the ones that
+    /// stayed slack too long (if there are enough of them to be worth a
+    /// rebuild). Returns the basis for the new LP if the cut set changed.
+    fn age_cuts(&mut self, stat: &[St]) -> Option<Vec<St>> {
+        if self.active.is_empty() {
+            return None;
+        }
+        let m = self.m;
+        let mut old = 0;
+        for k in 0..self.active.len() {
+            if stat[m + k] == St::Basic {
+                self.slack_age[k] = self.slack_age[k].saturating_add(1);
+                if self.slack_age[k] >= self.cut_cfg.age {
+                    old += 1;
+                }
+            } else {
+                self.slack_age[k] = 0;
+            }
+        }
+        if old == 0 || old < self.cut_cfg.drop_min.min(self.active.len() / 4 + 1) {
+            return None;
+        }
+        let keep: Vec<usize> = (0..self.active.len()).filter(|&k| stat[m + k] != St::Basic || self.slack_age[k] < self.cut_cfg.age).collect();
+        let basis = self.remap_basis(stat, &keep, 0, St::Basic);
+        self.switch_cuts(&keep, Vec::new());
+        Some(basis)
     }
 
     // ----- main loop ----------------------------------------------------------------
@@ -1416,7 +1990,29 @@ impl<'a> Worker<'a> {
             return Ok(None);
         }
 
-        let r = match self.lp(lb, ub, node.basis.as_ref().map(|b| b.as_slice()), None) {
+        // The node basis belongs to the LP with the node's cuts. When the
+        // engine has to be rebuilt for them anyway, cuts that were slack at
+        // the parent are left out (removing basic rows keeps the basis valid).
+        let mut nbasis: Option<Vec<St>> = None;
+        if let Some(b) = node.basis.as_deref() {
+            let k = node.cuts.len();
+            let same = std::sync::Arc::ptr_eq(&node.cuts, &self.active)
+                || (k == self.active.len() && node.cuts.iter().zip(self.active.iter()).all(|(a, c)| a.id == c.id));
+            let m = self.m;
+            let keep: Vec<usize> = (0..k).filter(|&i| b[m + i] != St::Basic).collect();
+            if !same && keep.len() < k && self.cut_cfg.drop_on_jump {
+                let ids: Vec<CutRef> = keep.iter().map(|&i| node.cuts[i].clone()).collect();
+                let mut nb = b[..m].to_vec();
+                nb.extend(keep.iter().map(|&i| b[m + i]));
+                nb.extend_from_slice(&b[m + k..]);
+                self.set_active(std::sync::Arc::new(ids));
+                nbasis = Some(nb);
+            } else {
+                self.set_active(node.cuts.clone());
+            }
+        }
+        let start_basis = nbasis.as_deref().or(node.basis.as_deref().map(|b| b.as_slice()));
+        let mut r = match self.lp(lb, ub, start_basis, None) {
             Ok(r) => r,
             Err(e) => {
                 // The node LP failed numerically. Keep the search complete by
@@ -1433,6 +2029,7 @@ impl<'a> Worker<'a> {
                     self.push(Node {
                         changes: Some(std::sync::Arc::new(Path { bound, parent: node.changes.clone() })),
                         basis: None,
+                        cuts: node.cuts.clone(),
                         bound: node.bound,
                         depth: node.depth + 1,
                         branch: None,
@@ -1446,6 +2043,8 @@ impl<'a> Worker<'a> {
                 self.record_pc(j, up, dist, r.obj - parent_z);
             }
         }
+        let mut cut_pass = false;
+        loop {
         match r.status {
             LpStatus::TimeLimit => {
                 self.push(node);
@@ -1473,7 +2072,29 @@ impl<'a> Worker<'a> {
                 }
                 return Ok(None);
             }
+            LpStatus::Cutoff => {
+                if cutoff_proofs() {
+                    self.add_cutoff_proof(&r, lb, ub);
+                }
+                return Ok(None);
+            }
             _ => return Ok(None),
+        }
+        // cut rounds (once per node; the result goes through the checks above)
+        if !cut_pass && self.want_node_cuts(node.depth) && !self.fractional(&r.x[self.cur.m..]).is_empty() && r.obj < self.cutoff() {
+            cut_pass = true;
+            let z0 = r.obj;
+            r = self.node_cuts(lb, ub, r)?;
+            let gain = match r.status {
+                LpStatus::Optimal => r.obj - z0,
+                // pruned: count the whole gap to the incumbent
+                LpStatus::Infeasible | LpStatus::Cutoff => (self.cutoff() - z0).clamp(0.0, 1e3 * (1.0 + z0.abs())),
+                _ => 0.0,
+            };
+            self.record_cut_gain(gain.max(0.0));
+            continue;
+        }
+        break;
         }
 
         let mut z = r.obj;
@@ -1481,11 +2102,15 @@ impl<'a> Worker<'a> {
             z = (z - 1e-6 * (1.0 + z.abs())).ceil();
         }
         if z >= self.z_inc() - self.prune_tol() {
+            if cutoff_proofs() && r.obj >= self.cutoff() {
+                self.add_cutoff_proof(&r, lb, ub);
+            }
             return Ok(None);
         }
-        let x = r.x[self.m..].to_vec();
+        let cm = self.cur.m;
+        let x = r.x[cm..].to_vec();
         if is_root {
-            *self.sh.root.lock().unwrap() = Some((r.obj, x.clone(), r.d[self.m..].to_vec()));
+            *self.sh.root.lock().unwrap() = Some((r.obj, x.clone(), r.d[cm..].to_vec()));
             self.reduced_cost_fixing();
         }
 
@@ -1545,14 +2170,20 @@ impl<'a> Worker<'a> {
         }
         let v = x[j];
         let f = v - v.floor();
+        let stat = match self.age_cuts(&r.stat) {
+            Some(b) => b,
+            None => r.stat.clone(),
+        };
         let large = self.sh.pool.lock().unwrap().len() > POOL_BASIS_LIMIT;
-        let basis = (!large).then(|| std::sync::Arc::new(r.stat.clone()));
+        let basis = (!large).then(|| std::sync::Arc::new(stat));
+        let cuts = self.active.clone();
         let child = |bound: (usize, f64, f64), up: bool| {
             let changes = Some(std::sync::Arc::new(Path { bound, parent: node.changes.clone() }));
             let g = sb_gains[up as usize];
             Node {
                 changes,
                 basis: basis.clone(),
+                cuts: cuts.clone(),
                 bound: if g.is_finite() { z + g } else { f64::INFINITY },
                 depth: node.depth + 1,
                 branch: Some((j, up, if up { 1.0 - f } else { f }, r.obj)),
@@ -1567,12 +2198,15 @@ impl<'a> Worker<'a> {
                 (p.min_bound().min(z), p.len())
             };
             eprintln!(
-                "{:>8} nodes {:>9} its: incumbent {:+.10e}  bound {:+.10e}  open {}  ({:.2}s)",
+                "{:>8} nodes {:>9} its: incumbent {:+.10e}  bound {:+.10e}  open {}  depth {} z {:+.6e} cuts {} ({:.2}s)",
                 nodes,
                 self.sh.iterations.load(AO::Relaxed),
                 self.to_user(self.z_inc()),
                 self.to_user(bound),
                 open,
+                node.depth,
+                self.to_user(z),
+                self.active.len(),
                 self.start.elapsed().as_secs_f64()
             );
         }

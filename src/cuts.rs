@@ -23,6 +23,7 @@ pub(crate) struct Cut {
 
 /// Generate GMI cuts for the LP optimum given by `basis` under column bounds
 /// `lb`/`ub` (internal, scaled). `x_model` is the LP solution in model space.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn gomory_cuts(
     data: &LpData,
     params: &LpParams,
@@ -33,15 +34,33 @@ pub(crate) fn gomory_cuts(
     x_model: &[f64],
     max_cuts: usize,
 ) -> Vec<Cut> {
-    let (m, n) = (data.m, data.n);
-    let nt = m + n;
+    let m = data.m;
     let mut eng = Engine::new(data, params, LuFactor::new(), Some((lb, ub)), Some(basis));
     eng.init_tableau();
     let mut all_lb = data.lb.clone();
     let mut all_ub = data.ub.clone();
     all_lb[m..].copy_from_slice(lb);
     all_ub[m..].copy_from_slice(ub);
+    gmi_from_engine(&mut eng, data, &all_lb, &all_ub, is_int, x_model, max_cuts)
+}
 
+/// GMI cuts from the tableau rows of an engine at an LP optimum of `data`.
+/// The non-basic variables are complemented with the bounds `clb`/`cub`
+/// (all `m + n` variables, internal) rather than with the bounds of the LP
+/// that was solved: with global bounds, the cuts from a tree node's tableau
+/// are globally valid (a tableau row is a linear combination of the rows;
+/// the GMI derivation then only needs `clb <= x <= cub` and integrality).
+pub(crate) fn gmi_from_engine(
+    eng: &mut Engine<'_, LuFactor>,
+    data: &LpData,
+    clb: &[f64],
+    cub: &[f64],
+    is_int: &[bool],
+    x_model: &[f64],
+    max_cuts: usize,
+) -> Vec<Cut> {
+    let (m, n) = (data.m, data.n);
+    let nt = m + n;
     // candidate rows: fractional basic integer columns, most fractional first
     let mut cands: Vec<(usize, f64)> = (0..n)
         .filter(|&j| is_int[j] && eng.status(m + j) == St::Basic)
@@ -56,31 +75,36 @@ pub(crate) fn gomory_cuts(
     let mut cuts = Vec::new();
     let mut pi = vec![0.0; nt];
     let mut pi_struct = vec![0.0; n];
+    let mut terms: Vec<(usize, f64, f64, f64)> = Vec::new();
     'rows: for &(j, _) in cands.iter().take(4 * max_cuts) {
         let Some((xb, row)) = eng.tableau_row(m + j) else { continue };
-        let f0 = xb - xb.floor();
-        if !(0.01..=0.99).contains(&f0) {
-            continue;
-        }
-        // x_b = xb + sum_k abar_k s_k with s_k >= 0 the distance from the bound
-        pi.fill(0.0);
-        let mut rhs = 1.0;
+        // x_b = -sum alpha_k x_k; substituting x_k = bound + dir * s_k with
+        // s_k >= 0 gives x_b + sum a_k s_k = beta with a_k = dir * alpha_k
+        // (beta evaluated at the current point, where s_k may be positive)
+        terms.clear();
+        let mut beta = xb;
         for &(k, alpha) in &row {
-            let st = eng.status(k);
-            let (dir, bound) = match st {
-                St::AtLower => (1.0, all_lb[k]),
-                St::AtUpper => (-1.0, all_ub[k]),
-                St::Fixed => continue,
-                St::Free => {
+            let (l, u) = (clb[k], cub[k]);
+            if l == u {
+                continue; // s_k = 0 whatever the multiplier
+            }
+            let v = eng.value(k);
+            let at_upper = match eng.status(k) {
+                St::Basic => continue,
+                St::AtLower => false,
+                St::AtUpper => true,
+                St::Fixed | St::Free => (u - v).abs() < (v - l).abs(),
+            };
+            let (dir, bound) = match (at_upper, l.is_finite(), u.is_finite()) {
+                (false, true, _) | (true, true, false) => (1.0, l),
+                (true, _, true) | (false, false, true) => (-1.0, u),
+                _ => {
                     if alpha.abs() > 1e-12 {
                         continue 'rows;
                     }
                     continue;
                 }
-                St::Basic => continue,
             };
-            // x_b = -sum alpha_k x_k; with x_k = bound + dir * s_k the
-            // coefficient of s_k in "x_b + sum a_k s_k = xb" is a_k = dir * alpha_k
             let a = dir * alpha;
             if a.abs() < 1e-11 {
                 continue;
@@ -88,6 +112,20 @@ pub(crate) fn gomory_cuts(
             if a.abs() > 1e7 {
                 continue 'rows;
             }
+            // (a variable at its complementing bound counts as exactly there)
+            let s_cur = dir * (v - bound);
+            if s_cur.abs() > 1e-9 * (1.0 + bound.abs()) {
+                beta += a * s_cur;
+            }
+            terms.push((k, a, dir, bound));
+        }
+        let f0 = beta - beta.floor();
+        if !(0.01..=0.99).contains(&f0) {
+            continue;
+        }
+        pi.fill(0.0);
+        let mut rhs = 1.0;
+        for &(k, a, dir, bound) in &terms {
             let k_int = k >= m && is_int[k - m] && bound.fract() == 0.0;
             let gamma = if k_int {
                 let fk = a - a.floor();
@@ -135,7 +173,7 @@ pub(crate) fn gomory_cuts(
             if c.abs() > 1e-9 * cmax {
                 return true;
             }
-            let (l, u) = (lb[jj] * data.col_scale[jj], ub[jj] * data.col_scale[jj]);
+            let (l, u) = (clb[m + jj] * data.col_scale[jj], cub[m + jj] * data.col_scale[jj]);
             // c x >= c * (u if c < 0 else l) is implied, so c x can be replaced
             // by its upper bound c * (u if c > 0 else l) in a ">=" cut
             let b = if c > 0.0 { u } else { l };
@@ -2198,35 +2236,51 @@ pub(crate) fn separate(
     let round = sep.round;
     sep.round += 1;
     let mut new = Vec::new();
-    let cap = 100;
     if family_enabled("gmi") {
-        new.extend(gomory_cuts(data, params, lb, ub, basis, is_int, x, cap));
+        new.extend(gomory_cuts(data, params, lb, ub, basis, is_int, x, 100));
     }
-    if family_enabled("mir") {
-        new.extend(mir_cuts(work, x, lbm, ubm, cap));
+    new.extend(separate_global(sep, round, is_int, x, work, m0, lbm, ubm));
+    new
+}
+
+/// The families that depend only on the rows and on `lbm`/`ubm` (not on a
+/// simplex tableau): with global bounds their cuts are globally valid, so
+/// they can be separated at tree nodes and shared between subtrees.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn separate_global(
+    sep: &SepData,
+    round: usize,
+    is_int: &[bool],
+    x: &[f64],
+    work: &crate::Model,
+    m0: usize,
+    lbm: &[f64],
+    ubm: &[f64],
+) -> Vec<Cut> {
+    let mut new = Vec::new();
+    let cap = 100;
+    let prof = std::env::var_os("GLPK_RS_SEP_PROF").is_some();
+    let mut run = |name: &str, f: &mut dyn FnMut() -> Vec<Cut>| {
+        if family_enabled(name) {
+            let t = std::time::Instant::now();
+            let c = f();
+            if prof {
+                eprintln!("sep {name}: {} cuts {:.2?}", c.len(), t.elapsed());
+            }
+            new.extend(c);
+        }
+    };
+    run("mir", &mut || mir_cuts(work, x, lbm, ubm, cap));
+    run("cover", &mut || knapsack_cover_cuts(work, m0, x, lbm, ubm, cap));
+    run("mixedcover", &mut || mixed_cover_cuts(work, m0, x, lbm, ubm, cap));
+    run("clique", &mut || clique_cuts(&sep.cliques, x, cap));
+    if let Some(net) = &sep.flow {
+        run("dicut", &mut || dicut_cuts(net, x, round, cap));
     }
-    if family_enabled("cover") {
-        new.extend(knapsack_cover_cuts(work, m0, x, lbm, ubm, cap));
+    if let Some(net) = &sep.multi {
+        run("cutset", &mut || cutset_mir_cuts(net, x, lbm, ubm, is_int, cap));
     }
-    if family_enabled("mixedcover") {
-        new.extend(mixed_cover_cuts(work, m0, x, lbm, ubm, cap));
-    }
-    if family_enabled("clique") {
-        new.extend(clique_cuts(&sep.cliques, x, cap));
-    }
-    if let Some(net) = &sep.flow
-        && family_enabled("dicut")
-    {
-        new.extend(dicut_cuts(net, x, round, cap));
-    }
-    if let Some(net) = &sep.multi
-        && family_enabled("cutset")
-    {
-        new.extend(cutset_mir_cuts(net, x, lbm, ubm, is_int, cap));
-    }
-    if family_enabled("zerohalf") {
-        new.extend(zerohalf_cuts(work, m0, x, lbm, ubm, cap));
-    }
+    run("zerohalf", &mut || zerohalf_cuts(work, m0, x, lbm, ubm, cap));
     new
 }
 
@@ -2742,5 +2796,52 @@ pub(crate) mod tests {
         eprintln!("cuts checked per family (cover, mir, clique, zerohalf, dicut, cutset, mixed cover): {counts:?}");
         // the generators must actually exercise every family
         assert!(counts.iter().all(|&c| c >= 20), "cuts per family {counts:?}");
+    }
+
+    /// GMI cuts from the tableau of a "tree node" LP (integer bounds
+    /// tightened locally), complemented with the global bounds, must be
+    /// valid for the whole problem, not just for the node.
+    #[test]
+    fn node_gmi_cuts_are_globally_valid() {
+        let mut rng = Rng(0x2545f4914f6cdd1d);
+        let params = LpParams::default();
+        let mut checked = 0usize;
+        for trial in 0..700 {
+            let mut model = structured_mip(&mut rng, trial % 7);
+            for c in &mut model.cols {
+                c.obj = rng.int(-9, 9) as f64;
+            }
+            let data = LpData::from_model_scaled(&model);
+            let (m, n) = (data.m, data.n);
+            let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
+            let (glb, gub) = (data.lb[m..].to_vec(), data.ub[m..].to_vec());
+            for _ in 0..3 {
+                // local bounds: a few integer columns fixed or restricted
+                let (mut lb, mut ub) = (glb.clone(), gub.clone());
+                for j in 0..n {
+                    if is_int[j] && gub[j] - glb[j] >= 1.0 && rng.chance(0.25) {
+                        let v = rng.int(glb[j] as i64, gub[j].min(glb[j] + 3.0) as i64) as f64;
+                        if rng.chance(0.5) { ub[j] = v } else { lb[j] = v.max(glb[j]) }
+                    }
+                }
+                let Ok(res) = crate::simplex::solve_lp(&data, &params, Some((&lb, &ub)), None, f64::INFINITY) else { continue };
+                if res.status != crate::simplex::LpStatus::Optimal {
+                    continue;
+                }
+                let mut eng = Engine::new(&data, &params, LuFactor::new(), Some((&lb, &ub)), Some(&res.stat));
+                eng.init_tableau();
+                let mut clb = data.lb.clone();
+                let mut cub = data.ub.clone();
+                clb[m..].copy_from_slice(&glb);
+                cub[m..].copy_from_slice(&gub);
+                let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * data.col_scale[j]).collect();
+                for cut in gmi_from_engine(&mut eng, &data, &clb, &cub, &is_int, &x_model, 20) {
+                    assert_valid(&model, &cut, &format!("node gmi trial {trial}"));
+                    checked += 1;
+                }
+            }
+        }
+        eprintln!("node GMI cuts checked: {checked}");
+        assert!(checked >= 100, "only {checked} node GMI cuts checked");
     }
 }
