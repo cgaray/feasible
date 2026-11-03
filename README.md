@@ -89,12 +89,15 @@ cargo run --release --example solve -- FILE[.mps|.lp][.gz] [--time-limit S] [--t
 `python3 -I bench/run.py --solvers ours,highs,glpk --set lp|mip`) for the 93
 Netlib LPs and 20 easy MIPLIB 2017 instances, checked against known optima.
 
-Status (Apple M5 Pro, wall time incl. process start):
+Status (Apple M5 Pro, wall time incl. process start, same session):
 
 | set | ours | HiGHS 1.15 | GLPK 5.0 |
 |---|---|---|---|
-| Netlib LP (93) | 93 correct, SGM 0.11 s | 93, SGM 0.08 s (simplex) | 93, SGM 0.10 s |
-| MIPLIB subset (20, 30 s) | 12 solved, 0 wrong (16 threads) | 20 (1 thread) | 8 (60 s) |
+| Netlib LP (93) | 93 correct, SGM **0.043 s** (faster on 89/93) | 93, SGM 0.066 s | 93, SGM 0.10 s |
+| MIPLIB 2017 subset (20, 30 s) | 18 solved, 0 wrong, SGM **4.2 s** (16 threads) | 20, SGM 4.8 s (1 thread) | 8 (60 s) |
+
+SGM = shifted geometric mean (shift 1 s for LP, 10 s for MIP; unsolved
+instances count as the time limit).
 
 ## Correctness testing
 
