@@ -400,6 +400,13 @@ fn branch_and_bound(
     }
     let obj_integral = (0..n).all(|j| data.c[m + j] == 0.0 || (is_int[j] && data.c[m + j].fract() == 0.0));
     let (is_int_root, glb_root, gub_root) = (is_int.clone(), glb.clone(), gub.clone());
+    let threads = match opts.threads {
+        0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(16),
+        t => t,
+    };
+    // with a parallel tree search, node LPs must not spawn helper threads
+    let node_params = LpParams { threads: if threads > 1 { 1 } else { params.threads }, ..params.clone() };
+    let params = &node_params;
     let ctx = Ctx {
         model,
         orig,
@@ -451,10 +458,6 @@ fn branch_and_bound(
                 })
                 .collect(),
         ),
-    };
-    let threads = match opts.threads {
-        0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(16),
-        t => t,
     };
     std::thread::scope(|scope| {
         for id in 0..threads {
