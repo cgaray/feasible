@@ -27,8 +27,6 @@
 
 #![allow(clippy::needless_range_loop)]
 
-#[path = "../ipm/crossover.rs"]
-mod crossover;
 mod pdhg;
 mod pool;
 
@@ -177,7 +175,7 @@ pub(crate) fn solve(
         d[m + j] = s;
     }
     let t1 = Instant::now();
-    let basis = crossover::crossover(data, &lb, &ub, &x, &d, params, verbose);
+    let basis = crate::ipm::crossover::crossover(data, &lb, &ub, &x, &d, params, verbose);
     if verbose {
         eprintln!("pdlp: crossover {:.3}s", t1.elapsed().as_secs_f64());
     }
