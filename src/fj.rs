@@ -12,7 +12,13 @@ use crate::model::Model;
 
 /// Search for a feasible point of `model` (all rows and bounds within
 /// `tol`). Returns column values (integers integral) or `None`.
-pub(crate) fn feasibility_jump(model: &Model, deadline: Instant, max_moves: u64, seed: u64) -> Option<Vec<f64>> {
+pub(crate) fn feasibility_jump(
+    model: &Model,
+    deadline: Instant,
+    max_moves: u64,
+    seed: u64,
+    abort: &dyn Fn() -> bool,
+) -> Option<Vec<f64>> {
     let m = model.rows.len();
     let n = model.cols.len();
     if n == 0 {
@@ -85,7 +91,7 @@ pub(crate) fn feasibility_jump(model: &Model, deadline: Instant, max_moves: u64,
         if violated.is_empty() {
             return Some(x);
         }
-        if mv % 256 == 0 && Instant::now() >= deadline {
+        if mv % 256 == 0 && (Instant::now() >= deadline || abort()) {
             return None;
         }
         // candidates: variables of a random violated row
@@ -173,7 +179,7 @@ mod tests {
         m.add_constr(v[0] + v[1] + v[2], 2.0);
         m.add_constr(v[0] + v[1], ..=1.0);
         let dl = Instant::now() + std::time::Duration::from_secs(1);
-        let x = feasibility_jump(&m, dl, 100_000, 7).expect("feasible point");
+        let x = feasibility_jump(&m, dl, 100_000, 7, &|| false).expect("feasible point");
         assert_eq!(x[2], 1.0);
         assert_eq!(x[0] + x[1], 1.0);
     }

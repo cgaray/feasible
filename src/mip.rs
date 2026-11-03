@@ -186,6 +186,8 @@ struct Shared {
     /// Early result (root infeasible/unbounded) or error.
     early: Mutex<Option<Result<Outcome, SolveError>>>,
     conflicts: RwLock<std::collections::VecDeque<Conflict>>,
+    /// Set once the tree search is over (no more nodes).
+    finished: AtomicBool,
     /// Set when the root fixed enough columns to warrant a restart.
     restart: AtomicBool,
     /// Integer columns fixed in the global bounds before the search.
@@ -446,6 +448,7 @@ fn branch_and_bound(
         stop: Mutex::new(None),
         stopping: AtomicBool::new(false),
         early: Mutex::new(None),
+        finished: AtomicBool::new(false),
         restart: AtomicBool::new(false),
         initially_fixed: (0..n).filter(|&j| is_int_root[j] && glb_root[j] == gub_root[j]).count(),
         conflicts: RwLock::new(
@@ -1208,6 +1211,7 @@ impl<'a> Worker<'a> {
             }
             if p.active == 0 {
                 p.done = true;
+                self.sh.finished.store(true, AO::SeqCst);
                 self.sh.cv.notify_all();
                 return None;
             }
@@ -1224,6 +1228,7 @@ impl<'a> Worker<'a> {
         p.active -= 1;
         if p.active == 0 && p.len() == 0 {
             p.done = true;
+            self.sh.finished.store(true, AO::SeqCst);
         }
         self.sh.cv.notify_all();
     }
@@ -1250,7 +1255,8 @@ impl<'a> Worker<'a> {
                 return;
             }
             let seed = 0x9E37_79B9 ^ (self.id as u64) ^ (round << 32);
-            let Some(x) = crate::fj::feasibility_jump(&model, deadline, 20_000_000, seed) else { return };
+            let abort = || self.sh.finished.load(AO::Relaxed) || self.sh.stopping.load(AO::Relaxed);
+            let Some(x) = crate::fj::feasibility_jump(&model, deadline, 20_000_000, seed, &abort) else { return };
             // complete the point: fix the integers, solve the LP over the rest
             let mut sub = self.orig.clone();
             for j in 0..self.n {
