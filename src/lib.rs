@@ -19,11 +19,18 @@
 //! assert!((sol.objective() - 2200.0 / 3.0).abs() < 1e-9);
 //! assert!((sol.dual(p).unwrap() - 10.0 / 3.0).abs() < 1e-9);
 //! ```
+//!
+//! With the `exact` cargo feature, `Model::solve_exact` returns the exact
+//! rational optimum of an LP (or exact infeasibility / unboundedness
+//! certificates), taking every `f64` of the model as the rational it
+//! represents.
 
 mod basis;
 mod certify;
 mod cuts;
 mod engine;
+#[cfg(feature = "exact")]
+pub mod exact;
 mod fj;
 pub mod io;
 mod ipm;
@@ -44,3 +51,5 @@ pub use model::{Constr, IntoBounds, LinExpr, Model, Sense, Var};
 pub use solution::{
     Basis, BasisStatus, Branching, Limit, Method, NodeSelection, Options, Outcome, Solution, SolveError, Stats,
 };
+#[cfg(feature = "exact")]
+pub use exact::{BigInt, BigRational, ExactOutcome, ExactSolution, ExactStats, InfeasibilityCertificate, UnboundedCertificate};

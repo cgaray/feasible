@@ -1,0 +1,597 @@
+//! Tests of the exact rational LP solver. Every result is checked here in
+//! plain `BigRational` arithmetic, independently of the solver's own
+//! verification code: primal feasibility, dual feasibility, complementary
+//! slackness and strong duality for optima; the defining inequalities for
+//! Farkas and unboundedness certificates.
+#![cfg(feature = "exact")]
+
+use glpk_rs::{BigInt, BigRational, ExactOutcome, ExactSolution, Model, Options, Outcome, Sense, SolveError};
+use num_traits::{FromPrimitive, One, Signed, Zero};
+
+fn q(v: f64) -> BigRational {
+    BigRational::from_f64(v).expect("finite")
+}
+
+fn frac(n: i64, d: i64) -> BigRational {
+    BigRational::new(BigInt::from(n), BigInt::from(d))
+}
+
+fn opts() -> Options {
+    Options { threads: 1, ..Options::default() }
+}
+
+/// Columns of the model as exact rationals.
+fn columns(m: &Model) -> Vec<Vec<(usize, BigRational)>> {
+    m.vars().map(|v| m.column(v).map(|(c, a)| (c.index(), q(a))).collect()).collect()
+}
+
+fn activities(m: &Model, x: &[BigRational]) -> Vec<BigRational> {
+    let mut act = vec![BigRational::zero(); m.num_constrs()];
+    for (j, col) in columns(m).iter().enumerate() {
+        for (i, a) in col {
+            act[*i] += a * &x[j];
+        }
+    }
+    act
+}
+
+fn within(v: &BigRational, (l, u): (f64, f64)) -> bool {
+    (l == f64::NEG_INFINITY || q(l) <= *v) && (u == f64::INFINITY || *v <= q(u))
+}
+
+/// Full independent optimality check of an exact solution.
+fn check_optimal(m: &Model, sol: &ExactSolution) {
+    let x = &sol.values();
+    let y = &sol.duals();
+    let sgn = if m.sense() == Sense::Minimize { BigRational::one() } else { -BigRational::one() };
+    // primal feasibility
+    for v in m.vars() {
+        assert!(within(&x[v.index()], m.bounds(v)), "bound violated for {v:?}");
+    }
+    let act = activities(m, x);
+    for c in m.constrs() {
+        assert_eq!(act[c.index()], sol.activity(c), "activity mismatch");
+        assert!(within(&act[c.index()], m.constr_bounds(c)), "row {c:?} violated");
+    }
+    // objective
+    let mut obj = q(m.obj_offset());
+    for v in m.vars() {
+        obj += q(m.obj(v)) * &x[v.index()];
+    }
+    assert_eq!(obj, *sol.objective(), "objective mismatch");
+    // reduced costs, dual feasibility (min-sense signs), complementary
+    // slackness, and the dual objective
+    let cols = columns(m);
+    let mut dual_obj = q(m.obj_offset());
+    let pick = |s: &BigRational, (l, u): (f64, f64), val: &BigRational| -> BigRational {
+        // a non-zero (min-sense) multiplier must sit at the matching bound
+        if s.is_positive() {
+            assert!(l.is_finite() && q(l) == *val, "complementary slackness (lower)");
+            q(l)
+        } else if s.is_negative() {
+            assert!(u.is_finite() && q(u) == *val, "complementary slackness (upper)");
+            q(u)
+        } else {
+            BigRational::zero()
+        }
+    };
+    for v in m.vars() {
+        let j = v.index();
+        let mut d = q(m.obj(v));
+        for (i, a) in &cols[j] {
+            d -= a * &y[*i];
+        }
+        assert_eq!(d, sol.reduced_cost(v), "reduced cost mismatch");
+        let b = pick(&(&sgn * &d), m.bounds(v), &x[j]);
+        dual_obj += &d * b;
+    }
+    for c in m.constrs() {
+        let i = c.index();
+        let b = pick(&(&sgn * &y[i]), m.constr_bounds(c), &act[i]);
+        dual_obj += &y[i] * b;
+    }
+    assert_eq!(dual_obj, obj, "strong duality");
+}
+
+/// Independent check of a Farkas certificate.
+fn check_farkas(m: &Model, y: &[BigRational]) {
+    let mut lhs = BigRational::zero();
+    for c in m.constrs() {
+        let yi = &y[c.index()];
+        let (l, u) = m.constr_bounds(c);
+        if yi.is_positive() {
+            assert!(l.is_finite());
+            lhs += yi * q(l);
+        } else if yi.is_negative() {
+            assert!(u.is_finite());
+            lhs += yi * q(u);
+        }
+    }
+    for (j, col) in columns(m).iter().enumerate() {
+        let mut g = BigRational::zero();
+        for (i, a) in col {
+            g += a * &y[*i];
+        }
+        // subtract max over the box of g x
+        let (l, u) = m.bounds(glpk_rs::Var::from_index(j));
+        if g.is_positive() {
+            assert!(u.is_finite());
+            lhs -= &g * q(u);
+        } else if g.is_negative() {
+            assert!(l.is_finite());
+            lhs -= &g * q(l);
+        }
+    }
+    assert!(lhs.is_positive(), "Farkas certificate does not prove infeasibility");
+}
+
+fn check_unbounded(m: &Model, point: &[BigRational], ray: &[BigRational]) {
+    for v in m.vars() {
+        assert!(within(&point[v.index()], m.bounds(v)));
+        let (l, u) = m.bounds(v);
+        let w = &ray[v.index()];
+        assert!(!(l.is_finite() && w.is_negative()) && !(u.is_finite() && w.is_positive()));
+    }
+    let act = activities(m, point);
+    let ract = activities(m, ray);
+    for c in m.constrs() {
+        assert!(within(&act[c.index()], m.constr_bounds(c)));
+        let (l, u) = m.constr_bounds(c);
+        let w = &ract[c.index()];
+        assert!(!(l.is_finite() && w.is_negative()) && !(u.is_finite() && w.is_positive()));
+    }
+    let mut slope = BigRational::zero();
+    for v in m.vars() {
+        slope += q(m.obj(v)) * &ray[v.index()];
+    }
+    match m.sense() {
+        Sense::Minimize => assert!(slope.is_negative()),
+        Sense::Maximize => assert!(slope.is_positive()),
+    }
+}
+
+/// Solve exactly, check whatever comes back, and return it.
+fn solve_checked(m: &Model) -> ExactOutcome {
+    let out = m.solve_exact(&Options { verbose: std::env::var_os("EXACT_VERBOSE").is_some(), ..opts() }).expect("exact solve failed");
+    match &out {
+        ExactOutcome::Optimal(sol) => check_optimal(m, sol),
+        ExactOutcome::Infeasible(c) => check_farkas(m, c.farkas()),
+        ExactOutcome::Unbounded(c) => check_unbounded(m, c.point(), c.ray()),
+        ExactOutcome::Stopped(l) => panic!("stopped: {l:?}"),
+    }
+    out
+}
+
+fn optimum(m: &Model) -> ExactSolution {
+    match solve_checked(m) {
+        ExactOutcome::Optimal(s) => s,
+        other => panic!("expected optimal, got {other:?}"),
+    }
+}
+
+#[test]
+fn textbook_lp() {
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0.., 10.0);
+    let y = m.add_var(0.0.., 6.0);
+    let z = m.add_var(0.0.., 4.0);
+    let p = m.add_constr(x + y + z, ..=100.0);
+    m.add_constr(10.0 * x + 4.0 * y + 5.0 * z, ..=600.0);
+    m.add_constr(2.0 * x + 2.0 * y + 6.0 * z, ..=300.0);
+    let sol = optimum(&m);
+    assert_eq!(*sol.objective(), frac(2200, 3));
+    assert_eq!(sol.value(x), frac(100, 3));
+    assert_eq!(sol.value(y), frac(200, 3));
+    assert_eq!(sol.value(z), BigRational::zero());
+    assert_eq!(sol.dual(p), frac(10, 3));
+    assert!((sol.objective_f64() - 2200.0 / 3.0).abs() < 1e-12);
+}
+
+#[test]
+fn integral_vertex() {
+    // max 3x + 2y: x + y <= 4, x + 3y <= 6, x <= 3  ->  (3, 1), 11
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0..=3.0, 3.0);
+    let y = m.add_var(0.0.., 2.0);
+    m.add_constr(x + y, ..=4.0);
+    m.add_constr(x + 3.0 * y, ..=6.0);
+    let sol = optimum(&m);
+    assert_eq!(*sol.objective(), frac(11, 1));
+    assert_eq!(sol.value(x), frac(3, 1));
+    assert_eq!(sol.value(y), frac(1, 1));
+}
+
+#[test]
+fn float_data_is_taken_exactly() {
+    // min x s.t. (1/3) x >= 1: the coefficient is the f64 nearest 1/3,
+    // 6004799503160661 / 2^54, so x = 2^54 / 6004799503160661 exactly
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0.., 1.0);
+    m.add_constr((1.0 / 3.0) * x, 1.0..);
+    let sol = optimum(&m);
+    let expect = BigRational::new(BigInt::from(1u64 << 54), BigInt::from(6004799503160661u64));
+    assert_eq!(sol.value(x), expect);
+    assert_ne!(sol.value(x), frac(3, 1));
+    assert_eq!(q(1.0 / 3.0), BigRational::new(BigInt::from(6004799503160661u64), BigInt::from(1u64 << 54)));
+}
+
+#[test]
+fn rational_data_three_ways() {
+    // x + y + z = 1, x = 0.1 + y, y = 0.2 + z (decimal data as f64)
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(.., 1.0);
+    let y = m.add_var(.., 1.0);
+    let z = m.add_var(.., 0.0);
+    m.add_constr(x + y + z, 1.0);
+    m.add_constr(x - y, 0.1);
+    m.add_constr(y - z, 0.2);
+    let sol = optimum(&m);
+    // solve by hand in exact arithmetic on the f64 values
+    let (a, b) = (q(0.1), q(0.2));
+    let zz = (BigRational::one() - &a - &b * BigRational::from_integer(2.into())) / BigRational::from_integer(3.into());
+    let yy = &zz + &b;
+    let xx = &yy + &a;
+    assert_eq!(sol.value(x), xx);
+    assert_eq!(sol.value(y), yy);
+    assert_eq!(sol.value(z), zz);
+}
+
+#[test]
+fn degenerate_vertex() {
+    // many constraints active at the optimum (0,0,...) plus a redundant one;
+    // optimum of min -x - y with x + y <= 1, x - y <= 0... at (1/2, 1/2)
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0.., -1.0);
+    let y = m.add_var(0.0.., -1.0);
+    m.add_constr(x + y, ..=1.0);
+    m.add_constr(x - y, ..=0.0);
+    m.add_constr(-x + y, ..=0.0);
+    m.add_constr(2.0 * x + 2.0 * y, ..=2.0);
+    m.add_constr(3.0 * x + y, ..=2.0);
+    let sol = optimum(&m);
+    assert_eq!(*sol.objective(), frac(-1, 1));
+    assert_eq!(sol.value(x), frac(1, 2));
+    assert_eq!(sol.value(y), frac(1, 2));
+
+    // Beale-style degenerate LP (cycles with naive pivoting)
+    let mut m = Model::new(Sense::Minimize);
+    let x4 = m.add_var(0.0.., -0.75);
+    let x5 = m.add_var(0.0.., 20.0);
+    let x6 = m.add_var(0.0.., -0.5);
+    let x7 = m.add_var(0.0.., 6.0);
+    m.add_constr(0.25 * x4 - 8.0 * x5 - x6 + 9.0 * x7, ..=0.0);
+    m.add_constr(0.5 * x4 - 12.0 * x5 - 0.5 * x6 + 3.0 * x7, ..=0.0);
+    m.add_constr(LinExprHelper::one(x6), ..=1.0);
+    let sol = optimum(&m);
+    assert_eq!(*sol.objective(), frac(-5, 4));
+}
+
+struct LinExprHelper;
+impl LinExprHelper {
+    fn one(v: glpk_rs::Var) -> glpk_rs::LinExpr {
+        v.into()
+    }
+}
+
+#[test]
+fn badly_scaled() {
+    // coefficients across 16 orders of magnitude
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0.., 1e8);
+    let y = m.add_var(0.0.., 1e-8);
+    let z = m.add_var(0.0..=1e6, 1.0);
+    m.add_constr(1e-6 * x + 1e6 * y, ..=1.0);
+    m.add_constr(1e4 * x + 1e-4 * y + z, ..=3e5);
+    m.add_constr(x - 1e7 * y, ..=1e-3);
+    let sol = optimum(&m);
+    let f = m.solve(&opts()).unwrap().into_optimal().unwrap();
+    assert!((sol.objective_f64() - f.objective()).abs() <= 1e-6 * f.objective().abs().max(1.0));
+}
+
+#[test]
+fn ranged_rows_free_and_fixed_vars() {
+    let mut m = Model::new(Sense::Minimize);
+    let a = m.add_var(.., 1.0);
+    let b = m.add_var(-2.0..=5.0, -1.0);
+    let c = m.add_var(0.75, 2.0); // fixed
+    let d = m.add_var(..=4.0, -0.5);
+    m.add_constr(a + b + c + d, 1.0..=3.0);
+    m.add_constr(a - b, -1.5..=10.0);
+    m.add_constr(2.0 * a + d, 0.0..);
+    let sol = optimum(&m);
+    assert_eq!(sol.value(c), q(0.75));
+}
+
+#[test]
+fn infeasible_lp() {
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0.., 1.0);
+    let y = m.add_var(0.0.., 1.0);
+    m.add_constr(x + y, 3.0..);
+    m.add_constr(x + 2.0 * y, ..=2.0);
+    match solve_checked(&m) {
+        ExactOutcome::Infeasible(_) => {}
+        other => panic!("expected infeasible, got {other:?}"),
+    }
+    // infeasible only by 2^-40: floating point may well call it feasible
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0..=1.0, 1.0);
+    let y = m.add_var(0.0..=1.0, 1.0);
+    m.add_constr(x + y, (2.0 + 2f64.powi(-40)).., );
+    match solve_checked(&m) {
+        ExactOutcome::Infeasible(_) => {}
+        other => panic!("expected infeasible, got {other:?}"),
+    }
+}
+
+#[test]
+fn barely_feasible_lp() {
+    // feasible only at a single point (x = y = 1) after a 2^-45 shift
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0..=1.0, 1.0);
+    let y = m.add_var(0.0..=1.0 + 2f64.powi(-45), 1.0);
+    m.add_constr(x + y, (2.0 + 2f64.powi(-45))..);
+    let sol = optimum(&m);
+    assert_eq!(sol.value(x), frac(1, 1));
+    assert_eq!(sol.value(y), q(1.0 + 2f64.powi(-45)));
+}
+
+#[test]
+fn unbounded_lp() {
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0.., 1.0);
+    let y = m.add_var(0.0.., 1.0);
+    m.add_constr(x - y, ..=1.0);
+    m.add_constr(-x + 2.0 * y, ..=4.0);
+    m.add_constr(x - 3.0 * y, 0.5..);
+    // unbounded? x - 3y >= 0.5 with x - y <= 1 bounds x; check the result
+    match solve_checked(&m) {
+        ExactOutcome::Optimal(_) | ExactOutcome::Unbounded(_) | ExactOutcome::Infeasible(_) => {}
+        ExactOutcome::Stopped(_) => unreachable!(),
+    }
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0.., 1.0);
+    let y = m.add_var(0.0.., 1.0);
+    m.add_constr(x - y, ..=1.0);
+    m.add_constr(x + y, 2.0..);
+    match solve_checked(&m) {
+        ExactOutcome::Unbounded(_) => {}
+        other => panic!("expected unbounded, got {other:?}"),
+    }
+    // free variable with a tiny improving cost
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(.., 2f64.powi(-50));
+    let y = m.add_var(0.0..=1.0, 1.0);
+    m.add_constr(x - y, ..=0.0);
+    match solve_checked(&m) {
+        ExactOutcome::Unbounded(c) => assert!(c.ray()[x.index()].is_negative()),
+        other => panic!("expected unbounded, got {other:?}"),
+    }
+}
+
+#[test]
+fn mip_is_rejected_unless_relaxed() {
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_int_var(0.0..=10.0, 1.0);
+    m.add_constr(2.0 * x, ..=7.0);
+    assert!(matches!(m.solve_exact(&opts()), Err(SolveError::Unsupported(_))));
+    let o = Options { relax_integrality: true, ..opts() };
+    let sol = m.solve_exact(&o).unwrap().into_optimal().unwrap();
+    assert_eq!(sol.value(x), frac(7, 2));
+}
+
+#[test]
+fn near_tie_is_resolved_exactly() {
+    // two vertices whose objectives differ by 2^-42: below any floating
+    // point dual tolerance, but the exact optimum is unique
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0.., -1.0);
+    let y = m.add_var(0.0.., -(1.0 + 2f64.powi(-42)));
+    m.add_constr(x + y, ..=1.0);
+    let sol = optimum(&m);
+    assert_eq!(sol.value(y), frac(1, 1));
+    assert_eq!(sol.value(x), frac(0, 1));
+}
+
+#[test]
+fn ill_conditioned_float_is_wrong_exact_is_right() {
+    for n in 7..=12 {
+        let (float_optimal, err) = hilbert(n);
+        if n == 11 {
+            // the floating-point solver either fails or returns values off
+            // by far more than its tolerances (2.8e-3 at the time of writing)
+            assert!(!float_optimal || err > 1e-6, "floating point unexpectedly accurate: {err:e}");
+        }
+    }
+}
+
+/// Hilbert system H x = H 1 (cond ~ 5e14 for n = 11) as equality rows over
+/// free variables, minimize sum x: the vertex is unique and floating point
+/// loses most digits of it. Returns whether floating point claimed an
+/// optimum and its largest error against the exact solution.
+fn hilbert(n: usize) -> (bool, f64) {
+    let mut m = Model::new(Sense::Minimize);
+    let xs: Vec<_> = (0..n).map(|_| m.add_var(.., 1.0)).collect();
+    for i in 0..n {
+        let mut e = glpk_rs::LinExpr::new();
+        let mut rhs = 0.0;
+        for (j, &v) in xs.iter().enumerate() {
+            let h = 1.0 / (i + j + 1) as f64;
+            e.add_term(v, h);
+            rhs += h;
+        }
+        m.add_constr(e, rhs);
+    }
+    let sol = optimum(&m);
+    // independent exact solve of the square system by Gaussian elimination
+    let mut a: Vec<Vec<BigRational>> = (0..n)
+        .map(|i| {
+            let mut row: Vec<BigRational> = (0..n).map(|j| q(1.0 / (i + j + 1) as f64)).collect();
+            row.push(q(m.constr_bounds(glpk_rs::Constr::from_index(i)).0));
+            row
+        })
+        .collect();
+    for c in 0..n {
+        let p = (c..n).find(|&r| !a[r][c].is_zero()).unwrap();
+        a.swap(c, p);
+        for r in 0..n {
+            if r != c && !a[r][c].is_zero() {
+                let f = &a[r][c] / &a[c][c];
+                for k in c..=n {
+                    let t = &f * &a[c][k];
+                    a[r][k] -= t;
+                }
+            }
+        }
+    }
+    let mut max_err = 0.0f64;
+    let float = Model::solve(&m, &opts());
+    for (j, &v) in xs.iter().enumerate() {
+        let exact = &a[j][n] / &a[j][j];
+        assert_eq!(sol.value(v), exact);
+        if let Ok(Outcome::Optimal(f)) = &float {
+            max_err = max_err.max((f[v] - sol.values_f64()[j]).abs());
+        }
+    }
+    // the floating-point solver fails here: an error, a wrong status, or
+    // visibly wrong values
+    eprintln!("n={n} floating point: {:?} err {max_err:e}", float.as_ref().map(|o| o.is_optimal()));
+    (matches!(float, Ok(Outcome::Optimal(_))), max_err)
+}
+
+/// Small deterministic generator.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn coef(&mut self) -> f64 {
+        // integers, simple fractions, and arbitrary doubles
+        match self.below(4) {
+            0 => self.below(19) as f64 - 9.0,
+            1 => (self.below(41) as f64 - 20.0) / 8.0,
+            2 => (self.below(1000) as f64 - 500.0) / 7.0,
+            _ => (self.below(1 << 30) as f64 / (1u64 << 30) as f64 - 0.5) * 10.0,
+        }
+    }
+}
+
+fn random_lp(seed: u64) -> Model {
+    let mut r = Rng(seed);
+    let (rows, cols) = (2 + r.below(14) as usize, 2 + r.below(14) as usize);
+    let mut m = Model::new(if r.below(2) == 0 { Sense::Minimize } else { Sense::Maximize });
+    let mut x0 = Vec::new();
+    for _ in 0..cols {
+        let c = r.coef();
+        let (l, u, v) = match r.below(6) {
+            0 => (f64::NEG_INFINITY, f64::INFINITY, r.coef()),
+            1 => (0.0, f64::INFINITY, r.below(5) as f64),
+            2 => (-(r.below(5) as f64), r.below(5) as f64 + 0.5, 0.0),
+            3 => (r.coef().min(0.0), f64::INFINITY, 1.0),
+            4 => {
+                let v = r.coef();
+                (v, v, v)
+            }
+            _ => (f64::NEG_INFINITY, 3.0, 1.0),
+        };
+        let v = v.clamp(l, u);
+        m.add_var((l, u), c);
+        x0.push(v);
+    }
+    let infeasible = r.below(8) == 0;
+    for _ in 0..rows {
+        let mut e = glpk_rs::LinExpr::new();
+        let mut act = 0.0;
+        for j in 0..cols {
+            if r.below(3) == 0 {
+                let a = r.coef();
+                e.add_term(glpk_rs::Var::from_index(j), a);
+                act += a * x0[j];
+            }
+        }
+        let slack = r.below(4) as f64;
+        let b = match r.below(4) {
+            0 => (act - slack, f64::INFINITY),
+            1 => (f64::NEG_INFINITY, act + slack),
+            2 => (act - slack, act + slack + 1.0),
+            _ => (act, act),
+        };
+        m.add_constr(e, b);
+    }
+    if infeasible {
+        // contradict a random row with a parallel one
+        let mut e = glpk_rs::LinExpr::new();
+        for j in 0..cols {
+            e.add_term(glpk_rs::Var::from_index(j), 1.0);
+        }
+        m.add_constr(e.clone(), 1.0..);
+        m.add_constr(e, ..=1.0 - 2f64.powi(-30));
+    }
+    m
+}
+
+#[test]
+fn random_lps() {
+    let mut counts = [0usize; 3];
+    for seed in 1..=400u64 {
+        let m = random_lp(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        let out = solve_checked(&m);
+        let float = m.solve(&opts()).unwrap();
+        match &out {
+            ExactOutcome::Optimal(sol) => {
+                counts[0] += 1;
+                if let Outcome::Optimal(f) = &float {
+                    let tol = 1e-6 * (1.0 + f.objective().abs());
+                    assert!((sol.objective_f64() - f.objective()).abs() <= tol, "seed {seed}: float {} exact {}", f.objective(), sol.objective_f64());
+                }
+            }
+            ExactOutcome::Infeasible(_) => counts[1] += 1,
+            ExactOutcome::Unbounded(_) => counts[2] += 1,
+            ExactOutcome::Stopped(_) => unreachable!(),
+        }
+    }
+    // the generator produces all three kinds
+    assert!(counts.iter().all(|&c| c > 10), "{counts:?}");
+}
+
+#[test]
+fn exact_basis_matches_reported_statuses() {
+    let m = random_lp(77);
+    if let ExactOutcome::Optimal(sol) = solve_checked(&m) {
+        let basic = m.vars().filter(|&v| sol.basis().var_status(v) == glpk_rs::BasisStatus::Basic).count()
+            + m.constrs().filter(|&c| sol.basis().constr_status(c) == glpk_rs::BasisStatus::Basic).count();
+        assert_eq!(basic, m.num_constrs());
+    }
+}
+
+/// Independent checks on MPS files: `EXACT_MPS="a.mps b.mps" (or
+/// EXACT_MPS=@list.txt) cargo test
+/// --release --features exact --test exact mps_files -- --ignored`.
+#[test]
+#[ignore]
+fn mps_files() {
+    // a list of paths, or `@file` holding one
+    let mut files = std::env::var("EXACT_MPS").unwrap_or_default();
+    if let Some(list) = files.strip_prefix('@') {
+        files = std::fs::read_to_string(list).unwrap();
+    }
+    for f in files.split_whitespace() {
+        let text = std::fs::read_to_string(f).unwrap();
+        let m = glpk_rs::io::mps::parse(&text, glpk_rs::io::MpsFormat::Free).unwrap();
+        let t = std::time::Instant::now();
+        let out = solve_checked(&m);
+        let kind = match &out {
+            ExactOutcome::Optimal(s) => format!("optimal {:.17e}", s.objective_f64()),
+            ExactOutcome::Infeasible(_) => "infeasible".to_string(),
+            ExactOutcome::Unbounded(_) => "unbounded".to_string(),
+            ExactOutcome::Stopped(l) => format!("stopped {l:?}"),
+        };
+        eprintln!("{f}: {kind} (independently verified) in {:.2}s", t.elapsed().as_secs_f64());
+    }
+}

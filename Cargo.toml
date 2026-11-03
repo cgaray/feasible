@@ -9,5 +9,15 @@ keywords = ["linear-programming", "simplex", "optimization", "mip", "lp"]
 categories = ["mathematics", "science"]
 
 [dependencies]
+num-bigint = { version = "0.4", optional = true }
+num-rational = { version = "0.4", optional = true, default-features = false, features = ["num-bigint", "std"] }
+num-traits = { version = "0.2", optional = true }
+num-integer = { version = "0.1", optional = true }
+
+[features]
+default = []
+# exact rational LP solving (Model::solve_exact)
+exact = ["dep:num-bigint", "dep:num-rational", "dep:num-traits", "dep:num-integer"]
 
 [dev-dependencies]
+num-traits = "0.2"
