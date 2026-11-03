@@ -23,6 +23,14 @@ use crate::solution::BasisStatus as St;
 
 const NONE: usize = usize::MAX;
 
+/// Temporary tuning knobs (env `GLPK_RS_K<i>`), for experiments.
+pub(crate) fn knob(i: usize, default: f64) -> f64 {
+    use std::sync::OnceLock;
+    static K: OnceLock<Vec<Option<f64>>> = OnceLock::new();
+    let k = K.get_or_init(|| (0..16).map(|i| std::env::var(format!("GLPK_RS_K{i}")).ok().and_then(|v| v.parse().ok())).collect());
+    k[i].unwrap_or(default)
+}
+
 /// Work vector: dense values plus a non-zero index list.
 pub(crate) type WorkVec = crate::lu::SparseVec;
 
@@ -258,6 +266,9 @@ impl<'a, F: Factor> Engine<'a, F> {
         let mut pos_of = vec![NONE; nt];
         for (p, &k) in head.iter().enumerate() {
             pos_of[k] = p;
+        }
+        if params.verbose {
+            eprintln!("engine: m {} n {} nnz {}", m, data.n, data.vals.len());
         }
         let mut dtol = vec![params.tol_dj; nt];
         for i in 0..m {
@@ -709,7 +720,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
             }
 
-            if self.params.verbose && self.iterations % 1000 == 0 {
+            if self.params.verbose && self.iterations % (knob(6, 1000.0) as u64) == 0 {
                 let (mut ninf, mut sinf) = (0, 0.0);
                 for pos in 0..self.m {
                     let v = self.primal_infeasible(self.head[pos]);
@@ -718,7 +729,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                         sinf += v.abs();
                     }
                 }
-                let ndinf = (0..self.nt).filter(|&k| self.dual_infeasible(k)).count();
+                let ndinf = (0..self.nt).filter(|&k| self.dual_infeasible(k) && !(self.lb[k].is_finite() && self.ub[k].is_finite())).count();
                 eprintln!(
                     "{:>8} dual obj {:+.10e}  pinf {ninf} ({sinf:.3e})  dinf {ndinf}  refactors {}",
                     self.iterations,
@@ -1236,17 +1247,83 @@ impl<'a, F: Factor> Engine<'a, F> {
     }
 
     fn run_core(&mut self, cutoff: f64) -> Result<LpStatus, Stop> {
+        // Dual phase 1: boxed variables are flipped. For the others, either
+        // impose temporary artificial bounds (cheap when the optimum lies
+        // within them; Bixby 2002, Koberstein 2005 4.2) or solve the
+        // auxiliary problem of minimizing the dual infeasibilities.
+        let mut art: Vec<(usize, f64, f64)> = Vec::new();
         if !self.flip_to_dual_feasible() {
-            match self.dual_phase1()? {
-                true => {}
-                false => return self.infeasible_or_unbounded(),
+            if cutoff.is_infinite() {
+                self.artificial_bounds(&mut art);
+            } else if !self.dual_phase1()? {
+                return self.infeasible_or_unbounded();
             }
         }
 
         if !cutoff.is_finite() {
             self.perturb_costs();
         }
-        let end = self.dual_with_shifts(cutoff)?;
+        let mut rounds = 0;
+        let end = loop {
+            let end = self.dual_with_shifts(cutoff)?;
+            if art.is_empty() {
+                break end;
+            }
+            if end == End::Optimal && rounds < 3 {
+                // enlarge artificial bounds that are still active
+                let mut active = false;
+                for t in 0..art.len() {
+                    let (k, l, u) = art[t];
+                    let grow = 100.0;
+                    match self.stat[k] {
+                        St::AtLower if self.lb[k] != l => {
+                            self.lb[k] = if u.is_finite() { u - (u - self.lb[k]) * grow } else { self.lb[k] * grow };
+                            active = true;
+                        }
+                        St::AtUpper if self.ub[k] != u => {
+                            self.ub[k] = if l.is_finite() { l + (self.ub[k] - l) * grow } else { self.ub[k] * grow };
+                            active = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !active {
+                    for (k, l, u) in art.drain(..) {
+                        self.lb[k] = l;
+                        self.ub[k] = u;
+                    }
+                    break end;
+                }
+                if self.params.verbose {
+                    eprintln!("artificial bounds active at it {}, enlarging", self.iterations);
+                }
+                rounds += 1;
+                self.compute_primal();
+                continue;
+            }
+            // Infeasible (possibly only because of the artificial bounds) or
+            // still bounded by them: fall back to the auxiliary problem.
+            if self.params.verbose {
+                eprintln!("artificial bounds: fallback at it {} ({end:?})", self.iterations);
+            }
+            for (k, l, u) in art.drain(..) {
+                self.lb[k] = l;
+                self.ub[k] = u;
+                if self.stat[k] != St::Basic {
+                    self.stat[k] = nonbasic_status(l, u, self.stat[k]);
+                }
+            }
+            if self.perturbed {
+                self.perturbed = false;
+                self.cost.copy_from_slice(&self.data.c);
+            }
+            self.compute_primal();
+            self.compute_dual();
+            if !self.flip_to_dual_feasible() && !self.dual_phase1()? {
+                return self.infeasible_or_unbounded();
+            }
+            self.perturb_costs();
+        };
         match end {
             End::Infeasible => return Ok(LpStatus::Infeasible),
             End::Cutoff => return Ok(LpStatus::Cutoff),
@@ -1278,9 +1355,38 @@ impl<'a, F: Factor> Engine<'a, F> {
         Ok(LpStatus::Optimal)
     }
 
+    /// Give every dual infeasible non-boxed non-basic variable an artificial
+    /// bound on the side its reduced cost asks for and move it there.
+    fn artificial_bounds(&mut self, art: &mut Vec<(usize, f64, f64)>) {
+        let big = 1e6;
+        for k in 0..self.nt {
+            if !self.dual_infeasible(k) {
+                continue;
+            }
+            let (l, u) = (self.lb[k], self.ub[k]);
+            art.push((k, l, u));
+            if self.d[k] < 0.0 {
+                self.ub[k] = if l.is_finite() { l + big * (1.0 + l.abs()) } else { big };
+                self.stat[k] = St::AtUpper;
+            } else {
+                self.lb[k] = if u.is_finite() { u - big * (1.0 + u.abs()) } else { -big };
+                self.stat[k] = St::AtLower;
+            }
+        }
+        if self.params.verbose {
+            eprintln!("artificial bounds on {} variables", art.len());
+        }
+        self.compute_primal();
+    }
+
     /// Dual phase 1 on the auxiliary boxed problem. Returns false if the
     /// problem is dual infeasible.
     fn dual_phase1(&mut self) -> Result<bool, Stop> {
+        if self.params.verbose {
+            let nd = (0..self.nt).filter(|&k| self.dual_infeasible(k)).count();
+            let nfree = (0..self.nt).filter(|&k| self.stat[k] == St::Free).count();
+            eprintln!("dual phase 1: {nd} dual infeasible, {nfree} free nonbasic");
+        }
         for k in 0..self.nt {
             let (l, u) = (self.orig_lb[k], self.orig_ub[k]);
             let (pl, pu) = match (l.is_finite(), u.is_finite()) {
@@ -1511,7 +1617,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 seed ^= seed << 17;
                 (seed >> 11) as f64 / (1u64 << 53) as f64
             };
-            let xi = scale * (1e-7 + 1e-7 * self.cost[k].abs()) * (1.0 + rand);
+            let xi = scale * (knob(3, 1e-7) + knob(4, 1e-7) * self.cost[k].abs()) * (1.0 + rand);
             match self.stat[k] {
                 St::AtLower => self.cost[k] += xi,
                 St::AtUpper => self.cost[k] -= xi,
