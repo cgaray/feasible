@@ -280,7 +280,9 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
     let mut first_obj = f64::NAN;
     let mut last_obj = f64::NEG_INFINITY;
     let mut final_res = None;
-    for round in 0..20 {
+    let mut cliques = None;
+    let mut weak_prev = false;
+    for round in 0..30 {
         if params.deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
@@ -304,19 +306,25 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
         let gain = obj - last_obj;
         let total = obj - first_obj;
         final_res = Some((res.stat.clone(), m, ()));
-        // stop when the last round contributed little to the total progress
-        if round >= 2 && gain <= 0.02 * total.max(1e-9 * (1.0 + obj.abs())) {
+        if opts.verbose {
+            let user = |z: f64| d.sign * z + model.obj_offset;
+            eprintln!("root lp bound {:+.10e} -> {:+.10e}", user(first_obj), user(obj));
+        }
+        // stop when the last two rounds contributed little to the total progress
+        let weak = gain <= 0.02 * total.max(1e-9 * (1.0 + obj.abs()));
+        if round >= 2 && weak && weak_prev {
             break;
         }
+        weak_prev = weak;
         last_obj = obj;
         let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * d.col_scale[j]).collect();
-        let mut new = crate::cuts::gomory_cuts(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, 50);
         let lbm: Vec<f64> = (0..n).map(|j| lb[j] * d.col_scale[j]).collect();
         let ubm: Vec<f64> = (0..n).map(|j| ub[j] * d.col_scale[j]).collect();
-        new.extend(crate::cuts::mir_cuts(&work, &x_model, &lbm, &ubm, 50));
+        let cliques = cliques.get_or_insert_with(|| crate::cuts::CliqueTable::from_model(model, &lbm, &ubm));
+        let mut new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, cliques);
         new.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
         let mut new = crate::cuts::filter_parallel(new, n);
-        new.truncate(80);
+        new.truncate(150);
         if new.is_empty() {
             break;
         }
