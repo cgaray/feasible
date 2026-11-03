@@ -3,7 +3,7 @@
 
 Usage (from the repo root; Python 3 stdlib only):
     python3 -I bench/run.py [--solvers ours,glpk,highs,highs-simplex]
-                            [--set lp|mip|all] [--filter REGEX]
+                            [--set lp|lp-large|mip|all] [--filter REGEX]
                             [--time-limit 60] [--jobs 1]
 
 Instances come from bench/instances.csv (written by bench/fetch.py).
@@ -32,6 +32,11 @@ Aggregates: shifted geometric mean (SGM) of wall time, shift 1 s for LP and
 10 s for MIP; unsolved or wrong runs count as time_limit.  "x vs REF" is the
 shifted geometric mean of per-instance ratios (t+s)/(t_ref+s) over the
 instances in the set (>1 means slower than REF).
+
+Sets: lp = Netlib LP (group "netlib"); lp-large = Kennington LPs + LP
+relaxations of larger MIPLIB 2017 instances (groups "kennington",
+"miplib-relax"); mip = the MIPLIB subset; all = everything.  Each set gets its
+own tables and aggregates.
 """
 
 import argparse
@@ -58,6 +63,14 @@ INSTANCES_CSV = os.path.join(BENCH, "instances.csv")
 RESULTS = os.path.join(BENCH, "results")
 
 ALL_SOLVERS = ["ours", "glpk", "highs", "highs-simplex"]
+SETS = ["lp", "lp-large", "mip"]
+
+
+def inst_set(inst):
+    """Benchmark set of an instances.csv row (see --set)."""
+    if inst["type"] == "mip":
+        return "mip"
+    return "lp" if inst.get("group", "netlib") in ("", "netlib") else "lp-large"
 STATUSES = ["optimal", "infeasible", "unbounded", "inf_or_unb", "time_limit",
             "iteration_limit", "error", "killed", "skipped"]
 
@@ -107,7 +120,7 @@ def run_proc(cmd, timeout, log_path):
 # solver adapters: each returns dict(status, objective, solver_time, parse_time, note)
 
 def run_ours(inst, path, args, tmp, log_path):
-    cmd = [args.ours_bin, path, "--time-limit", str(args.time_limit)]
+    cmd = [args.ours_bin, path, "--time-limit", str(args.time_limit)] + shlex.split(args.ours_args)
     rc, out, wall = run_proc(cmd, args.time_limit + args.grace, log_path)
     r = dict(status="error", objective=None, solver_time=None, parse_time=None,
              exit_code=rc, wall=wall, note="", cmd=cmd)
@@ -328,7 +341,7 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solvers", default="ours,glpk,highs,highs-simplex",
                     help=f"comma list from {','.join(ALL_SOLVERS)} (default: all)")
-    ap.add_argument("--set", choices=["lp", "mip", "all"], default="all")
+    ap.add_argument("--set", choices=SETS + ["all"], default="all")
     ap.add_argument("--filter", default=None, help="regex on instance name (re.search)")
     ap.add_argument("--time-limit", type=float, default=60.0, help="seconds per run (default 60)")
     ap.add_argument("--grace", type=float, default=None,
@@ -340,6 +353,8 @@ def main():
     ap.add_argument("--lp-shift", type=float, default=1.0)
     ap.add_argument("--mip-shift", type=float, default=10.0)
     ap.add_argument("--ours-bin", default=os.path.join(ROOT, "target", "release", "examples", "solve"))
+    ap.add_argument("--ours-args", default="",
+                    help="extra arguments for our solver, e.g. '--threads 1'")
     ap.add_argument("--ours-gz", choices=["auto", "native", "decompress"], default="auto",
                     help="how to give .mps.gz files to our solver (auto: try native once, "
                          "fall back to decompressing to a temp file)")
@@ -512,7 +527,7 @@ def select_instances(args):
     with open(INSTANCES_CSV, newline="") as f:
         insts = list(csv.DictReader(f))
     if args.set != "all":
-        insts = [i for i in insts if i["type"] == args.set]
+        insts = [i for i in insts if inst_set(i) == args.set]
     if args.filter:
         rx = re.compile(args.filter)
         insts = [i for i in insts if rx.search(i["name"])]
@@ -585,7 +600,12 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
     P(f"- time limit {tl:g}s; wall time in seconds (process start to exit); "
       f"objective check rtol={args.rtol:g}; MIP gap={args.mip_gap if args.mip_gap is not None else 'solver default'}")
     for s in solvers:
-        P(f"- {s}: {solver_version(args, s)}")
+        extra = ""
+        if s == "ours":
+            extra = f"; extra args: `{args.ours_args}`" if args.ours_args else "; default options"
+        elif s.startswith("highs"):
+            extra = f"; --threads {args.highs_threads if args.highs_threads is not None else '0 (auto)'}"
+        P(f"- {s}: {solver_version(args, s)}{extra}")
     for n in notices:
         P(f"- NOTE: {n}")
     P("")
@@ -594,12 +614,12 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
       "convention (objective-row RHS); TL = time limit; "
       "ERR = error; **WRONG** = objective/status contradicts the known optimum.\n")
 
-    for typ in ("lp", "mip"):
-        tin = [i for i in insts if i["type"] == typ]
+    for typ in SETS:
+        tin = [i for i in insts if inst_set(i) == typ]
         if not tin:
             continue
-        ss = [s for s in solvers if not (s == "highs-simplex" and typ != "lp")]
-        shift = args.lp_shift if typ == "lp" else args.mip_shift
+        ss = [s for s in solvers if not (s == "highs-simplex" and typ == "mip")]
+        shift = args.mip_shift if typ == "mip" else args.lp_shift
         P(f"## {typ.upper()} ({len(tin)} instances)\n")
         P("| instance | rows | cols | nnz | " + " | ".join(ss) + " |")
         P("|---|---:|---:|---:|" + "---:|" * len(ss))
@@ -617,8 +637,8 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
 
         refs = [x for x in ("highs", "glpk") if x in ss]
         P(f"### {typ.upper()} aggregate (SGM shift {shift:g}s; unsolved/wrong = {tl:g}s)\n")
-        hdr = "| solver | solved | failed | wrong | SGM time (s) | " + \
-            " | ".join(f"x vs {r}" for r in refs) + " |"
+        hdr = "| solver | solved | failed | wrong | SGM time (s) |" + \
+            "".join(f" x vs {r} |" for r in refs)
         P(hdr)
         P("|---|---:|---:|---:|---:|" + "---:|" * len(refs))
         for s in ss:
@@ -632,7 +652,7 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
                 tr = eff_times(ref)
                 g = math.exp(sum(math.log((a + shift) / (b + shift)) for a, b in zip(ts, tr)) / len(ts))
                 cols.append(f"{g:.2f}")
-            P(f"| {s} | {n_ok} | {n_fail} | {n_wrong} | {sgm(ts, shift):.3f} | " + " | ".join(cols) + " |")
+            P(f"| {s} | {n_ok} | {n_fail} | {n_wrong} | {sgm(ts, shift):.3f} |" + "".join(f" {c} |" for c in cols))
         P("")
         wrong = [(i["name"], s, results[(i["name"], s)]) for i in tin for s in ss
                  if results.get((i["name"], s)) and results[(i["name"], s)]["check"] == "WRONG"]
