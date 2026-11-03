@@ -637,8 +637,8 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
 
         refs = [x for x in ("highs", "glpk") if x in ss]
         P(f"### {typ.upper()} aggregate (SGM shift {shift:g}s; unsolved/wrong = {tl:g}s)\n")
-        hdr = "| solver | solved | failed | wrong | SGM time (s) | " + \
-            " | ".join(f"x vs {r}" for r in refs) + " |"
+        hdr = "| solver | solved | failed | wrong | SGM time (s) |" + \
+            "".join(f" x vs {r} |" for r in refs)
         P(hdr)
         P("|---|---:|---:|---:|---:|" + "---:|" * len(refs))
         for s in ss:
@@ -652,7 +652,7 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
                 tr = eff_times(ref)
                 g = math.exp(sum(math.log((a + shift) / (b + shift)) for a, b in zip(ts, tr)) / len(ts))
                 cols.append(f"{g:.2f}")
-            P(f"| {s} | {n_ok} | {n_fail} | {n_wrong} | {sgm(ts, shift):.3f} | " + " | ".join(cols) + " |")
+            P(f"| {s} | {n_ok} | {n_fail} | {n_wrong} | {sgm(ts, shift):.3f} |" + "".join(f" {c} |" for c in cols))
         P("")
         wrong = [(i["name"], s, results[(i["name"], s)]) for i in tin for s in ss
                  if results.get((i["name"], s)) and results[(i["name"], s)]["check"] == "WRONG"]
