@@ -61,6 +61,9 @@ pub struct Options {
     pub presolve: bool,
     /// Add Gomory cuts at the root of the MIP search.
     pub cuts: bool,
+    /// Nesting depth of sub-MIP heuristics (internal; leave at 0).
+    #[doc(hidden)]
+    pub heuristic_depth: u8,
     /// Print progress to stderr.
     pub verbose: bool,
 }
@@ -82,6 +85,7 @@ impl Default for Options {
             relax_integrality: false,
             presolve: true,
             cuts: true,
+            heuristic_depth: 0,
             verbose: false,
         }
     }

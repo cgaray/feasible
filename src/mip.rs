@@ -67,6 +67,8 @@ struct BranchAndBound<'a> {
     pool: Vec<Node>,
     /// Persistent LP engine reused across nodes.
     eng: Engine<'a, LuFactor>,
+    /// Nodes between RINS calls (doubled after unsuccessful calls).
+    rins_interval: u64,
 }
 
 pub(crate) fn solve(
@@ -141,7 +143,7 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
         }
         let gain = obj - last_obj;
         let total = obj - first_obj;
-        final_res = Some((res.stat.clone(), m));
+        final_res = Some((res.stat.clone(), m, ()));
         // stop when the last round contributed little to the total progress
         if round >= 2 && gain <= 0.02 * total.max(1e-9 * (1.0 + obj.abs())) {
             break;
@@ -167,21 +169,24 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
         basis = Some(nb);
         cuts.extend(new);
     }
-    // keep only the cuts that are tight (non-basic) at the final root LP
-    let Some((stat, m)) = final_res else { return Ok(None) };
+    // keep only the cuts that are tight (non-basic) at the final root LP;
+    // removing basic rows keeps the basis valid. (Also dropping some tight
+    // cuts to shrink the node LPs was tried and weakened bounds, e.g. on pg.)
+    let Some((stat, m, ())) = final_res else { return Ok(None) };
     let ncut_rows = m - m0;
-    let keep: Vec<bool> = (0..ncut_rows).map(|k| stat[m0 + k] != St::Basic).collect();
-    let kept: Vec<crate::cuts::Cut> = cuts.iter().take(ncut_rows).zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c.clone()).collect();
-    if kept.is_empty() {
+    let tight: Vec<usize> = (0..ncut_rows).filter(|&k| stat[m0 + k] != St::Basic).collect();
+    if tight.is_empty() {
         return Ok(None);
     }
+    let kept: Vec<crate::cuts::Cut> = tight.iter().map(|&k| cuts[k].clone()).collect();
     let mut nb = stat[..m0].to_vec();
-    nb.extend((0..ncut_rows).filter(|&k| keep[k]).map(|k| stat[m0 + k]));
+    nb.extend(tight.iter().map(|&k| stat[m0 + k]));
     nb.extend_from_slice(&stat[m..]);
+    let basis = Some(nb);
     if opts.verbose {
         eprintln!("cuts: kept {} of {} (tight at the root)", kept.len(), cuts.len());
     }
-    Ok(Some((build(&kept), Some(nb))))
+    Ok(Some((build(&kept), basis)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -232,6 +237,7 @@ fn branch_and_bound(
         dive_iterations: 0,
         pool: Vec::new(),
         eng: Engine::new(data, params, LuFactor::new(), None, None),
+        rins_interval: 200,
     };
     bb.eng.cheap_terminal = true;
     bb.run()
@@ -599,6 +605,47 @@ impl<'a> BranchAndBound<'a> {
         Ok(())
     }
 
+    /// RINS: fix the integer variables on which the LP solution and the
+    /// incumbent agree and solve the remaining sub-MIP with a node limit.
+    fn rins(&mut self, x_lp: &[f64]) -> Result<bool, SolveError> {
+        if self.opts.heuristic_depth > 0 {
+            return Ok(false);
+        }
+        let Some(inc) = self.incumbent.clone() else { return Ok(false) };
+        let mut sub = self.model.clone();
+        let mut fixed = 0;
+        for &j in &self.int_cols {
+            if (x_lp[j] - inc[j]).abs() < 1e-6 {
+                sub.set_bounds(crate::Var(j), inc[j]);
+                fixed += 1;
+            }
+        }
+        if fixed == self.int_cols.len() || (fixed as f64) < 0.3 * self.int_cols.len() as f64 {
+            return Ok(false);
+        }
+        let elapsed = self.start.elapsed().as_secs_f64();
+        let mut budget = (0.1 * elapsed).clamp(0.5, 5.0);
+        if let Some(d) = self.params.deadline {
+            budget = budget.min(0.5 * d.saturating_duration_since(Instant::now()).as_secs_f64());
+        }
+        if budget < 0.05 {
+            return Ok(false);
+        }
+        let opts = Options {
+            node_limit: Some(500),
+            time_limit: Some(std::time::Duration::from_secs_f64(budget)),
+            iteration_limit: None,
+            heuristic_depth: self.opts.heuristic_depth + 1,
+            verbose: false,
+            warm_start: None,
+            ..self.opts.clone()
+        };
+        let out = sub.solve(&opts)?;
+        let Some(sol) = out.solution() else { return Ok(false) };
+        let x: Vec<f64> = (0..self.n).map(|j| sol.values()[j] / self.data.col_scale[j]).collect();
+        Ok(self.try_incumbent(&x))
+    }
+
     // ----- branching ----------------------------------------------------------------
 
     fn pseudocost(&self, j: usize, up: bool) -> f64 {
@@ -845,9 +892,17 @@ impl<'a> BranchAndBound<'a> {
                 if is_root && self.incumbent.is_none() {
                     self.feasibility_pump(&lb, &ub, &r.stat, &x)?;
                 }
-                if z >= self.z_inc - self.prune_tol() {
-                    continue;
+            }
+            if self.incumbent.is_some() && (is_root || self.stats.nodes % self.rins_interval == 0) {
+                if !self.rins(&x)? {
+                    self.rins_interval = (self.rins_interval * 2).min(10_000);
+                } else if self.opts.verbose {
+                    eprintln!("RINS improved the incumbent");
                 }
+            }
+            // heuristics may have found an incumbent that prunes this node
+            if z >= self.z_inc - self.prune_tol() {
+                continue;
             }
 
             let j = self.select_branch(&frac, &x, &mut lb, &mut ub, &r.stat, z)?;
