@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use crate::lpdata::LpData;
 use crate::mip;
+use crate::mip_presolve;
 use crate::presolve;
 use crate::model::Model;
 use crate::simplex::{LpParams, LpResult, LpStatus, solve_lp};
@@ -24,12 +25,25 @@ impl Model {
             return self.solve_concurrent(opts, threads.min(4));
         }
         if opts.presolve && opts.warm_start.is_none() {
-            if let Some(pre) = presolve::presolve(self) {
-                let start = Instant::now();
-                let sub = Options { presolve: false, ..opts.clone() };
+            let start = Instant::now();
+            let sub = Options { presolve: false, ..opts.clone() };
+            // MIP reductions keep the variable space: solutions of the
+            // tightened model are solutions of this one
+            let tightened = if self.has_integers() && !opts.relax_integrality {
+                mip_presolve::presolve(self, opts.time_limit.map(|t| start + t / 10))
+            } else {
+                None
+            };
+            if let Some((_, st)) = &tightened
+                && opts.verbose
+            {
+                eprintln!("mip presolve: {st:?}");
+            }
+            let base = tightened.as_ref().map_or(self, |t| &t.0);
+            if let Some(pre) = presolve::presolve(base) {
                 let restore = |sol: Solution| {
                     let r = pre.postsolve(
-                        self,
+                        base,
                         &sol.x,
                         sol.duals.as_deref(),
                         sol.basis.as_ref().map(|b| (&b.constrs[..], &b.vars[..])),
@@ -47,6 +61,18 @@ impl Model {
                     }
                 };
                 return Ok(match pre.model.solve(&sub)? {
+                    Outcome::Optimal(sol) => Outcome::Optimal(restore(sol)),
+                    Outcome::Stopped { limit, best } => Outcome::Stopped { limit, best: best.map(restore) },
+                    other => other,
+                });
+            }
+            if tightened.is_some() {
+                let restore = |sol: Solution| Solution {
+                    objective: self.eval_objective(&sol.x),
+                    activities: self.eval_activities(&sol.x),
+                    ..sol
+                };
+                return Ok(match base.solve(&sub)? {
                     Outcome::Optimal(sol) => Outcome::Optimal(restore(sol)),
                     Outcome::Stopped { limit, best } => Outcome::Stopped { limit, best: best.map(restore) },
                     other => other,

@@ -29,12 +29,16 @@ use crate::simplex::{LpParams, LpResult, LpStatus, solve_lp};
 use crate::solution::{BasisStatus as St, Branching, Limit, NodeSelection, Options, Outcome, Solution, SolveError, Stats};
 use crate::solve::internal_basis;
 
+fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
 /// Branching observations before a pseudocost is trusted.
-const RELIABILITY: u32 = 4;
+static RELIABILITY: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| env_or("SB_REL", 4));
 /// Strong branching candidates evaluated per node.
-const SB_CANDIDATES: usize = 8;
+static SB_CANDIDATES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| env_or("SB_CANDS", 8));
 /// Dual simplex iterations per strong branching child.
-const SB_ITERATIONS: u64 = 60;
+static SB_ITERATIONS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| env_or("SB_ITERS", 60));
 
 /// Branching decisions from the root as a shared linked list (siblings
 /// share their common prefix): `(col, lb, ub)` to intersect with the global
@@ -152,7 +156,7 @@ impl Pc {
         }
     }
     fn reliable(&self, j: usize) -> bool {
-        self.cnt[0][j] >= RELIABILITY && self.cnt[1][j] >= RELIABILITY
+        self.cnt[0][j] >= *RELIABILITY && self.cnt[1][j] >= *RELIABILITY
     }
     fn record(&mut self, j: usize, up: bool, dist: f64, gain: f64) {
         if dist > 1e-9 && gain.is_finite() {
@@ -276,7 +280,9 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
     let mut first_obj = f64::NAN;
     let mut last_obj = f64::NEG_INFINITY;
     let mut final_res = None;
-    for round in 0..20 {
+    let mut cliques = None;
+    let mut weak_prev = false;
+    for round in 0..30 {
         if params.deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
@@ -300,19 +306,25 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
         let gain = obj - last_obj;
         let total = obj - first_obj;
         final_res = Some((res.stat.clone(), m, ()));
-        // stop when the last round contributed little to the total progress
-        if round >= 2 && gain <= 0.02 * total.max(1e-9 * (1.0 + obj.abs())) {
+        if opts.verbose {
+            let user = |z: f64| d.sign * z + model.obj_offset;
+            eprintln!("root lp bound {:+.10e} -> {:+.10e}", user(first_obj), user(obj));
+        }
+        // stop when the last two rounds contributed little to the total progress
+        let weak = gain <= 0.02 * total.max(1e-9 * (1.0 + obj.abs()));
+        if round >= 2 && weak && weak_prev {
             break;
         }
+        weak_prev = weak;
         last_obj = obj;
         let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * d.col_scale[j]).collect();
-        let mut new = crate::cuts::gomory_cuts(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, 50);
         let lbm: Vec<f64> = (0..n).map(|j| lb[j] * d.col_scale[j]).collect();
         let ubm: Vec<f64> = (0..n).map(|j| ub[j] * d.col_scale[j]).collect();
-        new.extend(crate::cuts::mir_cuts(&work, &x_model, &lbm, &ubm, 50));
+        let cliques = cliques.get_or_insert_with(|| crate::cuts::CliqueTable::from_model(model, &lbm, &ubm));
+        let mut new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, cliques);
         new.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
         let mut new = crate::cuts::filter_parallel(new, n);
-        new.truncate(80);
+        new.truncate(150);
         if new.is_empty() {
             break;
         }
@@ -1052,7 +1064,7 @@ impl<'a> Worker<'a> {
         // strong branching on the most promising unreliable candidates
         let mut evaluated = 0;
         for &(j, _, reliable) in &scored {
-            if reliable || evaluated >= SB_CANDIDATES || self.timed_out() {
+            if reliable || evaluated >= *SB_CANDIDATES || self.timed_out() {
                 continue;
             }
             evaluated += 1;
@@ -1065,7 +1077,7 @@ impl<'a> Worker<'a> {
                 } else {
                     ub[j] = x[j].floor();
                 }
-                let r = self.lp(lb, ub, Some(basis), Some(SB_ITERATIONS))?;
+                let r = self.lp(lb, ub, Some(basis), Some(*SB_ITERATIONS))?;
                 lb[j] = ol;
                 ub[j] = ou;
                 gains[k] = match r.status {

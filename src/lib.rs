@@ -29,6 +29,7 @@ mod lpdata;
 #[allow(dead_code)]
 mod lu;
 mod mip;
+mod mip_presolve;
 mod model;
 mod presolve;
 mod simplex;

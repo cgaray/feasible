@@ -577,6 +577,24 @@ fn presolvable_lp(rng: &mut Rng) -> Model {
             model.add_constr(e, (hi, f64::INFINITY));
         }
     }
+    // duplicate columns: k = lambda * j with proportional cost
+    for _ in 0..rng.int(0, 2) {
+        let j = vars[rng.int(0, n as i64 - 1) as usize];
+        let col: Vec<(Constr, f64)> = model.column(j).collect();
+        if col.len() < 2 {
+            continue;
+        }
+        let lambda = [2.0, -1.0, 0.5, -3.0][rng.int(0, 3) as usize];
+        let b = match rng.int(0, 2) {
+            0 => (rng.int(-3, 0) as f64, rng.int(1, 4) as f64),
+            1 => (0.0, f64::INFINITY),
+            _ => (f64::NEG_INFINITY, f64::INFINITY),
+        };
+        let k = model.add_var(b, lambda * model.obj(j));
+        for (c, a) in col {
+            model.set_coef(c, k, lambda * a);
+        }
+    }
     // dominated column: positive cost, only in <= rows with positive coefficients
     if rng.chance(0.5) {
         let d = model.add_var((0.0, 10.0), rng.int(0, 3) as f64);
