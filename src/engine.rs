@@ -1115,6 +1115,13 @@ impl<'a, F: Factor> Engine<'a, F> {
             self.cost.copy_from_slice(&self.data.c);
             self.compute_dual();
         }
+        // Polish: tighten the dual tolerance so that tiny reduced costs on
+        // wide-ranging variables do not leave a visible objective gap.
+        if cutoff.is_infinite() {
+            for t in self.dtol.iter_mut() {
+                *t *= 0.01;
+            }
+        }
         {
             if (0..self.nt).any(|k| self.dual_infeasible(k)) {
                 self.w.fill(1.0);

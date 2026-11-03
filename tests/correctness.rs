@@ -443,3 +443,77 @@ fn badly_scaled_lps_match() {
     }
     assert!(compared > 50);
 }
+
+/// Random LP with structure that presolve can remove: singleton rows,
+/// fixed and empty columns, free column singletons in equality rows and
+/// redundant rows.
+fn presolvable_lp(rng: &mut Rng) -> Model {
+    let (m, n) = (rng.int(2, 15) as usize, rng.int(2, 15) as usize);
+    let mut model = random_lp(rng, m, n, 0.4);
+    let vars: Vec<Var> = model.vars().collect();
+    // singleton rows
+    for _ in 0..rng.int(0, 4) {
+        let v = vars[rng.int(0, n as i64 - 1) as usize];
+        let a = rng.int(1, 4) as f64 * if rng.chance(0.5) { 1.0 } else { -1.0 };
+        let (l, u) = model.bounds(v);
+        let mid = if l.is_finite() && u.is_finite() { (l + u) / 2.0 } else if l.is_finite() { l + 1.0 } else if u.is_finite() { u - 1.0 } else { 0.0 };
+        let b = match rng.int(0, 2) {
+            0 => (f64::NEG_INFINITY, a * mid + 1.0),
+            1 => (a * mid - 1.0, f64::INFINITY),
+            _ => (a * mid - 0.5, a * mid + 0.5),
+        };
+        model.add_constr(v * a, b);
+    }
+    // fixed and empty columns
+    for _ in 0..rng.int(0, 3) {
+        let v = model.add_var(rng.int(-2, 2) as f64, rng.int(-3, 3) as f64);
+        if rng.chance(0.5) {
+            model.add_constr(v * 2.0 + vars[0], (f64::NEG_INFINITY, 50.0));
+        }
+    }
+    for _ in 0..rng.int(0, 2) {
+        model.add_var((rng.int(-3, 0) as f64, rng.int(1, 3) as f64), rng.int(-3, 3) as f64);
+    }
+    // free column singletons in equality rows
+    for _ in 0..rng.int(0, 3) {
+        let f = model.add_var(.., rng.int(-3, 3) as f64);
+        let k = vars[rng.int(0, n as i64 - 1) as usize];
+        model.add_constr(f * rng.int(1, 3) as f64 + k * rng.int(-3, 3) as f64, rng.int(-5, 5) as f64);
+    }
+    // redundant row
+    if rng.chance(0.5) {
+        let e: glpk_rs::LinExpr = vars.iter().map(|&v| v * 0.0).sum::<glpk_rs::LinExpr>() + vars[0];
+        model.add_constr(e, (f64::NEG_INFINITY, 1e6));
+    }
+    model
+}
+
+#[test]
+fn presolve_matches_and_restores_duals_and_basis() {
+    let mut rng = Rng(0xC0FFEE);
+    let mut compared = 0;
+    for trial in 0..400 {
+        let model = presolvable_lp(&mut rng);
+        let on = model.solve(&Options::default()).unwrap();
+        let off = model.solve(&Options { presolve: false, ..Options::default() }).unwrap();
+        match (&on, &off) {
+            (Outcome::Optimal(a), Outcome::Optimal(b)) => {
+                let tol = 1e-6 * (1.0 + b.objective().abs());
+                assert!((a.objective() - b.objective()).abs() < tol, "trial {trial}: {} vs {}", a.objective(), b.objective());
+                check_kkt(&model, a, 1e-7);
+                // the postsolved basis must be a valid optimal basis
+                let basis = a.basis().unwrap().clone();
+                let nb = model.constrs().filter(|&c| basis.constr_status(c) == glpk_rs::BasisStatus::Basic).count()
+                    + model.vars().filter(|&v| basis.var_status(v) == glpk_rs::BasisStatus::Basic).count();
+                assert_eq!(nb, model.num_constrs(), "trial {trial}: basis has {nb} basic variables");
+                let warm = Options { warm_start: Some(basis), ..Options::default() };
+                let w = model.solve(&warm).unwrap().into_optimal().unwrap();
+                assert!(w.stats().iterations <= 2, "trial {trial}: warm start from postsolved basis took {} iterations", w.stats().iterations);
+                compared += 1;
+            }
+            (Outcome::Infeasible, Outcome::Infeasible) | (Outcome::Unbounded, Outcome::Unbounded) => {}
+            (x, y) => panic!("trial {trial}: presolve {x:?} vs none {y:?}"),
+        }
+    }
+    assert!(compared > 100, "only {compared} optimal instances");
+}

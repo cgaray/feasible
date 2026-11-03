@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use crate::lpdata::LpData;
 use crate::mip;
+use crate::presolve;
 use crate::model::Model;
 use crate::simplex::{LpParams, LpResult, LpStatus, solve_lp};
 use crate::solution::{Basis, BasisStatus, Limit, Options, Outcome, Solution, SolveError, Stats};
@@ -14,6 +15,36 @@ impl Model {
     /// Returns `Err` only on unrecoverable numerical failure; infeasibility,
     /// unboundedness and limits are reported through [`Outcome`].
     pub fn solve(&self, opts: &Options) -> Result<Outcome, SolveError> {
+        if opts.presolve && opts.warm_start.is_none() {
+            if let Some(pre) = presolve::presolve(self) {
+                let start = Instant::now();
+                let sub = Options { presolve: false, ..opts.clone() };
+                let restore = |sol: Solution| {
+                    let r = pre.postsolve(
+                        self,
+                        &sol.x,
+                        sol.duals.as_deref(),
+                        sol.basis.as_ref().map(|b| (&b.constrs[..], &b.vars[..])),
+                    );
+                    let mut stats = sol.stats.clone();
+                    stats.solve_time = start.elapsed();
+                    Solution {
+                        objective: self.eval_objective(&r.x),
+                        activities: self.eval_activities(&r.x),
+                        x: r.x,
+                        duals: r.duals,
+                        reduced_costs: r.reduced_costs,
+                        basis: r.basis.map(|(constrs, vars)| Basis { constrs, vars }),
+                        stats,
+                    }
+                };
+                return Ok(match pre.model.solve(&sub)? {
+                    Outcome::Optimal(sol) => Outcome::Optimal(restore(sol)),
+                    Outcome::Stopped { limit, best } => Outcome::Stopped { limit, best: best.map(restore) },
+                    other => other,
+                });
+            }
+        }
         let start = Instant::now();
         let data = LpData::from_model_scaled(self);
         let params = lp_params(opts, start);

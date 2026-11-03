@@ -55,6 +55,8 @@ pub struct Options {
     pub warm_start: Option<Basis>,
     /// Ignore integrality and solve the LP relaxation.
     pub relax_integrality: bool,
+    /// Simplify the model before solving (skipped when warm starting).
+    pub presolve: bool,
     /// Print progress to stderr.
     pub verbose: bool,
 }
@@ -74,6 +76,7 @@ impl Default for Options {
             node_selection: NodeSelection::default(),
             warm_start: None,
             relax_integrality: false,
+            presolve: true,
             verbose: false,
         }
     }

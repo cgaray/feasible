@@ -28,6 +28,7 @@ mod lpdata;
 mod lu;
 mod mip;
 mod model;
+mod presolve;
 mod simplex;
 mod solution;
 mod solve;

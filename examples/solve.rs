@@ -29,6 +29,7 @@ fn main() -> ExitCode {
                 opts.time_limit = Some(Duration::from_secs_f64(secs));
             }
             "--relax" => opts.relax_integrality = true,
+            "--no-presolve" => opts.presolve = false,
             "--fixed-mps" => fixed = true,
             "--verbose" => opts.verbose = true,
             "--print-solution" => print_solution = true,
