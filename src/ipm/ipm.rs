@@ -39,7 +39,7 @@ impl Dir {
 const TOL: f64 = 1e-10;
 const MAX_ITER: usize = 300;
 /// Primal regularization for bounded and free variables.
-const REG_P: f64 = 1e-10;
+const REG_P: f64 = 1e-12;
 const REG_FREE: f64 = 1e-8;
 /// Dual regularization.
 const REG_D: f64 = 1e-10;
@@ -377,7 +377,7 @@ impl<'a> Ipm<'a> {
                 }
             }
             mu /= ncomp;
-            let pinf = inf_norm(&rb) / (1.0 + bnorm.max(inf_norm(&self.x)));
+            let pinf = inf_norm(&rb) / (1.0 + bnorm);
             let dinf = inf_norm(&rc) / (1.0 + cnorm);
             let gap = (pobj - dobj).abs() / (1.0 + pobj.abs());
             if std::env::var_os("IPM_WORST").is_some() {
@@ -503,6 +503,9 @@ impl<'a> Ipm<'a> {
 
             let ap = (0.9995 * ap).min(1.0);
             let ad = (0.9995 * ad).min(1.0);
+            if verbose {
+                eprintln!("      steps ap {ap:.3e} ad {ad:.3e} sigma {sigma:.2e}");
+            }
             if ap < 1e-8 && ad < 1e-8 {
                 small_steps += 1;
             } else {

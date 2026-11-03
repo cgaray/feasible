@@ -27,6 +27,7 @@
 //! method removes the (small) remaining infeasibilities of the original one.
 
 use crate::lpdata::LpData;
+use crate::simplex::LpParams;
 use crate::lu::{LuFactor, SparseVec};
 use crate::solution::BasisStatus as St;
 
@@ -57,7 +58,15 @@ struct Cross<'a> {
 
 /// Build a starting basis (internal variable order) from a primal–dual
 /// interior solution `x`, `d` (reduced costs) of the internal LP.
-pub(crate) fn crossover(data: &LpData, lb: &[f64], ub: &[f64], x: &[f64], d: &[f64], verbose: bool) -> Vec<St> {
+pub(crate) fn crossover(
+    data: &LpData,
+    lb: &[f64],
+    ub: &[f64],
+    x: &[f64],
+    d: &[f64],
+    params: &LpParams,
+    verbose: bool,
+) -> Vec<St> {
     let m = data.m;
     let nt = m + data.n;
     let mut c = Cross {
@@ -86,6 +95,11 @@ pub(crate) fn crossover(data: &LpData, lb: &[f64], ub: &[f64], x: &[f64], d: &[f
             "crossover: {nsuper} primal pushes, {ndual} dual pushes, {} pivots, {} refactorizations",
             c.pivots, c.refactors
         );
+        c.report();
+    }
+    let it = c.primal_cleanup(params, verbose);
+    if verbose {
+        eprintln!("crossover: {it} primal simplex iterations");
         c.report();
     }
     c.stat
@@ -504,6 +518,179 @@ impl<'a> Cross<'a> {
             }
         }
         count
+    }
+
+    /// Primal simplex on the true costs from the pushed basis, with the
+    /// bounds of slightly infeasible basic variables relaxed, until the basis
+    /// is dual feasible to the simplex engine's tolerances. Returns the
+    /// number of iterations.
+    fn primal_cleanup(&mut self, params: &LpParams, verbose: bool) -> usize {
+        let (m, nt) = (self.m, self.nt);
+        let data = self.data;
+        // per-variable dual tolerances as in the simplex engine, tightened
+        let mut dtol = vec![0.0; nt];
+        for i in 0..m {
+            dtol[i] = 0.5 * params.tol_dj * (1.0 / data.row_scale[i]).min(1.0);
+        }
+        for j in 0..data.n {
+            dtol[m + j] = 0.5 * params.tol_dj * data.col_scale[j].min(1.0);
+        }
+        self.factor();
+        // exact primal values with non-basics at their bounds
+        for k in 0..nt {
+            if self.stat[k] != St::Basic {
+                self.x[k] = self.status_value(k, self.stat[k]);
+            }
+        }
+        let mut rhs = vec![0.0; m];
+        for k in 0..nt {
+            if self.stat[k] != St::Basic {
+                let v = self.x[k];
+                if v != 0.0 {
+                    self.for_col(k, |i, a| rhs[i] -= a * v);
+                }
+            }
+        }
+        self.v.set_dense(&rhs);
+        self.lu.ftran(&mut self.v);
+        for p in 0..m {
+            self.x[self.head[p]] = self.v.val[p];
+        }
+        // working bounds: relaxed to the current values
+        let mut wl = self.lb.to_vec();
+        let mut wu = self.ub.to_vec();
+        for &k in &self.head {
+            wl[k] = wl[k].min(self.x[k]);
+            wu[k] = wu[k].max(self.x[k]);
+        }
+        let max_iter = 2 * m + 1000;
+        let mut col = SparseVec::new(m);
+        let mut cb = vec![0.0; m];
+        let mut dvec = vec![0.0; nt];
+        let mut it = 0;
+        let mut flips = 0;
+        while it < max_iter {
+            // duals and pricing
+            for p in 0..m {
+                cb[p] = data.c[self.head[p]];
+            }
+            self.v.set_dense(&cb);
+            self.lu.btran(&mut self.v);
+            let pi = &self.v.val;
+            let mut best = 0.0;
+            let mut q = NONE;
+            for k in 0..nt {
+                let st = self.stat[k];
+                if st == St::Basic || st == St::Fixed {
+                    continue;
+                }
+                let mut dk = data.c[k];
+                if k < m {
+                    dk -= pi[k];
+                } else {
+                    let j = k - m;
+                    for t in data.col_start[j]..data.col_start[j + 1] {
+                        dk += pi[data.row_idx[t]] * data.vals[t];
+                    }
+                }
+                dvec[k] = dk;
+                let viol = match st {
+                    St::AtLower => -dk,
+                    St::AtUpper => dk,
+                    St::Free => dk.abs(),
+                    _ => 0.0,
+                };
+                if viol > dtol[k] && viol / dtol[k] > best {
+                    best = viol / dtol[k];
+                    q = k;
+                }
+            }
+            if q == NONE {
+                break;
+            }
+            let dq = dvec[q];
+            let dir = match self.stat[q] {
+                St::AtLower => 1.0,
+                St::AtUpper => -1.0,
+                _ => -dq.signum(),
+            };
+            col.clear();
+            self.for_col(q, |i, a| col.add(i, a));
+            self.lu.ftran_for_update(&mut col);
+            // Harris ratio test on the working bounds
+            let lim = |x: f64, l: f64, u: f64, rate: f64, tol: f64| -> Option<(f64, bool)> {
+                if rate < 0.0 && l.is_finite() {
+                    Some((((x - l).max(0.0) + tol) / -rate, false))
+                } else if rate > 0.0 && u.is_finite() {
+                    Some((((u - x).max(0.0) + tol) / rate, true))
+                } else {
+                    None
+                }
+            };
+            let mut tmax = f64::INFINITY;
+            for &p in &col.idx {
+                let a = col.val[p];
+                if a.abs() <= PIV_TOL {
+                    continue;
+                }
+                let k = self.head[p];
+                if let Some((t, _)) = lim(self.x[k], wl[k], wu[k], -dir * a, params.tol_bnd * 0.5) {
+                    tmax = tmax.min(t);
+                }
+            }
+            let range = self.ub[q] - self.lb[q];
+            let mut leave: Option<(usize, f64, bool)> = None;
+            let mut bestp = 0.0;
+            for &p in &col.idx {
+                let a = col.val[p];
+                if a.abs() <= PIV_TOL {
+                    continue;
+                }
+                let k = self.head[p];
+                if let Some((t, up)) = lim(self.x[k], wl[k], wu[k], -dir * a, 0.0) {
+                    if t <= tmax && a.abs() > bestp {
+                        bestp = a.abs();
+                        leave = Some((p, t, up));
+                    }
+                }
+            }
+            it += 1;
+            let step = match leave {
+                Some((_, t, _)) if t < range => t,
+                _ if range.is_finite() => range,
+                _ => {
+                    // unbounded direction: leave the rest to the simplex engine
+                    break;
+                }
+            };
+            self.x[q] += dir * step;
+            for &p in &col.idx {
+                let k = self.head[p];
+                self.x[k] -= dir * step * col.val[p];
+            }
+            match leave {
+                Some((p, t, up)) if t < range => {
+                    let k = self.head[p];
+                    let ls = self.bound_status(k, up);
+                    self.x[k] = self.status_value(k, ls);
+                    wl[k] = self.lb[k];
+                    wu[k] = self.ub[k];
+                    self.exchange(p, q, ls);
+                    wl[q] = wl[q].min(self.x[q]);
+                    wu[q] = wu[q].max(self.x[q]);
+                }
+                _ => {
+                    // bound flip
+                    flips += 1;
+                    self.stat[q] = if dir > 0.0 { St::AtUpper } else { St::AtLower };
+                    self.x[q] = self.status_value(q, self.stat[q]);
+                }
+            }
+        }
+        if verbose && flips > 0 {
+            eprintln!("crossover clean-up: {flips} bound flips");
+        }
+        it
     }
 
     /// Print the primal and dual infeasibilities of the final basis.

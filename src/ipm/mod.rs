@@ -242,7 +242,7 @@ pub(crate) fn solve(
         d[m0 + j] = s;
     }
     let t1 = Instant::now();
-    let basis = crossover::crossover(data, &lb, &ub, &x, &d, verbose);
+    let basis = crossover::crossover(data, &lb, &ub, &x, &d, params, verbose);
     if verbose {
         eprintln!("crossover: {:.3}s", t1.elapsed().as_secs_f64());
     }
@@ -264,7 +264,11 @@ fn simplex(
     extra_iterations: u64,
 ) -> Result<LpResult, SolveError> {
     let mut e = Engine::new(data, params, crate::lu::LuFactor::new(), col_bounds, basis);
-    let status = match e.run(f64::INFINITY) {
+    // From a crossover basis, cost perturbation (enabled by an infinite
+    // cutoff) does more harm than good: the basis is nearly optimal.
+    let cutoff = if basis.is_some() { f64::MAX } else { f64::INFINITY };
+    let status = match e.run(cutoff) {
+        Ok(LpStatus::Cutoff) => LpStatus::Optimal,
         Ok(s) => s,
         Err(EStop::IterationLimit) => LpStatus::IterationLimit,
         Err(EStop::TimeLimit) => LpStatus::TimeLimit,
@@ -272,6 +276,10 @@ fn simplex(
             return Err(SolveError::Numerical("no acceptable pivot in the dual simplex".into()));
         }
     };
+    if std::env::var_os("GLPK_RS_DEBUG").is_some() {
+        eprintln!("engine: {status:?} iterations={} {:?}", e.iterations(), e.diag);
+        eprintln!("final: {}", e.quality());
+    }
     let mut r = e.into_result(status);
     r.iterations += extra_iterations;
     Ok(r)
