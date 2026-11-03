@@ -215,6 +215,8 @@ pub struct Solution {
     pub(crate) reduced_costs: Option<Vec<f64>>,
     pub(crate) basis: Option<Basis>,
     pub(crate) stats: Stats,
+    /// Proven bound on the optimal value (LP only), see [`Solution::certified_bound`].
+    pub(crate) certified: Option<f64>,
 }
 
 impl Solution {
@@ -253,6 +255,18 @@ impl Solution {
 
     pub fn stats(&self) -> &Stats {
         &self.stats
+    }
+
+    /// A mathematically proven bound on the optimal value of an LP (lower
+    /// bound when minimizing, upper bound when maximizing), computed from
+    /// the duals with outward-rounded arithmetic, so it holds regardless of
+    /// floating-point error in the solver (Neumaier & Shcherbina 2004).
+    /// Together with [`Solution::objective`] it brackets the true optimum.
+    /// `None` for MIP solutions, and when no finite proven bound could be
+    /// derived (e.g. a column without finite implied bounds whose computed
+    /// reduced cost has the wrong sign by round-off).
+    pub fn certified_bound(&self) -> Option<f64> {
+        self.certified
     }
 }
 

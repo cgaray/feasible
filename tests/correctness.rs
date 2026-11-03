@@ -214,6 +214,15 @@ fn random_lps_satisfy_kkt() {
             (Outcome::Optimal(a), Outcome::Optimal(b)) => {
                 check_kkt(&model, a, 1e-7);
                 check_kkt(&model, b, 1e-7);
+                // a certified bound must bracket the optimum (and be tight)
+                if let Some(cb) = a.certified_bound() {
+                    let z = a.objective();
+                    let tol = 1e-9 * (1.0 + z.abs());
+                    match model.sense() {
+                        Sense::Minimize => assert!(cb <= z + tol && z - cb < 1e-6 * (1.0 + z.abs()), "trial {trial}: bound {cb} vs {z}"),
+                        Sense::Maximize => assert!(cb >= z - tol && cb - z < 1e-6 * (1.0 + z.abs()), "trial {trial}: bound {cb} vs {z}"),
+                    }
+                }
                 let tol = 1e-6 * (1.0 + a.objective().abs());
                 assert!((a.objective() - b.objective()).abs() < tol, "trial {trial}: dual/primal objectives differ");
                 solved += 1;

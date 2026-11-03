@@ -546,6 +546,7 @@ fn make_solution(c: &Ctx, x_int: &[f64], bound: f64, stats: &Stats) -> Solution 
         reduced_costs: None,
         basis: None,
         stats,
+        certified: None,
     }
 }
 

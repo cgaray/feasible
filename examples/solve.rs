@@ -197,5 +197,9 @@ fn report_violations(model: &glpk_rs::Model, sol: &glpk_rs::Solution) {
             gap_terms = gap_terms.max((d * xv).abs());
         }
         println!("check_dual_viol: {dv:.3e}");
+        if let Some(b) = sol.certified_bound() {
+            let gap = (sol.objective() - b).abs() / (1.0 + sol.objective().abs());
+            println!("certified_bound: {b:.15e} (relative gap to objective {gap:.2e})");
+        }
     }
 }
