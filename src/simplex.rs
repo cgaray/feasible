@@ -99,7 +99,10 @@ pub(crate) fn solve_lp(
     if params.method == Method::Barrier && basis.is_none() && cutoff == f64::INFINITY {
         return crate::ipm::solve(data, params, col_bounds);
     }
-    if params.method == Method::Auto || params.method == Method::Barrier {
+    if params.method == Method::Pdlp && basis.is_none() && cutoff == f64::INFINITY {
+        return crate::pdlp::solve(data, params, col_bounds);
+    }
+    if matches!(params.method, Method::Auto | Method::Barrier | Method::Pdlp) {
         use crate::engine::{Engine, Stop as EStop};
         let mut e = Engine::new(data, params, crate::lu::LuFactor::new(), col_bounds, basis);
         let status = match e.run(cutoff) {

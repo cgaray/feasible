@@ -1,0 +1,186 @@
+//! Fork–join worker pool for the data-parallel PDHG kernels (std threads
+//! only). Workers live for the duration of one solve inside a
+//! `std::thread::scope`; every [`Pool::run`] call executes a borrowed job
+//! once per thread index and returns when all of them have finished.
+
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// Workers spin this long for the next job before parking.
+const SPIN: Duration = Duration::from_micros(300);
+
+type Job = *const (dyn Fn(usize) + Sync + 'static);
+
+pub(crate) struct Shared {
+    epoch: AtomicU64,
+    done: AtomicUsize,
+    quit: AtomicBool,
+    panicked: AtomicBool,
+    job: UnsafeCell<Option<Job>>,
+}
+
+// The job slot is written by the owner only while all workers are idle and
+// read by the workers only after observing a new epoch (release/acquire).
+unsafe impl Sync for Shared {}
+unsafe impl Send for Shared {}
+
+impl Shared {
+    pub(crate) fn new() -> Shared {
+        Shared {
+            epoch: AtomicU64::new(0),
+            done: AtomicUsize::new(0),
+            quit: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
+            job: UnsafeCell::new(None),
+        }
+    }
+}
+
+pub(crate) struct Pool<'s> {
+    shared: &'s Shared,
+    workers: Vec<std::thread::Thread>,
+}
+
+impl<'s> Pool<'s> {
+    /// A pool of `threads` participants (the caller plus `threads - 1`
+    /// workers spawned in `scope`).
+    pub(crate) fn new<'e>(scope: &'s std::thread::Scope<'s, 'e>, shared: &'s Shared, threads: usize) -> Pool<'s> {
+        let mut workers = Vec::new();
+        for t in 1..threads.max(1) {
+            let sh = shared;
+            let h = std::thread::Builder::new()
+                .name(format!("glpk-rs-pdlp-{t}"))
+                .spawn_scoped(scope, move || worker(sh, t));
+            match h {
+                Ok(h) => workers.push(h.thread().clone()),
+                Err(_) => break,
+            }
+        }
+        Pool { shared, workers }
+    }
+
+    /// Number of participants (including the calling thread).
+    pub(crate) fn threads(&self) -> usize {
+        self.workers.len() + 1
+    }
+
+    /// Run `f(t)` for every `t in 0..threads()`; `f(0)` runs on this thread.
+    pub(crate) fn run(&self, f: &(dyn Fn(usize) + Sync)) {
+        if self.workers.is_empty() {
+            f(0);
+            return;
+        }
+        let sh = self.shared;
+        // SAFETY: the lifetime is erased only until this call returns; we
+        // wait (also when `f(0)` panics) until every worker has finished.
+        let ptr: Job = unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), Job>(f) };
+        unsafe { *sh.job.get() = Some(ptr) };
+        sh.done.store(0, Ordering::Relaxed);
+        sh.epoch.fetch_add(1, Ordering::Release);
+        for w in &self.workers {
+            w.unpark();
+        }
+        struct Wait<'a>(&'a Shared, usize);
+        impl Drop for Wait<'_> {
+            fn drop(&mut self) {
+                let mut spins = 0u32;
+                while self.0.done.load(Ordering::Acquire) < self.1 {
+                    spins += 1;
+                    if spins < 1 << 14 {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                unsafe { *self.0.job.get() = None };
+            }
+        }
+        let wait = Wait(sh, self.workers.len());
+        f(0);
+        drop(wait);
+        if sh.panicked.load(Ordering::Relaxed) {
+            panic!("pdlp worker panicked");
+        }
+    }
+}
+
+impl Drop for Pool<'_> {
+    fn drop(&mut self) {
+        self.shared.quit.store(true, Ordering::Release);
+        self.shared.epoch.fetch_add(1, Ordering::Release);
+        for w in &self.workers {
+            w.unpark();
+        }
+    }
+}
+
+fn worker(sh: &Shared, t: usize) {
+    let mut seen = 0u64;
+    loop {
+        let t0 = Instant::now();
+        let mut n = 0u32;
+        loop {
+            let e = sh.epoch.load(Ordering::Acquire);
+            if e != seen {
+                seen = e;
+                break;
+            }
+            n += 1;
+            if n % 64 == 0 && t0.elapsed() > SPIN {
+                std::thread::park_timeout(Duration::from_millis(5));
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        if sh.quit.load(Ordering::Acquire) {
+            return;
+        }
+        let job = unsafe { (*sh.job.get()).expect("job") };
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*job)(t) })).is_ok();
+        if !ok {
+            sh.panicked.store(true, Ordering::Relaxed);
+        }
+        sh.done.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Raw pointer to a buffer whose disjoint ranges are written by different
+/// threads.
+#[derive(Clone, Copy)]
+pub(crate) struct SyncPtr(pub *mut f64);
+unsafe impl Sync for SyncPtr {}
+unsafe impl Send for SyncPtr {}
+
+impl SyncPtr {
+    pub(crate) fn new(v: &mut [f64]) -> SyncPtr {
+        SyncPtr(v.as_mut_ptr())
+    }
+
+    /// The sub-slice `a..b`.
+    ///
+    /// # Safety
+    /// The range must be in bounds and not accessed concurrently by others.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn slice(&self, a: usize, b: usize) -> &mut [f64] {
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(a), b - a) }
+    }
+}
+
+/// Split `0..len` into `parts` contiguous ranges of roughly equal weight,
+/// where item `i` weighs `start[i+1] - start[i] + 1` (CSR/CSC pointers).
+pub(crate) fn balanced_split(start: &[usize], parts: usize) -> Vec<usize> {
+    let len = start.len() - 1;
+    let total = start[len] + len;
+    let mut cuts = vec![0usize];
+    let mut i = 0;
+    for p in 1..parts {
+        let target = total * p / parts;
+        while i < len && start[i] + i < target {
+            i += 1;
+        }
+        cuts.push(i.max(*cuts.last().unwrap()));
+    }
+    cuts.push(len);
+    cuts
+}
