@@ -35,6 +35,7 @@ fn main() -> ExitCode {
             }
             "--no-presolve" => opts.presolve = false,
             "--no-concurrent" => opts.concurrent = false,
+            "--no-symmetry" => opts.symmetry = false,
             "--threads" => {
                 // total thread budget: MIP workers and the threads of one LP
                 // solve (PAMI helpers); 1 means fully serial
