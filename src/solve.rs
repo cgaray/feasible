@@ -27,7 +27,9 @@ impl Model {
             }
         }
         if opts.concurrent && is_lp && threads > 1 && opts.warm_start.is_none() && self.num_constrs() + self.num_vars() >= 1000 {
-            return self.solve_concurrent(opts, threads.min(4));
+            // dual simplex vs barrier + crossover (wider races with extra
+            // simplex variants only added contention once PAMI landed)
+            return self.solve_concurrent(opts, threads.min(2));
         }
         if opts.presolve && opts.warm_start.is_none() {
             let start = Instant::now();
