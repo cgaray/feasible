@@ -1010,7 +1010,9 @@ impl<'a> Worker<'a> {
     /// limits; an improving solution becomes the incumbent.
     fn sub_mip(&mut self, mut sub: Model, node_limit: u64) -> Result<bool, SolveError> {
         let elapsed = self.start.elapsed().as_secs_f64();
-        let mut budget = (0.1 * elapsed).clamp(0.5, 5.0);
+        // proportional to the effort so far: tiny problems must not spend
+        // most of their time in sub-MIPs
+        let mut budget = (0.2 * elapsed).clamp(0.02, 5.0);
         if let Some(d) = self.params.deadline {
             budget = budget.min(0.5 * d.saturating_duration_since(Instant::now()).as_secs_f64());
         }
