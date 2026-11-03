@@ -570,7 +570,7 @@ impl<'a, F: Factor> Engine<'a, F> {
         for (p, &k) in head.iter().enumerate() {
             pos_of[k] = p;
         }
-        if params.verbose {
+        if std::env::var_os("GLPK_RS_DEBUG").is_some() {
             eprintln!("engine: m {} n {} nnz {}", m, data.n, data.vals.len());
         }
         let mut dtol = vec![params.tol_dj; nt];
@@ -703,7 +703,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
                 self.bcol_start.push(self.bcol_idx.len());
             }
-            if self.params.verbose && self.diag.refactors % 10 == 1 {
+            if self.prof_on && self.diag.refactors % 10 == 1 {
                 let (l, u, r) = self.factor.fill();
                 eprintln!("refactor {}: before L {l} U {u} R {r}; basis nnz {}", self.diag.refactors, self.bcol_idx.len());
             }
@@ -715,10 +715,10 @@ impl<'a, F: Factor> Engine<'a, F> {
             match res {
                 Ok(()) => {
                     self.factored = true;
-                    let dold = if self.params.verbose { self.d.clone() } else { Vec::new() };
+                    let dold = if self.prof_on { self.d.clone() } else { Vec::new() };
                     self.compute_primal();
                     self.compute_dual();
-                    if self.params.verbose {
+                    if self.prof_on {
                         let (mut e, mut ke) = (0.0f64, 0);
                         for k in 0..self.nt {
                             if (self.d[k] - dold[k]).abs() > e { e = (self.d[k] - dold[k]).abs(); ke = k; }
@@ -1035,7 +1035,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
             }
 
-            if self.params.verbose && self.iterations % 1000 == 0 {
+            if self.prof_on && self.iterations % 1000 == 0 {
                 let (mut ninf, mut sinf) = (0, 0.0);
                 for pos in 0..self.m {
                     let v = self.primal_infeasible(self.head[pos]);
@@ -1914,7 +1914,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                     }
                     break end;
                 }
-                if self.params.verbose {
+                if self.prof_on {
                     eprintln!("artificial bounds active at it {}, enlarging", self.iterations);
                 }
                 rounds += 1;
@@ -1923,7 +1923,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
             // Infeasible (possibly only because of the artificial bounds) or
             // still bounded by them: fall back to the auxiliary problem.
-            if self.params.verbose {
+            if self.prof_on {
                 eprintln!("artificial bounds: fallback at it {} ({end:?})", self.iterations);
             }
             for (k, l, u) in art.drain(..) {
@@ -1993,7 +1993,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 self.stat[k] = St::AtLower;
             }
         }
-        if self.params.verbose {
+        if self.prof_on {
             eprintln!("artificial bounds on {} variables", art.len());
         }
         self.compute_primal();
@@ -2002,7 +2002,7 @@ impl<'a, F: Factor> Engine<'a, F> {
     /// Dual phase 1 on the auxiliary boxed problem. Returns false if the
     /// problem is dual infeasible.
     fn dual_phase1(&mut self) -> Result<bool, Stop> {
-        if self.params.verbose {
+        if self.prof_on {
             let nd = (0..self.nt).filter(|&k| self.dual_infeasible(k)).count();
             let nfree = (0..self.nt).filter(|&k| self.stat[k] == St::Free).count();
             eprintln!("dual phase 1: {nd} dual infeasible, {nfree} free nonbasic");
@@ -2028,7 +2028,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
         }
         self.compute_primal();
-        if self.params.verbose {
+        if self.prof_on {
             eprintln!("dual phase 1 start it {}", self.iterations);
         }
         // The auxiliary problem is primal feasible (x = 0), so this ends optimal.
@@ -2052,7 +2052,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             };
         }
         self.compute_primal();
-        if self.params.verbose {
+        if self.prof_on {
             let nd = (0..self.nt).filter(|&k| self.dual_infeasible(k)).count();
             eprintln!("dual phase 1 end it {} dinf {nd} fresh {}", self.iterations, self.fresh);
         }
@@ -2104,7 +2104,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 self.diag.cost_shifts += 1;
             }
         }
-        if self.params.verbose && (nsh > 0 || nfl > 0) {
+        if self.prof_on && (nsh > 0 || nfl > 0) {
             eprintln!("repair_dual it {}: flips {nfl} shifts {nsh} max {maxsh:.2e}", self.iterations);
         }
         if flipped {
@@ -2224,7 +2224,7 @@ impl<'a, F: Factor> Engine<'a, F> {
 
     fn perturb_costs(&mut self) {
         self.diag.perturb += 1;
-        if self.params.verbose {
+        if self.prof_on {
             eprintln!("perturb_costs it {} scale {:.1e} fresh {}", self.iterations, self.perturb_scale, self.fresh);
         }
         let mut seed = self.seed;
