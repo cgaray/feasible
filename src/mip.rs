@@ -237,19 +237,27 @@ pub(crate) fn solve(
     start: Instant,
 ) -> Result<Outcome, SolveError> {
     if opts.cuts && data.c.iter().any(|&c| c != 0.0) {
-        if let Some((work, basis)) = root_cuts(model, opts, params)? {
+        if let Some((work, basis, pool)) = root_cuts(model, opts, params)? {
             let wdata = LpData::from_model_scaled(&work);
-            return branch_and_bound(&work, model, &wdata, opts, params, start, basis);
+            return branch_and_bound(&work, model, &wdata, opts, params, start, basis, pool);
         }
     }
     let warm = opts.warm_start.as_ref().and_then(|b| internal_basis(model, b));
-    branch_and_bound(model, model, data, opts, params, start, warm)
+    branch_and_bound(model, model, data, opts, params, start, warm, Vec::new())
 }
 
 /// Rounds of Gomory cuts at the root. Returns the model with the cuts that
 /// are tight at the final root LP, plus a warm-start basis, or `None` if no
 /// useful cut was found.
-fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<(Model, Option<Vec<St>>)>, SolveError> {
+/// Root cutting-plane rounds. Returns the model with the cuts that are tight
+/// at the final root LP, a warm-start basis, and the sparse non-binding cuts
+/// (still globally valid; used in propagation).
+#[allow(clippy::type_complexity)]
+fn root_cuts(
+    model: &Model,
+    opts: &Options,
+    params: &LpParams,
+) -> Result<Option<(Model, Option<Vec<St>>, Vec<crate::cuts::Cut>)>, SolveError> {
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let m0 = model.num_constrs();
     let n = model.num_vars();
@@ -347,6 +355,10 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
         return Ok(None);
     }
     let kept: Vec<crate::cuts::Cut> = tight.iter().map(|&k| cuts[k].clone()).collect();
+    let pool: Vec<crate::cuts::Cut> = (0..ncut_rows)
+        .filter(|&k| stat[m0 + k] == St::Basic && cuts[k].coefs.len() <= 20)
+        .map(|k| cuts[k].clone())
+        .collect();
     let mut nb = stat[..m0].to_vec();
     nb.extend(tight.iter().map(|&k| stat[m0 + k]));
     nb.extend_from_slice(&stat[m..]);
@@ -354,7 +366,7 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
     if opts.verbose {
         eprintln!("cuts: kept {} of {} (tight at the root)", kept.len(), cuts.len());
     }
-    Ok(Some((build(&kept), basis)))
+    Ok(Some((build(&kept), basis, pool)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,6 +378,7 @@ fn branch_and_bound(
     params: &LpParams,
     start: Instant,
     warm: Option<Vec<St>>,
+    cut_pool: Vec<crate::cuts::Cut>,
 ) -> Result<Outcome, SolveError> {
     let (m, n) = (data.m, data.n);
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
@@ -415,7 +428,18 @@ fn branch_and_bound(
         stop: Mutex::new(None),
         stopping: AtomicBool::new(false),
         early: Mutex::new(None),
-        conflicts: RwLock::new(std::collections::VecDeque::new()),
+        conflicts: RwLock::new(
+            cut_pool
+                .into_iter()
+                .map(|c| Conflict {
+                    // model space -> internal: x_model = s_j * x_internal
+                    idx: c.coefs.iter().map(|&(j, _)| j).collect(),
+                    val: c.coefs.iter().map(|&(j, v)| v * data.col_scale[j]).collect(),
+                    lo: c.rhs,
+                    hi: f64::INFINITY,
+                })
+                .collect(),
+        ),
     };
     let threads = match opts.threads {
         0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(16),
