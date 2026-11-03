@@ -295,6 +295,7 @@ pub(crate) fn mir_cuts(model: &crate::Model, x: &[f64], lb: &[f64], ub: &[f64], 
     let mut touched: Vec<usize> = Vec::new();
     let mut used: Vec<usize> = Vec::new();
     let mut scratch = MirScratch { extra: Vec::new(), coef: vec![0.0; n], mark: vec![false; n], list: Vec::new() };
+    let mut primary = 0;
     for start in 0..m {
         let Some(side) = tight(start) else { continue };
         if !rows[start].iter().any(|&(j, _)| is_int[j] || vlb[j].is_some() || vub[j].is_some()) {
@@ -315,6 +316,7 @@ pub(crate) fn mir_cuts(model: &crate::Model, x: &[f64], lb: &[f64], ub: &[f64], 
                 scratch.extra.clear();
                 if let Some(cut) = mir_from(&agg, &touched, rhs, x, lb, ub, &is_int, &vlb, &vub, &mut scratch) {
                     cuts.push(cut);
+                    primary += 1;
                     cuts.append(&mut scratch.extra);
                     break;
                 }
@@ -356,7 +358,7 @@ pub(crate) fn mir_cuts(model: &crate::Model, x: &[f64], lb: &[f64], ub: &[f64], 
                 used.push(i);
             }
         }
-        if cuts.len() >= 4 * max_cuts {
+        if primary >= 4 * max_cuts {
             break;
         }
     }
@@ -572,7 +574,8 @@ fn mir_inner(
     let mut cands = cands.into_iter();
     let (mut best, delta) = cands.next()?;
     // further divisors give additional (different) cuts
-    s.extra.extend(cands.filter(|c| c.0.efficacy > 1e-4).take(MIR_EXTRA).map(|c| c.0));
+    // (ranked below the primary cuts in selection: efficacy halved)
+    s.extra.extend(cands.filter(|c| c.0.efficacy > 2e-4).take(MIR_EXTRA).map(|c| Cut { efficacy: 0.5 * c.0.efficacy, ..c.0 }));
     // Marchand & Wolsey: complement integer variables (closest to the middle
     // of their domains first) while that improves the efficacy
     let mut order: Vec<usize> = (0..its.len())
