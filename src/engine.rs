@@ -210,6 +210,12 @@ impl WorkVec {
     }
 }
 
+/// Threads a solve may use: `params.threads`, or the available parallelism.
+fn thread_budget(params: &LpParams) -> usize {
+    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if params.threads == 0 { avail } else { params.threads.min(avail) }
+}
+
 /// `rho^T N_k` for column `k` of `[I -A]`.
 #[inline]
 fn dot_col(data: &LpData, rho: &[f64], k: usize) -> f64 {
@@ -601,7 +607,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             prof_on: std::env::var_os("GLPK_RS_DEBUG").is_some(),
             last_tick: Instant::now(),
             helper: None,
-            par: m >= 200 && knob(13, 1.0) != 0.0 && std::thread::available_parallelism().map_or(false, |n| n.get() >= 2),
+            par: m >= 200 && knob(13, 1.0) != 0.0 && thread_budget(params) >= 2,
             tau_time: 0.0,
             pami_k: 0,
             cands: Vec::new(),
@@ -831,7 +837,7 @@ impl<'a, F: Factor> Engine<'a, F> {
     /// Create the helper thread on first use; false if that failed.
     fn helper_ready(&mut self) -> bool {
         if self.helper.is_none() {
-            let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let n = thread_budget(self.params);
             let want = if self.pami_k > 1 { self.pami_k - 1 } else { 1 }.min(n.saturating_sub(1)).max(1);
             self.helper = helper::Pool::new(want);
             if self.helper.is_none() {
@@ -986,8 +992,7 @@ impl<'a, F: Factor> Engine<'a, F> {
         self.drop_cands();
         self.pami_k = 0;
         if self.par && self.m >= knob(17, 1000.0) as usize {
-            let n = std::thread::available_parallelism().map_or(1, |n| n.get());
-            self.pami_k = (knob(16, 4.0) as usize).min(n);
+            self.pami_k = (knob(16, 4.0) as usize).min(thread_budget(self.params));
         }
         loop {
             self.check_limits()?;
