@@ -915,6 +915,44 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    /// Solve a sub-MIP (a restricted copy of the model) with node and time
+    /// limits; an improving solution becomes the incumbent.
+    fn sub_mip(&mut self, mut sub: Model, node_limit: u64) -> Result<bool, SolveError> {
+        let elapsed = self.start.elapsed().as_secs_f64();
+        let mut budget = (0.1 * elapsed).clamp(0.5, 5.0);
+        if let Some(d) = self.params.deadline {
+            budget = budget.min(0.5 * d.saturating_duration_since(Instant::now()).as_secs_f64());
+        }
+        if budget < 0.05 {
+            return Ok(false);
+        }
+        // objective cutoff: only improving solutions are of interest
+        let z = self.z_inc();
+        if z.is_finite() {
+            let user = self.to_user(z - self.prune_tol());
+            let e: crate::LinExpr = (0..self.n).map(|j| crate::Var(j) * self.model.cols[j].obj).sum();
+            let off = self.model.obj_offset;
+            match self.model.sense {
+                crate::Sense::Minimize => sub.add_constr(e, (f64::NEG_INFINITY, user - off)),
+                crate::Sense::Maximize => sub.add_constr(e, (user - off, f64::INFINITY)),
+            };
+        }
+        let opts = Options {
+            node_limit: Some(node_limit),
+            time_limit: Some(std::time::Duration::from_secs_f64(budget)),
+            iteration_limit: None,
+            heuristic_depth: self.opts.heuristic_depth + 1,
+            threads: 1,
+            verbose: false,
+            warm_start: None,
+            ..self.opts.clone()
+        };
+        let out = sub.solve(&opts)?;
+        let Some(sol) = out.solution() else { return Ok(false) };
+        let x: Vec<f64> = (0..self.n).map(|j| sol.values()[j] / self.data.col_scale[j]).collect();
+        Ok(self.try_incumbent(&x))
+    }
+
     /// RINS: fix the integer variables on which the LP solution and the
     /// incumbent agree and solve the remaining sub-MIP with a node limit.
     fn rins(&mut self, x_lp: &[f64]) -> Result<bool, SolveError> {
@@ -933,28 +971,31 @@ impl<'a> Worker<'a> {
         if fixed == self.int_cols.len() || (fixed as f64) < 0.3 * self.int_cols.len() as f64 {
             return Ok(false);
         }
-        let elapsed = self.start.elapsed().as_secs_f64();
-        let mut budget = (0.1 * elapsed).clamp(0.5, 5.0);
-        if let Some(d) = self.params.deadline {
-            budget = budget.min(0.5 * d.saturating_duration_since(Instant::now()).as_secs_f64());
-        }
-        if budget < 0.05 {
+        self.sub_mip(sub, 500)
+    }
+
+    /// RENS (Berthold 2014): fix the integer variables that are integral in
+    /// the LP solution, restrict the fractional ones to their rounding
+    /// interval, and solve the resulting sub-MIP.
+    fn rens(&mut self, x_lp: &[f64], lb: &[f64], ub: &[f64]) -> Result<bool, SolveError> {
+        if self.opts.heuristic_depth > 0 {
             return Ok(false);
         }
-        let opts = Options {
-            node_limit: Some(500),
-            time_limit: Some(std::time::Duration::from_secs_f64(budget)),
-            iteration_limit: None,
-            heuristic_depth: self.opts.heuristic_depth + 1,
-            threads: 1,
-            verbose: false,
-            warm_start: None,
-            ..self.opts.clone()
-        };
-        let out = sub.solve(&opts)?;
-        let Some(sol) = out.solution() else { return Ok(false) };
-        let x: Vec<f64> = (0..self.n).map(|j| sol.values()[j] / self.data.col_scale[j]).collect();
-        Ok(self.try_incumbent(&x))
+        let mut sub = self.model.clone();
+        let mut fixed = 0;
+        for &j in &self.int_cols {
+            let v = x_lp[j];
+            if (v - v.round()).abs() < 1e-6 {
+                sub.set_bounds(crate::Var(j), v.round());
+                fixed += 1;
+            } else {
+                sub.set_bounds(crate::Var(j), (v.floor().max(lb[j]), v.ceil().min(ub[j])));
+            }
+        }
+        if (fixed as f64) < 0.5 * self.int_cols.len() as f64 {
+            return Ok(false);
+        }
+        self.sub_mip(sub, 1000)
     }
 
     // ----- branching ----------------------------------------------------------------
@@ -1222,8 +1263,11 @@ impl<'a> Worker<'a> {
         if is_root || periodic {
             // heuristics are best effort: numerical failures just end them
             let _ = self.dive(lb, ub, &r.stat, &x);
-            if is_root && !self.has_incumbent() {
-                let _ = self.feasibility_pump(lb, ub, &r.stat, &x);
+            if is_root {
+                let _ = self.rens(&x, lb, ub);
+                if !self.has_incumbent() {
+                    let _ = self.feasibility_pump(lb, ub, &r.stat, &x);
+                }
             }
         }
         if self.has_incumbent() && (is_root || (self.id == 0 && self.local_nodes % self.rins_interval == 0)) {
