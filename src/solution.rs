@@ -293,12 +293,16 @@ impl Index<Var> for Solution {
 pub enum SolveError {
     /// Numerical difficulties the solver could not recover from.
     Numerical(String),
+    /// The requested operation is not supported for this model (e.g. exact
+    /// solving of a MIP).
+    Unsupported(String),
 }
 
 impl std::fmt::Display for SolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SolveError::Numerical(s) => write!(f, "numerical failure: {s}"),
+            SolveError::Unsupported(s) => write!(f, "unsupported: {s}"),
         }
     }
 }

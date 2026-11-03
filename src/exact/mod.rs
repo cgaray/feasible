@@ -1,0 +1,480 @@
+//! Exact rational LP solving (feature `exact`).
+//!
+//! [`Model::solve_exact`] returns the exact optimum of an LP, with every
+//! `f64` of the model taken as the exact rational it represents, or an exact
+//! certificate of infeasibility or unboundedness.
+//!
+//! Method:
+//!
+//! 1. The LP is solved in floating point by the normal fast path (presolve,
+//!    dual simplex) to get a basis.
+//! 2. The basic solution of that basis is computed *exactly*: the basis
+//!    reduces to a kernel system over the non-basic rows and basic
+//!    columns, which is scaled by powers of two to integer form and solved
+//!    by Dixon's p-adic lifting over a sparse LU factorization modulo a
+//!    31-bit prime, with output-sensitive rational reconstruction.
+//! 3. Primal and dual feasibility of that basic solution are checked
+//!    exactly. If either fails, the LP is shifted to the exact basic point
+//!    and its violations are magnified by power-of-two factors (iterative
+//!    refinement in the sense of Gleixner, Steffy & Wolter 2016); the
+//!    floating-point simplex, warm started on this corrected LP, pivots to a
+//!    better basis, and step 2 repeats.
+//! 4. Infeasibility is proven by solving a phase-1 LP (non-negative
+//!    artificials on every row, minimize their sum) exactly: a positive
+//!    exact optimum yields its row duals as a Farkas certificate.
+//!    Unboundedness is proven by an exactly feasible point (zero objective
+//!    LP) plus an exact improving ray (minimize `c^T w` over the recession
+//!    cone intersected with a unit box).
+//! 5. Every result is checked by independent exact code (`verify`) on the
+//!    unscaled model data before it is returned.
+
+mod basic;
+mod dixon;
+mod dy;
+mod modp;
+mod refine;
+mod verify;
+
+use std::time::{Duration, Instant};
+
+pub use num_bigint::BigInt;
+pub use num_rational::BigRational;
+use num_traits::ToPrimitive;
+
+use self::basic::ExactPoint;
+use self::dy::{Dy, ratio};
+use self::refine::{CoreOutcome, Refiner};
+use crate::lpdata::LpData;
+use crate::model::{Constr, Model, Sense, Var};
+use crate::solution::{Basis, BasisStatus as St, Limit, Options, Outcome, SolveError};
+
+/// Statistics of an exact solve.
+#[derive(Debug, Clone, Default)]
+pub struct ExactStats {
+    /// Exact basis checks (each one an exact primal and dual solve).
+    pub refinement_rounds: usize,
+    /// Floating-point LP solves (initial and corrected LPs, auxiliary LPs).
+    pub float_solves: usize,
+    /// Simplex iterations of the floating-point solves after the first.
+    pub simplex_iterations: u64,
+    /// Singular bases repaired.
+    pub basis_repairs: usize,
+    /// Simplex pivots done in exact arithmetic (when floating point cannot
+    /// make progress).
+    pub exact_pivots: usize,
+    /// Time in exact arithmetic (basis solves and verification).
+    pub exact_time: Duration,
+    /// Total wall-clock time.
+    pub solve_time: Duration,
+}
+
+/// Exact optimal solution of an LP.
+///
+/// Values are kept internally as integer numerators over common
+/// denominators; the accessors build reduced fractions on demand.
+#[derive(Debug, Clone)]
+pub struct ExactSolution {
+    objective: BigRational,
+    m: usize,
+    /// `-1` for maximization (duals are reported in the model's sense).
+    neg: bool,
+    x: Vec<Dy>,
+    xden: BigInt,
+    d: Vec<Dy>,
+    dden: BigInt,
+    basis: Basis,
+    stats: ExactStats,
+}
+
+impl ExactSolution {
+    fn primal(&self, k: usize) -> BigRational {
+        ratio(&self.x[k], &self.xden)
+    }
+
+    fn dual_k(&self, k: usize) -> BigRational {
+        let r = ratio(&self.d[k], &self.dden);
+        if self.neg { -r } else { r }
+    }
+
+    /// Exact optimal objective value (including the offset).
+    pub fn objective(&self) -> &BigRational {
+        &self.objective
+    }
+
+    /// The objective rounded to `f64`.
+    pub fn objective_f64(&self) -> f64 {
+        to_f64(&self.objective)
+    }
+
+    /// Exact value of a variable.
+    pub fn value(&self, v: Var) -> BigRational {
+        self.primal(self.m + v.0)
+    }
+
+    /// Exact values of all variables, indexed by [`Var::index`].
+    pub fn values(&self) -> Vec<BigRational> {
+        (self.m..self.x.len()).map(|k| self.primal(k)).collect()
+    }
+
+    /// A variable's value rounded to `f64`.
+    pub fn value_f64(&self, v: Var) -> f64 {
+        self.x[self.m + v.0].to_f64_div(&self.xden)
+    }
+
+    /// Values rounded to `f64`.
+    pub fn values_f64(&self) -> Vec<f64> {
+        self.x[self.m..].iter().map(|v| v.to_f64_div(&self.xden)).collect()
+    }
+
+    /// Exact value of a constraint's linear expression.
+    pub fn activity(&self, c: Constr) -> BigRational {
+        self.primal(c.0)
+    }
+
+    pub fn activities(&self) -> Vec<BigRational> {
+        (0..self.m).map(|k| self.primal(k)).collect()
+    }
+
+    /// Exact dual value of a constraint (same sign convention as
+    /// [`Solution::dual`](crate::Solution::dual)).
+    pub fn dual(&self, c: Constr) -> BigRational {
+        self.dual_k(c.0)
+    }
+
+    pub fn duals(&self) -> Vec<BigRational> {
+        (0..self.m).map(|k| self.dual_k(k)).collect()
+    }
+
+    /// Exact reduced cost `c_j - a_j^T y` of a variable (model sense).
+    pub fn reduced_cost(&self, v: Var) -> BigRational {
+        self.dual_k(self.m + v.0)
+    }
+
+    pub fn reduced_costs(&self) -> Vec<BigRational> {
+        (self.m..self.d.len()).map(|k| self.dual_k(k)).collect()
+    }
+
+    /// The common denominator of all primal values (a multiple of each
+    /// value's reduced denominator).
+    pub fn primal_denominator(&self) -> &BigInt {
+        &self.xden
+    }
+
+    /// The exactly optimal basis.
+    pub fn basis(&self) -> &Basis {
+        &self.basis
+    }
+
+    pub fn stats(&self) -> &ExactStats {
+        &self.stats
+    }
+}
+
+/// Exact proof of infeasibility: row multipliers `y` (one per constraint)
+/// with
+///
+/// ```text
+///   min_{lr <= r <= ur} y^T r  -  max_{l <= x <= u} (A^T y)^T x  >  0,
+/// ```
+///
+/// which no `x` with `r = A x` can satisfy (both sides would be equal). Only
+/// finite bounds are used: `y_i > 0` only for rows with a finite lower bound,
+/// and so on.
+#[derive(Debug, Clone)]
+pub struct InfeasibilityCertificate {
+    farkas: Vec<BigRational>,
+    stats: ExactStats,
+}
+
+impl InfeasibilityCertificate {
+    /// The row multipliers `y`, indexed by [`Constr::index`].
+    pub fn farkas(&self) -> &[BigRational] {
+        &self.farkas
+    }
+
+    pub fn stats(&self) -> &ExactStats {
+        &self.stats
+    }
+}
+
+/// Exact proof of unboundedness: a feasible point and a ray `w` with
+/// `l_j > -inf => w_j >= 0`, `u_j < inf => w_j <= 0`, the same for the row
+/// activities `A w` and the row bounds, and an objective that strictly
+/// improves along `w`.
+#[derive(Debug, Clone)]
+pub struct UnboundedCertificate {
+    point: Vec<BigRational>,
+    ray: Vec<BigRational>,
+    stats: ExactStats,
+}
+
+impl UnboundedCertificate {
+    /// An exactly feasible point.
+    pub fn point(&self) -> &[BigRational] {
+        &self.point
+    }
+
+    /// An improving ray, indexed by [`Var::index`].
+    pub fn ray(&self) -> &[BigRational] {
+        &self.ray
+    }
+
+    pub fn stats(&self) -> &ExactStats {
+        &self.stats
+    }
+}
+
+/// Result of [`Model::solve_exact`].
+#[derive(Debug, Clone)]
+pub enum ExactOutcome {
+    Optimal(ExactSolution),
+    Infeasible(InfeasibilityCertificate),
+    Unbounded(UnboundedCertificate),
+    /// A time or iteration limit stopped a floating-point solve.
+    Stopped(Limit),
+}
+
+impl ExactOutcome {
+    pub fn into_optimal(self) -> Option<ExactSolution> {
+        match self {
+            ExactOutcome::Optimal(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+/// Nearest `f64` of a rational (correctly handles huge numerators and
+/// denominators).
+fn to_f64(r: &BigRational) -> f64 {
+    r.to_f64().unwrap_or_else(|| Dy::int(r.numer().clone()).to_f64_div(r.denom()))
+}
+
+enum Hint {
+    Optimal(Option<Vec<St>>),
+    Infeasible,
+    Unbounded,
+}
+
+struct Ctx<'a> {
+    opts: &'a Options,
+    start: Instant,
+    stats: ExactStats,
+}
+
+impl Ctx<'_> {
+    fn refine(&mut self, model: &Model, start: Option<Vec<St>>) -> Result<(LpData, CoreOutcome), SolveError> {
+        let ex = LpData::from_model(model);
+        let sc = LpData::from_model_scaled(model);
+        let params = crate::solve::lp_params(self.opts, self.start);
+        let out = Refiner { ex: &ex, sc: &sc, params, stats: &mut self.stats, verbose: self.opts.verbose }.run(start)?;
+        Ok((ex, out))
+    }
+
+    /// Exact `c^T x` (internal minimization costs, no offset).
+    fn objective(ex: &LpData, pt: &ExactPoint) -> Dy {
+        let mut obj = Dy::zero();
+        for k in 0..ex.m + ex.n {
+            if ex.c[k] != 0.0 && !pt.x[k].is_zero() {
+                obj.add_assign(&Dy::from_f64(ex.c[k]).mul(&pt.x[k]));
+            }
+        }
+        obj
+    }
+
+    /// Phase 1: `Ok(certificate)` if infeasible, `Err(basis)` with an
+    /// exactly feasible basis of `model` if feasible.
+    fn prove_infeasible(&mut self, model: &Model) -> Result<Result<Vec<Dy>, Vec<St>>, SolveError> {
+        let mut aux = model.clone();
+        let mut art_row = Vec::new();
+        aux.set_sense(Sense::Minimize);
+        aux.obj_offset = 0.0;
+        for c in &mut aux.cols {
+            c.obj = 0.0;
+        }
+        for i in 0..model.num_constrs() {
+            let r = &model.rows[i];
+            if r.lb.is_finite() || r.ub.is_finite() {
+                for s in [1.0, -1.0] {
+                    let v = aux.add_var(0.0.., 1.0);
+                    aux.set_coef(Constr(i), v, s);
+                    art_row.push(i);
+                }
+            }
+        }
+        let (aex, out) = self.refine(&aux, None)?;
+        match out {
+            CoreOutcome::Optimal(stat, pt) => {
+                if Self::objective(&aex, &pt).signum() <= 0 {
+                    // feasible: the phase-1 basis without the artificials (a
+                    // basic artificial is parallel to its row variable)
+                    let (m, n) = (model.num_constrs(), model.num_vars());
+                    let mut basis = stat[..m + n].to_vec();
+                    for (a, &i) in art_row.iter().enumerate() {
+                        if stat[m + n + a] == St::Basic {
+                            basis[i] = St::Basic;
+                        }
+                    }
+                    return Ok(Err(basis));
+                }
+                let y = pt.d[..model.num_constrs()].to_vec();
+                if !verify::farkas(&LpData::from_model(model), &y) {
+                    return Err(SolveError::Numerical("exact: Farkas certificate failed verification".into()));
+                }
+                // scaled by the (positive) common denominator: the same proof
+                Ok(Ok(y))
+            }
+            CoreOutcome::Stopped(l) => Err(stopped(l)),
+            _ => Err(SolveError::Numerical("exact: phase-1 LP not solved to optimality".into())),
+        }
+    }
+
+    /// `Ok(Ok((point, ray)))` if unbounded, `Ok(Err(hint))` otherwise.
+    fn prove_unbounded(&mut self, model: &Model) -> Result<Result<(Vec<BigRational>, Vec<BigRational>), Hint>, SolveError> {
+        let n = model.num_vars();
+        let m = model.num_constrs();
+        let mut feas = model.clone();
+        for c in &mut feas.cols {
+            c.obj = 0.0;
+        }
+        let (fex, out) = self.refine(&feas, None)?;
+        let (point, feas_basis) = match out {
+            CoreOutcome::Optimal(stat, pt) => {
+                if !verify::primal_feasible(&fex, &pt.x, &pt.xden) {
+                    return Err(SolveError::Numerical("exact: feasible point failed verification".into()));
+                }
+                ((0..n).map(|j| ratio(&pt.x[m + j], &pt.xden)).collect::<Vec<_>>(), Some(stat))
+            }
+            CoreOutcome::Infeasible => return Ok(Err(Hint::Infeasible)),
+            CoreOutcome::Stopped(l) => return Err(stopped(l)),
+            CoreOutcome::Unbounded => return Err(SolveError::Numerical("exact: zero-objective LP reported unbounded".into())),
+        };
+        // ray LP: minimize c^T w over the recession cone within a unit box
+        let mut ray = model.clone();
+        let sign = if model.sense == Sense::Maximize { -1.0 } else { 1.0 };
+        ray.set_sense(Sense::Minimize);
+        ray.obj_offset = 0.0;
+        let cone = |l: f64, u: f64| (if l.is_finite() { 0.0 } else { -1.0 }, if u.is_finite() { 0.0 } else { 1.0 });
+        for c in &mut ray.cols {
+            c.obj *= sign;
+            (c.lb, c.ub) = cone(c.lb, c.ub);
+        }
+        for r in &mut ray.rows {
+            (r.lb, r.ub) = cone(r.lb, r.ub);
+        }
+        let (_, out) = self.refine(&ray, None)?;
+        match out {
+            CoreOutcome::Optimal(_, pt) => {
+                let ex = LpData::from_model(model);
+                if Self::objective(&ex, &pt).signum() >= 0 {
+                    return Ok(Err(Hint::Optimal(feas_basis)));
+                }
+                if !verify::ray(&ex, &pt.x) {
+                    return Err(SolveError::Numerical("exact: unbounded ray failed verification".into()));
+                }
+                let w = (0..n).map(|j| ratio(&pt.x[m + j], &pt.xden)).collect();
+                Ok(Ok((point, w)))
+            }
+            CoreOutcome::Stopped(l) => Err(stopped(l)),
+            _ => Err(SolveError::Numerical("exact: ray LP not solved to optimality".into())),
+        }
+    }
+}
+
+fn stopped(_l: Limit) -> SolveError {
+    SolveError::Numerical("exact: limit reached".into())
+}
+
+impl Model {
+    /// Solve an LP exactly in rational arithmetic.
+    ///
+    /// Every coefficient, bound and cost is taken as the exact rational value
+    /// of its `f64`. The result is the exact optimum (with exact duals and
+    /// an optimal basis), or an exact certificate of infeasibility or
+    /// unboundedness; all are verified in exact arithmetic before they are
+    /// returned. MIPs are rejected unless
+    /// [`Options::relax_integrality`] is set, which solves the LP
+    /// relaxation.
+    ///
+    /// ```
+    /// use glpk_rs::{BigRational, BigInt, Model, Options, Sense};
+    ///
+    /// let mut m = Model::new(Sense::Maximize);
+    /// let x = m.add_var(0.0.., 10.0);
+    /// let y = m.add_var(0.0.., 6.0);
+    /// m.add_constr(x + y, ..=100.0);
+    /// m.add_constr(10.0 * x + 4.0 * y, ..=600.0);
+    /// let sol = m.solve_exact(&Options::default()).unwrap().into_optimal().unwrap();
+    /// assert_eq!(*sol.objective(), BigRational::new(BigInt::from(2200), BigInt::from(3)));
+    /// ```
+    pub fn solve_exact(&self, opts: &Options) -> Result<ExactOutcome, SolveError> {
+        if self.has_integers() && !opts.relax_integrality {
+            return Err(SolveError::Unsupported(
+                "exact MIP is not yet supported (set relax_integrality to solve the LP relaxation exactly)".into(),
+            ));
+        }
+        let start = Instant::now();
+        let mut model = self.clone();
+        for c in &mut model.cols {
+            c.integer = false;
+        }
+        let mut ctx = Ctx { opts, start, stats: ExactStats::default() };
+        let first = model.solve(&Options { warm_start: None, relax_integrality: true, ..opts.clone() });
+        ctx.stats.float_solves += 1;
+        let mut hint = match first {
+            Ok(Outcome::Optimal(sol)) => {
+                Hint::Optimal(sol.basis.as_ref().and_then(|b| crate::solve::internal_basis(&model, b)))
+            }
+            Ok(Outcome::Infeasible) => Hint::Infeasible,
+            Ok(Outcome::Unbounded) => Hint::Unbounded,
+            Ok(Outcome::Stopped { limit, .. }) => return Ok(ExactOutcome::Stopped(limit)),
+            Err(_) => Hint::Optimal(None),
+        };
+        let m = model.num_constrs();
+        let sign = if model.sense == Sense::Maximize { -1.0 } else { 1.0 };
+        for _attempt in 0..4 {
+            hint = match hint {
+                Hint::Optimal(basis) => match ctx.refine(&model, basis)? {
+                    (ex, CoreOutcome::Optimal(stat, pt)) => {
+                        let obj = Ctx::objective(&ex, &pt);
+                        let obj = ratio(&obj, &pt.xden);
+                        let objective = if sign < 0.0 { -obj } else { obj } + Dy::from_f64(model.obj_offset).to_ratio();
+                        ctx.stats.solve_time = start.elapsed();
+                        return Ok(ExactOutcome::Optimal(ExactSolution {
+                            objective,
+                            m,
+                            neg: sign < 0.0,
+                            x: pt.x,
+                            xden: pt.xden,
+                            d: pt.d,
+                            dden: pt.dden,
+                            basis: Basis { constrs: stat[..m].to_vec(), vars: stat[m..].to_vec() },
+                            stats: ctx.stats,
+                        }));
+                    }
+                    (_, CoreOutcome::Infeasible) => Hint::Infeasible,
+                    (_, CoreOutcome::Unbounded) => Hint::Unbounded,
+                    (_, CoreOutcome::Stopped(l)) => return Ok(ExactOutcome::Stopped(l)),
+                },
+                Hint::Infeasible => match ctx.prove_infeasible(&model)? {
+                    Ok(y) => {
+                        ctx.stats.solve_time = start.elapsed();
+                        let one = BigInt::from(1);
+                        return Ok(ExactOutcome::Infeasible(InfeasibilityCertificate {
+                            farkas: y.iter().map(|v| ratio(v, &one)).collect(),
+                            stats: ctx.stats,
+                        }));
+                    }
+                    Err(basis) => Hint::Optimal(Some(basis)),
+                },
+                Hint::Unbounded => match ctx.prove_unbounded(&model)? {
+                    Ok((point, ray)) => {
+                        ctx.stats.solve_time = start.elapsed();
+                        return Ok(ExactOutcome::Unbounded(UnboundedCertificate { point, ray, stats: ctx.stats }));
+                    }
+                    Err(h) => h,
+                },
+            };
+        }
+        Err(SolveError::Numerical("exact: floating-point statuses are inconsistent".into()))
+    }
+}

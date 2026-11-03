@@ -1,8 +1,12 @@
 //! Command-line solver.
 //!
 //! ```text
-//! solve FILE [--time-limit SECS] [--relax] [--barrier] [--pdlp] [--fixed-mps] [--verbose] [--print-solution]
+//! solve FILE [--time-limit SECS] [--relax] [--barrier] [--pdlp] [--fixed-mps] [--verbose] [--print-solution] [--exact]
 //! ```
+//!
+//! `--exact` (needs the `exact` cargo feature) solves an LP exactly in
+//! rational arithmetic and prints the exact objective as a fraction and as
+//! an `f64`.
 //!
 //! FILE may be `.mps`, `.lp`, or either compressed with gzip (`.gz`).
 //! Prints `status:`, `objective:`, `time:` (solve only) and `parse_time:` lines.
@@ -21,6 +25,7 @@ fn main() -> ExitCode {
     let mut fixed = false;
     let mut print_solution = false;
     let mut check = false;
+    let mut exact = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -55,6 +60,7 @@ fn main() -> ExitCode {
             "--verbose" => opts.verbose = true,
             "--print-solution" => print_solution = true,
             "--check" => check = true,
+            "--exact" => exact = true,
             f if !f.starts_with("--") => file = Some(f.to_string()),
             other => {
                 eprintln!("unknown option {other}");
@@ -99,6 +105,9 @@ fn main() -> ExitCode {
         );
     }
 
+    if exact {
+        return solve_exact(&model, &opts, parse_time);
+    }
     let t1 = Instant::now();
     let outcome = model.solve(&opts);
     let solve_time = t1.elapsed().as_secs_f64();
@@ -142,6 +151,64 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// `--exact`: exact rational solve (needs the `exact` cargo feature).
+#[cfg(feature = "exact")]
+fn solve_exact(model: &glpk_rs::Model, opts: &Options, parse_time: f64) -> ExitCode {
+    use glpk_rs::ExactOutcome;
+    let t1 = Instant::now();
+    let outcome = model.solve_exact(opts);
+    let solve_time = t1.elapsed().as_secs_f64();
+    let stats = match &outcome {
+        Ok(ExactOutcome::Optimal(sol)) => {
+            println!("status: optimal");
+            let obj = sol.objective();
+            let digits = |v: &glpk_rs::BigInt| (v.bits() as f64 * std::f64::consts::LOG10_2).ceil() as u64;
+            let (nd, dd) = (digits(obj.numer()), digits(obj.denom()));
+            if nd + dd > 400 {
+                println!("objective_exact: <~{nd}-digit numerator> / <~{dd}-digit denominator>");
+            } else {
+                println!("objective_exact: {obj}");
+            }
+            println!("objective: {:.17e}", sol.objective_f64());
+            Some(sol.stats().clone())
+        }
+        Ok(ExactOutcome::Infeasible(cert)) => {
+            println!("status: infeasible (exact Farkas certificate)");
+            Some(cert.stats().clone())
+        }
+        Ok(ExactOutcome::Unbounded(cert)) => {
+            println!("status: unbounded (exact point and ray)");
+            Some(cert.stats().clone())
+        }
+        Ok(ExactOutcome::Stopped(l)) => {
+            println!("status: stopped ({l:?})");
+            None
+        }
+        Err(e) => {
+            println!("status: error\nmessage: {e}");
+            None
+        }
+    };
+    if let Some(st) = stats {
+        println!(
+            "exact_rounds: {}\nfloat_solves: {}\nrepairs: {}\nexact_time: {:.6}",
+            st.refinement_rounds,
+            st.float_solves,
+            st.basis_repairs,
+            st.exact_time.as_secs_f64()
+        );
+    }
+    println!("time: {solve_time:.6}");
+    println!("parse_time: {parse_time:.6}");
+    if outcome.is_ok() { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
+#[cfg(not(feature = "exact"))]
+fn solve_exact(_: &glpk_rs::Model, _: &Options, _: f64) -> ExitCode {
+    eprintln!("--exact needs the `exact` feature (cargo run --features exact --example solve)");
+    ExitCode::from(2)
 }
 
 /// Read a file, decompressing `.gz` with the system `gzip`. Returns the text
