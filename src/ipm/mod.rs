@@ -28,6 +28,8 @@
 //! point solution", Oper. Res. Lett. 15, 1994) and finished with the dual
 //! simplex engine, so the result carries a valid basis.
 
+#![allow(clippy::needless_range_loop)]
+
 mod amd;
 mod chol;
 mod crossover;

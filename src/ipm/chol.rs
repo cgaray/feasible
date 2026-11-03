@@ -550,15 +550,6 @@ fn gemm_nt_sub(a: &[f64], lda: usize, ar: usize, mr: usize, br: usize, q: usize,
     if mr == 0 || q == 0 || kd == 0 {
         return;
     }
-    if STATS_ON.with(|c| c.get()) {
-        let f = 2.0 * (mr * q * kd) as f64;
-        let b = if q < 4 { 0 } else if mr < 8 { 1 } else if kd < 8 { 2 } else if q * kd < 1024 { 3 } else { 4 };
-        STATS.with(|c| {
-            let mut v = c.borrow_mut();
-            v[b].0 += 1;
-            v[b].1 += f;
-        });
-    }
     assert!(ar + mr <= lda && br + q <= lda && a.len() >= lda * kd);
     assert!(c.len() >= ldc * (q - 1) + mr);
     const MR: usize = 8;
@@ -667,8 +658,6 @@ fn threads() -> usize {
 }
 
 thread_local! {
-    pub(crate) static STATS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(crate) static STATS: std::cell::RefCell<[(u64, f64); 5]> = const { std::cell::RefCell::new([(0, 0.0); 5]) };
     static PACK: std::cell::RefCell<(Vec<f64>, Vec<f64>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 

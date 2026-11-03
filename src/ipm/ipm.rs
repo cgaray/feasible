@@ -36,7 +36,9 @@ impl Dir {
     }
 }
 
-const TOL: f64 = 1e-10;
+/// Relative primal / dual infeasibility and gap tolerances.
+const TOL_FEAS: f64 = 1e-8;
+const TOL_GAP: f64 = 1e-9;
 const MAX_ITER: usize = 300;
 /// Primal regularization for bounded and free variables.
 const REG_P: f64 = 1e-12;
@@ -70,9 +72,6 @@ fn inf_norm(v: &[f64]) -> f64 {
 pub(crate) fn run(p: &Problem, params: &LpParams, verbose: bool) -> IpmResult {
     let t0 = Instant::now();
     let ne = Normal::new(p);
-    if std::env::var_os("GEMM_STATS").is_some() {
-        super::chol::STATS_ON.with(|c| c.set(true));
-    }
     if verbose {
         let s = &ne.fac.sym;
         eprintln!(
@@ -107,7 +106,6 @@ pub(crate) fn run(p: &Problem, params: &LpParams, verbose: bool) -> IpmResult {
     ipm.starting_point();
     let status = ipm.iterate(params, verbose);
     if verbose {
-        super::chol::STATS.with(|c| eprintln!("gemm stats [q<4, mr<8, kd<8, small, big]: {:?}", c.borrow()));
         eprintln!("ipm: factorization time {:.3}s", ipm.factor_time);
     }
     IpmResult { status: status.0, x: ipm.x, y: ipm.y, iterations: status.1 }
@@ -391,13 +389,6 @@ impl<'a> Ipm<'a> {
             let pinf = inf_norm(&rb) / (1.0 + bnorm);
             let dinf = inf_norm(&rc) / (1.0 + cnorm);
             let gap = (pobj - dobj).abs() / (1.0 + pobj.abs());
-            if std::env::var_os("IPM_WORST").is_some() {
-                let j = (0..n).max_by(|&a, &b| rc[a].abs().partial_cmp(&rc[b].abs()).unwrap()).unwrap();
-                eprintln!(
-                    "  worst dual j={j} rc={:.3e} c={} l={} u={} x={:.6e} zl={:.3e} zu={:.3e} theta={:.3e} nnz={}",
-                    rc[j], p.c[j], p.l[j], p.u[j], self.x[j], self.zl[j], self.zu[j], self.theta[j], p.cp[j + 1] - p.cp[j]
-                );
-            }
             if verbose {
                 eprintln!(
                     "ipm {iter:3}: pobj {pobj:+.10e} dobj {dobj:+.10e} pinf {pinf:.2e} dinf {dinf:.2e} gap {gap:.2e} mu {mu:.2e} res {:.1e} huge {}",
@@ -416,10 +407,10 @@ impl<'a> Ipm<'a> {
                 best = (merit, self.x.clone(), self.y.clone());
             }
             // stagnation: no substantial progress for several iterations
-            if iter >= last_improve + 6 && best.0 < 1e-5 {
+            if (iter >= last_improve + 6 && best.0 < 1e-5) || (iter >= last_improve + 3 && best.0 < 1e-7) {
                 return self.finish(best, iter);
             }
-            if pinf < TOL && dinf < TOL && gap < TOL {
+            if pinf < TOL_FEAS && dinf < TOL_FEAS && gap < TOL_GAP {
                 return (Status::Optimal, iter);
             }
             let xn = inf_norm(&self.x);
