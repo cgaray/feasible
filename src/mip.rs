@@ -31,11 +31,12 @@ use crate::solve::internal_basis;
 
 /// Branching observations before a pseudocost is trusted.
 const RELIABILITY: u32 = 4;
-/// Strong branching candidates evaluated per node (tuned: 4/30, 16/100/8 and
-/// 8/200 were all slower on the MIPLIB subset).
+/// Maximum strong-branching candidates per node (16 hurt air05 in an A/B
+/// run; 8 was best in the earlier tuning sweep).
 const SB_CANDIDATES: usize = 8;
-/// Dual simplex iterations per strong branching child.
-const SB_ITERATIONS: u64 = 60;
+/// Look-ahead: stop strong branching after this many consecutive candidates
+/// without improving the best score (Achterberg, Koch & Martin 2005).
+const SB_LOOKAHEAD: usize = 8;
 
 /// Branching decisions from the root as a shared linked list (siblings
 /// share their common prefix): `(col, lb, ub)` to intersect with the global
@@ -1114,19 +1115,20 @@ impl<'a> Worker<'a> {
         ub: &mut [f64],
         basis: &[St],
         z: f64,
-    ) -> Result<usize, SolveError> {
+    ) -> Result<(usize, [f64; 2]), SolveError> {
+        let none = [0.0f64; 2];
         match self.opts.branching {
-            Branching::FirstFractional => return Ok(frac[0]),
-            Branching::LastFractional => return Ok(*frac.last().unwrap()),
+            Branching::FirstFractional => return Ok((frac[0], none)),
+            Branching::LastFractional => return Ok((*frac.last().unwrap(), none)),
             Branching::MostFractional => {
-                return Ok(*frac
+                return Ok((*frac
                     .iter()
                     .min_by(|&&a, &&b| {
                         let fa = (x[a] - x[a].floor() - 0.5).abs();
                         let fb = (x[b] - x[b].floor() - 0.5).abs();
                         fa.total_cmp(&fb)
                     })
-                    .unwrap());
+                    .unwrap(), none));
             }
             Branching::Pseudocost => {}
         }
@@ -1146,13 +1148,20 @@ impl<'a> Worker<'a> {
         if best_score > f64::NEG_INFINITY {
             best = scored.iter().find(|c| c.2 && c.1 == best_score).unwrap().0;
         }
-        // strong branching on the most promising unreliable candidates
+        let mut best_gains = none;
+        // strong branching on the most promising unreliable candidates, with
+        // look-ahead and an iteration limit relative to the average node LP
+        let nodes = self.sh.nodes.load(AO::Relaxed).max(1);
+        let avg = self.sh.iterations.load(AO::Relaxed) / nodes;
+        let sb_iters = (2 * avg).clamp(10, 500);
         let mut evaluated = 0;
+        let mut since_improve = 0;
         for &(j, _, reliable) in &scored {
-            if reliable || evaluated >= SB_CANDIDATES || self.timed_out() {
+            if reliable || evaluated >= SB_CANDIDATES || since_improve >= SB_LOOKAHEAD || self.timed_out() {
                 continue;
             }
             evaluated += 1;
+            since_improve += 1;
             let f = x[j] - x[j].floor();
             let mut gains = [0.0f64; 2];
             for (k, up) in [false, true].into_iter().enumerate() {
@@ -1162,7 +1171,7 @@ impl<'a> Worker<'a> {
                 } else {
                     ub[j] = x[j].floor();
                 }
-                let r = self.lp(lb, ub, Some(basis), Some(SB_ITERATIONS));
+                let r = self.lp(lb, ub, Some(basis), Some(sb_iters));
                 lb[j] = ol;
                 ub[j] = ou;
                 // a failed strong-branching LP just provides no information
@@ -1181,7 +1190,7 @@ impl<'a> Worker<'a> {
             }
             // a direction that is infeasible or cut off can be excluded at once
             match (gains[0].is_infinite(), gains[1].is_infinite()) {
-                (true, true) => return Ok(j), // both children will be pruned
+                (true, true) => return Ok((j, gains)), // both children will be pruned
                 (true, false) => lb[j] = x[j].ceil(),
                 (false, true) => ub[j] = x[j].floor(),
                 _ => {}
@@ -1190,9 +1199,13 @@ impl<'a> Worker<'a> {
             if s > best_score {
                 best_score = s;
                 best = j;
+                best_gains = gains;
+                since_improve = 0;
             }
         }
-        Ok(best)
+        // strong-branching objectives are valid child bounds (the dual
+        // objective of a dual feasible basis, costs unperturbed)
+        Ok((best, if best_gains.iter().any(|g| *g > 0.0) { best_gains } else { none }))
     }
 
     // ----- main loop ----------------------------------------------------------------
@@ -1497,7 +1510,7 @@ impl<'a> Worker<'a> {
             }
         }
 
-        let j = self.select_branch(&frac, &x, lb, ub, &r.stat, z)?;
+        let (j, sb_gains) = self.select_branch(&frac, &x, lb, ub, &r.stat, z)?;
         if z >= self.z_inc() - self.prune_tol() {
             return Ok(None);
         }
@@ -1507,10 +1520,11 @@ impl<'a> Worker<'a> {
         let basis = (!large).then(|| std::sync::Arc::new(r.stat.clone()));
         let child = |bound: (usize, f64, f64), up: bool| {
             let changes = Some(std::sync::Arc::new(Path { bound, parent: node.changes.clone() }));
+            let g = sb_gains[up as usize];
             Node {
                 changes,
                 basis: basis.clone(),
-                bound: z,
+                bound: if g.is_finite() { z + g } else { f64::INFINITY },
                 depth: node.depth + 1,
                 branch: Some((j, up, if up { 1.0 - f } else { f }, r.obj)),
             }
