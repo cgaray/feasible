@@ -16,6 +16,9 @@ pub enum Method {
     /// Interior point (barrier) method followed by crossover to an optimal
     /// basis. Falls back to the dual simplex when warm starting.
     Barrier,
+    /// First-order restarted PDHG (PDLP) followed by crossover to an
+    /// optimal basis. Falls back to the dual simplex when warm starting.
+    Pdlp,
 }
 
 /// Branching variable selection for MIPs.
@@ -91,6 +94,9 @@ pub struct Options {
     /// Nesting depth of sub-MIP heuristics (internal; leave at 0).
     #[doc(hidden)]
     pub heuristic_depth: u8,
+    /// Detect formulation symmetry of MIPs and prune symmetric parts of the
+    /// search (orbitopal fixing, lexicographic leader constraints).
+    pub symmetry: bool,
     /// Print progress to stderr.
     pub verbose: bool,
 }
@@ -121,6 +127,7 @@ impl Default for Options {
             lp_seed: 0x2545F4914F6CDD1D,
             lp_threads: 0,
             interrupt: None,
+            symmetry: true,
             verbose: false,
         }
     }

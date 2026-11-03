@@ -1,7 +1,7 @@
 //! Command-line solver.
 //!
 //! ```text
-//! solve FILE [--time-limit SECS] [--relax] [--barrier] [--fixed-mps] [--verbose] [--print-solution]
+//! solve FILE [--time-limit SECS] [--relax] [--barrier] [--pdlp] [--fixed-mps] [--verbose] [--print-solution]
 //! ```
 //!
 //! FILE may be `.mps`, `.lp`, or either compressed with gzip (`.gz`).
@@ -33,8 +33,13 @@ fn main() -> ExitCode {
                 opts.method = Method::Barrier;
                 opts.concurrent = false;
             }
+            "--pdlp" => {
+                opts.method = Method::Pdlp;
+                opts.concurrent = false;
+            }
             "--no-presolve" => opts.presolve = false,
             "--no-concurrent" => opts.concurrent = false,
+            "--no-symmetry" => opts.symmetry = false,
             "--threads" => {
                 // total thread budget: MIP workers and the threads of one LP
                 // solve (PAMI helpers); 1 means fully serial
@@ -54,7 +59,7 @@ fn main() -> ExitCode {
         }
     }
     let Some(file) = file else {
-        eprintln!("usage: solve FILE [--time-limit SECS] [--relax] [--barrier] [--fixed-mps] [--verbose] [--print-solution]");
+        eprintln!("usage: solve FILE [--time-limit SECS] [--relax] [--barrier] [--pdlp] [--fixed-mps] [--verbose] [--print-solution]");
         return ExitCode::from(2);
     };
 

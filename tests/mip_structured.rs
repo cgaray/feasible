@@ -221,6 +221,168 @@ fn network_loading(rng: &mut Rng) -> Model {
     m
 }
 
+/// Fisher-Yates shuffle.
+fn shuffle<T>(rng: &mut Rng, v: &mut [T]) {
+    for k in (1..v.len()).rev() {
+        let r = rng.int(0, k as i64) as usize;
+        v.swap(k, r);
+    }
+}
+
+/// Bin packing with groups of identical bins (opening cost `y_b`, capacity
+/// rows `sum_i s_i x_ib <= C y_b`) and possibly identical items; rows and
+/// columns are added in random order.
+fn bin_packing_symmetric(rng: &mut Rng) -> Model {
+    let mut m = Model::new(Sense::Minimize);
+    let items = rng.int(2, 4) as usize;
+    let sizes: Vec<f64> = (0..items).map(|_| rng.int(1, 4) as f64).collect();
+    let mut bins: Vec<(f64, f64)> = Vec::new();
+    while bins.len() < 3 {
+        let (cap, cost) = (rng.int(3, 7) as f64, rng.int(1, 5) as f64);
+        for _ in 0..rng.int(1, 3).min(3 - bins.len() as i64) {
+            bins.push((cap, cost));
+        }
+    }
+    let nb = bins.len();
+    let mut cols: Vec<(usize, usize)> = (0..nb).flat_map(|b| (0..=items).map(move |i| (b, i))).collect();
+    shuffle(rng, &mut cols);
+    // index 0 is the bin's opening column, 1.. the items
+    let mut var = vec![vec![None; items + 1]; nb];
+    let assign_cost: Vec<f64> = (0..items).map(|_| rng.int(0, 2) as f64).collect();
+    for &(b, i) in &cols {
+        var[b][i] = Some(if i == 0 { m.add_bin_var(bins[b].1) } else { m.add_bin_var(assign_cost[i - 1]) });
+    }
+    let v = |b: usize, i: usize| var[b][i].unwrap();
+    let mut rows: Vec<usize> = (0..nb + items).collect();
+    shuffle(rng, &mut rows);
+    let partition = rng.chance(0.7);
+    for r in rows {
+        let mut e = LinExpr::new();
+        if r < nb {
+            for i in 0..items {
+                e.add_term(v(r, i + 1), sizes[i]);
+            }
+            e.add_term(v(r, 0), -bins[r].0);
+            m.add_constr(e, ..=0.0);
+        } else {
+            for b in 0..nb {
+                e.add_term(v(b, r - nb + 1), 1.0);
+            }
+            if partition {
+                m.add_constr(e, 1.0..=1.0);
+            } else {
+                m.add_constr(-1.0 * e, -1.0..);
+            }
+        }
+    }
+    if !partition {
+        // reward packing items
+        let reward: Vec<f64> = (0..items).map(|_| -(rng.int(1, 6) as f64)).collect();
+        for b in 0..nb {
+            for i in 0..items {
+                m.set_obj(v(b, i + 1), reward[i]);
+            }
+        }
+    }
+    m
+}
+
+/// Generalized assignment with groups of identical machines and optionally
+/// a continuous overflow column per machine (penalized), as in neos-911970.
+fn assignment_symmetric(rng: &mut Rng) -> Model {
+    let mut m = Model::new(sense(rng));
+    let items = rng.int(2, 4) as usize;
+    let mut machines: Vec<usize> = Vec::new(); // machine type per machine
+    let ntypes = rng.int(1, 2) as usize;
+    for t in 0..ntypes {
+        for _ in 0..rng.int(1, 3) {
+            if machines.len() < 4 {
+                machines.push(t);
+            }
+        }
+    }
+    let nm = machines.len();
+    let cost: Vec<Vec<f64>> = (0..ntypes).map(|_| (0..items).map(|_| rng.int(-3, 6) as f64).collect()).collect();
+    let load: Vec<Vec<f64>> = (0..ntypes).map(|_| (0..items).map(|_| rng.int(1, 5) as f64).collect()).collect();
+    let cap: Vec<f64> = (0..ntypes).map(|_| rng.int(2, 7) as f64).collect();
+    let pen = rng.int(1, 4) as f64;
+    let mut order: Vec<usize> = (0..nm).collect();
+    shuffle(rng, &mut order);
+    let mut x = vec![vec![None; items]; nm];
+    let mut over = vec![None; nm];
+    let with_overflow = nm * items <= 9 && rng.chance(0.3);
+    for &k in &order {
+        for i in 0..items {
+            x[k][i] = Some(m.add_bin_var(cost[machines[k]][i]));
+        }
+        if with_overflow {
+            let c = if m.sense() == Sense::Minimize { pen } else { -pen };
+            over[k] = Some(m.add_var((0.0, 3.0), c));
+        }
+    }
+    for i in 0..items {
+        let mut e = LinExpr::new();
+        for k in 0..nm {
+            e.add_term(x[k][i].unwrap(), 1.0);
+        }
+        if rng.chance(0.3) {
+            m.add_constr(e, ..=1.0);
+        } else {
+            m.add_constr(e, 1.0..=1.0);
+        }
+    }
+    for &k in &order {
+        let t = machines[k];
+        let mut e = LinExpr::new();
+        for i in 0..items {
+            e.add_term(x[k][i].unwrap(), load[t][i]);
+        }
+        if let Some(o) = over[k] {
+            e.add_term(o, -1.0);
+        }
+        m.add_constr(e, ..=cap[t]);
+    }
+    m
+}
+
+/// Random permuted copies of a random binary block, linked by a covering row
+/// over the first column of each copy.
+fn permuted_copies(rng: &mut Rng) -> Model {
+    let mut m = Model::new(sense(rng));
+    let copies = rng.int(2, 4) as usize;
+    let nc = rng.int(2, 12 / copies as i64) as usize;
+    let nr = rng.int(1, 3) as usize;
+    let block: Vec<Vec<f64>> = (0..nr).map(|_| (0..nc).map(|_| rng.int(-2, 3) as f64).collect()).collect();
+    let rhs: Vec<f64> = (0..nr).map(|_| rng.int(0, 3) as f64).collect();
+    let cost: Vec<f64> = (0..nc).map(|_| rng.int(-4, 4) as f64).collect();
+    let mut cols: Vec<(usize, usize)> = (0..copies).flat_map(|c| (0..nc).map(move |j| (c, j))).collect();
+    shuffle(rng, &mut cols);
+    let mut var = vec![vec![None; nc]; copies];
+    for &(c, j) in &cols {
+        var[c][j] = Some(m.add_bin_var(cost[j]));
+    }
+    let mut rows: Vec<(usize, usize)> = (0..copies).flat_map(|c| (0..nr).map(move |i| (c, i))).collect();
+    shuffle(rng, &mut rows);
+    for (c, i) in rows {
+        let mut e = LinExpr::new();
+        for j in 0..nc {
+            if block[i][j] != 0.0 {
+                e.add_term(var[c][j].unwrap(), block[i][j]);
+            }
+        }
+        if e.terms().is_empty() {
+            continue;
+        }
+        m.add_constr(e, ..=rhs[i]);
+    }
+    let mut e = LinExpr::new();
+    for c in 0..copies {
+        e.add_term(var[c][0].unwrap(), 1.0);
+    }
+    m.add_constr(e, rng.int(0, copies as i64) as f64..);
+    m
+}
+
 /// Optimum by enumerating the integer columns (LP over the continuous ones).
 fn brute_force(model: &Model) -> Option<f64> {
     let ints: Vec<Var> = model.vars().filter(|&v| model.is_integer(v)).collect();
@@ -276,6 +438,13 @@ fn brute_force(model: &Model) -> Option<f64> {
 }
 
 fn check_family(name: &str, seed: u64, trials: usize, generate: fn(&mut Rng) -> Model) {
+    let combos = [(true, true, true), (false, true, true), (true, false, true), (false, false, true)];
+    check_family_with(name, seed, trials, generate, &combos);
+}
+
+/// `combos`: `(cuts, presolve, symmetry)` settings that must all agree with
+/// the brute-force optimum.
+fn check_family_with(name: &str, seed: u64, trials: usize, generate: fn(&mut Rng) -> Model, combos: &[(bool, bool, bool)]) {
     let mut rng = Rng(seed);
     for trial in 0..trials {
         let model = generate(&mut rng);
@@ -285,9 +454,9 @@ fn check_family(name: &str, seed: u64, trials: usize, generate: fn(&mut Rng) -> 
             }
         }
         let expected = brute_force(&model);
-        for (cuts, presolve) in [(true, true), (false, true), (true, false), (false, false)] {
-            let opts = Options { mip_gap: 0.0, cuts, presolve, ..Options::default() };
-            let what = format!("{name} trial {trial} (cuts {cuts}, presolve {presolve})");
+        for &(cuts, presolve, symmetry) in combos {
+            let opts = Options { mip_gap: 0.0, cuts, presolve, symmetry, ..Options::default() };
+            let what = format!("{name} trial {trial} (cuts {cuts}, presolve {presolve}, symmetry {symmetry})");
             match (model.solve(&opts).unwrap(), expected) {
                 (Outcome::Optimal(sol), Some(z)) => {
                     assert!((sol.objective() - z).abs() < 1e-6 * (1.0 + z.abs()), "{what}: got {} expected {z}", sol.objective());
@@ -336,4 +505,23 @@ fn parity_mips_match_brute_force() {
 #[test]
 fn network_loading_mips_match_brute_force() {
     check_family("network loading", 53, 300, network_loading);
+}
+
+/// Symmetry handling on and off (with and without cuts and presolve).
+const SYM_COMBOS: [(bool, bool, bool); 6] =
+    [(true, true, true), (false, false, true), (true, false, true), (false, true, true), (true, true, false), (false, false, false)];
+
+#[test]
+fn symmetric_bin_packing_matches_brute_force() {
+    check_family_with("symmetric bin packing", 61, 300, bin_packing_symmetric, &SYM_COMBOS);
+}
+
+#[test]
+fn symmetric_assignment_matches_brute_force() {
+    check_family_with("symmetric assignment", 67, 300, assignment_symmetric, &SYM_COMBOS);
+}
+
+#[test]
+fn permuted_copies_match_brute_force() {
+    check_family_with("permuted copies", 71, 300, permuted_copies, &SYM_COMBOS);
 }
