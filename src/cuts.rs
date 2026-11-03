@@ -663,13 +663,19 @@ fn mir_try(
     if pi.is_empty() {
         return None;
     }
-    pi.sort_by_key(|&(j, _)| j);
+    // integer and continuous columns are distinct; only variable-bound
+    // substitutions can repeat a column
     let mut merged: Vec<(usize, f64)> = Vec::with_capacity(pi.len());
-    for &(j, c) in pi.iter() {
-        match merged.last_mut() {
-            Some(last) if last.0 == j => last.1 += c,
-            _ => merged.push((j, c)),
+    if cts.iter().any(|t| t.kind >= 2) {
+        pi.sort_unstable_by_key(|&(j, _)| j);
+        for &(j, c) in pi.iter() {
+            match merged.last_mut() {
+                Some(last) if last.0 == j => last.1 += c,
+                _ => merged.push((j, c)),
+            }
         }
+    } else {
+        merged.extend_from_slice(pi);
     }
     let cmax = merged.iter().fold(0.0f64, |a, &(_, c)| a.max(c.abs()));
     if cmax == 0.0 {
@@ -1348,8 +1354,381 @@ pub(crate) fn zerohalf_cuts(
     cuts
 }
 
+/// Arc of a detected single-commodity flow network: continuous flow column
+/// `x` from node `tail` to node `head` (`OUTSIDE` for flow entering or
+/// leaving the network), with `x <= cap * y` for a binary `y`, or `x <= cap`
+/// (`y = None`).
+#[derive(Debug, Clone, Copy)]
+struct FlowArc {
+    tail: usize,
+    head: usize,
+    y: Option<usize>,
+    cap: f64,
+}
+
+const OUTSIDE: usize = usize::MAX;
+
+/// Single-commodity flow structure of a model: node rows
+/// `l_r <= sum_{a in in(r)} x_a - sum_{a in out(r)} x_a <= u_r` whose columns
+/// are non-negative continuous flows appearing with `+1` in at most one node
+/// row (head) and `-1` in at most one (tail).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FlowNetwork {
+    lo: Vec<f64>,
+    hi: Vec<f64>,
+    arcs: Vec<FlowArc>,
+}
+
+impl FlowNetwork {
+    pub fn from_model(model: &crate::Model, lb: &[f64], ub: &[f64]) -> Option<FlowNetwork> {
+        let m = model.rows.len();
+        let n = model.cols.len();
+        let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
+        let rows = row_lists(model, m);
+        let flow_col = |j: usize| !is_int[j] && lb[j] == 0.0;
+        let mut node_row: Vec<bool> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                r.len() >= 2
+                    && (model.rows[i].lb.is_finite() || model.rows[i].ub.is_finite())
+                    && r.iter().all(|&(j, a)| flow_col(j) && a.abs() == 1.0)
+            })
+            .collect();
+        // a column with two +1 (or two -1) entries in node rows is no arc
+        let mut head = vec![OUTSIDE; n];
+        let mut tail = vec![OUTSIDE; n];
+        let mut bad = vec![false; n];
+        for (i, r) in rows.iter().enumerate() {
+            if !node_row[i] {
+                continue;
+            }
+            for &(j, a) in r {
+                let slot = if a > 0.0 { &mut head[j] } else { &mut tail[j] };
+                if *slot != OUTSIDE {
+                    bad[j] = true;
+                }
+                *slot = i;
+            }
+        }
+        for (i, r) in rows.iter().enumerate() {
+            if node_row[i] && r.iter().any(|&(j, _)| bad[j]) {
+                node_row[i] = false;
+            }
+        }
+        // variable upper bounds x <= u y (y binary) from two-term rows
+        let mut vub: Vec<Option<(usize, f64)>> = vec![None; n];
+        for (i, r) in rows.iter().enumerate() {
+            if r.len() != 2 {
+                continue;
+            }
+            let ((j0, a0), (j1, a1)) = (r[0], r[1]);
+            let (xj, a, y, c) = match (is_int[j0], is_int[j1]) {
+                (false, true) => (j0, a0, j1, a1),
+                (true, false) => (j1, a1, j0, a0),
+                _ => continue,
+            };
+            if !(lb[y] == 0.0 && ub[y] == 1.0) || a == 0.0 {
+                continue;
+            }
+            // a x + c y <= rhs with rhs = 0 and a > 0, or >= 0 with a < 0
+            let le = model.rows[i].ub == 0.0 && a > 0.0;
+            let ge = model.rows[i].lb == 0.0 && a < 0.0;
+            if (le || ge) && -c / a > 0.0 {
+                let u = -c / a;
+                if vub[xj].is_none_or(|(_, v)| u < v) {
+                    vub[xj] = Some((y, u));
+                }
+            }
+        }
+        let mut node_of = vec![usize::MAX; m];
+        let mut lo = Vec::new();
+        let mut hi = Vec::new();
+        for i in 0..m {
+            if node_row[i] {
+                node_of[i] = lo.len();
+                lo.push(model.rows[i].lb);
+                hi.push(model.rows[i].ub);
+            }
+        }
+        let mut arcs = Vec::new();
+        for j in 0..n {
+            let h = if head[j] != OUTSIDE && node_row[head[j]] { node_of[head[j]] } else { OUTSIDE };
+            let t = if tail[j] != OUTSIDE && node_row[tail[j]] { node_of[tail[j]] } else { OUTSIDE };
+            if h == OUTSIDE && t == OUTSIDE {
+                continue;
+            }
+            let (y, cap) = match vub[j] {
+                Some((y, u)) => (Some(y), u.min(ub[j])),
+                None => (None, ub[j]),
+            };
+            arcs.push(FlowArc { tail: t, head: h, y, cap });
+        }
+        (lo.len() >= 2 && arcs.iter().any(|a| a.y.is_some())).then_some(FlowNetwork { lo, hi, arcs })
+    }
+}
+
+/// Max-flow (Dinic) on a small graph with real capacities.
+struct MaxFlow {
+    adj: Vec<Vec<usize>>,
+    to: Vec<usize>,
+    cap: Vec<f64>,
+    level: Vec<i32>,
+    it: Vec<usize>,
+}
+
+impl MaxFlow {
+    fn new(nv: usize) -> MaxFlow {
+        MaxFlow { adj: vec![Vec::new(); nv], to: Vec::new(), cap: Vec::new(), level: vec![0; nv], it: vec![0; nv] }
+    }
+    fn edge(&mut self, u: usize, v: usize, c: f64) {
+        self.adj[u].push(self.to.len());
+        self.to.push(v);
+        self.cap.push(c);
+        self.adj[v].push(self.to.len());
+        self.to.push(u);
+        self.cap.push(0.0);
+    }
+    fn bfs(&mut self, s: usize) {
+        self.level.fill(-1);
+        self.level[s] = 0;
+        let mut q = std::collections::VecDeque::from([s]);
+        while let Some(u) = q.pop_front() {
+            for &e in &self.adj[u] {
+                let v = self.to[e];
+                if self.cap[e] > 1e-12 && self.level[v] < 0 {
+                    self.level[v] = self.level[u] + 1;
+                    q.push_back(v);
+                }
+            }
+        }
+    }
+    fn dfs(&mut self, u: usize, t: usize, f: f64) -> f64 {
+        if u == t {
+            return f;
+        }
+        while self.it[u] < self.adj[u].len() {
+            let e = self.adj[u][self.it[u]];
+            let v = self.to[e];
+            if self.cap[e] > 1e-12 && self.level[v] == self.level[u] + 1 {
+                let d = self.dfs(v, t, f.min(self.cap[e]));
+                if d > 0.0 {
+                    self.cap[e] -= d;
+                    self.cap[e ^ 1] += d;
+                    return d;
+                }
+            }
+            self.it[u] += 1;
+        }
+        0.0
+    }
+    /// Flow from `s` to `t`, stopping once `limit` is reached; afterwards
+    /// `level[v] >= 0` marks the source side of a minimum cut.
+    fn run(&mut self, s: usize, t: usize, limit: f64) -> f64 {
+        let mut flow = 0.0;
+        loop {
+            self.bfs(s);
+            if self.level[t] < 0 || flow >= limit {
+                return flow;
+            }
+            self.it.fill(0);
+            loop {
+                let f = self.dfs(s, t, f64::INFINITY);
+                if f <= 0.0 {
+                    break;
+                }
+                flow += f;
+                if flow >= limit {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Cut-set (dicut) inequalities for fixed-charge network flows (cf. Ortega
+/// & Wolsey 2003 for the uncapacitated case, Magnanti & Wong; the capacitated
+/// form `sum min(u_a, D) y_a >= D` is the flow-cover relaxation of a node
+/// set). For a node set `S` with net demand `D = sum_{r in S} l_r > 0`,
+/// summing the node rows gives `x(in(S)) >= D + x(out(S)) >= D`, hence
+///   `sum_{a in in(S)} min(cap_a, D) y_a >= D - sum_{fixed a in in(S)} min(cap_a, D)`.
+/// Sets are found by max-flow from the supplies to a demand node with arc
+/// capacities `min(cap_a, D) y*_a`. The same on the reversed network
+/// (node rows' upper sides) gives cuts on the outflow of supply sets.
+pub(crate) fn dicut_cuts(net: &FlowNetwork, x: &[f64], round: usize, max_cuts: usize) -> Vec<Cut> {
+    let mut cuts = Vec::new();
+    for reversed in [false, true] {
+        dicuts_dir(net, x, round, reversed, max_cuts, &mut cuts);
+    }
+    cuts.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
+    cuts.truncate(max_cuts);
+    cuts
+}
+
+fn dicuts_dir(net: &FlowNetwork, x: &[f64], round: usize, reversed: bool, max_cuts: usize, cuts: &mut Vec<Cut>) {
+    let nn = net.lo.len();
+    // demands of the (possibly reversed) network
+    let lo: Vec<f64> = if reversed { net.hi.iter().map(|&h| -h).collect() } else { net.lo.clone() };
+    let ends = |a: &FlowArc| if reversed { (a.head, a.tail) } else { (a.tail, a.head) };
+    let mut targets: Vec<usize> = (0..nn).filter(|&r| lo[r] > 1e-9 && lo[r].is_finite()).collect();
+    if targets.is_empty() {
+        return;
+    }
+    // rotate through the targets across rounds
+    let per_round = 128.min(targets.len());
+    let off = (round * per_round) % targets.len();
+    targets.rotate_left(off);
+    targets.truncate(per_round);
+    let (out, src) = (nn, nn + 1);
+    let mut seen: std::collections::HashSet<Vec<usize>> = std::collections::HashSet::new();
+    let mut in_s = vec![false; nn];
+    let mut eid = vec![usize::MAX; net.arcs.len()];
+    let mut can_reach = vec![false; nn + 2];
+    for &t in &targets {
+        let dt = lo[t];
+        let mut capv: Vec<f64> = net
+            .arcs
+            .iter()
+            .map(|a| match a.y {
+                Some(y) => a.cap.min(dt) * x[y].clamp(0.0, 1.0),
+                None => a.cap.min(dt),
+            })
+            .collect();
+        // nested cuts: after a cut, its arcs get their full capacity
+        for _nest in 0..3 {
+            let mut g = MaxFlow::new(nn + 2);
+            g.edge(src, out, f64::INFINITY);
+            for r in 0..nn {
+                // supplies (and unbounded nodes) start on the source side
+                if lo[r] < 0.0 {
+                    g.edge(src, r, f64::INFINITY);
+                }
+            }
+            for (k, a) in net.arcs.iter().enumerate() {
+                let (tl, hd) = ends(a);
+                if hd == OUTSIDE {
+                    continue;
+                }
+                eid[k] = g.to.len();
+                g.edge(if tl == OUTSIDE { out } else { tl }, hd, capv[k]);
+            }
+            let f = g.run(src, t, dt);
+            if f >= dt * (1.0 - 1e-6) {
+                break;
+            }
+            // forward cut: S = nodes not reachable from the source;
+            // back cut: S = nodes that reach t in the residual graph
+            let fwd: Vec<usize> = (0..nn).filter(|&r| g.level[r] < 0).collect();
+            can_reach.fill(false);
+            can_reach[t] = true;
+            let mut stack = vec![t];
+            while let Some(v) = stack.pop() {
+                for &e in &g.adj[v] {
+                    let w = g.to[e];
+                    if !can_reach[w] && g.cap[e ^ 1] > 1e-12 {
+                        can_reach[w] = true;
+                        stack.push(w);
+                    }
+                }
+            }
+            let back: Vec<usize> = (0..nn).filter(|&r| can_reach[r]).collect();
+            let mut cut_arcs: Vec<usize> = Vec::new();
+            for set in [fwd, back] {
+                if set.is_empty() || !seen.insert(set.clone()) {
+                    continue;
+                }
+                for &r in &set {
+                    in_s[r] = true;
+                }
+                if let Some(cut) = dicut_for_set(net, &lo, &set, &in_s, reversed, x, &mut cut_arcs) {
+                    cuts.push(cut);
+                }
+                for &r in &set {
+                    in_s[r] = false;
+                }
+            }
+            if cut_arcs.is_empty() {
+                break;
+            }
+            for &k in &cut_arcs {
+                capv[k] = net.arcs[k].cap.min(dt);
+            }
+            if cuts.len() >= 4 * max_cuts {
+                return;
+            }
+        }
+    }
+}
+
+/// The cut-set inequality of node set `set` (marked in `in_s`), if violated;
+/// the arcs with binaries entering the set are appended to `arcs_in`.
+fn dicut_for_set(
+    net: &FlowNetwork,
+    lo: &[f64],
+    set: &[usize],
+    in_s: &[bool],
+    reversed: bool,
+    x: &[f64],
+    arcs_in: &mut Vec<usize>,
+) -> Option<Cut> {
+    let d: f64 = set.iter().map(|&r| lo[r]).sum();
+    if !(d > 1e-9 && d.is_finite()) {
+        return None;
+    }
+    let mut rhs = d;
+    let mut ycoef: Vec<(usize, f64)> = Vec::new();
+    for (k, a) in net.arcs.iter().enumerate() {
+        let (tl, hd) = if reversed { (a.head, a.tail) } else { (a.tail, a.head) };
+        let into = hd != OUTSIDE && in_s[hd] && (tl == OUTSIDE || !in_s[tl]);
+        if !into {
+            continue;
+        }
+        match a.y {
+            Some(y) => {
+                ycoef.push((y, a.cap.min(d)));
+                arcs_in.push(k);
+            }
+            None if a.cap.is_finite() => rhs -= a.cap.min(d),
+            None => return None,
+        }
+    }
+    if rhs <= 1e-9 || ycoef.is_empty() {
+        return None;
+    }
+    ycoef.sort_unstable_by_key(|&(j, _)| j);
+    let mut coefs: Vec<(usize, f64)> = Vec::with_capacity(ycoef.len());
+    for &(j, c) in &ycoef {
+        match coefs.last_mut() {
+            Some(l) if l.0 == j => l.1 += c,
+            _ => coefs.push((j, c)),
+        }
+    }
+    // scale so that the right-hand side is one
+    for c in &mut coefs {
+        c.1 /= rhs;
+    }
+    let lhs: f64 = coefs.iter().map(|&(j, c)| c * x[j]).sum();
+    let norm = coefs.iter().map(|&(_, c)| c * c).sum::<f64>().sqrt();
+    let efficacy = (1.0 - lhs) / norm;
+    (efficacy > 1e-4).then_some(Cut { coefs, rhs: 1.0, efficacy })
+}
+
+/// Structures built once at the root and reused by every separation round.
+pub(crate) struct SepData {
+    pub cliques: CliqueTable,
+    flow: Option<FlowNetwork>,
+    round: usize,
+}
+
+impl SepData {
+    pub fn new(model: &crate::Model, lb: &[f64], ub: &[f64]) -> SepData {
+        let flow = FlowNetwork::from_model(model, lb, ub);
+        SepData { cliques: CliqueTable::from_model(model, lb, ub), flow, round: 0 }
+    }
+}
+
 /// Whether a cut family is enabled: all are, unless the environment variable
-/// `GLPK_RS_CUTS` lists the enabled ones (e.g. `gmi,mir,cover,clique,zerohalf`; for
+/// `GLPK_RS_CUTS` lists the enabled ones (e.g. `gmi,mir,cover,clique,zerohalf,dicut`; for
 /// experiments).
 fn family_enabled(name: &str) -> bool {
     static SET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -1373,8 +1752,10 @@ pub(crate) fn separate(
     m0: usize,
     lbm: &[f64],
     ubm: &[f64],
-    cliques: &CliqueTable,
+    sep: &mut SepData,
 ) -> Vec<Cut> {
+    let round = sep.round;
+    sep.round += 1;
     let mut new = Vec::new();
     let cap = 100;
     if family_enabled("gmi") {
@@ -1387,7 +1768,12 @@ pub(crate) fn separate(
         new.extend(knapsack_cover_cuts(work, m0, x, lbm, ubm, cap));
     }
     if family_enabled("clique") {
-        new.extend(clique_cuts(cliques, x, cap));
+        new.extend(clique_cuts(&sep.cliques, x, cap));
+    }
+    if let Some(net) = &sep.flow
+        && family_enabled("dicut")
+    {
+        new.extend(dicut_cuts(net, x, round, cap));
     }
     if family_enabled("zerohalf") {
         new.extend(zerohalf_cuts(work, m0, x, lbm, ubm, cap));
@@ -1450,8 +1836,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Small MIPs with knapsack (0), fixed-charge (1), parity (3) and
-    /// set-partitioning (other) structure.
+    /// Small MIPs with knapsack (0), fixed-charge (1), parity (3), network
+    /// (4) and set-partitioning (other) structure.
     pub(crate) fn structured_mip(rng: &mut Rng, kind: usize) -> Model {
         let mut m = Model::new(if rng.chance(0.5) { Sense::Minimize } else { Sense::Maximize });
         match kind {
@@ -1518,6 +1904,49 @@ pub(crate) mod tests {
                     e2.add_term(xs[1], 1.0);
                     m.add_constr(e2, ..=rng.int(1, 8) as f64);
                 }
+            }
+            4 => {
+                // fixed-charge network: node rows in - out in [l, u], arcs
+                // with x <= u y, fixed-capacity arcs, arcs from/to outside
+                let nodes = rng.int(2, 4) as usize;
+                let mut rows: Vec<LinExpr> = (0..nodes).map(|_| LinExpr::new()).collect();
+                let mut nbin = 0;
+                for a in 0..rng.int(nodes as i64, 8) as usize {
+                    let tail = if a == 0 || rng.chance(0.15) { None } else { Some(rng.int(0, nodes as i64 - 1) as usize) };
+                    let mut head = if rng.chance(0.15) { None } else { Some(rng.int(0, nodes as i64 - 1) as usize) };
+                    if head == tail || (head.is_none() && tail.is_none()) {
+                        head = Some((tail.unwrap_or(0) + 1) % nodes);
+                    }
+                    let u = rng.int(1, 9) as f64 + if rng.chance(0.2) { 0.5 } else { 0.0 };
+                    let x = if nbin < 7 && rng.chance(0.8) {
+                        nbin += 1;
+                        let x = m.add_var((0.0, rng.int(3, 12) as f64), rng.int(0, 3) as f64);
+                        let y = m.add_bin_var(rng.int(1, 9) as f64);
+                        if rng.chance(0.5) {
+                            m.add_constr(x - u * y, ..=0.0);
+                        } else {
+                            m.add_constr(u * y - x, 0.0..);
+                        }
+                        x
+                    } else {
+                        m.add_var((0.0, u), rng.int(0, 3) as f64)
+                    };
+                    if let Some(h) = head {
+                        rows[h].add_term(x, 1.0);
+                    }
+                    if let Some(t) = tail {
+                        rows[t].add_term(x, -1.0);
+                    }
+                }
+                for e in rows {
+                    let d = rng.int(-6, 6) as f64;
+                    match rng.int(0, 2) {
+                        0 => m.add_constr(e, d..=d),
+                        1 => m.add_constr(e, d..),
+                        _ => m.add_constr(e, ..=d),
+                    };
+                }
+                m.set_sense(Sense::Minimize);
             }
             3 => {
                 // parity rows sum_S x - 2 z = b (lights-out like) and odd-cycle
@@ -1684,12 +2113,13 @@ pub(crate) mod tests {
     #[test]
     fn separated_cuts_are_valid() {
         let mut rng = Rng(0x9e3779b97f4a7c15);
-        let mut counts = [0usize; 4];
-        for trial in 0..1200 {
-            let model = structured_mip(&mut rng, trial % 4);
+        let mut counts = [0usize; 5];
+        for trial in 0..1500 {
+            let model = structured_mip(&mut rng, trial % 5);
             let lb: Vec<f64> = model.cols.iter().map(|c| c.lb).collect();
             let ub: Vec<f64> = model.cols.iter().map(|c| c.ub).collect();
             let ct = CliqueTable::from_model(&model, &lb, &ub);
+            let net = FlowNetwork::from_model(&model, &lb, &ub);
             for x in lp_points(&model, &mut rng) {
                 for cut in knapsack_cover_cuts(&model, model.num_constrs(), &x, &lb, &ub, 50) {
                     assert!(cut.coefs.iter().map(|&(j, c)| c * x[j]).sum::<f64>() < cut.rhs);
@@ -1708,9 +2138,17 @@ pub(crate) mod tests {
                     assert_valid(&model, &cut, &format!("zerohalf trial {trial}"));
                     counts[3] += 1;
                 }
+                if let Some(net) = &net {
+                    for round in 0..2 {
+                        for cut in dicut_cuts(net, &x, round, 50) {
+                            assert_valid(&model, &cut, &format!("dicut trial {trial}"));
+                            counts[4] += 1;
+                        }
+                    }
+                }
             }
         }
-        eprintln!("cuts checked per family (cover, mir, clique, zerohalf): {counts:?}");
+        eprintln!("cuts checked per family (cover, mir, clique, zerohalf, dicut): {counts:?}");
         // the generators must actually exercise every family
         assert!(counts.iter().all(|&c| c >= 20), "cuts per family {counts:?}");
     }

@@ -289,7 +289,7 @@ fn root_cuts(
     let mut first_obj = f64::NAN;
     let mut last_obj = f64::NEG_INFINITY;
     let mut final_res = None;
-    let mut cliques = None;
+    let mut sep = None;
     let mut weak_prev = false;
     for round in 0..30 {
         if params.deadline.is_some_and(|d| Instant::now() >= d) {
@@ -302,6 +302,7 @@ fn root_cuts(
         if (0..n).any(|j| lb[j] > ub[j]) {
             return Ok(None);
         }
+        let t_lp = Instant::now();
         let Ok(res) = solve_lp(&d, params, Some((&lb, &ub)), basis.as_deref(), f64::INFINITY) else {
             return Ok(None); // numerical trouble: skip cuts
         };
@@ -333,8 +334,11 @@ fn root_cuts(
         let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * d.col_scale[j]).collect();
         let lbm: Vec<f64> = (0..n).map(|j| lb[j] * d.col_scale[j]).collect();
         let ubm: Vec<f64> = (0..n).map(|j| ub[j] * d.col_scale[j]).collect();
-        let cliques = cliques.get_or_insert_with(|| crate::cuts::CliqueTable::from_model(model, &lbm, &ubm));
-        let mut new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, cliques);
+        let sep = sep.get_or_insert_with(|| crate::cuts::SepData::new(model, &lbm, &ubm));
+        let lp_time = t_lp.elapsed();
+        let t_sep = Instant::now();
+        let mut new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, sep);
+        let sep_time = t_sep.elapsed();
         new.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
         let mut new = crate::cuts::filter_parallel(new, n);
         new.truncate(150);
@@ -342,7 +346,7 @@ fn root_cuts(
             break;
         }
         if opts.verbose {
-            eprintln!("cuts round {round}: bound {obj:+.10e}, +{} cuts", new.len());
+            eprintln!("cuts round {round}: bound {obj:+.10e}, +{} cuts (lp {lp_time:.1?}, sep {sep_time:.1?})", new.len());
         }
         let mut nb = res.stat[..m].to_vec();
         nb.extend(std::iter::repeat_n(St::Basic, new.len()));
