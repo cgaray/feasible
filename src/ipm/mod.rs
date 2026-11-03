@@ -189,7 +189,7 @@ pub(crate) fn solve(
         lb[m0..].copy_from_slice(l);
         ub[m0..].copy_from_slice(u);
     }
-    let verbose = params.verbose || std::env::var_os("GLPK_RS_IPM_DEBUG").is_some();
+    let verbose = std::env::var_os("GLPK_RS_IPM_DEBUG").is_some();
     let prob = Problem::new(data, &lb, &ub);
     let run = match &prob {
         Some(p) if p.m > 0 && p.n > 0 && (0..p.n).any(|j| p.l[j].is_finite() || p.u[j].is_finite()) => {
