@@ -320,7 +320,11 @@ fn root_cuts(
         }
         // stop when the last two rounds contributed little to the total progress
         let weak = gain <= 0.02 * total.max(1e-9 * (1.0 + obj.abs()));
-        if round >= 2 && weak && weak_prev {
+        // With no progress at all yet (degenerate root LPs), keep separating
+        // for a while: the bound often moves only after several rounds.
+        let patience = 10;
+        let stalled_from_start = total <= 1e-9 * (1.0 + obj.abs());
+        if round >= 2 && weak && weak_prev && (!stalled_from_start || round >= patience) {
             break;
         }
         weak_prev = weak;
