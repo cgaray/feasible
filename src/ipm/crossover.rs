@@ -34,8 +34,17 @@ use crate::solution::BasisStatus as St;
 const NONE: usize = usize::MAX;
 /// Pivot tolerance of the push ratio tests.
 const PIV_TOL: f64 = 1e-7;
+/// Relative pivot tolerance of the push ratio tests.
+const PIV_REL: f64 = 1e-5;
 /// Reduced costs at most this large are treated as zero.
 const DFIX: f64 = 1e-9;
+
+/// Pivot tolerance for a ratio test over the given candidate values: the
+/// absolute floor or a small fraction of the largest magnitude.
+fn piv_tol(vals: impl Iterator<Item = f64>) -> f64 {
+    let amax = vals.fold(0.0f64, |a, v| a.max(v.abs()));
+    PIV_TOL.max(PIV_REL * amax)
+}
 
 struct Cross<'a> {
     data: &'a LpData,
@@ -355,10 +364,11 @@ impl<'a> Cross<'a> {
             self.for_col(j, |i, a| col.add(i, a));
             self.lu.ftran_for_update(&mut col);
             // Harris ratio test: x_B(t) = x_B - t dir alpha
+            let ptol = piv_tol(col.idx.iter().map(|&p| col.val[p]));
             let mut tmax = f64::INFINITY;
             for &p in &col.idx {
                 let a = col.val[p];
-                if a.abs() <= PIV_TOL {
+                if a.abs() <= ptol {
                     continue;
                 }
                 let Some((lim, _)) = self.plim(self.head[p], -dir * a, true) else { continue };
@@ -369,7 +379,7 @@ impl<'a> Cross<'a> {
                 let mut best = 0.0;
                 for &p in &col.idx {
                     let a = col.val[p];
-                    if a.abs() <= PIV_TOL {
+                    if a.abs() <= ptol {
                         continue;
                     }
                     let Some((lim, up)) = self.plim(self.head[p], -dir * a, false) else { continue };
@@ -459,10 +469,11 @@ impl<'a> Cross<'a> {
                     _ => None,
                 }
             };
+            let ptol = piv_tol(touched.iter().filter(|&&j| self.stat[j] != St::Basic).map(|&j| alpha[j]));
             let mut tmax = f64::INFINITY;
             for &j in &touched {
                 let a = alpha[j];
-                if self.stat[j] == St::Basic || a.abs() <= PIV_TOL {
+                if self.stat[j] == St::Basic || a.abs() <= ptol {
                     continue;
                 }
                 if let Some(lim) = dlim(self.stat[j], self.d[j], s * a, true) {
@@ -474,7 +485,7 @@ impl<'a> Cross<'a> {
                 let mut best = 0.0;
                 for &j in &touched {
                     let a = alpha[j];
-                    if self.stat[j] == St::Basic || a.abs() <= PIV_TOL {
+                    if self.stat[j] == St::Basic || a.abs() <= ptol {
                         continue;
                     }
                     if let Some(lim) = dlim(self.stat[j], self.d[j], s * a, false) {
@@ -569,6 +580,7 @@ impl<'a> Cross<'a> {
         let mut dvec = vec![0.0; nt];
         let mut it = 0;
         let mut flips = 0;
+        let mut taboo = vec![false; nt];
         while it < max_iter {
             // duals and pricing
             for p in 0..m {
@@ -581,7 +593,7 @@ impl<'a> Cross<'a> {
             let mut q = NONE;
             for k in 0..nt {
                 let st = self.stat[k];
-                if st == St::Basic || st == St::Fixed {
+                if st == St::Basic || st == St::Fixed || taboo[k] {
                     continue;
                 }
                 let mut dk = data.c[k];
@@ -627,10 +639,11 @@ impl<'a> Cross<'a> {
                     None
                 }
             };
+            let ptol = piv_tol(col.idx.iter().map(|&p| col.val[p]));
             let mut tmax = f64::INFINITY;
             for &p in &col.idx {
                 let a = col.val[p];
-                if a.abs() <= PIV_TOL {
+                if a.abs() <= ptol {
                     continue;
                 }
                 let k = self.head[p];
@@ -643,7 +656,7 @@ impl<'a> Cross<'a> {
             let mut bestp = 0.0;
             for &p in &col.idx {
                 let a = col.val[p];
-                if a.abs() <= PIV_TOL {
+                if a.abs() <= ptol {
                     continue;
                 }
                 let k = self.head[p];
@@ -659,8 +672,10 @@ impl<'a> Cross<'a> {
                 Some((_, t, _)) if t < range => t,
                 _ if range.is_finite() => range,
                 _ => {
-                    // unbounded direction: leave the rest to the simplex engine
-                    break;
+                    // unbounded direction (possible only through relaxed or
+                    // inaccurate data): exclude q and leave it to the simplex
+                    taboo[q] = true;
+                    continue;
                 }
             };
             self.x[q] += dir * step;

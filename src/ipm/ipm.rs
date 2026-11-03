@@ -41,7 +41,12 @@ const TOL_FEAS: f64 = 1e-8;
 const TOL_GAP: f64 = 1e-9;
 const MAX_ITER: usize = 300;
 /// Primal regularization for bounded and free variables.
-const REG_P: f64 = 1e-12;
+/// Primal regularization of bounded variables: `clamp(REG_P_MU * mu, REG_P_MIN, REG_P_MAX)`.
+/// Large values early keep iterates bounded on problems with unbounded
+/// optimal faces; small values late keep the dual residual from stalling.
+const REG_P_MAX: f64 = 1e-10;
+const REG_P_MIN: f64 = 1e-14;
+const REG_P_MU: f64 = 1e-8;
 const REG_FREE: f64 = 1e-8;
 /// Dual regularization.
 const REG_D: f64 = 1e-10;
@@ -246,7 +251,8 @@ impl<'a> Ipm<'a> {
         self.zu = zu;
     }
 
-    fn update_theta(&mut self) {
+    fn update_theta(&mut self, mu: f64) {
+        let reg = (REG_P_MU * mu).clamp(REG_P_MIN, REG_P_MAX);
         let p = self.p;
         for j in 0..p.n {
             let mut d = 0.0;
@@ -256,7 +262,7 @@ impl<'a> Ipm<'a> {
             if self.hu[j] {
                 d += self.zu[j] / (p.u[j] - self.x[j]);
             }
-            d += if self.hl[j] || self.hu[j] { REG_P } else { REG_FREE };
+            d += if self.hl[j] || self.hu[j] { reg } else { REG_FREE };
             self.theta[j] = 1.0 / d;
         }
     }
@@ -423,7 +429,7 @@ impl<'a> Ipm<'a> {
             }
 
             // factorize
-            self.update_theta();
+            self.update_theta(mu);
             let tf = Instant::now();
             self.ne.factor(p, &self.theta, REG_D);
             self.factor_time += tf.elapsed().as_secs_f64();
