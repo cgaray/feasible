@@ -499,7 +499,7 @@ impl<'a, 'p> Solver<'a, 'p> {
                     || (r <= set.beta[1] * r0 && r > r_prev)
                     || (total >= 64 && k as f64 >= set.beta[2] * total as f64));
             r_prev = r;
-            let check = restart || total % set.check_every == 0 || total >= set.max_iter;
+            let check = restart || total.is_multiple_of(set.check_every) || total >= set.max_iter;
             if !check {
                 let tau_next = tau; // step sizes change only at restarts
                 dx2 = self.col_phase_fused(wk, g, tau_next);
@@ -513,7 +513,7 @@ impl<'a, 'p> Solver<'a, 'p> {
             // unfused: products of the PDHG point and the next iterate
             self.col_phase_plain(wk, g);
             let kkt = self.kkt();
-            if set.verbose && (restart || total % (set.check_every * 16) == 0) {
+            if set.verbose && (restart || total.is_multiple_of(set.check_every * 16)) {
                 eprintln!(
                     "pdlp: it {total:7} restart {restarts:4} rp {:.2e} rd {:.2e} gap {:.2e} omega {:.2e} r {:.2e} {:.2}s",
                     kkt.rp,
@@ -578,9 +578,7 @@ impl<'a, 'p> Solver<'a, 'p> {
             }
             dx2 = self.pdhg_primal_serial();
         }
-        let (xs, ys, kkt) = if status == Status::Optimal {
-            (self.xh.clone(), self.yh.clone(), self.kkt())
-        } else if matches!(status, Status::PrimalInfeasible | Status::DualInfeasible) {
+        let (xs, ys, kkt) = if matches!(status, Status::Optimal | Status::PrimalInfeasible | Status::DualInfeasible) {
             (self.xh.clone(), self.yh.clone(), self.kkt())
         } else {
             let b = best.unwrap();

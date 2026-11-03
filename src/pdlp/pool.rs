@@ -127,7 +127,7 @@ fn worker(sh: &Shared, t: usize) {
                 break;
             }
             n += 1;
-            if n % 64 == 0 && t0.elapsed() > SPIN {
+            if n.is_multiple_of(64) && t0.elapsed() > SPIN {
                 std::thread::park_timeout(Duration::from_millis(5));
             } else {
                 std::hint::spin_loop();

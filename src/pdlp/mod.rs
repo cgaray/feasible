@@ -40,7 +40,15 @@ use crate::simplex::{LpParams, LpResult, LpStatus};
 use crate::solution::{BasisStatus, SolveError};
 
 /// Matrix non-zeros per thread below which extra threads do not pay off.
-const NNZ_PER_THREAD: usize = 40_000;
+const NNZ_PER_THREAD: usize = 50_000;
+/// Default thread cap: the kernels are memory bound, and every iteration
+/// has two fork–join barriers, which suffer badly from oversubscription.
+const MAX_THREADS: usize = 8;
+/// Relative KKT tolerance at which PDHG hands over to crossover. The
+/// crossover and simplex clean-up make the final answer exact anyway; on
+/// the Kennington / MIPLIB-relaxation set 1e-6 needed 15–80% fewer PDHG
+/// iterations than 1e-8 without making the crossover noticeably longer.
+const EPS: f64 = 1e-6;
 
 fn env_f64(name: &str) -> Option<f64> {
     std::env::var(name).ok().and_then(|s| s.parse().ok())
@@ -84,14 +92,14 @@ pub(crate) fn solve(
         10,
     );
     let avail = match params.threads {
-        0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(16),
+        0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(MAX_THREADS),
         t => t,
     };
     let threads = env_f64("GLPK_RS_PDLP_THREADS")
         .map(|t| t as usize)
         .unwrap_or_else(|| (nnz / NNZ_PER_THREAD).clamp(1, avail));
     let set = pdhg::Settings {
-        eps: env_f64("GLPK_RS_PDLP_EPS").unwrap_or(1e-8),
+        eps: env_f64("GLPK_RS_PDLP_EPS").unwrap_or(EPS),
         eps_infeas: 1e-8,
         max_iter: env_f64("GLPK_RS_PDLP_MAX_ITER").map_or(params.iteration_limit.min(1_000_000), |v| v as u64),
         deadline: params.deadline,
