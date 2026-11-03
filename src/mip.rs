@@ -337,11 +337,9 @@ fn root_cuts(
         let sep = sep.get_or_insert_with(|| crate::cuts::SepData::new(model, &lbm, &ubm));
         let lp_time = t_lp.elapsed();
         let t_sep = Instant::now();
-        let mut new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, sep);
+        let new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, sep);
         let sep_time = t_sep.elapsed();
-        new.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
-        let mut new = crate::cuts::filter_parallel(new, n);
-        new.truncate(150);
+        let new = crate::cuts::select(new, n, model.num_nonzeros(), 150);
         if new.is_empty() {
             break;
         }

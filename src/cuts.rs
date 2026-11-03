@@ -1781,6 +1781,36 @@ pub(crate) fn separate(
     new
 }
 
+/// Cut selection for one round: cuts denser than `max(500, n / 10)` are
+/// dropped, the rest ordered by efficacy (with a mild preference for sparse
+/// cuts), near-parallel ones removed, and at most `max_cuts` kept within a
+/// budget of `nnz` added non-zeros (the original matrix size), so that the
+/// node LPs stay cheap (cf. Achterberg 2007; Wesselmann & Stuhl 2012).
+pub(crate) fn select(cuts: Vec<Cut>, n: usize, nnz: usize, max_cuts: usize) -> Vec<Cut> {
+    let dense_limit = std::env::var("GLPK_RS_CUT_DENSITY")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map_or(n / 10, |f| (f * n as f64) as usize)
+        .max(500);
+    let score = |c: &Cut| c.efficacy * (1.0 - 0.1 * c.coefs.len() as f64 / dense_limit as f64);
+    let mut cuts: Vec<Cut> = cuts.into_iter().filter(|c| c.coefs.len() <= dense_limit).collect();
+    cuts.sort_by(|a, b| score(b).total_cmp(&score(a)));
+    let cuts = filter_parallel(cuts, n);
+    let mut budget = nnz.max(1000);
+    let mut out = Vec::new();
+    for c in cuts {
+        if out.len() >= max_cuts {
+            break;
+        }
+        if c.coefs.len() > budget {
+            continue;
+        }
+        budget -= c.coefs.len();
+        out.push(c);
+    }
+    out
+}
+
 /// Remove cuts that are nearly parallel to a better one (cuts sorted by
 /// decreasing efficacy).
 pub(crate) fn filter_parallel(cuts: Vec<Cut>, n: usize) -> Vec<Cut> {
