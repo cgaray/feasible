@@ -221,18 +221,21 @@ impl Work {
     fn aggregate(&mut self) -> bool {
         let mut changed = false;
         for i in 0..self.rows.len() {
-            if !self.row_alive[i] || self.rl[i] != self.ru[i] || self.rows[i].len() < 2 || self.rows[i].len() > 8 {
+            // conservative limits: substitution fill-in and small pivots can
+            // make ill-conditioned models (pilot*) harder for the simplex
+            let (max_row, max_fill, min_piv) = (8, 24, 0.1);
+            if !self.row_alive[i] || self.rl[i] != self.ru[i] || self.rows[i].len() < 2 || self.rows[i].len() > max_row {
                 continue;
             }
             let amax = self.rows[i].iter().fold(0.0f64, |m, &(_, a)| m.max(a.abs()));
             // pick the column with the fewest entries among the stable candidates
             let mut pick: Option<(usize, f64)> = None;
             for &(j, a) in &self.rows[i] {
-                if self.integer[j] || a.abs() < 0.1 * amax {
+                if self.integer[j] || a.abs() < min_piv * amax {
                     continue;
                 }
                 let len = self.cols[j].len();
-                if len < 2 || (len - 1) * (self.rows[i].len() - 1) > 24 {
+                if len < 2 || (len - 1) * (self.rows[i].len() - 1) > max_fill {
                     continue;
                 }
                 if !self.implied_free_by(j, i, a) {
