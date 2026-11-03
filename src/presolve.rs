@@ -4,8 +4,16 @@
 //! * empty rows and redundant rows (activity bounds within the row bounds),
 //! * empty and fixed columns,
 //! * singleton rows, turned into column bounds,
-//! * free column singletons in equality rows, substituted out (continuous
-//!   columns only).
+//! * (implied) free column singletons, substituted out together with their
+//!   row (continuous columns only; an inequality row is first turned into an
+//!   equality at the bound the objective drives it to),
+//! * doubleton equations `a x_j + b x_k = c`, eliminating `x_k` (continuous
+//!   columns only),
+//! * dominated columns (dual fixing),
+//! * forcing rows (activity bound equal to a row bound fixes all columns).
+//!
+//! Reference: E. D. Andersen and K. D. Andersen, "Presolving in linear
+//! programming", Mathematical Programming 71 (1995).
 //!
 //! If presolve detects infeasibility or unboundedness it gives up, and the
 //! original model is solved instead, so that such outcomes are always
@@ -23,10 +31,40 @@ enum Op {
     /// Column fixed at `v` and removed.
     FixCol { j: usize, v: f64, status: St },
     /// Singleton row `a x_j` in `[rl, ru]` turned into bounds on `x_j`.
-    SingletonRow { i: usize, j: usize, a: f64, rl: f64, ru: f64, before: (f64, f64), after: (f64, f64) },
-    /// Free column `j` substituted out of equality row `i`:
-    /// `x_j = (b - sum_k a_k x_k) / a`.
-    FreeColSingleton { i: usize, j: usize, a: f64, b: f64, cj: f64, rest: Vec<(usize, f64)> },
+    /// `col` is column `j` (entries and internal cost) when the row was removed.
+    SingletonRow { i: usize, j: usize, a: f64, rl: f64, ru: f64, before: (f64, f64), after: (f64, f64), col: Snapshot },
+    /// Free column `j` substituted out of row `i` (an equality at `b` in the
+    /// reduced problem, with status `row_stat`): `x_j = (b - sum_k a_k x_k) / a`.
+    FreeColSingleton { i: usize, j: usize, a: f64, b: f64, cj: f64, rest: Vec<(usize, f64)>, row_stat: St },
+    /// Doubleton equation `a x_j + b x_k = c` (row `i`) used to eliminate
+    /// `x_k`; `before`/`after` are the bounds of `x_j`, `kb` those of `x_k`.
+    /// `colj`/`colk` are the two columns before the substitution.
+    Doubleton {
+        i: usize,
+        j: usize,
+        k: usize,
+        a: f64,
+        b: f64,
+        c: f64,
+        before: (f64, f64),
+        after: (f64, f64),
+        kb: (f64, f64),
+        colj: Snapshot,
+        colk: Snapshot,
+    },
+    /// Forcing row `i`: its minimum (`at_upper`: activity forced to the row
+    /// upper bound) or maximum activity equals a row bound, fixing every
+    /// column `(j, a_ij, value, status, column snapshot)`.
+    ForcingRow { i: usize, at_upper: bool, rl: f64, ru: f64, cols: Vec<(usize, f64, f64, St, Snapshot)> },
+}
+
+/// A column as it was when a reduction was applied: its entries and its
+/// (internal, minimization-sense) cost. Reduced costs during postsolve must
+/// be computed on the problem as it was at that point.
+#[derive(Debug, Clone)]
+struct Snapshot {
+    entries: Vec<(usize, f64)>,
+    cost: f64,
 }
 
 /// Result of presolving a model.
@@ -95,6 +133,97 @@ impl Work {
         self.remove_col(j);
     }
 
+    /// Row `i` is forcing: every column sits at the bound that attains the
+    /// minimum activity (`at_upper`, activity equals the row upper bound) or
+    /// the maximum activity. Fix them all and remove the row.
+    fn forcing_row(&mut self, i: usize, at_upper: bool) {
+        let entries = self.rows[i].clone();
+        let mut cols = Vec::with_capacity(entries.len());
+        for &(j, a) in &entries {
+            let lower = (a > 0.0) == at_upper;
+            let (v, st) = if self.cl[j] == self.cu[j] {
+                (self.cl[j], St::Fixed)
+            } else if lower {
+                (self.cl[j], St::AtLower)
+            } else {
+                (self.cu[j], St::AtUpper)
+            };
+            cols.push((j, a, v, st, Snapshot { entries: self.cols[j].clone(), cost: self.c[j] }));
+        }
+        let (rl, ru) = (self.rl[i], self.ru[i]);
+        self.ops.push(Op::ForcingRow { i, at_upper, rl, ru, cols: cols.clone() });
+        self.remove_row(i);
+        for (j, _, v, _, _) in cols {
+            for &(r, a) in &self.cols[j] {
+                self.rl[r] -= a * v;
+                self.ru[r] -= a * v;
+            }
+            self.offset += self.c[j] * v;
+            self.remove_col(j);
+        }
+    }
+
+    /// Add `v` to the coefficient of column `j` in row `i` (dropping it if
+    /// it becomes negligible).
+    fn add_coef(&mut self, i: usize, j: usize, v: f64) {
+        let pos = self.rows[i].iter().position(|&(k, _)| k == j);
+        let new = match pos {
+            Some(p) => self.rows[i][p].1 + v,
+            None => v,
+        };
+        let drop = new.abs() <= 1e-12 * (1.0 + v.abs());
+        match (pos, drop) {
+            (Some(p), true) => {
+                self.rows[i].swap_remove(p);
+                self.cols[j].retain(|&(r, _)| r != i);
+            }
+            (Some(p), false) => {
+                self.rows[i][p].1 = new;
+                for e in self.cols[j].iter_mut() {
+                    if e.0 == i {
+                        e.1 = new;
+                    }
+                }
+            }
+            (None, true) => {}
+            (None, false) => {
+                self.rows[i].push((j, new));
+                self.cols[j].push((i, new));
+            }
+        }
+    }
+
+    /// Whether the bounds of singleton column `j` are implied by its row and
+    /// the bounds of the other variables in that row.
+    fn implied_free(&self, j: usize) -> bool {
+        let (l, u) = (self.cl[j], self.cu[j]);
+        if !l.is_finite() && !u.is_finite() {
+            return true;
+        }
+        let (i, a) = self.cols[j][0];
+        let (mut lo, mut hi) = (0.0, 0.0);
+        for &(k, ak) in &self.rows[i] {
+            if k == j {
+                continue;
+            }
+            let (kl, ku) = (self.cl[k], self.cu[k]);
+            if ak > 0.0 {
+                lo += ak * kl;
+                hi += ak * ku;
+            } else {
+                lo += ak * ku;
+                hi += ak * kl;
+            }
+        }
+        // a x_j in [rl - hi, ru - lo]
+        let (rl, ru) = (self.rl[i], self.ru[i]);
+        let (al, au) = (rl - hi, ru - lo);
+        let (il, iu) = if a > 0.0 { (al / a, au / a) } else { (au / a, al / a) };
+        let tol = 1e-9;
+        (!l.is_finite() || il.is_finite() && il >= l - tol * (1.0 + l.abs()))
+            && (!u.is_finite() || iu.is_finite() && iu <= u + tol * (1.0 + u.abs()))
+    }
+
     /// Minimum and maximum activity of row `i` over the column bounds.
     fn activity_bounds(&self, i: usize) -> (f64, f64) {
         let (mut lo, mut hi) = (0.0, 0.0);
@@ -146,7 +275,8 @@ impl Work {
                     let after = if after.0 > after.1 { (after.0, after.0) } else { after };
                     self.cl[j] = after.0;
                     self.cu[j] = after.1;
-                    self.ops.push(Op::SingletonRow { i, j, a, rl, ru, before, after });
+                    let col = Snapshot { entries: self.cols[j].clone(), cost: self.c[j] };
+                    self.ops.push(Op::SingletonRow { i, j, a, rl, ru, before, after, col });
                     self.remove_row(i);
                     changed = true;
                 }
@@ -159,6 +289,12 @@ impl Work {
                     if lo >= rl - FEAS_TOL * (1.0 + rl.abs()) && hi <= ru + FEAS_TOL * (1.0 + ru.abs()) {
                         self.ops.push(Op::DropRow { i });
                         self.remove_row(i);
+                        changed = true;
+                    } else if lo.is_finite() && ru.is_finite() && (lo - ru).abs() <= FEAS_TOL * (1.0 + ru.abs()) {
+                        self.forcing_row(i, true);
+                        changed = true;
+                    } else if hi.is_finite() && rl.is_finite() && (hi - rl).abs() <= FEAS_TOL * (1.0 + rl.abs()) {
+                        self.forcing_row(i, false);
                         changed = true;
                     }
                 }
@@ -196,22 +332,94 @@ impl Work {
                 changed = true;
                 continue;
             }
-            if self.cols[j].len() == 1 && !self.integer[j] && !l.is_finite() && !u.is_finite() {
+            if self.cols[j].len() == 1 && !self.integer[j] && self.implied_free(j) {
                 let (i, a) = self.cols[j][0];
-                if self.rl[i] == self.ru[i] {
-                    let b = self.rl[i];
-                    let cj = self.c[j];
+                let (rl, ru) = (self.rl[i], self.ru[i]);
+                let cj = self.c[j];
+                // Turn the row into an equality at the bound the objective
+                // drives it to (any bound when cj = 0).
+                let target = if rl == ru {
+                    Some((rl, St::Fixed))
+                } else if cj / a > 0.0 || (cj == 0.0 && rl.is_finite()) {
+                    rl.is_finite().then_some((rl, St::AtLower))
+                } else {
+                    ru.is_finite().then_some((ru, St::AtUpper))
+                };
+                if let Some((b, row_stat)) = target {
                     let rest: Vec<(usize, f64)> = self.rows[i].iter().copied().filter(|&(k, _)| k != j).collect();
                     for &(k, ak) in &rest {
                         self.c[k] -= cj * ak / a;
                     }
                     self.offset += cj * b / a;
-                    self.ops.push(Op::FreeColSingleton { i, j, a, b, cj, rest });
+                    self.ops.push(Op::FreeColSingleton { i, j, a, b, cj, rest, row_stat });
                     self.remove_row(i);
                     self.remove_col(j);
                     changed = true;
+                    continue;
                 }
             }
+            // dominated column: moving towards one bound never hurts
+            // feasibility and does not increase the cost
+            let c = self.c[j];
+            let dec_ok = self.cols[j].iter().all(|&(i, a)| if a > 0.0 { self.rl[i] == f64::NEG_INFINITY } else { self.ru[i] == f64::INFINITY });
+            let inc_ok = self.cols[j].iter().all(|&(i, a)| if a > 0.0 { self.ru[i] == f64::INFINITY } else { self.rl[i] == f64::NEG_INFINITY });
+            let (l, u) = if self.integer[j] { ((l - 1e-6).ceil(), (u + 1e-6).floor()) } else { (l, u) };
+            if c >= 0.0 && dec_ok && l.is_finite() {
+                self.fix_col(j, l, St::AtLower);
+                changed = true;
+            } else if c <= 0.0 && inc_ok && u.is_finite() {
+                self.fix_col(j, u, St::AtUpper);
+                changed = true;
+            }
+        }
+        // doubleton equations
+        for i in 0..m {
+            if !self.row_alive[i] || self.rows[i].len() != 2 || self.rl[i] != self.ru[i] {
+                continue;
+            }
+            let (e0, e1) = (self.rows[i][0], self.rows[i][1]);
+            if self.integer[e0.0] || self.integer[e1.0] {
+                continue;
+            }
+            // eliminate the column with fewer entries (less fill), if stable
+            let ((j, a), (k, b)) = if self.cols[e0.0].len() <= self.cols[e1.0].len() { (e1, e0) } else { (e0, e1) };
+            if b.abs() < 1e-3 * a.abs().max(b.abs()) || self.cols[k].len() > 20 {
+                continue;
+            }
+            let c = self.rl[i];
+            // bounds on x_j implied by x_k = (c - a x_j) / b in [lk, uk]
+            let (lk, uk) = (self.cl[k], self.cu[k]);
+            let v1 = (c - b * lk) / a;
+            let v2 = (c - b * uk) / a;
+            let (il, iu) = if v1 <= v2 { (v1, v2) } else { (v2, v1) };
+            let (il, iu) = (if il.is_nan() { f64::NEG_INFINITY } else { il }, if iu.is_nan() { f64::INFINITY } else { iu });
+            let before = (self.cl[j], self.cu[j]);
+            let mut after = (before.0.max(il), before.1.min(iu));
+            if after.0 > after.1 + FEAS_TOL * (1.0 + after.0.abs()) {
+                return Err(Abandon);
+            }
+            if after.0 > after.1 {
+                after = (after.0, after.0);
+            }
+            let colj = Snapshot { entries: self.cols[j].clone(), cost: self.c[j] };
+            let colk = Snapshot { entries: self.cols[k].clone(), cost: self.c[k] };
+            // substitute x_k = (c - a x_j) / b into the other rows of x_k
+            let entries: Vec<(usize, f64)> = self.cols[k].iter().copied().filter(|&(r, _)| r != i).collect();
+            for (r, ark) in entries {
+                let shift = ark * c / b;
+                self.rl[r] -= shift;
+                self.ru[r] -= shift;
+                let add = -ark * a / b;
+                self.add_coef(r, j, add);
+            }
+            self.c[j] -= self.c[k] * a / b;
+            self.offset += self.c[k] * c / b;
+            self.cl[j] = after.0;
+            self.cu[j] = after.1;
+            self.ops.push(Op::Doubleton { i, j, k, a, b, c, before, after, kb: (lk, uk), colj, colk });
+            self.remove_row(i);
+            self.remove_col(k);
+            changed = true;
         }
         Ok(changed)
     }
@@ -254,8 +462,14 @@ pub(crate) fn presolve(model: &Model) -> Option<Presolved> {
     }
     if std::env::var_os("GLPK_RS_DEBUG").is_some() {
         for op in &w.ops {
-            eprintln!("presolve: {op:?}");
+            if !matches!(op, Op::DropRow { .. } | Op::FixCol { .. }) {
+                eprintln!("presolve op: {op:?}");
+            }
         }
+        let rows = w.row_alive.iter().filter(|&&a| a).count();
+        let cols = w.col_alive.iter().filter(|&&a| a).count();
+        let nnz: usize = (0..n).filter(|&j| w.col_alive[j]).map(|j| w.cols[j].len()).sum();
+        eprintln!("presolve: {m} x {n} -> {rows} rows, {cols} cols, {nnz} nonzeros ({} ops)", w.ops.len());
     }
 
     // build the reduced model
@@ -314,10 +528,11 @@ impl Presolved {
                 cstat[j] = cs[k];
             }
         }
-        // reduced cost of column j in the model's sense, excluding row `skip`
-        let rc_excluding = |y: &[f64], j: usize, skip: usize| {
-            let mut d = orig.cols[j].obj;
-            for &(i, a) in &orig.cols[j].coefs {
+        // reduced cost (model sense) of a column snapshot, excluding row `skip`
+        let rc_snap = |y: &[f64], col: &Snapshot, skip: usize| {
+            let sign = if orig.sense == Sense::Maximize { -1.0 } else { 1.0 };
+            let mut d = sign * col.cost;
+            for &(i, a) in &col.entries {
                 if i != skip {
                     d -= a * y[i];
                 }
@@ -346,7 +561,7 @@ impl Presolved {
                     x[j] = v;
                     cstat[j] = status;
                 }
-                Op::SingletonRow { i, j, a, rl, ru, before, after } => {
+                Op::SingletonRow { i, j, a, rl, ru, before, after, ref col } => {
                     y[i] = 0.0;
                     rstat[i] = St::Basic;
                     if !(with_duals || with_basis) {
@@ -358,7 +573,7 @@ impl Presolved {
                         St::AtLower => Some(true),
                         St::AtUpper => Some(false),
                         St::Fixed => {
-                            let d = rc_excluding(&y, j, i);
+                            let d = rc_snap(&y, col, i);
                             let s = if orig.sense == Sense::Maximize { -1.0 } else { 1.0 };
                             Some(s * d >= 0.0)
                         }
@@ -374,7 +589,7 @@ impl Presolved {
                         }
                         continue;
                     }
-                    let d = rc_excluding(&y, j, i);
+                    let d = rc_snap(&y, col, i);
                     y[i] = d / a;
                     cstat[j] = St::Basic;
                     // row activity a x_j sits at the row bound matching the side
@@ -387,12 +602,93 @@ impl Presolved {
                         St::AtUpper
                     };
                 }
-                Op::FreeColSingleton { i, j, a, b, cj, ref rest } => {
+                Op::FreeColSingleton { i, j, a, b, cj, ref rest, row_stat } => {
                     let s: f64 = rest.iter().map(|&(k, ak)| ak * x[k]).sum();
                     x[j] = (b - s) / a;
                     y[i] = sense_sign * cj / a;
                     cstat[j] = St::Basic;
+                    rstat[i] = row_stat;
+                }
+                Op::ForcingRow { i, at_upper, rl, ru, ref cols } => {
+                    for &(j, _, v, st, _) in cols {
+                        x[j] = v;
+                        cstat[j] = st;
+                    }
+                    y[i] = 0.0;
+                    rstat[i] = St::Basic;
+                    if !(with_duals || with_basis) {
+                        continue;
+                    }
+                    // Largest |y| keeping every fixed column dual feasible:
+                    // with the activity at the upper bound y <= 0 (min sense)
+                    // and y <= d_j / a_ij for each column (and symmetric).
+                    let mut best: Option<(usize, f64)> = None;
+                    for (t, &(_, a, _, st, ref col)) in cols.iter().enumerate() {
+                        if st == St::Fixed {
+                            continue;
+                        }
+                        let d = sense_sign * rc_snap(&y, col, i);
+                        let lim = d / a;
+                        let better = if at_upper { lim < best.map_or(0.0, |b| b.1) } else { lim > best.map_or(0.0, |b| b.1) };
+                        if better {
+                            best = Some((t, lim));
+                        }
+                    }
+                    if let Some((t, lim)) = best {
+                        y[i] = sense_sign * lim;
+                        cstat[cols[t].0] = St::Basic;
+                        rstat[i] = if rl == ru {
+                            St::Fixed
+                        } else if at_upper {
+                            St::AtUpper
+                        } else {
+                            St::AtLower
+                        };
+                    }
+                }
+                Op::Doubleton { i, j, k, a, b, c, before, after, kb, ref colj, ref colk } => {
+                    x[k] = (c - a * x[j]) / b;
                     rstat[i] = St::Fixed;
+                    if !(with_duals || with_basis) {
+                        continue;
+                    }
+                    // Is x_j held at a bound that came from x_k's bounds?
+                    let from_k = |lower: bool| if lower { after.0 > before.0 } else { after.1 < before.1 };
+                    let side = match cstat[j] {
+                        St::AtLower => Some(true),
+                        St::AtUpper => Some(false),
+                        St::Fixed if before.0 != before.1 => {
+                            // binding side from the sign of x_j's reduced cost
+                            // in the reduced problem: d_j' - (a / b) d_k'
+                            let d_red = rc_snap(&y, colj, i) - (a / b) * rc_snap(&y, colk, i);
+                            Some(sense_sign * d_red >= 0.0)
+                        }
+                        _ => None,
+                    };
+                    match side {
+                        Some(lower) if from_k(lower) => {
+                            // x_k sits at one of its bounds: swap roles
+                            y[i] = rc_snap(&y, colj, i) / a;
+                            cstat[j] = St::Basic;
+                            let tol = 1e-9 * (1.0 + x[k].abs());
+                            cstat[k] = if kb.0 == kb.1 {
+                                St::Fixed
+                            } else if (x[k] - kb.0).abs() <= tol {
+                                St::AtLower
+                            } else {
+                                St::AtUpper
+                            };
+                        }
+                        Some(lower) if cstat[j] == St::Fixed => {
+                            cstat[j] = if lower { St::AtLower } else { St::AtUpper };
+                            y[i] = rc_snap(&y, colk, i) / b;
+                            cstat[k] = St::Basic;
+                        }
+                        _ => {
+                            y[i] = rc_snap(&y, colk, i) / b;
+                            cstat[k] = St::Basic;
+                        }
+                    }
                 }
             }
         }
