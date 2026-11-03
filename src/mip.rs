@@ -1077,9 +1077,14 @@ impl<'a> Worker<'a> {
                 } else {
                     ub[j] = x[j].floor();
                 }
-                let r = self.lp(lb, ub, Some(basis), Some(*SB_ITERATIONS))?;
+                let r = self.lp(lb, ub, Some(basis), Some(*SB_ITERATIONS));
                 lb[j] = ol;
                 ub[j] = ou;
+                // a failed strong-branching LP just provides no information
+                let Ok(r) = r else {
+                    gains[k] = 0.0;
+                    continue;
+                };
                 gains[k] = match r.status {
                     LpStatus::Infeasible | LpStatus::Cutoff => f64::INFINITY,
                     _ => (r.obj - z).max(0.0),
@@ -1216,7 +1221,31 @@ impl<'a> Worker<'a> {
             return Ok(None);
         }
 
-        let r = self.lp(lb, ub, node.basis.as_ref().map(|b| b.as_slice()), None)?;
+        let r = match self.lp(lb, ub, node.basis.as_ref().map(|b| b.as_slice()), None) {
+            Ok(r) => r,
+            Err(e) => {
+                // The node LP failed numerically. Keep the search complete by
+                // splitting the widest integer domain without LP information.
+                let Some(&j) = self.int_cols.iter().filter(|&&j| lb[j] < ub[j]).max_by(|&&a, &&b| {
+                    let wa = (ub[a] - lb[a]).min(1e9);
+                    let wb = (ub[b] - lb[b]).min(1e9);
+                    wa.total_cmp(&wb)
+                }) else {
+                    return Err(e);
+                };
+                let mid = if ub[j].is_finite() && lb[j].is_finite() { ((lb[j] + ub[j]) / 2.0).floor() } else if lb[j].is_finite() { lb[j] } else { ub[j] - 1.0 };
+                for bound in [(j, f64::NEG_INFINITY, mid), (j, mid + 1.0, f64::INFINITY)] {
+                    self.push(Node {
+                        changes: Some(std::sync::Arc::new(Path { bound, parent: node.changes.clone() })),
+                        basis: None,
+                        bound: node.bound,
+                        depth: node.depth + 1,
+                        branch: None,
+                    });
+                }
+                return Ok(None);
+            }
+        };
         if let Some((j, up, dist, parent_z)) = node.branch {
             if r.status == LpStatus::Optimal {
                 self.record_pc(j, up, dist, r.obj - parent_z);
