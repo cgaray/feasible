@@ -31,6 +31,129 @@ pub(crate) fn knob(i: usize, default: f64) -> f64 {
     k[i].unwrap_or(default)
 }
 
+/// A single persistent helper thread that runs one borrowed job at a time
+/// while the calling thread does other work (fork-join with one fork).
+mod helper {
+    use std::cell::UnsafeCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    const IDLE: u32 = 0;
+    const READY: u32 = 1;
+    const DONE: u32 = 2;
+    const QUIT: u32 = 3;
+
+    type Job = *mut (dyn FnMut() + Send + 'static);
+
+    struct Shared {
+        state: AtomicU32,
+        panicked: AtomicBool,
+        job: UnsafeCell<Option<Job>>,
+    }
+    // The job slot is written only by the owner while the worker is idle and
+    // read only by the worker after it observed READY (release/acquire).
+    unsafe impl Sync for Shared {}
+    unsafe impl Send for Shared {}
+
+    pub(crate) struct Helper {
+        shared: Arc<Shared>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl Helper {
+        pub(crate) fn new() -> Option<Helper> {
+            let shared = Arc::new(Shared {
+                state: AtomicU32::new(IDLE),
+                panicked: AtomicBool::new(false),
+                job: UnsafeCell::new(None),
+            });
+            let sh = shared.clone();
+            let handle = std::thread::Builder::new()
+                .name("glpk-rs-helper".into())
+                .spawn(move || worker(&sh))
+                .ok()?;
+            Some(Helper { shared, handle: Some(handle) })
+        }
+
+        /// Run `job` on the helper thread and `main` on this thread; returns
+        /// once both are finished.
+        pub(crate) fn join<R>(&self, job: &mut (dyn FnMut() + Send), main: impl FnOnce() -> R) -> R {
+            let sh = &*self.shared;
+            debug_assert_eq!(sh.state.load(Ordering::Relaxed), IDLE);
+            // SAFETY: the lifetime is erased only for the duration of this
+            // call: `Wait` blocks (also during unwinding) until the worker
+            // has finished with the job.
+            let ptr: Job = unsafe { std::mem::transmute::<*mut (dyn FnMut() + Send + '_), Job>(job) };
+            unsafe { *sh.job.get() = Some(ptr) };
+            sh.state.store(READY, Ordering::Release);
+            if let Some(h) = &self.handle {
+                h.thread().unpark();
+            }
+            struct Wait<'s>(&'s Shared);
+            impl Drop for Wait<'_> {
+                fn drop(&mut self) {
+                    let mut spins = 0u32;
+                    while self.0.state.load(Ordering::Acquire) != DONE {
+                        spins += 1;
+                        if spins < 1 << 16 {
+                            std::hint::spin_loop();
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                    unsafe { *self.0.job.get() = None };
+                    self.0.state.store(IDLE, Ordering::Relaxed);
+                }
+            }
+            let w = Wait(sh);
+            let r = main();
+            drop(w);
+            if sh.panicked.load(Ordering::Relaxed) {
+                panic!("helper thread job panicked");
+            }
+            r
+        }
+    }
+
+    fn worker(sh: &Shared) {
+        loop {
+            let t0 = Instant::now();
+            let mut n = 0u32;
+            loop {
+                match sh.state.load(Ordering::Acquire) {
+                    READY => break,
+                    QUIT => return,
+                    _ => {}
+                }
+                n += 1;
+                if n % 64 == 0 && t0.elapsed() > Duration::from_micros(super::knob(15, 500.0) as u64) {
+                    std::thread::park_timeout(Duration::from_millis(20));
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+            let job = unsafe { (*sh.job.get()).unwrap() };
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*job)() })).is_ok();
+            if !ok {
+                sh.panicked.store(true, Ordering::Relaxed);
+            }
+            sh.state.store(DONE, Ordering::Release);
+        }
+    }
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            self.shared.state.store(QUIT, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                h.thread().unpark();
+                let _ = h.join();
+            }
+        }
+    }
+}
+
 /// Work vector: dense values plus a non-zero index list.
 pub(crate) type WorkVec = crate::lu::SparseVec;
 
@@ -56,7 +179,7 @@ impl WorkVec {
 }
 
 /// Basis factorization interface.
-pub(crate) trait Factor {
+pub(crate) trait Factor: Default + Send {
     /// Factorize the `m x m` basis given column-wise (CSC). On singularity,
     /// returns the dependent basis positions and the rows left without a pivot.
     fn factorize(
@@ -77,6 +200,10 @@ pub(crate) trait Factor {
     /// Make subsequent factorizations more stable (e.g. raise the pivot
     /// threshold). Returns false if already at the most stable setting.
     fn tighten(&mut self) -> bool;
+    /// Non-zeros in (L, U, R) for diagnostics.
+    fn fill(&self) -> (usize, usize, usize) {
+        (0, 0, 0)
+    }
 }
 
 impl Factor for crate::lu::LuFactor {
@@ -106,6 +233,10 @@ impl Factor for crate::lu::LuFactor {
 
     fn needs_refactor(&self) -> bool {
         crate::lu::LuFactor::needs_refactor(self)
+    }
+
+    fn fill(&self) -> (usize, usize, usize) {
+        crate::lu::LuFactor::fill(self)
     }
 
     fn tighten(&mut self) -> bool {
@@ -143,6 +274,13 @@ pub(crate) struct Diag {
     /// Seconds per dual iteration stage (GLPK_RS_DEBUG): top, CHUZR, BTRAN,
     /// PRICE, CHUZC, FTRAN, DSE FTRAN, flips, updates, basis change.
     pub time: [f64; 10],
+    /// PRICE calls row-wise / column-wise, sum of rho and row nnz.
+    pub price_row: u64,
+    pub price_col: u64,
+    pub rho_nnz: u64,
+    pub row_nnz: u64,
+    pub col_nnz: u64,
+    pub t_factor: f64,
 }
 
 /// Why an iteration loop stopped early.
@@ -225,6 +363,11 @@ pub(crate) struct Engine<'a, F: Factor> {
     pub cheap_terminal: bool,
     prof_on: bool,
     last_tick: Instant,
+    /// Helper thread for the DSE FTRAN (created on demand), whether to use
+    /// it, and a running average of the DSE FTRAN time in seconds.
+    helper: Option<helper::Helper>,
+    par: bool,
+    tau_time: f64,
     // work storage
     rho: WorkVec,
     col: WorkVec,
@@ -322,6 +465,9 @@ impl<'a, F: Factor> Engine<'a, F> {
             cheap_terminal: false,
             prof_on: std::env::var_os("GLPK_RS_DEBUG").is_some(),
             last_tick: Instant::now(),
+            helper: None,
+            par: m >= 200 && knob(13, 1.0) != 0.0 && std::thread::available_parallelism().map_or(false, |n| n.get() >= 2),
+            tau_time: 0.0,
             rho: WorkVec::new(m),
             col: WorkVec::new(m),
             tau: WorkVec::new(m),
@@ -392,7 +538,16 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
                 self.bcol_start.push(self.bcol_idx.len());
             }
-            match self.factor.factorize(self.m, &self.bcol_start, &self.bcol_idx, &self.bcol_val) {
+            if self.params.verbose && self.diag.refactors % 10 == 1 {
+                let (l, u, r) = self.factor.fill();
+                eprintln!("refactor {}: before L {l} U {u} R {r}; basis nnz {}", self.diag.refactors, self.bcol_idx.len());
+            }
+            let t0 = self.prof_on.then(Instant::now);
+            let res = self.factor.factorize(self.m, &self.bcol_start, &self.bcol_idx, &self.bcol_val);
+            if let Some(t0) = t0 {
+                self.diag.t_factor += t0.elapsed().as_secs_f64();
+            }
+            match res {
                 Ok(()) => {
                     self.factored = true;
                     let dold = if self.params.verbose { self.d.clone() } else { Vec::new() };
@@ -531,7 +686,11 @@ impl<'a, F: Factor> Engine<'a, F> {
         } else {
             usize::MAX
         };
+        if self.prof_on {
+            self.diag.rho_nnz += if self.rho.sparse { self.rho.idx.len() as u64 } else { m as u64 };
+        }
         if row_cost < (d.row_idx.len() + self.nt) / 2 {
+            self.diag.price_row += 1;
             // row-wise
             for t in 0..self.rho.idx.len() {
                 let i = self.rho.idx[t];
@@ -560,6 +719,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
         } else {
             // column-wise
+            self.diag.price_col += 1;
             for k in 0..self.nt {
                 if self.stat[k] == St::Basic {
                     continue;
@@ -572,6 +732,17 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
             }
         }
+    }
+
+    /// Create the helper thread on first use; false if that failed.
+    fn helper_ready(&mut self) -> bool {
+        if self.helper.is_none() {
+            self.helper = helper::Helper::new();
+            if self.helper.is_none() {
+                self.par = false;
+            }
+        }
+        self.helper.is_some()
     }
 
     #[inline]
@@ -704,7 +875,6 @@ impl<'a, F: Factor> Engine<'a, F> {
 
     fn dual_loop(&mut self, cutoff: f64) -> Result<End, Stop> {
         let tol_piv = self.params.tol_piv;
-        let tol_dj = self.params.tol_dj;
         let mut best_obj = f64::NEG_INFINITY;
         let mut last_progress = self.iterations;
         let mut seen_refactors = u64::MAX;
@@ -793,110 +963,44 @@ impl<'a, F: Factor> Engine<'a, F> {
             self.w[p] = wp.max(1e-12);
 
             self.tick(2);
-            // PRICE
-            self.price();
-
-            self.tick(3);
-            // CHUZC: bound-flipping ratio test
+            // PRICE and CHUZC; for large problems the DSE FTRAN
+            // (tau = B^{-1} rho) runs concurrently on the helper thread
+            // (Hall & Huangfu's SIP idea).
             let sigma = if to_upper { 1.0 } else { -1.0 };
-            self.cands.clear();
-            // pivot tolerance: absolute, and relative to the largest row entry
-            let mut row_max = 0.0f64;
-            for &k in &self.row_idx {
-                if self.stat[k] != St::Fixed {
-                    row_max = row_max.max(self.row_val[k].abs());
+            let mut tau_done = false;
+            let (q, small_cands) = if self.par && self.tau_time > knob(14, 20e-6) && self.helper_ready() {
+                self.tau.clear();
+                {
+                    let (tau, rho) = (&mut self.tau, &self.rho);
+                    rho.for_each(|i, v| tau.add(i, v));
                 }
-            }
-            let piv = tol_piv.max(1e-9 * row_max);
-            let noise = 1e-9f64.max(1e-12 * row_max);
-            let mut small_cands = 0usize;
-            for &k in &self.row_idx {
-                let a = self.row_val[k];
-                let beta = sigma * a;
-                let right_sign = match self.stat[k] {
-                    St::AtLower => beta > 0.0,
-                    St::AtUpper => beta < 0.0,
-                    St::Free => beta != 0.0,
-                    _ => false,
-                };
-                if !right_sign {
-                    continue;
-                }
-                // Entries above the noise level limit the step; only those
-                // above the pivot tolerance may be chosen as the pivot.
-                if beta.abs() > noise {
-                    self.cands.push((k, self.d[k], beta));
-                }
-            }
-            let mut slope = delta.abs();
-            self.flips.clear();
-            let mut q = NONE;
-            // Sort candidates by ratio once; the Harris bound over the
-            // remaining candidates is a suffix minimum of the relaxed ratios.
-            let mut bf = std::mem::take(&mut self.bfrt);
-            bf.clear();
-            for &(k, dk, beta) in &self.cands {
-                let (r, h) = if self.stat[k] == St::Free {
-                    (0.0, 0.0)
-                } else {
-                    ((dk / beta).max(0.0), ((dk + tol_dj.copysign(beta)) / beta).max(0.0))
-                };
-                bf.push((r, h, k, beta));
-            }
-            // Passes over the remaining candidates (Maros 2003, Koberstein
-            // 2005): the Harris bound tmax is the minimum relaxed ratio; the
-            // group is every candidate with ratio <= tmax. A group is flipped
-            // when the slope stays positive, otherwise the pivot is chosen in
-            // it. Usually only a few passes are needed, so no sort.
-            let mut i = 0;
-            while i < bf.len() {
-                let mut tmax = f64::INFINITY;
-                for t in i..bf.len() {
-                    tmax = tmax.min(bf[t].1);
-                }
-                // move the group to bf[i..j]
-                let mut j = i;
-                let mut reduction = 0.0;
-                let mut best_k = NONE;
-                let mut best_beta = 0.0;
-                let mut best_r = f64::INFINITY;
-                for t in i..bf.len() {
-                    if bf[t].0 <= tmax {
-                        let (r, _, k, beta) = bf[t];
-                        reduction += beta.abs() * (self.ub[k] - self.lb[k]);
-                        // largest pivot; among equal ones the smallest ratio
-                        let b = beta.abs();
-                        if b > piv && (b > best_beta || (b == best_beta && r < best_r)) {
-                            best_beta = b;
-                            best_r = r;
-                            best_k = k;
-                        }
-                        bf.swap(j, t);
-                        j += 1;
-                    }
-                }
-                if j == i {
-                    // cannot happen (tmax >= the smallest ratio); guard anyway
-                    j = i + 1;
-                }
-                // Flip the group only if the leaving variable stays clearly
-                // infeasible afterwards; otherwise pivot within the group.
-                if slope - reduction > self.params.tol_bnd && reduction.is_finite() {
-                    slope -= reduction;
-                    for t in i..j {
-                        self.flips.push(bf[t].2);
-                    }
-                    i = j;
-                    continue;
-                }
-                if best_k == NONE {
-                    // the step is blocked only by unacceptably small pivots
-                    small_cands += 1;
-                }
-                q = best_k;
-                break;
-            }
-            self.bfrt = bf;
+                let mut fac = std::mem::take(&mut self.factor);
+                let mut tau = std::mem::take(&mut self.tau);
+                let helper = self.helper.take().unwrap();
+                let mut dt = 0.0;
+                let r = helper.join(
+                    &mut || {
+                        let t0 = Instant::now();
+                        fac.ftran(&mut tau, false);
+                        dt = t0.elapsed().as_secs_f64();
+                    },
+                    || {
+                        self.price();
+                        self.tick(3);
+                        self.chuzc(delta, sigma)
+                    },
+                );
+                self.helper = Some(helper);
+                self.factor = fac;
+                self.tau = tau;
+                self.tau_time = 0.9 * self.tau_time + 0.1 * dt;
+                tau_done = true;
+                r
+            } else {
+                self.price();
+                self.tick(3);
+                self.chuzc(delta, sigma)
+            };
             if q == NONE {
                 if !self.fresh {
                     self.refresh();
@@ -948,6 +1052,10 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
             }
             self.factor.ftran(&mut self.col, true);
+            if self.prof_on {
+                self.diag.row_nnz += self.row_idx.len() as u64;
+                self.diag.col_nnz += self.col.idx.len() as u64;
+            }
             let alpha_c = self.col.val[p];
             let err = (alpha_c - alpha_r).abs() / (1.0 + alpha_r.abs());
             self.diag.max_alpha_err = self.diag.max_alpha_err.max(err);
@@ -970,12 +1078,18 @@ impl<'a, F: Factor> Engine<'a, F> {
 
             self.tick(5);
             // DSE: tau = B^{-1} rho
-            self.tau.clear();
-            {
-                let (tau, rho) = (&mut self.tau, &self.rho);
-                rho.for_each(|i, v| tau.add(i, v));
+            if !tau_done {
+                let t0 = self.par.then(Instant::now);
+                self.tau.clear();
+                {
+                    let (tau, rho) = (&mut self.tau, &self.rho);
+                    rho.for_each(|i, v| tau.add(i, v));
+                }
+                self.factor.ftran(&mut self.tau, false);
+                if let Some(t0) = t0 {
+                    self.tau_time = 0.9 * self.tau_time + 0.1 * t0.elapsed().as_secs_f64();
+                }
             }
-            self.factor.ftran(&mut self.tau, false);
 
             self.tick(6);
             // bound flips: x_B -= B^{-1} sum N_j dx_j
@@ -1049,6 +1163,114 @@ impl<'a, F: Factor> Engine<'a, F> {
             self.basis_change(p, q, to_upper);
             self.tick(9);
         }
+    }
+
+    /// CHUZC: bound-flipping ratio test with Harris tolerances on the pivot
+    /// row in `row_val`/`row_idx`. Fills `flips`; returns the entering
+    /// variable (or NONE) and whether only tiny pivots blocked the step.
+    fn chuzc(&mut self, delta: f64, sigma: f64) -> (usize, usize) {
+        let tol_piv = self.params.tol_piv;
+        let tol_dj = self.params.tol_dj;
+        // CHUZC: bound-flipping ratio test
+        self.cands.clear();
+        // pivot tolerance: absolute, and relative to the largest row entry
+        let mut row_max = 0.0f64;
+        for &k in &self.row_idx {
+            if self.stat[k] != St::Fixed {
+                row_max = row_max.max(self.row_val[k].abs());
+            }
+        }
+        let piv = tol_piv.max(1e-9 * row_max);
+        let noise = 1e-9f64.max(1e-12 * row_max);
+        let mut small_cands = 0usize;
+        for &k in &self.row_idx {
+            let a = self.row_val[k];
+            let beta = sigma * a;
+            let right_sign = match self.stat[k] {
+                St::AtLower => beta > 0.0,
+                St::AtUpper => beta < 0.0,
+                St::Free => beta != 0.0,
+                _ => false,
+            };
+            if !right_sign {
+                continue;
+            }
+            // Entries above the noise level limit the step; only those
+            // above the pivot tolerance may be chosen as the pivot.
+            if beta.abs() > noise {
+                self.cands.push((k, self.d[k], beta));
+            }
+        }
+        let mut slope = delta.abs();
+        self.flips.clear();
+        let mut q = NONE;
+        // Sort candidates by ratio once; the Harris bound over the
+        // remaining candidates is a suffix minimum of the relaxed ratios.
+        let mut bf = std::mem::take(&mut self.bfrt);
+        bf.clear();
+        for &(k, dk, beta) in &self.cands {
+            let (r, h) = if self.stat[k] == St::Free {
+                (0.0, 0.0)
+            } else {
+                ((dk / beta).max(0.0), ((dk + tol_dj.copysign(beta)) / beta).max(0.0))
+            };
+            bf.push((r, h, k, beta));
+        }
+        // Passes over the remaining candidates (Maros 2003, Koberstein
+        // 2005): the Harris bound tmax is the minimum relaxed ratio; the
+        // group is every candidate with ratio <= tmax. A group is flipped
+        // when the slope stays positive, otherwise the pivot is chosen in
+        // it. Usually only a few passes are needed, so no sort.
+        let mut i = 0;
+        while i < bf.len() {
+            let mut tmax = f64::INFINITY;
+            for t in i..bf.len() {
+                tmax = tmax.min(bf[t].1);
+            }
+            // move the group to bf[i..j]
+            let mut j = i;
+            let mut reduction = 0.0;
+            let mut best_k = NONE;
+            let mut best_beta = 0.0;
+            let mut best_r = f64::INFINITY;
+            for t in i..bf.len() {
+                if bf[t].0 <= tmax {
+                    let (r, _, k, beta) = bf[t];
+                    reduction += beta.abs() * (self.ub[k] - self.lb[k]);
+                    // largest pivot; among equal ones the smallest ratio
+                    let b = beta.abs();
+                    if b > piv && (b > best_beta || (b == best_beta && r < best_r)) {
+                        best_beta = b;
+                        best_r = r;
+                        best_k = k;
+                    }
+                    bf.swap(j, t);
+                    j += 1;
+                }
+            }
+            if j == i {
+                // cannot happen (tmax >= the smallest ratio); guard anyway
+                j = i + 1;
+            }
+            // Flip the group only if the leaving variable stays clearly
+            // infeasible afterwards; otherwise pivot within the group.
+            if slope - reduction > self.params.tol_bnd && reduction.is_finite() {
+                slope -= reduction;
+                for t in i..j {
+                    self.flips.push(bf[t].2);
+                }
+                i = j;
+                continue;
+            }
+            if best_k == NONE {
+                // the step is blocked only by unacceptably small pivots
+                small_cands += 1;
+            }
+            q = best_k;
+            break;
+        }
+        self.bfrt = bf;
+        (q, small_cands)
     }
 
     // ----- primal simplex (phase 2) -------------------------------------------------
