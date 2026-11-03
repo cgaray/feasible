@@ -24,6 +24,7 @@ mod basis;
 mod cuts;
 mod engine;
 pub mod io;
+mod ipm;
 mod lpdata;
 #[allow(dead_code)]
 mod lu;

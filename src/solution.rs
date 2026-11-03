@@ -13,6 +13,9 @@ pub enum Method {
     Auto,
     /// Primal simplex only.
     Primal,
+    /// Interior point (barrier) method followed by crossover to an optimal
+    /// basis. Falls back to the dual simplex when warm starting.
+    Barrier,
 }
 
 /// Branching variable selection for MIPs.
