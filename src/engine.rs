@@ -498,6 +498,8 @@ pub(crate) struct Engine<'a, F: Factor> {
     factored: bool,
     /// Number of from-scratch recomputations of x and d.
     recomputes: u64,
+    /// Temporary artificial bounds (dual phase 1) are in force.
+    art_active: bool,
     /// Use a recomputation instead of a refactorization before terminal
     /// decisions (cheaper for short re-solves in branch-and-bound).
     pub cheap_terminal: bool,
@@ -619,6 +621,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             factored: false,
             recomputes: 0,
             cheap_terminal: false,
+            art_active: false,
             prof_on: std::env::var_os("GLPK_RS_DEBUG").is_some(),
             last_tick: Instant::now(),
             helper: None,
@@ -1160,6 +1163,12 @@ impl<'a, F: Factor> Engine<'a, F> {
                     return Ok(End::Infeasible);
                 }
                 self.diag.rejected_certificates += 1;
+                if self.art_active {
+                    // With artificial bounds the proof may fail only because
+                    // of their size: let the phase-1 driver fall back to the
+                    // auxiliary problem (which works on the true bounds).
+                    return Ok(End::Infeasible);
+                }
                 if self.allow_shift {
                     // The infeasibility cannot be proven: treat it as noise and
                     // widen the violated bound to the current value.
@@ -1885,7 +1894,10 @@ impl<'a, F: Factor> Engine<'a, F> {
         }
         let mut rounds = 0;
         let end = loop {
-            let end = self.dual_with_shifts(cutoff)?;
+            self.art_active = !art.is_empty();
+            let end = self.dual_with_shifts(cutoff);
+            self.art_active = false;
+            let end = end?;
             if art.is_empty() {
                 break end;
             }

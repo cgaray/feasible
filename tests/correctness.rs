@@ -615,7 +615,13 @@ fn presolve_matches_and_restores_duals_and_basis() {
     let trials = std::env::var("PRESOLVE_TRIALS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
     for trial in 0..trials {
         let model = presolvable_lp(&mut rng);
-        let on = model.solve(&Options::default()).unwrap();
+        let on = match model.solve(&Options::default()) {
+            Ok(o) => o,
+            Err(e) => {
+                std::fs::write(std::env::temp_dir().join("numfail.mps"), mps::to_string(&model, MpsFormat::Free)).unwrap();
+                panic!("trial {trial}: {e}")
+            }
+        };
         let off = model.solve(&Options { presolve: false, ..Options::default() }).unwrap();
         match (&on, &off) {
             (Outcome::Optimal(a), Outcome::Optimal(b)) => {

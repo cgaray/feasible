@@ -223,7 +223,7 @@ impl Work {
         for i in 0..self.rows.len() {
             // conservative limits: substitution fill-in and small pivots can
             // make ill-conditioned models (pilot*) harder for the simplex
-            let (max_row, max_fill, min_piv) = (8, 24, 0.1);
+            let (max_row, max_fill, min_piv) = (16, 64, 0.1);
             if !self.row_alive[i] || self.rl[i] != self.ru[i] || self.rows[i].len() < 2 || self.rows[i].len() > max_row {
                 continue;
             }
@@ -407,6 +407,27 @@ impl Work {
         if !l.is_finite() && !u.is_finite() {
             return true;
         }
+        // Each bound may be implied by any row of the column (Andersen &
+        // Andersen 1995), not only by the substitution row: e.g. the lower
+        // bound of a flow by its conservation row, the upper bound by a
+        // capacity row.
+        let (mut best_l, mut best_u) = self.implied_by_row(j, i, a);
+        for &(r, ar) in &self.cols[j] {
+            if r == i {
+                continue;
+            }
+            let (il, iu) = self.implied_by_row(j, r, ar);
+            best_l = best_l.max(il);
+            best_u = best_u.min(iu);
+        }
+        let tol = 1e-9;
+        (!l.is_finite() || best_l.is_finite() && best_l >= l - tol * (1.0 + l.abs()))
+            && (!u.is_finite() || best_u.is_finite() && best_u <= u + tol * (1.0 + u.abs()))
+    }
+
+    /// Bounds on column `j` (coefficient `a` in row `i`) implied by row `i`
+    /// and the current bounds of its other variables.
+    fn implied_by_row(&self, j: usize, i: usize, a: f64) -> (f64, f64) {
         let (mut lo, mut hi) = (0.0, 0.0);
         for &(k, ak) in &self.rows[i] {
             if k == j {
@@ -425,9 +446,7 @@ impl Work {
         let (rl, ru) = (self.rl[i], self.ru[i]);
         let (al, au) = (rl - hi, ru - lo);
         let (il, iu) = if a > 0.0 { (al / a, au / a) } else { (au / a, al / a) };
-        let tol = 1e-9;
-        (!l.is_finite() || il.is_finite() && il >= l - tol * (1.0 + l.abs()))
-            && (!u.is_finite() || iu.is_finite() && iu <= u + tol * (1.0 + u.abs()))
+        (if il.is_nan() { f64::NEG_INFINITY } else { il }, if iu.is_nan() { f64::INFINITY } else { iu })
     }
 
     /// Minimum and maximum activity of row `i` over the column bounds.

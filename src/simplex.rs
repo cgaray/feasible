@@ -107,6 +107,10 @@ pub(crate) fn solve_lp(
             Err(EStop::IterationLimit) => LpStatus::IterationLimit,
             Err(EStop::TimeLimit) => LpStatus::TimeLimit,
             Err(EStop::Numerical) => {
+                if std::env::var_os("GLPK_RS_DEBUG").is_some() {
+                    eprintln!("engine: Numerical iterations={} {:?}", e.iterations(), e.diag);
+                    eprintln!("final: {}", e.quality());
+                }
                 return Err(SolveError::Numerical("no acceptable pivot in the dual simplex".into()));
             }
         };

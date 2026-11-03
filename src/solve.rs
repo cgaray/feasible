@@ -67,11 +67,15 @@ impl Model {
                         stats,
                     }
                 };
-                return Ok(match pre.model.solve(&sub)? {
-                    Outcome::Optimal(sol) => Outcome::Optimal(restore(sol)),
-                    Outcome::Stopped { limit, best } => Outcome::Stopped { limit, best: best.map(restore) },
-                    other => other,
-                });
+                match pre.model.solve(&sub) {
+                    Ok(Outcome::Optimal(sol)) => return Ok(Outcome::Optimal(restore(sol))),
+                    Ok(Outcome::Stopped { limit, best }) => {
+                        return Ok(Outcome::Stopped { limit, best: best.map(restore) });
+                    }
+                    Ok(other) => return Ok(other),
+                    // numerical trouble on the reduced model: solve the original
+                    Err(_) => return self.solve(&Options { presolve: false, ..opts.clone() }),
+                }
             }
             if tightened.is_some() {
                 let restore = |sol: Solution| Solution {
@@ -93,7 +97,21 @@ impl Model {
             return mip::solve(self, &data, opts, &params, start);
         }
         let basis = opts.warm_start.as_ref().and_then(|b| internal_basis(self, b));
-        let res = solve_lp(&data, &params, None, basis.as_deref(), f64::INFINITY)?;
+        let res = match solve_lp(&data, &params, None, basis.as_deref(), f64::INFINITY) {
+            Ok(r) => r,
+            // numerical failure: retry from scratch with another perturbation
+            // seed, then with the barrier (which crosses over to a basis)
+            Err(_) => {
+                let p2 = LpParams { seed: params.seed ^ 0x5DEECE66D, ..params.clone() };
+                match solve_lp(&data, &p2, None, None, f64::INFINITY) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        let p3 = LpParams { method: crate::Method::Barrier, ..params.clone() };
+                        solve_lp(&data, &p3, None, None, f64::INFINITY)?
+                    }
+                }
+            }
+        };
         let stats = |res: &LpResult| Stats {
             iterations: res.iterations,
             nodes: 0,
