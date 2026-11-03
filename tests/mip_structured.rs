@@ -180,6 +180,47 @@ fn parity(rng: &mut Rng) -> Model {
     m
 }
 
+/// Multi-commodity network loading: per-commodity node rows and shared
+/// capacity rows `sum_k x_ka <= b + sum_t c_t y_ta` with integer modules.
+fn network_loading(rng: &mut Rng) -> Model {
+    let mut m = Model::new(Sense::Minimize);
+    let nodes = 3;
+    let ncom = rng.int(1, 3) as usize;
+    let narcs = rng.int(2, 4) as usize;
+    let mut rows: Vec<Vec<LinExpr>> = (0..ncom).map(|_| (0..nodes).map(|_| LinExpr::new()).collect()).collect();
+    let mut nint = 0;
+    for _ in 0..narcs {
+        let t = rng.int(0, 2) as usize;
+        let h = (t + rng.int(1, 2) as usize) % nodes;
+        let mut e = LinExpr::new();
+        for row in rows.iter_mut() {
+            let x = m.add_var(0.0.., rng.int(0, 2) as f64);
+            row[h].add_term(x, 1.0);
+            row[t].add_term(x, -1.0);
+            e.add_term(x, 1.0);
+        }
+        for _ in 0..rng.int(1, 2) {
+            if nint >= 5 {
+                break;
+            }
+            nint += 1;
+            let c = rng.int(1, 7) as f64;
+            let y = m.add_int_var((0.0, rng.int(1, 2) as f64), rng.int(1, 9) as f64);
+            e.add_term(y, -c);
+        }
+        m.add_constr(e, ..=0.0);
+    }
+    for row in rows {
+        let (src, dst) = (rng.int(0, 2) as usize, rng.int(0, 2) as usize);
+        let q = rng.int(1, 6) as f64;
+        for (v, e) in row.into_iter().enumerate() {
+            let d = if src == dst { 0.0 } else if v == dst { q } else if v == src { -q } else { 0.0 };
+            m.add_constr(e, d..=d);
+        }
+    }
+    m
+}
+
 /// Optimum by enumerating the integer columns (LP over the continuous ones).
 fn brute_force(model: &Model) -> Option<f64> {
     let ints: Vec<Var> = model.vars().filter(|&v| model.is_integer(v)).collect();
@@ -290,4 +331,9 @@ fn set_partitioning_mips_match_brute_force() {
 #[test]
 fn parity_mips_match_brute_force() {
     check_family("parity", 41, 500, parity);
+}
+
+#[test]
+fn network_loading_mips_match_brute_force() {
+    check_family("network loading", 53, 300, network_loading);
 }
