@@ -30,6 +30,10 @@ fn main() -> ExitCode {
             }
             "--relax" => opts.relax_integrality = true,
             "--no-presolve" => opts.presolve = false,
+            "--no-concurrent" => opts.concurrent = false,
+            "--threads" => {
+                opts.threads = it.next().and_then(|s| s.parse().ok()).expect("--threads needs a number");
+            }
             "--fixed-mps" => fixed = true,
             "--verbose" => opts.verbose = true,
             "--print-solution" => print_solution = true,

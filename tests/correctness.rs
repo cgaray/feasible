@@ -296,7 +296,9 @@ fn random_mips_match_brute_force() {
             })
             .collect();
         let expected = brute_force(&model);
-        let opts = Options { mip_gap: 0.0, ..Options::default() };
+        // alternate between the serial and the parallel tree search
+        let threads = if trial % 2 == 0 { 1 } else { 0 };
+        let opts = Options { mip_gap: 0.0, threads, ..Options::default() };
         match (model.solve(&opts).unwrap(), expected) {
             (Outcome::Optimal(sol), Some(z)) => {
                 assert!((sol.objective() - z).abs() < 1e-6, "trial {trial}: got {} expected {z}", sol.objective());
@@ -480,6 +482,57 @@ fn presolvable_lp(rng: &mut Rng) -> Model {
         let k = vars[rng.int(0, n as i64 - 1) as usize];
         model.add_constr(f * rng.int(1, 3) as f64 + k * rng.int(-3, 3) as f64, rng.int(-5, 5) as f64);
     }
+    // doubleton equations between continuous columns
+    for _ in 0..rng.int(0, 3) {
+        let a = vars[rng.int(0, n as i64 - 1) as usize];
+        let b = vars[rng.int(0, n as i64 - 1) as usize];
+        if a != b {
+            let (ca, cb) = (rng.int(1, 4) as f64, rng.int(-4, -1) as f64);
+            model.add_constr(a * ca + b * cb, rng.int(-3, 3) as f64);
+        }
+    }
+    // implied free column singletons: wide bounds implied by the row
+    for _ in 0..rng.int(0, 2) {
+        let s = model.add_var((-1e3, 1e3), rng.int(-3, 3) as f64);
+        let k = vars[rng.int(0, n as i64 - 1) as usize];
+        if model.bounds(k).0.is_finite() && model.bounds(k).1.is_finite() {
+            let b = match rng.int(0, 2) {
+                0 => (f64::NEG_INFINITY, 5.0),
+                1 => (-5.0, f64::INFINITY),
+                _ => (-5.0, 5.0),
+            };
+            model.add_constr(s + k * rng.int(1, 3) as f64, b);
+        }
+    }
+    // forcing rows: activity bound equal to a finite row bound
+    for _ in 0..rng.int(0, 2) {
+        let picks: Vec<Var> = (0..3).map(|_| vars[rng.int(0, n as i64 - 1) as usize]).collect();
+        if picks[0] == picks[1] || picks[1] == picks[2] || picks[0] == picks[2] {
+            continue;
+        }
+        if !picks.iter().all(|&v| model.bounds(v).0.is_finite() && model.bounds(v).1.is_finite()) {
+            continue;
+        }
+        let coefs: Vec<f64> = (0..3).map(|_| rng.int(1, 3) as f64 * if rng.chance(0.5) { 1.0 } else { -1.0 }).collect();
+        let (mut lo, mut hi) = (0.0, 0.0);
+        let mut e = glpk_rs::LinExpr::new();
+        for (&v, &a) in picks.iter().zip(&coefs) {
+            let (l, u) = model.bounds(v);
+            lo += if a > 0.0 { a * l } else { a * u };
+            hi += if a > 0.0 { a * u } else { a * l };
+            e.add_term(v, a);
+        }
+        if rng.chance(0.5) {
+            model.add_constr(e, (f64::NEG_INFINITY, lo));
+        } else {
+            model.add_constr(e, (hi, f64::INFINITY));
+        }
+    }
+    // dominated column: positive cost, only in <= rows with positive coefficients
+    if rng.chance(0.5) {
+        let d = model.add_var((0.0, 10.0), rng.int(0, 3) as f64);
+        model.add_constr(d * 2.0 + vars[0], (f64::NEG_INFINITY, 100.0));
+    }
     // redundant row
     if rng.chance(0.5) {
         let e: glpk_rs::LinExpr = vars.iter().map(|&v| v * 0.0).sum::<glpk_rs::LinExpr>() + vars[0];
@@ -492,7 +545,8 @@ fn presolvable_lp(rng: &mut Rng) -> Model {
 fn presolve_matches_and_restores_duals_and_basis() {
     let mut rng = Rng(0xC0FFEE);
     let mut compared = 0;
-    for trial in 0..400 {
+    let trials = std::env::var("PRESOLVE_TRIALS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+    for trial in 0..trials {
         let model = presolvable_lp(&mut rng);
         let on = model.solve(&Options::default()).unwrap();
         let off = model.solve(&Options { presolve: false, ..Options::default() }).unwrap();
@@ -500,6 +554,9 @@ fn presolve_matches_and_restores_duals_and_basis() {
             (Outcome::Optimal(a), Outcome::Optimal(b)) => {
                 let tol = 1e-6 * (1.0 + b.objective().abs());
                 assert!((a.objective() - b.objective()).abs() < tol, "trial {trial}: {} vs {}", a.objective(), b.objective());
+                if std::env::var_os("DUMP_PRESOLVE").is_some() {
+                    std::fs::write(std::env::temp_dir().join("presolve_kkt.mps"), mps::to_string(&model, MpsFormat::Free)).unwrap();
+                }
                 check_kkt(&model, a, 1e-7);
                 // the postsolved basis must be a valid optimal basis
                 let basis = a.basis().unwrap().clone();
@@ -512,7 +569,10 @@ fn presolve_matches_and_restores_duals_and_basis() {
                 compared += 1;
             }
             (Outcome::Infeasible, Outcome::Infeasible) | (Outcome::Unbounded, Outcome::Unbounded) => {}
-            (x, y) => panic!("trial {trial}: presolve {x:?} vs none {y:?}"),
+            (x, y) => {
+                std::fs::write(std::env::temp_dir().join("presolve_fail.lp"), glpk_rs::io::lp::to_string(&model)).unwrap();
+                panic!("trial {trial}: presolve {x:?} vs none {y:?}")
+            }
         }
     }
     assert!(compared > 100, "only {compared} optimal instances");

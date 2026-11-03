@@ -2,3 +2,5 @@
 /bench/data/
 /bench/results/
 Highs.log
+/.claude/worktrees/
+/target-dev/

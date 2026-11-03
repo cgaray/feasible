@@ -5,12 +5,21 @@
 //! * primal heuristics: simple rounding at every node and fractional diving
 //!   at the root and periodically,
 //! * reduced-cost fixing from the root LP whenever the incumbent improves,
-//! * best-bound search with plunging (configurable).
+//! * best-bound search with plunging (configurable),
+//! * parallel tree search: worker threads share the node pool, incumbent,
+//!   global bounds and pseudocosts, each with its own LP engine,
+//! * conflict analysis by dual proofs: the Farkas certificate of an
+//!   infeasible node LP yields a globally valid constraint that is stored
+//!   and used in propagation (Witzig, Berthold & Heinz 2017).
 //!
 //! Everything works on the scaled internal form of [`LpData`]; integer
 //! columns are never scaled, so integrality is checked on internal values.
 
-use std::time::Instant;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AO};
+use std::sync::{Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::engine::{Engine, Stop};
 use crate::lpdata::LpData;
@@ -27,10 +36,33 @@ const SB_CANDIDATES: usize = 8;
 /// Dual simplex iterations per strong branching child.
 const SB_ITERATIONS: u64 = 60;
 
+/// Branching decisions from the root as a shared linked list (siblings
+/// share their common prefix): `(col, lb, ub)` to intersect with the global
+/// bounds; propagation re-derives the implied bounds.
+struct Path {
+    bound: (usize, f64, f64),
+    parent: Option<std::sync::Arc<Path>>,
+}
+
+/// Maximum number of stored conflict constraints.
+const MAX_CONFLICTS: usize = 5000;
+
+/// A globally valid constraint `lo <= sum coefs x <= hi` (internal space)
+/// derived from an infeasibility proof.
+struct Conflict {
+    idx: Vec<usize>,
+    val: Vec<f64>,
+    lo: f64,
+    hi: f64,
+}
+
+/// Open nodes above which new nodes are stored without a basis.
+const POOL_BASIS_LIMIT: usize = 100_000;
+
 struct Node {
-    /// Bound changes relative to the global bounds: `(col, lb, ub)`.
-    changes: Vec<(usize, f64, f64)>,
-    basis: Option<Vec<St>>,
+    changes: Option<std::sync::Arc<Path>>,
+    /// Starting basis, shared between siblings.
+    basis: Option<std::sync::Arc<Vec<St>>>,
     /// Lower bound on the internal (minimization) objective of this subtree.
     bound: f64,
     depth: usize,
@@ -38,12 +70,12 @@ struct Node {
     branch: Option<(usize, bool, f64, f64)>,
 }
 
-struct BranchAndBound<'a> {
+/// Read-only data shared by all workers.
+struct Ctx<'a> {
     /// Model being searched (may contain cuts).
     model: &'a Model,
     /// Model the solution is reported for.
     orig: &'a Model,
-    warm: Option<Vec<St>>,
     data: &'a LpData,
     opts: &'a Options,
     params: &'a LpParams,
@@ -52,23 +84,145 @@ struct BranchAndBound<'a> {
     n: usize,
     is_int: Vec<bool>,
     int_cols: Vec<usize>,
-    /// Global bounds (tightened by reduced-cost fixing).
-    glb: Vec<f64>,
-    gub: Vec<f64>,
     obj_integral: bool,
-    incumbent: Option<Vec<f64>>,
-    z_inc: f64,
-    pc_sum: [Vec<f64>; 2],
-    pc_cnt: [Vec<u32>; 2],
+}
+
+/// Pool entry ordered by bound (smallest first), then depth (deepest first).
+struct HeapNode(Node);
+
+impl PartialEq for HeapNode {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == Ordering::Equal
+    }
+}
+impl Eq for HeapNode {}
+impl PartialOrd for HeapNode {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for HeapNode {
+    fn cmp(&self, o: &Self) -> Ordering {
+        o.0.bound.total_cmp(&self.0.bound).then(self.0.depth.cmp(&o.0.depth))
+    }
+}
+
+struct Pool {
+    heap: BinaryHeap<HeapNode>,
+    stack: Vec<Node>,
+    depth_first: bool,
+    /// Workers currently holding a node.
+    active: usize,
+    done: bool,
+}
+
+impl Pool {
+    fn push(&mut self, n: Node) {
+        if self.depth_first { self.stack.push(n) } else { self.heap.push(HeapNode(n)) }
+    }
+    fn pop(&mut self) -> Option<Node> {
+        if self.depth_first { self.stack.pop() } else { self.heap.pop().map(|h| h.0) }
+    }
+    fn len(&self) -> usize {
+        self.heap.len() + self.stack.len()
+    }
+    fn min_bound(&self) -> f64 {
+        let h = self.heap.peek().map_or(f64::INFINITY, |h| h.0.bound);
+        self.stack.iter().map(|nd| nd.bound).fold(h, f64::min)
+    }
+}
+
+/// Pseudocosts with a running global average for uninitialized variables.
+struct Pc {
+    sum: [Vec<f64>; 2],
+    cnt: [Vec<u32>; 2],
+    tot: [f64; 2],
+    tot_cnt: [u64; 2],
+}
+
+impl Pc {
+    fn value(&self, j: usize, up: bool) -> f64 {
+        let k = up as usize;
+        if self.cnt[k][j] > 0 {
+            self.sum[k][j] / self.cnt[k][j] as f64
+        } else if self.tot_cnt[k] > 0 {
+            self.tot[k] / self.tot_cnt[k] as f64
+        } else {
+            1.0
+        }
+    }
+    fn reliable(&self, j: usize) -> bool {
+        self.cnt[0][j] >= RELIABILITY && self.cnt[1][j] >= RELIABILITY
+    }
+    fn record(&mut self, j: usize, up: bool, dist: f64, gain: f64) {
+        if dist > 1e-9 && gain.is_finite() {
+            let k = up as usize;
+            let v = gain.max(0.0) / dist;
+            self.sum[k][j] += v;
+            self.cnt[k][j] += 1;
+            self.tot[k] += v;
+            self.tot_cnt[k] += 1;
+        }
+    }
+}
+
+/// Mutable state shared by all workers.
+struct Shared {
+    pool: Mutex<Pool>,
+    cv: Condvar,
+    incumbent: Mutex<Option<Vec<f64>>>,
+    /// Incumbent objective (internal), as `f64` bits.
+    z_inc: AtomicU64,
+    /// Global bounds (tightened by reduced-cost fixing).
+    bounds: RwLock<(Vec<f64>, Vec<f64>)>,
+    pc: Mutex<Pc>,
     /// Root LP objective, column values and reduced costs.
-    root: Option<(f64, Vec<f64>, Vec<f64>)>,
-    stats: Stats,
-    dive_iterations: u64,
-    pool: Vec<Node>,
+    root: Mutex<Option<(f64, Vec<f64>, Vec<f64>)>>,
+    nodes: AtomicU64,
+    iterations: AtomicU64,
+    stop: Mutex<Option<Limit>>,
+    stopping: AtomicBool,
+    /// Early result (root infeasible/unbounded) or error.
+    early: Mutex<Option<Result<Outcome, SolveError>>>,
+    conflicts: RwLock<std::collections::VecDeque<Conflict>>,
+}
+
+impl Shared {
+    fn set_stop(&self, limit: Limit) {
+        let mut s = self.stop.lock().unwrap();
+        if s.is_none() {
+            *s = Some(limit);
+        }
+        self.stopping.store(true, AO::SeqCst);
+        self.cv.notify_all();
+    }
+    fn set_early(&self, r: Result<Outcome, SolveError>) {
+        let mut e = self.early.lock().unwrap();
+        if e.is_none() {
+            *e = Some(r);
+        }
+        self.stopping.store(true, AO::SeqCst);
+        self.cv.notify_all();
+    }
+}
+
+struct Worker<'a> {
+    c: &'a Ctx<'a>,
+    sh: &'a Shared,
+    id: usize,
     /// Persistent LP engine reused across nodes.
     eng: Engine<'a, LuFactor>,
+    dive_iterations: u64,
     /// Nodes between RINS calls (doubled after unsuccessful calls).
     rins_interval: u64,
+    local_nodes: u64,
+}
+
+impl<'a> std::ops::Deref for Worker<'a> {
+    type Target = Ctx<'a>;
+    fn deref(&self) -> &Ctx<'a> {
+        self.c
+    }
 }
 
 pub(crate) fn solve(
@@ -135,7 +289,9 @@ fn root_cuts(model: &Model, opts: &Options, params: &LpParams) -> Result<Option<
         if (0..n).any(|j| lb[j] > ub[j]) {
             return Ok(None);
         }
-        let res = solve_lp(&d, params, Some((&lb, &ub)), basis.as_deref(), f64::INFINITY)?;
+        let Ok(res) = solve_lp(&d, params, Some((&lb, &ub)), basis.as_deref(), f64::INFINITY) else {
+            return Ok(None); // numerical trouble: skip cuts
+        };
         if res.status != LpStatus::Optimal {
             return Ok(None);
         }
@@ -221,10 +377,9 @@ fn branch_and_bound(
         }
     }
     let obj_integral = (0..n).all(|j| data.c[m + j] == 0.0 || (is_int[j] && data.c[m + j].fract() == 0.0));
-    let mut bb = BranchAndBound {
+    let ctx = Ctx {
         model,
         orig,
-        warm,
         data,
         opts,
         params,
@@ -233,34 +388,103 @@ fn branch_and_bound(
         n,
         int_cols: (0..n).filter(|&j| is_int[j]).collect(),
         is_int,
-        glb,
-        gub,
         obj_integral,
-        incumbent: None,
-        z_inc: f64::INFINITY,
-        pc_sum: [vec![0.0; n], vec![0.0; n]],
-        pc_cnt: [vec![0; n], vec![0; n]],
-        root: None,
-        stats: Stats::default(),
-        dive_iterations: 0,
-        pool: Vec::new(),
-        eng: Engine::new(data, params, LuFactor::new(), None, None),
-        rins_interval: 200,
     };
-    bb.eng.cheap_terminal = true;
-    bb.run()
+    let mut pool = Pool {
+        heap: BinaryHeap::new(),
+        stack: Vec::new(),
+        depth_first: opts.node_selection == NodeSelection::DepthFirst,
+        active: 0,
+        done: false,
+    };
+    pool.push(Node { changes: None, basis: warm.map(std::sync::Arc::new), bound: f64::NEG_INFINITY, depth: 0, branch: None });
+    let sh = Shared {
+        pool: Mutex::new(pool),
+        cv: Condvar::new(),
+        incumbent: Mutex::new(None),
+        z_inc: AtomicU64::new(f64::INFINITY.to_bits()),
+        bounds: RwLock::new((glb, gub)),
+        pc: Mutex::new(Pc { sum: [vec![0.0; n], vec![0.0; n]], cnt: [vec![0; n], vec![0; n]], tot: [0.0; 2], tot_cnt: [0; 2] }),
+        root: Mutex::new(None),
+        nodes: AtomicU64::new(0),
+        iterations: AtomicU64::new(0),
+        stop: Mutex::new(None),
+        stopping: AtomicBool::new(false),
+        early: Mutex::new(None),
+        conflicts: RwLock::new(std::collections::VecDeque::new()),
+    };
+    let threads = match opts.threads {
+        0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(16),
+        t => t,
+    };
+    std::thread::scope(|scope| {
+        for id in 0..threads {
+            let (ctx, sh) = (&ctx, &sh);
+            scope.spawn(move || {
+                let mut eng = Engine::new(ctx.data, ctx.params, LuFactor::new(), None, None);
+                eng.cheap_terminal = true;
+                let mut w = Worker { c: ctx, sh, id, eng, dive_iterations: 0, rins_interval: 200, local_nodes: 0 };
+                w.run();
+            });
+        }
+    });
+
+    if let Some(r) = sh.early.lock().unwrap().take() {
+        return r;
+    }
+    let z_inc = f64::from_bits(sh.z_inc.load(AO::SeqCst));
+    let incumbent = sh.incumbent.lock().unwrap().clone();
+    let stats = Stats {
+        iterations: sh.iterations.load(AO::SeqCst),
+        nodes: sh.nodes.load(AO::SeqCst),
+        ..Stats::default()
+    };
+    let make = |x: &[f64], bound: f64| make_solution(&ctx, x, bound, &stats);
+    if let Some(limit) = *sh.stop.lock().unwrap() {
+        let bound = sh.pool.lock().unwrap().min_bound().min(z_inc);
+        return Ok(Outcome::Stopped { limit, best: incumbent.as_deref().map(|x| make(x, bound)) });
+    }
+    Ok(match incumbent {
+        Some(x) => Outcome::Optimal(make(&x, z_inc)),
+        None => Outcome::Infeasible,
+    })
 }
 
-impl<'a> BranchAndBound<'a> {
+fn make_solution(c: &Ctx, x_int: &[f64], bound: f64, stats: &Stats) -> Solution {
+    let x: Vec<f64> = (0..c.n).map(|j| x_int[j] * c.data.col_scale[j]).collect();
+    let mut stats = stats.clone();
+    stats.best_bound = c.data.sign * bound + c.model.obj_offset;
+    stats.solve_time = c.start.elapsed();
+    Solution {
+        objective: c.orig.eval_objective(&x),
+        activities: c.orig.eval_activities(&x),
+        x,
+        duals: None,
+        reduced_costs: None,
+        basis: None,
+        stats,
+    }
+}
+
+impl<'a> Worker<'a> {
+    fn z_inc(&self) -> f64 {
+        f64::from_bits(self.sh.z_inc.load(AO::Relaxed))
+    }
+
+    fn has_incumbent(&self) -> bool {
+        self.z_inc().is_finite()
+    }
+
     fn prune_tol(&self) -> f64 {
-        let z = self.z_inc;
+        let z = self.z_inc();
         (self.opts.mip_gap * z.abs()).max(1e-9 * (1.0 + z.abs()))
     }
 
     fn cutoff(&self) -> f64 {
         // A finite cutoff also disables cost perturbation, which keeps the
         // dual objective a valid bound at every iteration.
-        if self.z_inc.is_finite() { self.z_inc - self.prune_tol() } else { f64::MAX }
+        let z = self.z_inc();
+        if z.is_finite() { z - self.prune_tol() } else { f64::MAX }
     }
 
     fn timed_out(&self) -> bool {
@@ -268,7 +492,7 @@ impl<'a> BranchAndBound<'a> {
     }
 
     fn lp(&mut self, lb: &[f64], ub: &[f64], basis: Option<&[St]>, iter_limit: Option<u64>) -> Result<LpResult, SolveError> {
-        let left = self.params.iteration_limit.saturating_sub(self.stats.iterations);
+        let left = self.params.iteration_limit.saturating_sub(self.sh.iterations.load(AO::Relaxed));
         let limit = iter_limit.map_or(left, |l| l.min(left));
         let cutoff = self.cutoff();
         let r = match self.eng.resolve(lb, ub, basis, cutoff, limit) {
@@ -276,13 +500,16 @@ impl<'a> BranchAndBound<'a> {
             Err(Stop::IterationLimit) => self.eng.result(LpStatus::IterationLimit),
             Err(Stop::TimeLimit) => self.eng.result(LpStatus::TimeLimit),
             Err(Stop::Numerical) => {
-                // fall back to a fresh one-shot solve
+                // fall back to a fresh one-shot solve, then to the slack basis
                 let mut p = self.params.clone();
                 p.iteration_limit = limit;
-                solve_lp(self.data, &p, Some((lb, ub)), basis, cutoff)?
+                match solve_lp(self.data, &p, Some((lb, ub)), basis, cutoff) {
+                    Ok(r) => r,
+                    Err(_) => solve_lp(self.data, &p, Some((lb, ub)), None, cutoff)?,
+                }
             }
         };
-        self.stats.iterations += r.iterations;
+        self.sh.iterations.fetch_add(r.iterations, AO::Relaxed);
         Ok(r)
     }
 
@@ -307,86 +534,104 @@ impl<'a> BranchAndBound<'a> {
 
     // ----- domain propagation -------------------------------------------------------
 
-    /// Tighten integer bounds from row activity bounds. Returns false if the
-    /// bounds are infeasible.
+    /// Tighten integer bounds from one row `rl <= sum val x[idx] <= ru`.
+    /// Returns `None` if infeasible, else whether a bound changed.
+    fn propagate_row(&self, idx: &[usize], val: &[f64], rl: f64, ru: f64, lb: &mut [f64], ub: &mut [f64]) -> Option<bool> {
+        // activity bounds, counting infinite contributions separately
+        let (mut lo, mut hi, mut lo_inf, mut hi_inf) = (0.0, 0.0, 0usize, 0usize);
+        for (&j, &a) in idx.iter().zip(val) {
+            let (cmin, cmax) = if a > 0.0 { (a * lb[j], a * ub[j]) } else { (a * ub[j], a * lb[j]) };
+            if cmin.is_finite() { lo += cmin } else { lo_inf += 1 }
+            if cmax.is_finite() { hi += cmax } else { hi_inf += 1 }
+        }
+        let tol = 1e-6 * (1.0 + rl.abs().min(ru.abs()));
+        if lo_inf == 0 && lo > ru + tol || hi_inf == 0 && hi < rl - tol {
+            return None;
+        }
+        let mut changed = false;
+        for (&j, &a) in idx.iter().zip(val) {
+            if !self.is_int[j] || lb[j] == ub[j] {
+                continue;
+            }
+            let (cmin, cmax) = if a > 0.0 { (a * lb[j], a * ub[j]) } else { (a * ub[j], a * lb[j]) };
+            // a x_j <= ru - (min activity of the rest)
+            if ru.is_finite() {
+                let rest = match (lo_inf, cmin.is_finite()) {
+                    (0, _) => Some(lo - cmin),
+                    (1, false) => Some(lo),
+                    _ => None,
+                };
+                if let Some(rest) = rest {
+                    let lim = (ru - rest) / a;
+                    if a > 0.0 {
+                        let nu = (lim + 1e-6).floor();
+                        if nu < ub[j] {
+                            ub[j] = nu;
+                            changed = true;
+                        }
+                    } else {
+                        let nl = (lim - 1e-6).ceil();
+                        if nl > lb[j] {
+                            lb[j] = nl;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            // a x_j >= rl - (max activity of the rest)
+            if rl.is_finite() {
+                let rest = match (hi_inf, cmax.is_finite()) {
+                    (0, _) => Some(hi - cmax),
+                    (1, false) => Some(hi),
+                    _ => None,
+                };
+                if let Some(rest) = rest {
+                    let lim = (rl - rest) / a;
+                    if a > 0.0 {
+                        let nl = (lim - 1e-6).ceil();
+                        if nl > lb[j] {
+                            lb[j] = nl;
+                            changed = true;
+                        }
+                    } else {
+                        let nu = (lim + 1e-6).floor();
+                        if nu < ub[j] {
+                            ub[j] = nu;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if lb[j] > ub[j] {
+                return None;
+            }
+        }
+        Some(changed)
+    }
+
+    /// Tighten integer bounds from the rows and the stored conflict
+    /// constraints. Returns false if the bounds are infeasible.
     fn propagate(&self, lb: &mut [f64], ub: &mut [f64]) -> bool {
         let d = self.data;
-        for _pass in 0..4 {
+        for pass in 0..4 {
             let mut changed = false;
             for i in 0..self.m {
                 let (rl, ru) = (d.lb[i], d.ub[i]);
                 if !rl.is_finite() && !ru.is_finite() {
                     continue;
                 }
-                // activity bounds, counting infinite contributions separately
-                let (mut lo, mut hi, mut lo_inf, mut hi_inf) = (0.0, 0.0, 0usize, 0usize);
-                for p in d.row_start[i]..d.row_start[i + 1] {
-                    let (j, a) = (d.col_idx[p], d.row_vals[p]);
-                    let (cmin, cmax) = if a > 0.0 { (a * lb[j], a * ub[j]) } else { (a * ub[j], a * lb[j]) };
-                    if cmin.is_finite() { lo += cmin } else { lo_inf += 1 }
-                    if cmax.is_finite() { hi += cmax } else { hi_inf += 1 }
+                let r = d.row_start[i]..d.row_start[i + 1];
+                match self.propagate_row(&d.col_idx[r.clone()], &d.row_vals[r], rl, ru, lb, ub) {
+                    None => return false,
+                    Some(c) => changed |= c,
                 }
-                let tol = 1e-6 * (1.0 + rl.abs().min(ru.abs()));
-                if lo_inf == 0 && lo > ru + tol || hi_inf == 0 && hi < rl - tol {
-                    return false;
-                }
-                for p in d.row_start[i]..d.row_start[i + 1] {
-                    let j = d.col_idx[p];
-                    if !self.is_int[j] || lb[j] == ub[j] {
-                        continue;
-                    }
-                    let a = d.row_vals[p];
-                    let (cmin, cmax) = if a > 0.0 { (a * lb[j], a * ub[j]) } else { (a * ub[j], a * lb[j]) };
-                    // a x_j <= ru - (min activity of the rest)
-                    if ru.is_finite() {
-                        let rest = match (lo_inf, cmin.is_finite()) {
-                            (0, _) => Some(lo - cmin),
-                            (1, false) => Some(lo),
-                            _ => None,
-                        };
-                        if let Some(rest) = rest {
-                            let lim = (ru - rest) / a;
-                            if a > 0.0 {
-                                let nu = (lim + 1e-6).floor();
-                                if nu < ub[j] {
-                                    ub[j] = nu;
-                                    changed = true;
-                                }
-                            } else {
-                                let nl = (lim - 1e-6).ceil();
-                                if nl > lb[j] {
-                                    lb[j] = nl;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    // a x_j >= rl - (max activity of the rest)
-                    if rl.is_finite() {
-                        let rest = match (hi_inf, cmax.is_finite()) {
-                            (0, _) => Some(hi - cmax),
-                            (1, false) => Some(hi),
-                            _ => None,
-                        };
-                        if let Some(rest) = rest {
-                            let lim = (rl - rest) / a;
-                            if a > 0.0 {
-                                let nl = (lim - 1e-6).ceil();
-                                if nl > lb[j] {
-                                    lb[j] = nl;
-                                    changed = true;
-                                }
-                            } else {
-                                let nu = (lim + 1e-6).floor();
-                                if nu < ub[j] {
-                                    ub[j] = nu;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    if lb[j] > ub[j] {
-                        return false;
+            }
+            if pass == 0 {
+                let conflicts = self.sh.conflicts.read().unwrap();
+                for c in conflicts.iter() {
+                    match self.propagate_row(&c.idx, &c.val, c.lo, c.hi, lb, ub) {
+                        None => return false,
+                        Some(ch) => changed |= ch,
                     }
                 }
             }
@@ -395,6 +640,65 @@ impl<'a> BranchAndBound<'a> {
             }
         }
         true
+    }
+
+    /// Store the dual proof `y^T A x in [L, U]` of an infeasible node LP
+    /// (`rho` are the row multipliers of the engine's certificate).
+    fn add_conflict(&self, rho: &[f64]) {
+        let d = self.data;
+        let (mut lo, mut hi) = (0.0f64, 0.0f64);
+        for i in 0..self.m {
+            let r = rho[i];
+            if r == 0.0 {
+                continue;
+            }
+            let (a, b) = if r > 0.0 { (r * d.lb[i], r * d.ub[i]) } else { (r * d.ub[i], r * d.lb[i]) };
+            lo += a;
+            hi += b;
+        }
+        if !lo.is_finite() && !hi.is_finite() {
+            return;
+        }
+        let mut beta = vec![0.0; self.n];
+        for i in 0..self.m {
+            if rho[i] != 0.0 {
+                for p in d.row_start[i]..d.row_start[i + 1] {
+                    beta[d.col_idx[p]] += rho[i] * d.row_vals[p];
+                }
+            }
+        }
+        let bmax = beta.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        if bmax == 0.0 {
+            return;
+        }
+        let (glb, gub) = {
+            let b = self.sh.bounds.read().unwrap();
+            (b.0.clone(), b.1.clone())
+        };
+        let (mut idx, mut val) = (Vec::new(), Vec::new());
+        for j in 0..self.n {
+            let b = beta[j];
+            if b == 0.0 {
+                continue;
+            }
+            if b.abs() <= 1e-9 * bmax {
+                // relax the dropped term with the global bounds
+                let (cmin, cmax) = if b > 0.0 { (b * glb[j], b * gub[j]) } else { (b * gub[j], b * glb[j]) };
+                lo -= cmax;
+                hi -= cmin;
+                continue;
+            }
+            idx.push(j);
+            val.push(b);
+        }
+        if (!lo.is_finite() && !hi.is_finite()) || idx.is_empty() || idx.len() > (self.n / 5).max(20) {
+            return;
+        }
+        let mut pool = self.sh.conflicts.write().unwrap();
+        if pool.len() >= MAX_CONFLICTS {
+            pool.pop_front();
+        }
+        pool.push_back(Conflict { idx, val, lo, hi });
     }
 
     // ----- incumbents ---------------------------------------------------------------
@@ -428,18 +732,22 @@ impl<'a> BranchAndBound<'a> {
             }
         }
         let z = self.internal_obj(&x);
-        if z >= self.z_inc - 1e-9 * (1.0 + z.abs()) {
-            return false;
+        {
+            let mut inc = self.sh.incumbent.lock().unwrap();
+            if z >= self.z_inc() - 1e-9 * (1.0 + z.abs()) {
+                return false;
+            }
+            *inc = Some(x);
+            self.sh.z_inc.store(z.to_bits(), AO::SeqCst);
         }
-        self.z_inc = z;
-        self.incumbent = Some(x);
         if self.opts.verbose {
             eprintln!(
-                "{:>8} nodes {:>9} its: incumbent {:+.10e}  ({:.2}s)",
-                self.stats.nodes,
-                self.stats.iterations,
+                "{:>8} nodes {:>9} its: incumbent {:+.10e}  ({:.2}s, worker {})",
+                self.sh.nodes.load(AO::Relaxed),
+                self.sh.iterations.load(AO::Relaxed),
                 self.to_user(z),
-                self.start.elapsed().as_secs_f64()
+                self.start.elapsed().as_secs_f64(),
+                self.id
             );
         }
         self.reduced_cost_fixing();
@@ -447,23 +755,26 @@ impl<'a> BranchAndBound<'a> {
     }
 
     /// Tighten global bounds of integer columns using the root reduced costs.
-    fn reduced_cost_fixing(&mut self) {
-        let Some((z_root, x_root, d_root)) = &self.root else { return };
-        let gap = self.z_inc - z_root;
+    fn reduced_cost_fixing(&self) {
+        let root = self.sh.root.lock().unwrap();
+        let Some((z_root, x_root, d_root)) = root.as_ref() else { return };
+        let gap = self.z_inc() - z_root;
         if !gap.is_finite() || gap < 0.0 {
             return;
         }
+        let mut bounds = self.sh.bounds.write().unwrap();
+        let (glb, gub) = &mut *bounds;
         for &j in &self.int_cols {
             let dj = d_root[j];
             if dj > 1e-9 {
                 let nu = (x_root[j] + gap / dj + 1e-9).floor();
-                if nu < self.gub[j] {
-                    self.gub[j] = nu.max(self.glb[j]);
+                if nu < gub[j] {
+                    gub[j] = nu.max(glb[j]);
                 }
             } else if dj < -1e-9 {
                 let nl = (x_root[j] - gap / -dj - 1e-9).ceil();
-                if nl > self.glb[j] {
-                    self.glb[j] = nl.min(self.gub[j]);
+                if nl > glb[j] {
+                    glb[j] = nl.min(gub[j]);
                 }
             }
         }
@@ -498,7 +809,7 @@ impl<'a> BranchAndBound<'a> {
     /// Fractional diving: repeatedly round the least fractional variable and
     /// re-solve, until the LP solution is integral or the dive fails.
     fn dive(&mut self, lb: &[f64], ub: &[f64], basis: &[St], x: &[f64]) -> Result<(), SolveError> {
-        let budget = 5000 + self.stats.iterations / 10;
+        let budget = 5000 + self.sh.iterations.load(AO::Relaxed) / 10;
         if self.dive_iterations > budget {
             return Ok(());
         }
@@ -526,9 +837,8 @@ impl<'a> BranchAndBound<'a> {
             if !self.propagate(&mut lb, &mut ub) {
                 return Ok(());
             }
-            let before = self.stats.iterations;
             let r = self.lp(&lb, &ub, Some(&basis), Some(1000))?;
-            self.dive_iterations += self.stats.iterations - before;
+            self.dive_iterations += r.iterations;
             if r.status != LpStatus::Optimal {
                 return Ok(());
             }
@@ -580,7 +890,7 @@ impl<'a> BranchAndBound<'a> {
             let mut p = self.params.clone();
             p.iteration_limit = 2000;
             let r = solve_lp(&fp, &p, Some((lb, ub)), Some(&basis), f64::MAX)?;
-            self.stats.iterations += r.iterations;
+            self.sh.iterations.fetch_add(r.iterations, AO::Relaxed);
             if r.status != LpStatus::Optimal {
                 return Ok(());
             }
@@ -613,13 +923,51 @@ impl<'a> BranchAndBound<'a> {
         Ok(())
     }
 
+    /// Solve a sub-MIP (a restricted copy of the model) with node and time
+    /// limits; an improving solution becomes the incumbent.
+    fn sub_mip(&mut self, mut sub: Model, node_limit: u64) -> Result<bool, SolveError> {
+        let elapsed = self.start.elapsed().as_secs_f64();
+        let mut budget = (0.1 * elapsed).clamp(0.5, 5.0);
+        if let Some(d) = self.params.deadline {
+            budget = budget.min(0.5 * d.saturating_duration_since(Instant::now()).as_secs_f64());
+        }
+        if budget < 0.05 {
+            return Ok(false);
+        }
+        // objective cutoff: only improving solutions are of interest
+        let z = self.z_inc();
+        if z.is_finite() {
+            let user = self.to_user(z - self.prune_tol());
+            let e: crate::LinExpr = (0..self.n).map(|j| crate::Var(j) * self.model.cols[j].obj).sum();
+            let off = self.model.obj_offset;
+            match self.model.sense {
+                crate::Sense::Minimize => sub.add_constr(e, (f64::NEG_INFINITY, user - off)),
+                crate::Sense::Maximize => sub.add_constr(e, (user - off, f64::INFINITY)),
+            };
+        }
+        let opts = Options {
+            node_limit: Some(node_limit),
+            time_limit: Some(std::time::Duration::from_secs_f64(budget)),
+            iteration_limit: None,
+            heuristic_depth: self.opts.heuristic_depth + 1,
+            threads: 1,
+            verbose: false,
+            warm_start: None,
+            ..self.opts.clone()
+        };
+        let out = sub.solve(&opts)?;
+        let Some(sol) = out.solution() else { return Ok(false) };
+        let x: Vec<f64> = (0..self.n).map(|j| sol.values()[j] / self.data.col_scale[j]).collect();
+        Ok(self.try_incumbent(&x))
+    }
+
     /// RINS: fix the integer variables on which the LP solution and the
     /// incumbent agree and solve the remaining sub-MIP with a node limit.
     fn rins(&mut self, x_lp: &[f64]) -> Result<bool, SolveError> {
         if self.opts.heuristic_depth > 0 {
             return Ok(false);
         }
-        let Some(inc) = self.incumbent.clone() else { return Ok(false) };
+        let Some(inc) = self.sh.incumbent.lock().unwrap().clone() else { return Ok(false) };
         let mut sub = self.model.clone();
         let mut fixed = 0;
         for &j in &self.int_cols {
@@ -631,51 +979,37 @@ impl<'a> BranchAndBound<'a> {
         if fixed == self.int_cols.len() || (fixed as f64) < 0.3 * self.int_cols.len() as f64 {
             return Ok(false);
         }
-        let elapsed = self.start.elapsed().as_secs_f64();
-        let mut budget = (0.1 * elapsed).clamp(0.5, 5.0);
-        if let Some(d) = self.params.deadline {
-            budget = budget.min(0.5 * d.saturating_duration_since(Instant::now()).as_secs_f64());
-        }
-        if budget < 0.05 {
+        self.sub_mip(sub, 500)
+    }
+
+    /// RENS (Berthold 2014): fix the integer variables that are integral in
+    /// the LP solution, restrict the fractional ones to their rounding
+    /// interval, and solve the resulting sub-MIP.
+    fn rens(&mut self, x_lp: &[f64], lb: &[f64], ub: &[f64]) -> Result<bool, SolveError> {
+        if self.opts.heuristic_depth > 0 {
             return Ok(false);
         }
-        let opts = Options {
-            node_limit: Some(500),
-            time_limit: Some(std::time::Duration::from_secs_f64(budget)),
-            iteration_limit: None,
-            heuristic_depth: self.opts.heuristic_depth + 1,
-            verbose: false,
-            warm_start: None,
-            ..self.opts.clone()
-        };
-        let out = sub.solve(&opts)?;
-        let Some(sol) = out.solution() else { return Ok(false) };
-        let x: Vec<f64> = (0..self.n).map(|j| sol.values()[j] / self.data.col_scale[j]).collect();
-        Ok(self.try_incumbent(&x))
+        let mut sub = self.model.clone();
+        let mut fixed = 0;
+        for &j in &self.int_cols {
+            let v = x_lp[j];
+            if (v - v.round()).abs() < 1e-6 {
+                sub.set_bounds(crate::Var(j), v.round());
+                fixed += 1;
+            } else {
+                sub.set_bounds(crate::Var(j), (v.floor().max(lb[j]), v.ceil().min(ub[j])));
+            }
+        }
+        if (fixed as f64) < 0.5 * self.int_cols.len() as f64 {
+            return Ok(false);
+        }
+        self.sub_mip(sub, 1000)
     }
 
     // ----- branching ----------------------------------------------------------------
 
-    fn pseudocost(&self, j: usize, up: bool) -> f64 {
-        let k = up as usize;
-        if self.pc_cnt[k][j] > 0 {
-            return self.pc_sum[k][j] / self.pc_cnt[k][j] as f64;
-        }
-        // average over initialized variables
-        let (s, c) = self
-            .int_cols
-            .iter()
-            .filter(|&&i| self.pc_cnt[k][i] > 0)
-            .fold((0.0, 0u32), |(s, c), &i| (s + self.pc_sum[k][i] / self.pc_cnt[k][i] as f64, c + 1));
-        if c > 0 { s / c as f64 } else { 1.0 }
-    }
-
-    fn record_pc(&mut self, j: usize, up: bool, dist: f64, gain: f64) {
-        if dist > 1e-9 && gain.is_finite() {
-            let k = up as usize;
-            self.pc_sum[k][j] += gain.max(0.0) / dist;
-            self.pc_cnt[k][j] += 1;
-        }
+    fn record_pc(&self, j: usize, up: bool, dist: f64, gain: f64) {
+        self.sh.pc.lock().unwrap().record(j, up, dist, gain);
     }
 
     fn score(gd: f64, gu: f64) -> f64 {
@@ -707,15 +1041,16 @@ impl<'a> BranchAndBound<'a> {
             }
             Branching::Pseudocost => {}
         }
-        let mut scored: Vec<(usize, f64, bool)> = frac
-            .iter()
-            .map(|&j| {
-                let f = x[j] - x[j].floor();
-                let reliable = self.pc_cnt[0][j] >= RELIABILITY && self.pc_cnt[1][j] >= RELIABILITY;
-                let s = Self::score(f * self.pseudocost(j, false), (1.0 - f) * self.pseudocost(j, true));
-                (j, s, reliable)
-            })
-            .collect();
+        let mut scored: Vec<(usize, f64, bool)> = {
+            let pc = self.sh.pc.lock().unwrap();
+            frac.iter()
+                .map(|&j| {
+                    let f = x[j] - x[j].floor();
+                    let s = Self::score(f * pc.value(j, false), (1.0 - f) * pc.value(j, true));
+                    (j, s, pc.reliable(j))
+                })
+                .collect()
+        };
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut best = scored[0].0;
         let mut best_score = scored.iter().filter(|c| c.2).map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
@@ -768,214 +1103,239 @@ impl<'a> BranchAndBound<'a> {
 
     // ----- main loop ----------------------------------------------------------------
 
-    fn stopped(&self, limit: Limit, extra_bound: f64) -> Outcome {
-        let bound = self.pool.iter().map(|nd| nd.bound).fold(extra_bound.min(self.z_inc), f64::min);
-        Outcome::Stopped { limit, best: self.incumbent.as_ref().map(|x| self.make_solution(x, bound)) }
-    }
-
-    fn make_solution(&self, x_int: &[f64], bound: f64) -> Solution {
-        let x: Vec<f64> = (0..self.n).map(|j| x_int[j] * self.data.col_scale[j]).collect();
-        let mut stats = self.stats.clone();
-        stats.best_bound = self.to_user(bound);
-        stats.solve_time = self.start.elapsed();
-        Solution {
-            objective: self.orig.eval_objective(&x),
-            activities: self.orig.eval_activities(&x),
-            x,
-            duals: None,
-            reduced_costs: None,
-            basis: None,
-            stats,
+    /// Take a node from the shared pool, waiting while other workers may
+    /// still produce nodes. Returns `None` when the search is over.
+    fn acquire(&self) -> Option<Node> {
+        let mut p = self.sh.pool.lock().unwrap();
+        loop {
+            if p.done || self.sh.stopping.load(AO::Relaxed) {
+                return None;
+            }
+            if let Some(n) = p.pop() {
+                p.active += 1;
+                return Some(n);
+            }
+            if p.active == 0 {
+                p.done = true;
+                self.sh.cv.notify_all();
+                return None;
+            }
+            p = self.sh.cv.wait_timeout(p, Duration::from_millis(5)).unwrap().0;
         }
     }
 
-    fn select_node(&mut self) -> Option<Node> {
-        if self.pool.is_empty() {
-            return None;
+    /// This worker no longer holds a node.
+    fn release(&self, give_back: Option<Node>) {
+        let mut p = self.sh.pool.lock().unwrap();
+        if let Some(n) = give_back {
+            p.push(n);
         }
-        let idx = match self.opts.node_selection {
-            NodeSelection::DepthFirst => self.pool.len() - 1,
-            NodeSelection::BestBound | NodeSelection::Hybrid => {
-                let mut best = 0;
-                for (i, nd) in self.pool.iter().enumerate() {
-                    let b = &self.pool[best];
-                    if nd.bound < b.bound || (nd.bound == b.bound && nd.depth > b.depth) {
-                        best = i;
-                    }
+        p.active -= 1;
+        if p.active == 0 && p.len() == 0 {
+            p.done = true;
+        }
+        self.sh.cv.notify_all();
+    }
+
+    fn push(&self, n: Node) {
+        self.sh.pool.lock().unwrap().push(n);
+        self.sh.cv.notify_one();
+    }
+
+    fn run(&mut self) {
+        let mut lb = vec![0.0; self.n];
+        let mut ub = vec![0.0; self.n];
+        let mut next: Option<Node> = None;
+        loop {
+            if self.sh.stopping.load(AO::Relaxed) {
+                if let Some(nd) = next.take() {
+                    self.release(Some(nd));
                 }
-                best
+                break;
+            }
+            if self.timed_out() {
+                self.sh.set_stop(Limit::Time);
+                continue;
+            }
+            let node = match next.take() {
+                Some(nd) => nd,
+                None => match self.acquire() {
+                    Some(nd) => nd,
+                    None => break,
+                },
+            };
+            match self.process(node, &mut lb, &mut ub) {
+                Ok(Some(child)) => next = Some(child),
+                Ok(None) => self.release(None),
+                Err(e) => {
+                    self.sh.set_early(Err(e));
+                    self.release(None);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Process one node; returns the child to continue with (plunging).
+    fn process(&mut self, node: Node, lb: &mut [f64], ub: &mut [f64]) -> Result<Option<Node>, SolveError> {
+        if node.bound >= self.z_inc() - self.prune_tol() {
+            return Ok(None);
+        }
+        if self.opts.node_limit.is_some_and(|l| self.sh.nodes.load(AO::Relaxed) >= l) {
+            self.push(node);
+            self.sh.set_stop(Limit::Nodes);
+            return Ok(None);
+        }
+        let nodes = self.sh.nodes.fetch_add(1, AO::Relaxed) + 1;
+        self.local_nodes += 1;
+        let is_root = node.depth == 0;
+
+        // node bounds: global bounds intersected with the branching changes
+        {
+            let b = self.sh.bounds.read().unwrap();
+            lb.copy_from_slice(&b.0);
+            ub.copy_from_slice(&b.1);
+        }
+        let mut empty = false;
+        let mut path = node.changes.as_deref();
+        while let Some(p) = path {
+            let (j, l, u) = p.bound;
+            lb[j] = lb[j].max(l);
+            ub[j] = ub[j].min(u);
+            empty |= lb[j] > ub[j];
+            path = p.parent.as_deref();
+        }
+        if empty || !self.propagate(lb, ub) {
+            if is_root {
+                self.sh.set_early(Ok(Outcome::Infeasible));
+            }
+            return Ok(None);
+        }
+
+        let r = self.lp(lb, ub, node.basis.as_ref().map(|b| b.as_slice()), None)?;
+        if let Some((j, up, dist, parent_z)) = node.branch {
+            if r.status == LpStatus::Optimal {
+                self.record_pc(j, up, dist, r.obj - parent_z);
+            }
+        }
+        match r.status {
+            LpStatus::TimeLimit => {
+                self.push(node);
+                self.sh.set_stop(Limit::Time);
+                return Ok(None);
+            }
+            LpStatus::IterationLimit => {
+                self.push(node);
+                self.sh.set_stop(Limit::Iterations);
+                return Ok(None);
+            }
+            LpStatus::Unbounded if is_root => {
+                let out = unbounded_or_infeasible(self.model, self.data, self.opts, self.params, self.start);
+                self.sh.set_early(out);
+                return Ok(None);
+            }
+            LpStatus::Infeasible if is_root => {
+                self.sh.set_early(Ok(Outcome::Infeasible));
+                return Ok(None);
+            }
+            LpStatus::Optimal => {}
+            LpStatus::Infeasible => {
+                if let Some(rho) = self.eng.farkas.take() {
+                    self.add_conflict(&rho);
+                }
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        }
+
+        let mut z = r.obj;
+        if self.obj_integral {
+            z = (z - 1e-6 * (1.0 + z.abs())).ceil();
+        }
+        if z >= self.z_inc() - self.prune_tol() {
+            return Ok(None);
+        }
+        let x = r.x[self.m..].to_vec();
+        if is_root {
+            *self.sh.root.lock().unwrap() = Some((r.obj, x.clone(), r.d[self.m..].to_vec()));
+            self.reduced_cost_fixing();
+        }
+
+        let frac = self.fractional(&x);
+        if frac.is_empty() {
+            self.try_incumbent(&x);
+            return Ok(None);
+        }
+        self.simple_rounding(&x);
+        let periodic = self.id == 0 && self.local_nodes % 100 == 0;
+        if is_root || periodic {
+            // heuristics are best effort: numerical failures just end them
+            let _ = self.dive(lb, ub, &r.stat, &x);
+            if is_root {
+                let _ = self.rens(&x, lb, ub);
+                if !self.has_incumbent() {
+                    let _ = self.feasibility_pump(lb, ub, &r.stat, &x);
+                }
+            }
+        }
+        if self.has_incumbent() && (is_root || (self.id == 0 && self.local_nodes % self.rins_interval == 0)) {
+            if !self.rins(&x).unwrap_or(false) {
+                self.rins_interval = (self.rins_interval * 2).min(10_000);
+            } else if self.opts.verbose {
+                eprintln!("RINS improved the incumbent");
+            }
+        }
+        // heuristics may have found an incumbent that prunes this node
+        if z >= self.z_inc() - self.prune_tol() {
+            return Ok(None);
+        }
+
+        let j = self.select_branch(&frac, &x, lb, ub, &r.stat, z)?;
+        if z >= self.z_inc() - self.prune_tol() {
+            return Ok(None);
+        }
+        let v = x[j];
+        let f = v - v.floor();
+        let large = self.sh.pool.lock().unwrap().len() > POOL_BASIS_LIMIT;
+        let basis = (!large).then(|| std::sync::Arc::new(r.stat.clone()));
+        let child = |bound: (usize, f64, f64), up: bool| {
+            let changes = Some(std::sync::Arc::new(Path { bound, parent: node.changes.clone() }));
+            Node {
+                changes,
+                basis: basis.clone(),
+                bound: z,
+                depth: node.depth + 1,
+                branch: Some((j, up, if up { 1.0 - f } else { f }, r.obj)),
             }
         };
-        Some(self.pool.swap_remove(idx))
-    }
-
-    fn run(&mut self) -> Result<Outcome, SolveError> {
-        let warm = self.warm.take();
-        self.pool.push(Node { changes: Vec::new(), basis: warm, bound: f64::NEG_INFINITY, depth: 0, branch: None });
-        let mut next: Option<Node> = None;
-        let (mut lb, mut ub) = (self.glb.clone(), self.gub.clone());
-
-        loop {
-            if self.timed_out() {
-                if let Some(nd) = next.take() {
-                    self.pool.push(nd);
-                }
-                return Ok(self.stopped(Limit::Time, f64::INFINITY));
-            }
-            let Some(node) = next.take().or_else(|| self.select_node()) else { break };
-            if node.bound >= self.z_inc - self.prune_tol() {
-                continue;
-            }
-            if self.opts.node_limit.is_some_and(|l| self.stats.nodes >= l) {
-                self.pool.push(node);
-                return Ok(self.stopped(Limit::Nodes, f64::INFINITY));
-            }
-            self.stats.nodes += 1;
-            let is_root = node.depth == 0;
-
-            // node bounds: global bounds intersected with the branching changes
-            lb.copy_from_slice(&self.glb);
-            ub.copy_from_slice(&self.gub);
-            let mut empty = false;
-            for &(j, l, u) in &node.changes {
-                lb[j] = lb[j].max(l);
-                ub[j] = ub[j].min(u);
-                empty |= lb[j] > ub[j];
-            }
-            if empty || !self.propagate(&mut lb, &mut ub) {
-                if is_root {
-                    return Ok(Outcome::Infeasible);
-                }
-                continue;
-            }
-
-            let r = self.lp(&lb, &ub, node.basis.as_deref(), None)?;
-            if let Some((j, up, dist, parent_z)) = node.branch {
-                match r.status {
-                    LpStatus::Optimal => self.record_pc(j, up, dist, r.obj - parent_z),
-                    LpStatus::Infeasible | LpStatus::Cutoff => {}
-                    _ => {}
-                }
-            }
-            match r.status {
-                LpStatus::TimeLimit => {
-                    let b = node.bound;
-                    self.pool.push(node);
-                    return Ok(self.stopped(Limit::Time, b));
-                }
-                LpStatus::IterationLimit => {
-                    let b = node.bound;
-                    self.pool.push(node);
-                    return Ok(self.stopped(Limit::Iterations, b));
-                }
-                LpStatus::Unbounded if is_root => {
-                    return unbounded_or_infeasible(self.model, self.data, self.opts, self.params, self.start);
-                }
-                LpStatus::Infeasible if is_root => return Ok(Outcome::Infeasible),
-                LpStatus::Optimal => {}
-                _ => continue,
-            }
-
-            let mut z = r.obj;
-            if self.obj_integral {
-                z = (z - 1e-6 * (1.0 + z.abs())).ceil();
-            }
-            if z >= self.z_inc - self.prune_tol() {
-                continue;
-            }
-            let x = r.x[self.m..].to_vec();
-            if is_root {
-                self.root = Some((r.obj, x.clone(), r.d[self.m..].to_vec()));
-                self.reduced_cost_fixing();
-            }
-
-            let frac = self.fractional(&x);
-            if frac.is_empty() {
-                self.try_incumbent(&x);
-                continue;
-            }
-            self.simple_rounding(&x);
-            if is_root || self.stats.nodes % 100 == 0 {
-                self.dive(&lb, &ub, &r.stat, &x)?;
-                if is_root && self.incumbent.is_none() {
-                    self.feasibility_pump(&lb, &ub, &r.stat, &x)?;
-                }
-            }
-            if self.incumbent.is_some() && (is_root || self.stats.nodes % self.rins_interval == 0) {
-                if !self.rins(&x)? {
-                    self.rins_interval = (self.rins_interval * 2).min(10_000);
-                } else if self.opts.verbose {
-                    eprintln!("RINS improved the incumbent");
-                }
-            }
-            // heuristics may have found an incumbent that prunes this node
-            if z >= self.z_inc - self.prune_tol() {
-                continue;
-            }
-
-            let j = self.select_branch(&frac, &x, &mut lb, &mut ub, &r.stat, z)?;
-            if z >= self.z_inc - self.prune_tol() {
-                continue;
-            }
-            let v = x[j];
-            let f = v - v.floor();
-            let child = |l: f64, u: f64, up: bool, lb: &[f64], ub: &[f64]| {
-                // integer bounds of this node (branching, propagation and
-                // strong branching) relative to the global bounds
-                let mut changes: Vec<(usize, f64, f64)> = node
-                    .changes
-                    .iter()
-                    .copied()
-                    .filter(|&(k, _, _)| !self.is_int[k])
-                    .collect();
-                for &k in &self.int_cols {
-                    if k != j && (lb[k] > self.glb[k] || ub[k] < self.gub[k]) {
-                        changes.push((k, lb[k], ub[k]));
-                    }
-                }
-                changes.push((j, l, u));
-                Node {
-                    changes,
-                    basis: Some(r.stat.clone()),
-                    bound: z,
-                    depth: node.depth + 1,
-                    branch: Some((j, up, if up { 1.0 - f } else { f }, r.obj)),
-                }
+        let down = child((j, f64::NEG_INFINITY, v.floor()), false);
+        let up = child((j, v.ceil(), f64::INFINITY), true);
+        let (first, second) = if f > 0.5 { (up, down) } else { (down, up) };
+        if self.opts.verbose && nodes % 1000 == 0 {
+            let (bound, open) = {
+                let p = self.sh.pool.lock().unwrap();
+                (p.min_bound().min(z), p.len())
             };
-            let down = child(lb[j], v.floor(), false, &lb, &ub);
-            let up = child(v.ceil(), ub[j], true, &lb, &ub);
-            let (first, second) = if f > 0.5 { (up, down) } else { (down, up) };
-            match self.opts.node_selection {
-                NodeSelection::DepthFirst => {
-                    self.pool.push(second);
-                    self.pool.push(first);
-                }
-                NodeSelection::BestBound => {
-                    self.pool.push(first);
-                    self.pool.push(second);
-                }
-                NodeSelection::Hybrid => {
-                    self.pool.push(second);
-                    next = Some(first);
-                }
-            }
-            if self.opts.verbose && self.stats.nodes % 1000 == 0 {
-                let bound = self.pool.iter().map(|nd| nd.bound).fold(z, f64::min);
-                eprintln!(
-                    "{:>8} nodes {:>9} its: incumbent {:+.10e}  bound {:+.10e}  open {}  ({:.2}s)",
-                    self.stats.nodes,
-                    self.stats.iterations,
-                    self.to_user(self.z_inc),
-                    self.to_user(bound),
-                    self.pool.len(),
-                    self.start.elapsed().as_secs_f64()
-                );
-            }
+            eprintln!(
+                "{:>8} nodes {:>9} its: incumbent {:+.10e}  bound {:+.10e}  open {}  ({:.2}s)",
+                nodes,
+                self.sh.iterations.load(AO::Relaxed),
+                self.to_user(self.z_inc()),
+                self.to_user(bound),
+                open,
+                self.start.elapsed().as_secs_f64()
+            );
         }
-
-        Ok(match &self.incumbent {
-            Some(x) => Outcome::Optimal(self.make_solution(x, self.z_inc)),
-            None => Outcome::Infeasible,
+        Ok(match self.opts.node_selection {
+            NodeSelection::BestBound => {
+                self.push(first);
+                self.push(second);
+                None
+            }
+            NodeSelection::DepthFirst | NodeSelection::Hybrid => {
+                self.push(second);
+                Some(first)
+            }
         })
     }
 }

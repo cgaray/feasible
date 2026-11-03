@@ -16,6 +16,14 @@ impl Model {
     /// Returns `Err` only on unrecoverable numerical failure; infeasibility,
     /// unboundedness and limits are reported through [`Outcome`].
     pub fn solve(&self, opts: &Options) -> Result<Outcome, SolveError> {
+        let threads = match opts.threads {
+            0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(16),
+            t => t,
+        };
+        let is_lp = !self.has_integers() || opts.relax_integrality;
+        if opts.concurrent && is_lp && threads > 1 && opts.warm_start.is_none() && self.num_constrs() + self.num_vars() >= 1000 {
+            return self.solve_concurrent(opts, threads.min(4));
+        }
         if opts.presolve && opts.warm_start.is_none() {
             let start = Instant::now();
             let sub = Options { presolve: false, ..opts.clone() };
@@ -100,6 +108,49 @@ impl Model {
     }
 }
 
+impl Model {
+    /// Race LP variants in parallel; the first finished result wins and the
+    /// others are interrupted.
+    fn solve_concurrent(&self, opts: &Options, k: usize) -> Result<Outcome, SolveError> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = Arc::new(AtomicBool::new(false));
+        let seeds = [0x2545F4914F6CDD1D_u64, 0x9E3779B97F4A7C15, 0xD1B54A32D192ED03, 0x8CB92BA72F3D8DD7];
+        let variants: Vec<Options> = (0..k)
+            .map(|v| Options {
+                concurrent: false,
+                presolve: if v == 1 { false } else { opts.presolve },
+                lp_seed: seeds[v % seeds.len()],
+                interrupt: Some(flag.clone()),
+                threads: 1,
+                ..opts.clone()
+            })
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for (v, o) in variants.iter().enumerate() {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let _ = tx.send((v, self.solve(o)));
+                });
+            }
+            drop(tx);
+            let mut first: Option<Result<Outcome, SolveError>> = None;
+            let mut fallback: Option<Result<Outcome, SolveError>> = None;
+            for (_, r) in rx.iter() {
+                let interrupted = matches!(r, Ok(Outcome::Stopped { limit: crate::Limit::Time, .. })) && flag.load(Ordering::SeqCst);
+                if first.is_none() && !interrupted && r.is_ok() {
+                    flag.store(true, Ordering::SeqCst);
+                    first = Some(r);
+                } else if fallback.is_none() {
+                    fallback = Some(r);
+                }
+            }
+            first.or(fallback).expect("at least one variant")
+        })
+    }
+}
+
 pub(crate) fn lp_params(opts: &Options, start: Instant) -> LpParams {
     LpParams {
         method: opts.method,
@@ -108,6 +159,8 @@ pub(crate) fn lp_params(opts: &Options, start: Instant) -> LpParams {
         tol_bnd: opts.primal_tol,
         tol_dj: opts.dual_tol,
         verbose: opts.verbose,
+        seed: opts.lp_seed,
+        interrupt: opts.interrupt.clone(),
         ..LpParams::default()
     }
 }

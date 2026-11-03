@@ -32,6 +32,10 @@ pub(crate) struct LpParams {
     /// Number of updates after which the basis inverse is rebuilt.
     pub refactor_interval: usize,
     pub verbose: bool,
+    /// Seed of the cost perturbation.
+    pub seed: u64,
+    /// External interruption request (concurrent solves).
+    pub interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for LpParams {
@@ -45,6 +49,8 @@ impl Default for LpParams {
             tol_piv: 1e-7,
             refactor_interval: 64,
             verbose: false,
+            seed: 0x2545F4914F6CDD1D,
+            interrupt: None,
         }
     }
 }

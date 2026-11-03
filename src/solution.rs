@@ -61,6 +61,17 @@ pub struct Options {
     pub presolve: bool,
     /// Add Gomory cuts at the root of the MIP search.
     pub cuts: bool,
+    /// Worker threads for the MIP tree search (0 = number of cores, max 16).
+    pub threads: usize,
+    /// Race several LP variants (presolve on/off, perturbation seeds) in
+    /// parallel threads and return the first result (LPs only).
+    pub concurrent: bool,
+    /// Perturbation seed of the simplex (internal).
+    #[doc(hidden)]
+    pub lp_seed: u64,
+    /// External interruption flag (internal).
+    #[doc(hidden)]
+    pub interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Nesting depth of sub-MIP heuristics (internal; leave at 0).
     #[doc(hidden)]
     pub heuristic_depth: u8,
@@ -85,7 +96,11 @@ impl Default for Options {
             relax_integrality: false,
             presolve: true,
             cuts: true,
+            threads: 0,
             heuristic_depth: 0,
+            concurrent: true,
+            lp_seed: 0x2545F4914F6CDD1D,
+            interrupt: None,
             verbose: false,
         }
     }
