@@ -1,0 +1,32 @@
+name: Miri
+
+# Undefined-behaviour check of the `unsafe` code (unchecked inner loops,
+# thread pools) under Miri. Slow, so weekly and on demand, on tiny solves
+# (tests/miri_smoke.rs) and the Cholesky and LU unit tests.
+on:
+  schedule:
+    - cron: "41 3 * * 1"   # Mondays 03:41 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      FEASIBLE_PDLP_THREADS: "2"
+      MIRIFLAGS: -Zmiri-env-forward=FEASIBLE_PDLP_THREADS
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo miri setup
+      - run: cargo miri test --test miri_smoke
+      - run: "cargo miri test --lib -- chol:: lu::"

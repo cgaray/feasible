@@ -153,7 +153,7 @@ def download(url, dest, force=False, tries=3):
     tmp = dest + ".part"
     for attempt in range(1, tries + 1):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "glpk-rs-bench/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "feasible-bench/1.0"})
             with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
                 while True:
                     chunk = r.read(1 << 16)

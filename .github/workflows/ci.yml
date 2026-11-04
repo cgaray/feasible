@@ -1,0 +1,111 @@
+name: CI
+
+# Feature branches are checked through their pull request only (no separate
+# push run); main is checked on every push.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+
+# One run per pull request (or per branch for pushes to main): a new commit
+# cancels the run still in progress for the same PR or branch.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: docs (broken links and other rustdoc warnings)
+        run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  typos:
+    name: spelling
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: crate-ci/typos@v1
+
+  deny:
+    name: licenses + advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # The oldest Rust that builds the crate (rust-version in Cargo.toml).
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --all-features --lib --tests --examples
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # release mode: the randomized correctness tests solve thousands of
+      # models and are slow in debug builds
+      - run: cargo test --release
+      - run: cargo test --release --features exact
+
+  # The default build must stay dependency-free.
+  no-deps:
+    name: default build has no dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          deps=$(cargo tree --edges normal --depth 1 --prefix none | tail -n +2)
+          if [ -n "$deps" ]; then echo "unexpected dependencies:"; echo "$deps"; exit 1; fi
+
+  # Every Netlib LP must be solved and match the published optimum.
+  netlib:
+    name: Netlib LP correctness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: bench/data/netlib
+          key: netlib-${{ hashFiles('bench/fetch.py', 'bench/sha256sums.txt') }}
+      - run: python3 -I bench/fetch.py --lp
+      - run: cargo build --release --bin feasible
+      - run: python3 -I bench/run.py --solvers ours --set lp --time-limit 120 --jobs 2 --require-solved --no-logs

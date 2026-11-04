@@ -11,7 +11,7 @@ Results go to bench/results/<timestamp>.csv (+ solver logs in
 bench/results/<timestamp>-logs/), and a markdown summary is printed to stdout.
 
 Solvers
-  ours           target/release/examples/solve FILE --time-limit S
+  ours           target/release/feasible FILE --time-limit S
                  (skipped with a notice if the binary does not exist)
   glpk           glpsol --freemps FILE --tmlim S [--mipgap G] -w SOLFILE
   highs          highs --model_file FILE --time_limit S --threads N
@@ -344,6 +344,11 @@ def main():
     ap.add_argument("--solvers", default="ours,glpk,highs,highs-simplex",
                     help=f"comma list from {','.join(ALL_SOLVERS)} (default: all)")
     ap.add_argument("--set", choices=SETS + ["all"], default="all")
+    ap.add_argument("--strict", action="store_true",
+                    help="exit 1 on any WRONG result, error or crash (for CI)")
+    ap.add_argument("--require-solved", action="store_true",
+                    help="like --strict, and also exit 1 if ours does not solve every "
+                         "instance to optimality")
     ap.add_argument("--filter", default=None, help="regex on instance name (re.search)")
     ap.add_argument("--time-limit", type=float, default=60.0, help="seconds per run (default 60)")
     ap.add_argument("--grace", type=float, default=None,
@@ -354,7 +359,7 @@ def main():
                     help="relative MIP gap passed to GLPK/HiGHS (default 1e-6; <0 = solver default)")
     ap.add_argument("--lp-shift", type=float, default=1.0)
     ap.add_argument("--mip-shift", type=float, default=10.0)
-    ap.add_argument("--ours-bin", default=os.path.join(ROOT, "target", "release", "examples", "solve"))
+    ap.add_argument("--ours-bin", default=os.path.join(ROOT, "target", "release", "feasible"))
     ap.add_argument("--ours-args", default="",
                     help="extra arguments for our solver, e.g. '--threads 1'")
     ap.add_argument("--ours-gz", choices=["auto", "native", "decompress"], default="auto",
@@ -394,7 +399,7 @@ def main():
     notices = []
     if "ours" in solvers and not os.path.exists(args.ours_bin):
         notices.append(f"our solver binary not found at {os.path.relpath(args.ours_bin, ROOT)}; "
-                       "skipping 'ours' (build with: cargo build --release --example solve)")
+                       "skipping 'ours' (build with: cargo build --release --bin feasible)")
         solvers.remove("ours")
     for s, b in (("glpk", args.glpk_bin), ("highs", args.highs_bin), ("highs-simplex", args.highs_bin)):
         if s in solvers and not (b and os.path.exists(b)):
@@ -522,6 +527,13 @@ def main():
         shutil.rmtree(tmp, ignore_errors=True)
 
     print_summary(insts, solvers, results, args, out_csv, notices)
+    if args.strict or args.require_solved:
+        bad = sorted(f"{n} ({s}: {r['status']}, {r['check']})" for (n, s), r in results.items()
+                     if r["check"] == "WRONG" or r["status"] in ("error", "killed")
+                     or (args.require_solved and s == "ours" and r["status"] != "optimal"))
+        if bad:
+            print("strict: failed: " + ", ".join(bad), file=sys.stderr)
+            return 1
     return 0
 
 

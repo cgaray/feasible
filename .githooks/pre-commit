@@ -1,0 +1,18 @@
+#!/bin/sh
+# Fast checks on every commit (enable once per clone with
+# `git config core.hooksPath .githooks`). CI runs the same commands, so a
+# passing hook means those CI checks pass too. Skip once with --no-verify.
+set -e
+
+if ! cargo fmt --all --check >/dev/null 2>&1; then
+    echo "pre-commit: code is not formatted; run: cargo fmt --all" >&2
+    exit 1
+fi
+
+if command -v typos >/dev/null 2>&1; then
+    typos || { echo "pre-commit: spelling errors (fix them, or run: typos --write-changes)" >&2; exit 1; }
+fi
+
+if git diff --cached --name-only | grep -q '^bench/.*\.py$' && command -v ruff >/dev/null 2>&1; then
+    ruff check bench || { echo "pre-commit: ruff found problems in bench/" >&2; exit 1; }
+fi

@@ -1,0 +1,3 @@
+# Spell check (crate-ci/typos), run in CI and by .githooks/pre-commit.
+[files]
+extend-exclude = ["bench/data/", "bench/results/", "bench/instances.csv", "bench/sha256sums.txt", "LICENSE-*", "Cargo.lock"]

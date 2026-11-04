@@ -1,14 +1,13 @@
-# glpk_rs
+# feasible
 
 A fast, pure-Rust linear and mixed-integer programming solver. No dependencies,
 no unsafe C, MIT OR Apache-2.0.
 
-The project started as "port GLPK to Rust" and became an independent,
-clean-room solver: it is built from the published literature (references
-below) and contains no code from GLPK, HiGHS, CLP, SCIP or other solvers.
+It is a clean-room implementation built from the published literature
+(references below), and contains no code from other solvers.
 
 ```rust
-use glpk_rs::{Model, Options, Outcome, Sense};
+use feasible::{Model, Options, Outcome, Sense};
 
 let mut m = Model::new(Sense::Maximize);
 let x = m.add_var(0.0.., 10.0);            // bounds as ranges, objective coefficient
@@ -29,7 +28,8 @@ Models can also be read from and written to MPS (fixed/free) and CPLEX LP files
 ## Command line
 
 ```
-cargo run --release --example solve -- FILE[.mps|.lp][.gz] [--time-limit S] [--threads N]
+cargo install --path .        # or download a binary from the GitHub releases
+feasible FILE[.mps|.lp][.gz] [--time-limit S] [--threads N]
     [--relax] [--no-presolve] [--no-concurrent] [--check] [--verbose] [--print-solution]
 ```
 
@@ -106,3 +106,32 @@ random LPs (also badly scaled ones), brute-force enumeration of random MIPs
 (serial and parallel search), presolve on/off equivalence with dual and basis
 checks over thousands of random models with planted reducible structure, and
 differential tests against the HiGHS binary when it is installed.
+
+## Development
+
+```sh
+git config core.hooksPath .githooks   # once per clone: enable the git hooks
+cargo test --release                  # the full test suite (use release mode)
+cargo test --release --features exact
+```
+
+The hooks run the same commands as CI: `cargo fmt --check` and
+[typos](https://github.com/crate-ci/typos) (if installed) before each commit,
+and `cargo clippy -- -D warnings` before each push. CI
+(`.github/workflows/ci.yml`) also runs the tests on Linux, macOS and Windows,
+the docs build, cargo-deny (licenses, advisories), the MSRV build (Rust 1.88),
+and every Netlib LP against its published optimum. Weekly jobs run the larger
+benchmark sets for correctness and Miri on the `unsafe` code.
+
+Benchmarks: `python3 -I bench/fetch.py` downloads the instances, and
+`python3 -I bench/run.py --set lp|lp-large|mip|mip-holdout` runs them (see the
+script headers). `mip-holdout` is a sample of MIPLIB 2017 never used for
+tuning; report results on it alongside the tuning sets.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option. Unless you explicitly state
+otherwise, any contribution intentionally submitted for inclusion in this
+crate by you, as defined in the Apache-2.0 license, shall be dual licensed as
+above, without any additional terms or conditions.

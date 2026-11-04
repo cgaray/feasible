@@ -1,0 +1,58 @@
+name: Benchmarks
+
+# Correctness on the larger sets: every answer must match the known optimum
+# (or the solve must hit the time limit). Timings from shared runners are
+# noisy, so they are uploaded for reference only and never gate anything.
+on:
+  schedule:
+    - cron: "17 4 * * 1"   # Mondays 04:17 UTC
+  workflow_dispatch:
+
+# a newer run (e.g. a manual one) replaces an older one still in progress
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: ${{ matrix.set }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - set: lp-large
+            fetch: --lp-large
+            limit: 300
+          - set: mip
+            fetch: --mip
+            limit: 120
+          - set: mip-holdout
+            fetch: --mip-holdout
+            limit: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: bench/data
+          key: bench-data-${{ matrix.set }}-${{ hashFiles('bench/fetch.py', 'bench/sha256sums.txt') }}
+      - run: python3 -I bench/fetch.py ${{ matrix.fetch }}
+      - run: cargo build --release --bin feasible
+      - run: python3 -I bench/run.py --solvers ours --set ${{ matrix.set }} --time-limit ${{ matrix.limit }} --jobs 1 --strict --out bench/results/ci-${{ matrix.set }}.csv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.set }}
+          path: bench/results/
