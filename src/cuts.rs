@@ -1032,8 +1032,9 @@ impl CliqueTable {
                 ct.add_knapsack(&mut kn);
             }
         }
-        // implications from probing that are not already edges
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        // implications from probing that are not already edges (the time
+        // cap is a safety net; the work budget normally ends probing)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut stamp = vec![usize::MAX; 2 * n];
         let mut last = usize::MAX;
         for (p, q) in crate::mip_presolve::probing_conflicts(model, deadline) {

@@ -21,8 +21,9 @@ use crate::model::{Model, Sense};
 
 /// Work budget of probing (non-zeros visited).
 const PROBE_WORK: u64 = 30_000_000;
-/// Time budget of probing.
-const PROBE_TIME: Duration = Duration::from_millis(1500);
+/// Time cap of probing: only a safety net, so that the work budget (which
+/// is reproducible under any machine load) is what normally ends it.
+const PROBE_TIME: Duration = Duration::from_secs(15);
 
 struct Work {
     rows: Vec<Vec<(usize, f64)>>,
