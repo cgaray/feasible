@@ -6,6 +6,7 @@ Usage (from the repo root):
     python3 -I bench/fetch.py --lp         # Netlib LP only            (run.py --set lp)
     python3 -I bench/fetch.py --lp-large   # Kennington + MIPLIB LP relaxations (--set lp-large)
     python3 -I bench/fetch.py --mip        # MIPLIB subset only        (--set mip)
+    python3 -I bench/fetch.py --mip-holdout  # held-out MIPLIB sample (--set mip-holdout)
     python3 -I bench/fetch.py --force      # re-download even if present
     python3 -I bench/fetch.py --update-checksums   # rewrite bench/sha256sums.txt
 
@@ -29,7 +30,8 @@ Sources
     reference values below were computed with HiGHS 1.15.1 (IPM+crossover and
     dual simplex agreeing to <= 1e-9 relative); opt_source says so.
 
-instances.csv has a "group" column: netlib | kennington | miplib-relax | miplib.
+instances.csv has a "group" column: netlib | kennington | miplib-relax |
+miplib | miplib-holdout.
 run.py maps netlib -> --set lp, kennington + miplib-relax -> --set lp-large.
 
 Downloaded files are treated as untrusted data: they only live under
@@ -118,6 +120,22 @@ MIPLIB_INSTANCES = """
 flugpl gr4x6 gt2 khb05250 fiber dcmulti p0201 blend2 sp150x300d misc07
 pg neos-911970 neos17 enlight_hard rout aflow30a n5-3 beasleyC3 binkar10_1
 air05
+""".split()
+
+# Held-out MIP set: never used for tuning or for screening by any solver.
+# Selection rule, fixed before any results were seen (2026-11-04): from the
+# 240 instances of the MIPLIB 2017 benchmark set (benchmark-v2.test), drop
+# MIPLIB_INSTANCES and the MIPLIB_RELAX_REF sources, shuffle the remaining
+# 218 names (sorted) with random.Random(2026).shuffle, and take the first 30
+# whose .mps.gz is at most 4 MB (two larger ones were skipped). Many are hard:
+# expect neither solver to finish all of them in a short time limit.
+MIPLIB_HOLDOUT = """
+markshare2 markshare_4_0 rocI-4-11 neos-4532248-waihi academictimetablesmall
+unitcal_7 mzzv42z sing44 blp-ar98 csched007 sp98ar eil33-2 rmatr100-p10
+neos-4763324-toguru satellites2-40 fhnw-binpack4-48 swath3 gen-ip054
+neos859080 momentum1 cbs-cta gen-ip002 fast0507 neos-3046615-murg
+neos-5107597-kakapo sorrell3 cod105 bnatt500 radiationm18-12-05
+neos-3381206-awhea
 """.split()
 
 
@@ -654,14 +672,17 @@ def main():
     ap.add_argument("--lp-large", action="store_true",
                     help="Kennington LPs + MIPLIB LP relaxations")
     ap.add_argument("--mip", action="store_true", help="the MIPLIB subset")
+    ap.add_argument("--mip-holdout", action="store_true",
+                    help="the held-out MIPLIB 2017 benchmark sample")
     ap.add_argument("--force", action="store_true", help="re-download and re-decode")
     ap.add_argument("--update-checksums", action="store_true",
                     help="write bench/sha256sums.txt from the downloaded files")
     args = ap.parse_args()
-    any_set = args.lp or args.lp_large or args.mip
+    any_set = args.lp or args.lp_large or args.mip or args.mip_holdout
     do_lp = args.lp or not any_set
     do_large = args.lp_large or not any_set
     do_mip = args.mip or not any_set
+    do_holdout = args.mip_holdout or not any_set
 
     sums = load_checksums()
     new_sums = dict(sums)
@@ -725,18 +746,19 @@ def main():
                                    opt_source=osrc,
                                    obj_rhs=repr(obj_rhs) if obj_rhs else "")
 
-    if do_mip:
+    if do_mip or do_holdout:
         mp = os.path.join(DATA, "miplib")
         solu_path = os.path.join(mp, "miplib2017-v31.solu")
         download(MIPLIB_SOLU, solu_path, args.force)
         solu = parse_solu(solu_path)
-        for name in MIPLIB_INSTANCES:
+        for name, group in [(n, "miplib") for n in (MIPLIB_INSTANCES if do_mip else [])] + \
+                           [(n, "miplib-holdout") for n in (MIPLIB_HOLDOUT if do_holdout else [])]:
             dst = os.path.join(mp, name + ".mps.gz")
             if download(MIPLIB_BASE + name + ".mps.gz", dst, args.force):
                 log(f"miplib: downloaded {name}")
             check(dst)
             r, c, nnz, obj_rhs = mps_stats(dst)
-            instances[name] = dict(name=name, type="mip", group="miplib",
+            instances[name] = dict(name=name, type="mip", group=group,
                                    path=os.path.relpath(dst, BENCH),
                                    rows=r, cols=c, nnz=nnz,
                                    known_opt=solu.get(name, ""),
@@ -797,8 +819,8 @@ def main():
               "opt_source", "obj_rhs"]
     order = {n: i for i, n in enumerate(NETLIB_PROBLEMS + KENNINGTON_PROBLEMS
                                          + [b + "-relax" for b in MIPLIB_RELAX_REF]
-                                         + MIPLIB_INSTANCES)}
-    gorder = {"netlib": 0, "kennington": 1, "miplib-relax": 2, "miplib": 3}
+                                         + MIPLIB_INSTANCES + MIPLIB_HOLDOUT)}
+    gorder = {"netlib": 0, "kennington": 1, "miplib-relax": 2, "miplib": 3, "miplib-holdout": 4}
     for n, inst in instances.items():  # rows written by older versions
         if not inst.get("group"):
             inst["group"] = "miplib" if inst["type"] == "mip" else "netlib"
