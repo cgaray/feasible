@@ -135,7 +135,7 @@ mod helper {
                     job: UnsafeCell::new(None),
                 });
                 let sh = shared.clone();
-                match std::thread::Builder::new().name(format!("glpk-rs-helper-{i}")).spawn(move || worker(&sh)) {
+                match std::thread::Builder::new().name(format!("feasible-helper-{i}")).spawn(move || worker(&sh)) {
                     Ok(h) => workers.push(Worker { shared, handle: Some(h) }),
                     Err(_) => break,
                 }
@@ -207,7 +207,7 @@ mod helper {
                     _ => {}
                 }
                 n += 1;
-                if n % 64 == 0 && t0.elapsed() > Duration::from_micros(super::HELPER_SPIN_US) {
+                if n.is_multiple_of(64) && t0.elapsed() > Duration::from_micros(super::HELPER_SPIN_US) {
                     std::thread::park_timeout(Duration::from_millis(20));
                 } else {
                     std::hint::spin_loop();
@@ -404,11 +404,7 @@ fn price_into(data: &LpData, part: &RowPart, stat: &[St], rho: &WorkVec, out: &m
     debug_assert!(part.ok);
     // row-wise cost: non-basic entries of the rows in rho's pattern;
     // column-wise cost: all entries plus all columns
-    let row_cost: usize = if rho.sparse {
-        rho.idx.iter().map(|&i| part.nb[i] as usize + 1).sum()
-    } else {
-        usize::MAX
-    };
+    let row_cost: usize = if rho.sparse { rho.idx.iter().map(|&i| part.nb[i] as usize + 1).sum() } else { usize::MAX };
     if row_cost < (data.row_idx.len() + nt) / 2 {
         for &i in &rho.idx {
             let r = rho.val[i];
@@ -578,7 +574,7 @@ pub(crate) struct Diag {
     pub threshold_raised: u64,
     pub max_alpha_err: f64,
     pub min_pivot: f64,
-    /// Seconds per dual iteration stage (GLPK_RS_DEBUG): top, CHUZR, BTRAN,
+    /// Seconds per dual iteration stage (FEASIBLE_DEBUG): top, CHUZR, BTRAN,
     /// PRICE, CHUZC, FTRAN, DSE FTRAN, flips, updates, basis change.
     pub time: [f64; 10],
     /// PRICE calls row-wise / column-wise, sum of rho and row nnz.
@@ -644,7 +640,7 @@ pub(crate) struct Engine<'a, F: Factor> {
     limit_checks: std::cell::Cell<u32>,
     /// Costs currently differ from the true costs.
     perturbed: bool,
-    /// Diagnostic counters (printed with GLPK_RS_DEBUG set).
+    /// Diagnostic counters (printed with FEASIBLE_DEBUG set).
     pub(crate) diag: Diag,
     /// Basis positions temporarily excluded from CHUZR after a failed pivot.
     taboo: Vec<bool>,
@@ -762,7 +758,7 @@ impl<'a, F: Factor> Engine<'a, F> {
         for (p, &k) in head.iter().enumerate() {
             pos_of[k] = p;
         }
-        let prof_on = std::env::var_os("GLPK_RS_DEBUG").is_some() || std::env::var_os("GLPK_RS_ENGINE_DEBUG").is_some();
+        let prof_on = std::env::var_os("FEASIBLE_DEBUG").is_some() || std::env::var_os("FEASIBLE_ENGINE_DEBUG").is_some();
         if prof_on {
             eprintln!("engine: m {} n {} nnz {}", m, data.n, data.vals.len());
         }
@@ -924,9 +920,17 @@ impl<'a, F: Factor> Engine<'a, F> {
                     if self.prof_on {
                         let (mut e, mut ke) = (0.0f64, 0);
                         for k in 0..self.nt {
-                            if (self.d[k] - dold[k]).abs() > e { e = (self.d[k] - dold[k]).abs(); ke = k; }
+                            if (self.d[k] - dold[k]).abs() > e {
+                                e = (self.d[k] - dold[k]).abs();
+                                ke = k;
+                            }
                         }
-                        if e > 1e-6 { eprintln!("refactor it {} d err {e:.2e} at {ke} (d {:.2e} cost {:.2e})", self.iterations, self.d[ke], self.cost[ke]); }
+                        if e > 1e-6 {
+                            eprintln!(
+                                "refactor it {} d err {e:.2e} at {ke} (d {:.2e} cost {:.2e})",
+                                self.iterations, self.d[ke], self.cost[ke]
+                            );
+                        }
                     }
                     self.fresh = true;
                     self.recomputes += 1;
@@ -1127,11 +1131,11 @@ impl<'a, F: Factor> Engine<'a, F> {
         }
         let c = self.limit_checks.get().wrapping_add(1);
         self.limit_checks.set(c);
-        if c % 32 == 0 {
-            if let Some(dl) = self.params.deadline {
-                if Instant::now() >= dl {
-                    return Err(Stop::TimeLimit);
-                }
+        if c.is_multiple_of(32) {
+            if let Some(dl) = self.params.deadline
+                && Instant::now() >= dl
+            {
+                return Err(Stop::TimeLimit);
             }
             if self.params.interrupt.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(Stop::TimeLimit);
@@ -1296,7 +1300,7 @@ impl<'a, F: Factor> Engine<'a, F> {
         };
         if !ok {
             self.diag.update_fail += 1;
-            if self.diag.update_fail % 4 == 0 && self.factor.tighten() {
+            if self.diag.update_fail.is_multiple_of(4) && self.factor.tighten() {
                 self.diag.threshold_raised += 1;
             }
         }
@@ -1333,7 +1337,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
             // the objective costs O(m + n): evaluate it less often on large
             // problems (cutoff and stall detection only need a sample)
-            if self.iterations % obj_every == 0 {
+            if self.iterations.is_multiple_of(obj_every) {
                 let obj = self.objective();
                 // The dual objective is a valid bound only for the true costs.
                 if cutoff.is_finite() && !self.perturbed && obj > cutoff {
@@ -1364,7 +1368,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
             }
 
-            if self.prof_on && self.iterations % 1000 == 0 {
+            if self.prof_on && self.iterations.is_multiple_of(1000) {
                 let (mut ninf, mut sinf) = (0, 0.0);
                 for pos in 0..self.m {
                     let v = self.primal_infeasible(self.head[pos]);
@@ -1373,7 +1377,9 @@ impl<'a, F: Factor> Engine<'a, F> {
                         sinf += v.abs();
                     }
                 }
-                let ndinf = (0..self.nt).filter(|&k| self.dual_infeasible(k) && !(self.lb[k].is_finite() && self.ub[k].is_finite())).count();
+                let ndinf = (0..self.nt)
+                    .filter(|&k| self.dual_infeasible(k) && !(self.lb[k].is_finite() && self.ub[k].is_finite()))
+                    .count();
                 eprintln!(
                     "{:>8} dual obj {:+.10e}  pinf {ninf} ({sinf:.3e})  dinf {ndinf}  refactors {}",
                     self.iterations,
@@ -1577,15 +1583,13 @@ impl<'a, F: Factor> Engine<'a, F> {
                     let (tau, rho) = (&mut self.tau, &self.rho);
                     rho.for_each(|i, v| tau.add(i, v));
                 }
-                let probe = self.iterations % TAU_PROBE == 0;
+                let probe = self.iterations.is_multiple_of(TAU_PROBE);
                 let partial = !probe && self.closure_avg * TAU_PARTIAL_GAIN < self.tau_avg;
                 let mut done = false;
-                if partial {
-                    if let Some(n) = self.factor.ftran_partial(&mut self.tau, &self.col.idx) {
-                        self.closure_avg = 0.9 * self.closure_avg + 0.1 * n as f64;
-                        self.diag.tau_partial += 1;
-                        done = true;
-                    }
+                if partial && let Some(n) = self.factor.ftran_partial(&mut self.tau, &self.col.idx) {
+                    self.closure_avg = 0.9 * self.closure_avg + 0.1 * n as f64;
+                    self.diag.tau_partial += 1;
+                    done = true;
                 }
                 if !done {
                     self.factor.ftran(&mut self.tau, false);
@@ -1609,7 +1613,8 @@ impl<'a, F: Factor> Engine<'a, F> {
             if !self.flips.is_empty() {
                 for t in 0..self.flips.len() {
                     let k = self.flips[t];
-                    let (to, st) = if self.stat[k] == St::AtLower { (self.ub[k], St::AtUpper) } else { (self.lb[k], St::AtLower) };
+                    let (to, st) =
+                        if self.stat[k] == St::AtLower { (self.ub[k], St::AtUpper) } else { (self.lb[k], St::AtLower) };
                     self.stat[k] = st;
                     self.x[k] = to;
                 }
@@ -1723,10 +1728,8 @@ impl<'a, F: Factor> Engine<'a, F> {
         }
         let mut fresh_major = false;
         loop {
-            if self.cands.is_empty() || fresh_major {
-                if !self.pami_major() {
-                    return NONE;
-                }
+            if (self.cands.is_empty() || fresh_major) && !self.pami_major() {
+                return NONE;
             }
             let mut best = 0.0;
             let mut bi = NONE;
@@ -1796,7 +1799,8 @@ impl<'a, F: Factor> Engine<'a, F> {
                 self.cands.push(old.swap_remove(i));
                 continue;
             }
-            let mut c = self.cand_free.pop().unwrap_or_else(|| Cand { p: 0, rho: WorkVec::new(self.m), row: WorkVec::new(self.nt) });
+            let mut c =
+                self.cand_free.pop().unwrap_or_else(|| Cand { p: 0, rho: WorkVec::new(self.m), row: WorkVec::new(self.nt) });
             if c.rho.dim() != self.m {
                 c.rho.resize(self.m);
             }
@@ -1840,7 +1844,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 .collect();
             let (first, rest) = jobs.split_first_mut().unwrap();
             let mut refs: Vec<&mut (dyn FnMut() + Send)> = rest.iter_mut().map(|j| j as &mut (dyn FnMut() + Send)).collect();
-            pool.join(&mut refs, || first());
+            pool.join(&mut refs, first);
         }
         self.diag.new_cands += newc.len() as u64;
         self.cands.append(&mut newc);
@@ -1882,7 +1886,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             let mut jobs: Vec<_> = self.cands.chunks_mut(per).map(|cs| move || cs.iter_mut().for_each(upd)).collect();
             let (first, rest) = jobs.split_first_mut().unwrap();
             let mut refs: Vec<&mut (dyn FnMut() + Send)> = rest.iter_mut().map(|j| j as &mut (dyn FnMut() + Send)).collect();
-            pool.join(&mut refs, || first());
+            pool.join(&mut refs, first);
         } else {
             self.cands.iter_mut().for_each(upd);
         }
@@ -2218,7 +2222,7 @@ impl<'a, F: Factor> Engine<'a, F> {
     pub fn run(&mut self, cutoff: f64) -> Result<LpStatus, Stop> {
         self.refactor();
         let r = self.run_core(cutoff);
-        if std::env::var_os("GLPK_RS_ENGINE_DEBUG").is_some() {
+        if std::env::var_os("FEASIBLE_ENGINE_DEBUG").is_some() {
             eprintln!("engine: iterations={} {:?}", self.iterations, self.diag);
         }
         r
@@ -2261,28 +2265,29 @@ impl<'a, F: Factor> Engine<'a, F> {
         self.ub.copy_from_slice(&self.orig_ub);
         // basis
         let mut need_refactor = !self.factored;
-        if let Some(b) = basis {
-            if b.len() == self.nt && b.iter().filter(|&&s| s == St::Basic).count() == m {
-                let same = (0..self.nt).all(|k| (b[k] == St::Basic) == (self.stat[k] == St::Basic));
-                if !same {
-                    self.head = (0..self.nt).filter(|&k| b[k] == St::Basic).collect();
-                    self.pos_of.fill(NONE);
-                    for (p, &k) in self.head.iter().enumerate() {
-                        self.pos_of[k] = p;
-                    }
-                    match self.seed_w.take() {
-                        Some(sw) if sw.len() == self.nt => {
-                            for (p, &k) in self.head.iter().enumerate() {
-                                self.w[p] = sw[k];
-                            }
-                        }
-                        _ => self.w.fill(1.0),
-                    }
-                    self.part.ok = false;
-                    need_refactor = true;
+        if let Some(b) = basis
+            && b.len() == self.nt
+            && b.iter().filter(|&&s| s == St::Basic).count() == m
+        {
+            let same = (0..self.nt).all(|k| (b[k] == St::Basic) == (self.stat[k] == St::Basic));
+            if !same {
+                self.head = (0..self.nt).filter(|&k| b[k] == St::Basic).collect();
+                self.pos_of.fill(NONE);
+                for (p, &k) in self.head.iter().enumerate() {
+                    self.pos_of[k] = p;
                 }
-                self.stat.copy_from_slice(b);
+                match self.seed_w.take() {
+                    Some(sw) if sw.len() == self.nt => {
+                        for (p, &k) in self.head.iter().enumerate() {
+                            self.w[p] = sw[k];
+                        }
+                    }
+                    _ => self.w.fill(1.0),
+                }
+                self.part.ok = false;
+                need_refactor = true;
             }
+            self.stat.copy_from_slice(b);
         }
         for k in 0..self.nt {
             if self.stat[k] != St::Basic {
@@ -2751,7 +2756,10 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
         }
         let costs_differ = (0..self.nt).filter(|&k| self.cost[k] != self.data.c[k]).count();
-        format!("primal infeas {np} (max {mp:.2e}), dual infeas {nd} (max {md:.2e}), shifted costs {costs_differ}, bound shifts {}", self.shifts.len())
+        format!(
+            "primal infeas {np} (max {mp:.2e}), dual infeas {nd} (max {md:.2e}), shifted costs {costs_differ}, bound shifts {}",
+            self.shifts.len()
+        )
     }
 
     pub fn iterations(&self) -> u64 {

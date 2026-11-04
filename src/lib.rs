@@ -1,7 +1,7 @@
 //! A fast, pure-Rust linear and mixed-integer programming solver.
 //!
 //! ```
-//! use glpk_rs::{Model, Options, Outcome, Sense};
+//! use feasible::{Model, Options, Outcome, Sense};
 //!
 //! // maximize 10x + 6y + 4z
 //! // subject to  x +  y +  z <= 100
@@ -25,6 +25,11 @@
 //! certificates), taking every `f64` of the model as the rational it
 //! represents.
 
+// Lints that fight numerical code: index loops are the clearest form for
+// the dense and sparse linear-algebra kernels (several arrays share an
+// index), and `!(a < b)` is deliberately true when a value is NaN.
+#![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord, clippy::type_complexity)]
+
 mod basis;
 mod certify;
 mod cuts;
@@ -47,9 +52,7 @@ mod solution;
 mod solve;
 mod symmetry;
 
-pub use model::{Constr, IntoBounds, LinExpr, Model, Sense, Var};
-pub use solution::{
-    Basis, BasisStatus, Branching, Limit, Method, NodeSelection, Options, Outcome, Solution, SolveError, Stats,
-};
 #[cfg(feature = "exact")]
 pub use exact::{BigInt, BigRational, ExactOutcome, ExactSolution, ExactStats, InfeasibilityCertificate, UnboundedCertificate};
+pub use model::{Constr, IntoBounds, LinExpr, Model, Sense, Var};
+pub use solution::{Basis, BasisStatus, Branching, Limit, Method, NodeSelection, Options, Outcome, Solution, SolveError, Stats};

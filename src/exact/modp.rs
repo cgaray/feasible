@@ -49,7 +49,10 @@ pub(crate) struct LuModP {
 pub(crate) enum LuOutcome {
     Ok(LuModP),
     /// Rows and columns left without a pivot.
-    Singular { rows: Vec<usize>, cols: Vec<usize> },
+    Singular {
+        rows: Vec<usize>,
+        cols: Vec<usize>,
+    },
 }
 
 /// Factor the matrix given by its columns (`(row, value mod p)`, non-zero

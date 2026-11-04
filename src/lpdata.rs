@@ -231,7 +231,10 @@ impl LpData {
     /// scaled column space) appended after its `m` rows; the new rows get
     /// unit scale factors. Row variables of the new rows sit at indices
     /// `base.m..base.m + rows.len()`, columns follow.
-    pub fn with_rows<'r>(base: &LpData, rows: impl ExactSizeIterator<Item = (&'r [usize], &'r [f64], f64, f64)> + Clone) -> LpData {
+    pub fn with_rows<'r>(
+        base: &LpData,
+        rows: impl ExactSizeIterator<Item = (&'r [usize], &'r [f64], f64, f64)> + Clone,
+    ) -> LpData {
         let (m0, n) = (base.m, base.n);
         let k = rows.len();
         let m = m0 + k;

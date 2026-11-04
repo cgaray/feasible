@@ -144,9 +144,7 @@ pub(crate) fn gmi_from_engine(
         }
         // substitute row variables: x_i = sum_j a_ij x_j
         pi_struct.fill(0.0);
-        for jj in 0..n {
-            pi_struct[jj] = pi[m + jj];
-        }
+        pi_struct[..n].copy_from_slice(&pi[m..m + n]);
         for i in 0..m {
             if pi[i] != 0.0 {
                 for p in data.row_start[i]..data.row_start[i + 1] {
@@ -340,7 +338,13 @@ pub(crate) fn mir_cuts(model: &crate::Model, x: &[f64], lb: &[f64], ub: &[f64], 
             continue;
         }
         // an equality row is tried in both directions
-        let signs: &[f64] = if side == 0 { &[1.0, -1.0] } else if side > 0 { &[1.0] } else { &[-1.0] };
+        let signs: &[f64] = if side == 0 {
+            &[1.0, -1.0]
+        } else if side > 0 {
+            &[1.0]
+        } else {
+            &[-1.0]
+        };
         for &sign in signs {
             for &t in &touched {
                 agg[t] = 0.0;
@@ -771,14 +775,7 @@ struct Knapsack {
 
 /// Relax `sign * row <= rhs` to a binary knapsack; `None` if a non-binary
 /// column has no suitable finite bound.
-fn knapsack_relaxation(
-    row: &[(usize, f64)],
-    sign: f64,
-    rhs: f64,
-    lb: &[f64],
-    ub: &[f64],
-    is_int: &[bool],
-) -> Option<Knapsack> {
+fn knapsack_relaxation(row: &[(usize, f64)], sign: f64, rhs: f64, lb: &[f64], ub: &[f64], is_int: &[bool]) -> Option<Knapsack> {
     let mut b = rhs;
     let mut items = Vec::new();
     for &(j, a0) in row {
@@ -1091,7 +1088,7 @@ impl CliqueTable {
 /// fractional seeds, extended to maximal cliques with zero-valued literals.
 pub(crate) fn clique_cuts(ct: &CliqueTable, x: &[f64], max_cuts: usize) -> Vec<Cut> {
     let nl = ct.lit_cliques.len();
-    let val = |l: usize| if l % 2 == 0 { x[l / 2] } else { 1.0 - x[l / 2] };
+    let val = |l: usize| if l.is_multiple_of(2) { x[l / 2] } else { 1.0 - x[l / 2] };
     let mut seeds: Vec<usize> =
         (0..nl).filter(|&l| !ct.lit_cliques[l].is_empty() && (1e-6..=1.0 - 1e-6).contains(&val(l))).collect();
     seeds.sort_by(|&p, &q| val(q).total_cmp(&val(p)));
@@ -1158,8 +1155,7 @@ pub(crate) fn clique_cuts(ct: &CliqueTable, x: &[f64], max_cuts: usize) -> Vec<C
         }
         // sum_{pos} x - sum_{neg} x <= 1 - #neg, stored as ">="
         let neg = clique.iter().filter(|&&l| l % 2 == 1).count() as f64;
-        let coefs: Vec<(usize, f64)> =
-            clique.iter().map(|&l| (l / 2, if l % 2 == 0 { -1.0 } else { 1.0 })).collect();
+        let coefs: Vec<(usize, f64)> = clique.iter().map(|&l| (l / 2, if l % 2 == 0 { -1.0 } else { 1.0 })).collect();
         let efficacy = (total - 1.0) / (clique.len() as f64).sqrt();
         cuts.push(Cut { coefs, rhs: neg - 1.0, efficacy });
     }
@@ -1175,14 +1171,7 @@ pub(crate) fn clique_cuts(ct: &CliqueTable, x: &[f64], max_cuts: usize) -> Vec<C
 /// that all coefficients become even (odd ones are fixed with the closer
 /// bound) and the right-hand side odd; the cut is violated by
 /// `(1 - total slack) / 2`.
-pub(crate) fn zerohalf_cuts(
-    model: &crate::Model,
-    nrows: usize,
-    x: &[f64],
-    lb: &[f64],
-    ub: &[f64],
-    max_cuts: usize,
-) -> Vec<Cut> {
+pub(crate) fn zerohalf_cuts(model: &crate::Model, nrows: usize, x: &[f64], lb: &[f64], ub: &[f64], max_cuts: usize) -> Vec<Cut> {
     let n = model.cols.len();
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let integral = |v: f64| (v - v.round()).abs() <= 1e-9 * (1.0 + v.abs());
@@ -1279,9 +1268,8 @@ pub(crate) fn zerohalf_cuts(
             break;
         }
         let (w, bit) = (c / 64, 1u64 << (c % 64));
-        let piv = (0..zr.len())
-            .filter(|&k| alive[k] && zr[k].bits[w] & bit != 0)
-            .min_by(|&p, &q| zr[p].slack.total_cmp(&zr[q].slack));
+        let piv =
+            (0..zr.len()).filter(|&k| alive[k] && zr[k].bits[w] & bit != 0).min_by(|&p, &q| zr[p].slack.total_cmp(&zr[q].slack));
         let Some(p) = piv else { continue };
         alive[p] = false;
         let (pbits, prhs, pslack, prows) = (zr[p].bits.clone(), zr[p].rhs, zr[p].slack, zr[p].rows.clone());
@@ -1381,8 +1369,7 @@ pub(crate) fn zerohalf_cuts(
             }
         }
         let odd_rhs = (rhs.round() as i64).rem_euclid(2) == 1;
-        let coefs: Vec<(usize, f64)> =
-            touched.iter().filter(|&&j| dense[j] != 0.0).map(|&j| (j, dense[j] / 2.0)).collect();
+        let coefs: Vec<(usize, f64)> = touched.iter().filter(|&&j| dense[j] != 0.0).map(|&j| (j, dense[j] / 2.0)).collect();
         for &j in &touched {
             dense[j] = 0.0;
             mark[j] = false;
@@ -1950,7 +1937,14 @@ impl MultiNetwork {
 /// which is strengthened by c-MIR. Sets: all subsets when there are few
 /// physical nodes, otherwise connected sets of up to three nodes and their
 /// complements.
-pub(crate) fn cutset_mir_cuts(net: &MultiNetwork, x: &[f64], lb: &[f64], ub: &[f64], is_int: &[bool], max_cuts: usize) -> Vec<Cut> {
+pub(crate) fn cutset_mir_cuts(
+    net: &MultiNetwork,
+    x: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    is_int: &[bool],
+    max_cuts: usize,
+) -> Vec<Cut> {
     let n = x.len();
     let np = net.nphys;
     let mut sets: Vec<Vec<bool>> = Vec::new();
@@ -2092,7 +2086,14 @@ pub(crate) fn cutset_mir_cuts(net: &MultiNetwork, x: &[f64], lb: &[f64], ub: &[f
 /// lambda - w(T)` for the uncovered items `T`. Other columns are relaxed by
 /// their bounds; the cover is grown by decreasing LP value and the most
 /// violated prefix is kept.
-pub(crate) fn mixed_cover_cuts(model: &crate::Model, nrows: usize, x: &[f64], lb: &[f64], ub: &[f64], max_cuts: usize) -> Vec<Cut> {
+pub(crate) fn mixed_cover_cuts(
+    model: &crate::Model,
+    nrows: usize,
+    x: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    max_cuts: usize,
+) -> Vec<Cut> {
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let rows = row_lists(model, nrows);
     let mut cuts = Vec::new();
@@ -2208,11 +2209,11 @@ impl SepData {
 }
 
 /// Whether a cut family is enabled: all are, unless the environment variable
-/// `GLPK_RS_CUTS` lists the enabled ones (`gmi,mir,cover,mixedcover,clique,zerohalf,dicut,cutset`; for
+/// `FEASIBLE_CUTS` lists the enabled ones (`gmi,mir,cover,mixedcover,clique,zerohalf,dicut,cutset`; for
 /// experiments).
 fn family_enabled(name: &str) -> bool {
     static SET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    SET.get_or_init(|| std::env::var("GLPK_RS_CUTS").ok()).as_deref().is_none_or(|s| s.split(',').any(|f| f == name))
+    SET.get_or_init(|| std::env::var("FEASIBLE_CUTS").ok()).as_deref().is_none_or(|s| s.split(',').any(|f| f == name))
 }
 
 /// One round of separation of all cut families at an LP optimum. `data`,
@@ -2260,7 +2261,7 @@ pub(crate) fn separate_global(
 ) -> Vec<Cut> {
     let mut new = Vec::new();
     let cap = 100;
-    let prof = std::env::var_os("GLPK_RS_SEP_PROF").is_some();
+    let prof = std::env::var_os("FEASIBLE_SEP_PROF").is_some();
     let mut run = |name: &str, f: &mut dyn FnMut() -> Vec<Cut>| {
         if family_enabled(name) {
             let t = std::time::Instant::now();
@@ -2291,7 +2292,7 @@ pub(crate) fn separate_global(
 /// budget of three times `nnz` (the original matrix size) added non-zeros, so that the
 /// node LPs stay cheap (cf. Achterberg 2007; Wesselmann & Stuhl 2012).
 pub(crate) fn select(cuts: Vec<Cut>, n: usize, nnz: usize, max_cuts: usize) -> Vec<Cut> {
-    let dense_limit = std::env::var("GLPK_RS_CUT_DENSITY")
+    let dense_limit = std::env::var("FEASIBLE_CUT_DENSITY")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .map_or(n / 10, |f| (f * n as f64) as usize)
@@ -2456,7 +2457,10 @@ pub(crate) mod tests {
                 }
                 for bin in 0..nbins {
                     for _ in 0..rng.int(1, 2) {
-                        let s = m.add_var((rng.int(0, 1) as f64, if rng.chance(0.3) { 20.0 } else { f64::INFINITY }), rng.int(1, 3) as f64);
+                        let s = m.add_var(
+                            (rng.int(0, 1) as f64, if rng.chance(0.3) { 20.0 } else { f64::INFINITY }),
+                            rng.int(1, 3) as f64,
+                        );
                         let mut e = LinExpr::new();
                         for it in &x {
                             let a = rng.int(1, 9) as f64 + if rng.chance(0.3) { 0.3 } else { 0.0 };
@@ -2529,7 +2533,15 @@ pub(crate) mod tests {
                     let (src, dst) = (rng.int(0, 2) as usize, rng.int(0, 2) as usize);
                     let q = rng.int(1, 6) as f64;
                     for (v, e) in std::mem::take(&mut rows[k]).into_iter().enumerate() {
-                        let d = if src == dst { 0.0 } else if v == dst { q } else if v == src { -q } else { 0.0 };
+                        let d = if src == dst {
+                            0.0
+                        } else if v == dst {
+                            q
+                        } else if v == src {
+                            -q
+                        } else {
+                            0.0
+                        };
                         match rng.int(0, 3) {
                             0 if d > 0.0 => m.add_constr(e, d..),
                             1 if d < 0.0 => m.add_constr(e, ..=d),

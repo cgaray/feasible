@@ -5,8 +5,8 @@ use std::time::Instant;
 use crate::lpdata::LpData;
 use crate::mip;
 use crate::mip_presolve;
-use crate::presolve;
 use crate::model::Model;
+use crate::presolve;
 use crate::simplex::{LpParams, LpResult, LpStatus, solve_lp};
 use crate::solution::{Basis, BasisStatus, Limit, Options, Outcome, Solution, SolveError, Stats};
 
@@ -21,10 +21,8 @@ impl Model {
             t => t,
         };
         let is_lp = !self.has_integers() || opts.relax_integrality;
-        if !is_lp {
-            if let Some(start) = opts.mip_start.as_ref() {
-                return self.solve_from_start(start, opts);
-            }
+        if !is_lp && let Some(start) = opts.mip_start.as_ref() {
+            return self.solve_from_start(start, opts);
         }
         if opts.concurrent && is_lp && threads > 1 && opts.warm_start.is_none() && self.num_constrs() + self.num_vars() >= 1000 {
             // dual simplex vs barrier + crossover (wider races with extra
@@ -116,12 +114,8 @@ impl Model {
                 }
             }
         };
-        let stats = |res: &LpResult| Stats {
-            iterations: res.iterations,
-            nodes: 0,
-            solve_time: start.elapsed(),
-            best_bound: f64::NAN,
-        };
+        let stats =
+            |res: &LpResult| Stats { iterations: res.iterations, nodes: 0, solve_time: start.elapsed(), best_bound: f64::NAN };
         Ok(match res.status {
             LpStatus::Optimal => {
                 let mut st = stats(&res);
@@ -203,7 +197,8 @@ impl Model {
             let mut first: Option<Result<Outcome, SolveError>> = None;
             let mut fallback: Option<Result<Outcome, SolveError>> = None;
             for (_, r) in rx.iter() {
-                let interrupted = matches!(r, Ok(Outcome::Stopped { limit: crate::Limit::Time, .. })) && flag.load(Ordering::SeqCst);
+                let interrupted =
+                    matches!(r, Ok(Outcome::Stopped { limit: crate::Limit::Time, .. })) && flag.load(Ordering::SeqCst);
                 if first.is_none() && !interrupted && r.is_ok() {
                     flag.store(true, Ordering::SeqCst);
                     first = Some(r);

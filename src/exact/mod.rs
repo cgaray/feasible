@@ -396,7 +396,7 @@ impl Model {
     /// relaxation.
     ///
     /// ```
-    /// use glpk_rs::{BigRational, BigInt, Model, Options, Sense};
+    /// use feasible::{BigRational, BigInt, Model, Options, Sense};
     ///
     /// let mut m = Model::new(Sense::Maximize);
     /// let x = m.add_var(0.0.., 10.0);
@@ -421,9 +421,7 @@ impl Model {
         let first = model.solve(&Options { warm_start: None, relax_integrality: true, ..opts.clone() });
         ctx.stats.float_solves += 1;
         let mut hint = match first {
-            Ok(Outcome::Optimal(sol)) => {
-                Hint::Optimal(sol.basis.as_ref().and_then(|b| crate::solve::internal_basis(&model, b)))
-            }
+            Ok(Outcome::Optimal(sol)) => Hint::Optimal(sol.basis.as_ref().and_then(|b| crate::solve::internal_basis(&model, b))),
             Ok(Outcome::Infeasible) => Hint::Infeasible,
             Ok(Outcome::Unbounded) => Hint::Unbounded,
             Ok(Outcome::Stopped { limit, .. }) => return Ok(ExactOutcome::Stopped(limit)),

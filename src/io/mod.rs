@@ -14,7 +14,10 @@ pub use mps::MpsFormat;
 pub enum Error {
     Io(std::io::Error),
     /// Syntax or semantic error at the given (1-based) line.
-    Parse { line: usize, msg: String },
+    Parse {
+        line: usize,
+        msg: String,
+    },
 }
 
 impl fmt::Display for Error {

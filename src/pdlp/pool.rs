@@ -49,9 +49,7 @@ impl<'s> Pool<'s> {
         let mut workers = Vec::new();
         for t in 1..threads.max(1) {
             let sh = shared;
-            let h = std::thread::Builder::new()
-                .name(format!("glpk-rs-pdlp-{t}"))
-                .spawn_scoped(scope, move || worker(sh, t));
+            let h = std::thread::Builder::new().name(format!("feasible-pdlp-{t}")).spawn_scoped(scope, move || worker(sh, t));
             match h {
                 Ok(h) => workers.push(h.thread().clone()),
                 Err(_) => break,

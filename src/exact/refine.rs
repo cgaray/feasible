@@ -41,10 +41,12 @@ use std::collections::HashMap;
 
 use num_bigint::BigInt;
 
-use super::basic::{ExactPoint, Kernel, KernelOutcome, Step, dual_violation, exact_pivot, normalize_statuses, shifted, violations};
+use super::ExactStats;
+use super::basic::{
+    ExactPoint, Kernel, KernelOutcome, Step, dual_violation, exact_pivot, normalize_statuses, shifted, violations,
+};
 use super::dy::Dy;
 use super::verify;
-use super::ExactStats;
 use crate::lpdata::LpData;
 use crate::simplex::{LpParams, LpResult, LpStatus, solve_lp};
 use crate::solution::{BasisStatus as St, Limit, SolveError};
@@ -201,7 +203,7 @@ impl Refiner<'_> {
             let shift_ref = shift.as_ref().map(|(c, d): &(Vec<Dy>, BigInt)| (&c[..], d));
             let mut pt = ker.basic_solution(self.ex, &stat, shift_ref).map_err(SolveError::Numerical)?;
             self.stats.exact_time += t.elapsed();
-            if self.verbose && std::env::var_os("GLPK_RS_EXACT_DEBUG").is_some() {
+            if self.verbose && std::env::var_os("FEASIBLE_EXACT_DEBUG").is_some() {
                 eprintln!(
                     "exact: kernel {} solved in {:.3}s (denominators {} / {} bits)",
                     ker.size(),
@@ -319,9 +321,7 @@ impl Refiner<'_> {
             }
             match r.status {
                 LpStatus::Optimal => {}
-                LpStatus::Infeasible | LpStatus::Unbounded | LpStatus::IterationLimit
-                    if r.iterations < saved =>
-                {
+                LpStatus::Infeasible | LpStatus::Unbounded | LpStatus::IterationLimit if r.iterations < saved => {
                     // the corrected LP is the original one in disguise, so
                     // this claim concerns a basis that is nearly optimal:
                     // settle it with exact pivots, which either reach the

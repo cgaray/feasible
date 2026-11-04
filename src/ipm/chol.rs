@@ -586,6 +586,9 @@ fn gemm_nt_sub(a: &[f64], lda: usize, ar: usize, mr: usize, br: usize, q: usize,
                         // SAFETY: packed buffers have kd*MR / kd*NR entries,
                         // the C block lies within the asserted bounds, and
                         // concurrent calls write disjoint row blocks.
+                        // (rebinding makes the closure capture the whole
+                        // Send wrapper, not its raw-pointer field)
+                        #[allow(clippy::redundant_locals)]
                         unsafe {
                             let cp = cp;
                             kernel_8x4(ap.as_ptr(), bp.as_ptr().add(jb * kd * NR), kd, cp.0.add(i + jb * NR * ldc), ldc)
@@ -650,7 +653,7 @@ unsafe impl Sync for SendPtr {}
 fn threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        if let Some(n) = std::env::var("GLPK_RS_IPM_THREADS").ok().and_then(|s| s.parse().ok()) {
+        if let Some(n) = std::env::var("FEASIBLE_IPM_THREADS").ok().and_then(|s| s.parse().ok()) {
             return n;
         }
         std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4)

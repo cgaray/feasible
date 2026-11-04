@@ -157,6 +157,7 @@ pub(crate) struct Factored {
     lu: LuModP,
 }
 
+#[allow(clippy::large_enum_variant)] // built once per factorization
 pub(crate) enum FactorOutcome {
     Ok(Factored),
     Singular { rows: Vec<usize>, cols: Vec<usize> },
@@ -270,10 +271,10 @@ impl Factored {
                 }
                 for dbound in splits {
                     let nbound = &half / &dbound;
-                    if let Some(sol) = reconstruct(&acc, &modulus, &nbound, &dbound) {
-                        if self.check(&sol, b, trans) {
-                            return Ok(sol);
-                        }
+                    if let Some(sol) = reconstruct(&acc, &modulus, &nbound, &dbound)
+                        && self.check(&sol, b, trans)
+                    {
+                        return Ok(sol);
                     }
                 }
                 if iter >= max_iter {
@@ -384,10 +385,7 @@ fn reconstruct(acc: &[BigInt], modulus: &BigInt, nbound: &BigInt, dbound: &BigIn
         dens.push(den.clone());
         parts.push((n, dens.len() - 1));
     }
-    let num = parts
-        .into_iter()
-        .map(|(n, v)| if v + 1 == dens.len() { n } else { n * (&den / &dens[v]) })
-        .collect();
+    let num = parts.into_iter().map(|(n, v)| if v + 1 == dens.len() { n } else { n * (&den / &dens[v]) }).collect();
     Some(RatSol { num, den })
 }
 

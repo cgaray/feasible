@@ -1,24 +1,69 @@
-//! Command-line solver.
-//!
-//! ```text
-//! solve FILE [--time-limit SECS] [--seed N] [--relax] [--barrier] [--pdlp] [--fixed-mps] [--verbose] [--print-solution] [--exact]
-//! ```
-//!
-//! `--exact` (needs the `exact` cargo feature) solves an LP exactly in
-//! rational arithmetic and prints the exact objective as a fraction and as
-//! an `f64`.
-//!
-//! FILE may be `.mps`, `.lp`, or either compressed with gzip (`.gz`).
-//! Prints `status:`, `objective:`, `time:` (solve only) and `parse_time:` lines.
+//! The `feasible` command: solve an LP or MIP from an MPS or LP file.
+//! Run `feasible --help` for the options (see `HELP` below).
 
 use std::io::Read;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
-use glpk_rs::io::{MpsFormat, lp, mps};
-use glpk_rs::{Limit, Method, Options, Outcome};
+use feasible::io::{MpsFormat, lp, mps};
+use feasible::{Limit, Method, Options, Outcome};
+
+const HELP: &str = "\
+feasible: solve a linear or mixed-integer program
+
+USAGE:
+    feasible FILE [OPTIONS]
+
+FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed
+(.mps, .lp, .mps.gz, .lp.gz; .gz files are read through the system `gzip`).
+
+OPTIONS:
+    --time-limit SECS   stop after SECS seconds (reports the best solution found)
+    --threads N         threads to use (default: all cores; 1 = fully serial)
+    --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)
+    --node-limit N      stop the MIP search after N nodes
+    --relax             ignore integrality (solve the LP relaxation)
+    --barrier           solve LPs with the interior-point method (+ crossover)
+    --pdlp              solve LPs with the first-order PDLP method (+ crossover)
+    --no-presolve       do not simplify the model before solving
+    --no-concurrent     do not race LP methods in parallel
+    --no-symmetry       do not detect and exploit MIP symmetry
+    --exact             solve an LP exactly in rational arithmetic
+                        (binaries built with the `exact` feature)
+    --fixed-mps         read FILE as fixed-format MPS
+    --print-solution    print the non-zero variable values
+    --check             print constraint and bound violations of the solution
+    --verbose           print solver progress to stderr
+    -h, --help          print this help
+    -V, --version       print the version
+
+OUTPUT:
+    status: optimal | infeasible | unbounded | time_limit | node_limit | ...
+    objective: ...      (when a solution is available)
+    iterations, nodes, time (solve seconds), parse_time
+
+EXIT STATUS:
+    0 when the solver finished (whatever the status), 1 on a read or solver
+    error, 2 on invalid arguments.
+";
+
+/// The value of an option that takes one, or an error message.
+fn value<T: std::str::FromStr>(it: &mut std::slice::Iter<String>, flag: &str) -> Result<T, String> {
+    let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+    v.parse().map_err(|_| format!("invalid value for {flag}: {v}"))
+}
 
 fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(msg) => {
+            eprintln!("feasible: {msg}\nrun `feasible --help` for usage");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run() -> Result<ExitCode, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut file = None;
     let mut opts = Options::default();
@@ -29,10 +74,23 @@ fn main() -> ExitCode {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            "-V" | "--version" => {
+                println!("feasible {}", env!("CARGO_PKG_VERSION"));
+                return Ok(ExitCode::SUCCESS);
+            }
             "--time-limit" => {
-                let secs: f64 = it.next().and_then(|s| s.parse().ok()).expect("--time-limit needs seconds");
+                let secs: f64 = value(&mut it, a)?;
+                if !(secs >= 0.0 && secs.is_finite()) {
+                    return Err(format!("invalid value for --time-limit: {secs}"));
+                }
                 opts.time_limit = Some(Duration::from_secs_f64(secs));
             }
+            "--mip-gap" => opts.mip_gap = value(&mut it, a)?,
+            "--node-limit" => opts.node_limit = Some(value(&mut it, a)?),
             "--relax" => opts.relax_integrality = true,
             "--barrier" => {
                 opts.method = Method::Barrier;
@@ -48,17 +106,17 @@ fn main() -> ExitCode {
             "--threads" => {
                 // total thread budget: MIP workers and the threads of one LP
                 // solve (PAMI helpers); 1 means fully serial
-                let t: usize = it.next().and_then(|s| s.parse().ok()).expect("--threads needs a number");
+                let t: usize = value(&mut it, a)?;
                 opts.threads = t;
                 opts.lp_threads = t;
             }
             "--cutoff" => {
                 // objective cutoff (for experiments: e.g. the known optimum)
-                opts.cutoff = Some(it.next().and_then(|s| s.parse().ok()).expect("--cutoff needs a value"));
+                opts.cutoff = Some(value(&mut it, a)?);
             }
             "--seed" => {
                 // perturbation seed of the dual simplex (iteration-count variance studies)
-                opts.lp_seed = it.next().and_then(|s| s.parse().ok()).expect("--seed needs a number");
+                opts.lp_seed = value(&mut it, a)?;
             }
             "--fixed-mps" => fixed = true,
             "--verbose" => opts.verbose = true,
@@ -66,23 +124,17 @@ fn main() -> ExitCode {
             "--check" => check = true,
             "--exact" => exact = true,
             f if !f.starts_with("--") => file = Some(f.to_string()),
-            other => {
-                eprintln!("unknown option {other}");
-                return ExitCode::from(2);
-            }
+            other => return Err(format!("unknown option {other}")),
         }
     }
-    let Some(file) = file else {
-        eprintln!("usage: solve FILE [--time-limit SECS] [--relax] [--barrier] [--pdlp] [--fixed-mps] [--verbose] [--print-solution]");
-        return ExitCode::from(2);
-    };
+    let Some(file) = file else { return Err("no input file".into()) };
 
     let t0 = Instant::now();
     let (text, name) = match read_text(&file) {
         Ok(x) => x,
         Err(e) => {
             println!("status: error\nmessage: {e}");
-            return ExitCode::from(1);
+            return Ok(ExitCode::from(1));
         }
     };
     let parsed = if name.to_ascii_lowercase().ends_with(".lp") {
@@ -94,7 +146,7 @@ fn main() -> ExitCode {
         Ok(m) => m,
         Err(e) => {
             println!("status: error\nmessage: {e}");
-            return ExitCode::from(1);
+            return Ok(ExitCode::from(1));
         }
     };
     let parse_time = t0.elapsed().as_secs_f64();
@@ -110,7 +162,7 @@ fn main() -> ExitCode {
     }
 
     if exact {
-        return solve_exact(&model, &opts, parse_time);
+        return Ok(solve_exact(&model, &opts, parse_time));
     }
     let t1 = Instant::now();
     let outcome = model.solve(&opts);
@@ -119,7 +171,7 @@ fn main() -> ExitCode {
         Ok(o) => o,
         Err(e) => {
             println!("status: error\nmessage: {e}\ntime: {solve_time:.6}\nparse_time: {parse_time:.6}");
-            return ExitCode::from(1);
+            return Ok(ExitCode::from(1));
         }
     };
     let status = match &outcome {
@@ -138,29 +190,25 @@ fn main() -> ExitCode {
     }
     println!("time: {solve_time:.6}");
     println!("parse_time: {parse_time:.6}");
-    if check {
-        if let Some(sol) = outcome.solution() {
-            report_violations(&model, sol);
-        }
+    if check && let Some(sol) = outcome.solution() {
+        report_violations(&model, sol);
     }
-    if print_solution {
-        if let Some(sol) = outcome.solution() {
-            for v in model.vars() {
-                let x = sol[v];
-                if x != 0.0 {
-                    let name = model.var_name(v).map(str::to_string).unwrap_or_else(|| format!("x{}", v.index()));
-                    println!("{name} {x}");
-                }
+    if print_solution && let Some(sol) = outcome.solution() {
+        for v in model.vars() {
+            let x = sol[v];
+            if x != 0.0 {
+                let name = model.var_name(v).map(str::to_string).unwrap_or_else(|| format!("x{}", v.index()));
+                println!("{name} {x}");
             }
         }
     }
-    ExitCode::SUCCESS
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `--exact`: exact rational solve (needs the `exact` cargo feature).
 #[cfg(feature = "exact")]
-fn solve_exact(model: &glpk_rs::Model, opts: &Options, parse_time: f64) -> ExitCode {
-    use glpk_rs::ExactOutcome;
+fn solve_exact(model: &feasible::Model, opts: &Options, parse_time: f64) -> ExitCode {
+    use feasible::ExactOutcome;
     let t1 = Instant::now();
     let outcome = model.solve_exact(opts);
     let solve_time = t1.elapsed().as_secs_f64();
@@ -168,7 +216,7 @@ fn solve_exact(model: &glpk_rs::Model, opts: &Options, parse_time: f64) -> ExitC
         Ok(ExactOutcome::Optimal(sol)) => {
             println!("status: optimal");
             let obj = sol.objective();
-            let digits = |v: &glpk_rs::BigInt| (v.bits() as f64 * std::f64::consts::LOG10_2).ceil() as u64;
+            let digits = |v: &feasible::BigInt| (v.bits() as f64 * std::f64::consts::LOG10_2).ceil() as u64;
             let (nd, dd) = (digits(obj.numer()), digits(obj.denom()));
             if nd + dd > 400 {
                 println!("objective_exact: <~{nd}-digit numerator> / <~{dd}-digit denominator>");
@@ -210,8 +258,8 @@ fn solve_exact(model: &glpk_rs::Model, opts: &Options, parse_time: f64) -> ExitC
 }
 
 #[cfg(not(feature = "exact"))]
-fn solve_exact(_: &glpk_rs::Model, _: &Options, _: f64) -> ExitCode {
-    eprintln!("--exact needs the `exact` feature (cargo run --features exact --example solve)");
+fn solve_exact(_: &feasible::Model, _: &Options, _: f64) -> ExitCode {
+    eprintln!("--exact needs the `exact` feature (cargo run --features exact --bin feasible)");
     ExitCode::from(2)
 }
 
@@ -227,16 +275,14 @@ fn read_text(path: &str) -> Result<(String, String), String> {
         Ok((text, stripped.to_string()))
     } else {
         let mut s = String::new();
-        std::fs::File::open(path)
-            .and_then(|mut f| f.read_to_string(&mut s))
-            .map_err(|e| format!("{path}: {e}"))?;
+        std::fs::File::open(path).and_then(|mut f| f.read_to_string(&mut s)).map_err(|e| format!("{path}: {e}"))?;
         Ok((s, path.to_string()))
     }
 }
 
 /// Print the largest bound and constraint violations (absolute and relative)
 /// and, for LP solutions, dual sign violations, all on the unscaled model.
-fn report_violations(model: &glpk_rs::Model, sol: &glpk_rs::Solution) {
+fn report_violations(model: &feasible::Model, sol: &feasible::Solution) {
     let x = sol.values();
     let act = model.eval_activities(x);
     let viol = |v: f64, l: f64, u: f64| (l - v).max(v - u).max(0.0);
@@ -255,9 +301,9 @@ fn report_violations(model: &glpk_rs::Model, sol: &glpk_rs::Solution) {
     }
     println!("check_bound_viol: {bv:.3e} (rel {bvr:.3e})");
     println!("check_row_viol: {rv:.3e} (rel {rvr:.3e})");
-    if sol.dual(glpk_rs::Constr::from_index(0)).is_some() || model.num_constrs() == 0 {
+    if sol.dual(feasible::Constr::from_index(0)).is_some() || model.num_constrs() == 0 {
         // dual: d_j = c_j - sum a_ij y_i must have the right sign at bounds
-        let sgn = if model.sense() == glpk_rs::Sense::Minimize { 1.0 } else { -1.0 };
+        let sgn = if model.sense() == feasible::Sense::Minimize { 1.0 } else { -1.0 };
         let mut dv = 0.0f64;
         let mut gap_terms = 0.0f64;
         for v in model.vars() {

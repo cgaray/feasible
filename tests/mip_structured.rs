@@ -4,7 +4,9 @@
 //! continuous ones. Every combination of cuts and presolve must agree: an
 //! invalid cut or MIP presolve reduction shows up as a wrong optimum.
 
-use glpk_rs::{LinExpr, Model, Options, Outcome, Sense, Var};
+#![allow(clippy::needless_range_loop)] // index loops over several arrays at once
+
+use feasible::{LinExpr, Model, Options, Outcome, Sense, Var};
 
 struct Rng(u64);
 
@@ -214,7 +216,15 @@ fn network_loading(rng: &mut Rng) -> Model {
         let (src, dst) = (rng.int(0, 2) as usize, rng.int(0, 2) as usize);
         let q = rng.int(1, 6) as f64;
         for (v, e) in row.into_iter().enumerate() {
-            let d = if src == dst { 0.0 } else if v == dst { q } else if v == src { -q } else { 0.0 };
+            let d = if src == dst {
+                0.0
+            } else if v == dst {
+                q
+            } else if v == src {
+                -q
+            } else {
+                0.0
+            };
             m.add_constr(e, d..=d);
         }
     }
@@ -448,10 +458,10 @@ fn check_family_with(name: &str, seed: u64, trials: usize, generate: fn(&mut Rng
     let mut rng = Rng(seed);
     for trial in 0..trials {
         let model = generate(&mut rng);
-        if let Ok(path) = std::env::var("DUMP_TRIAL") {
-            if path.ends_with(&format!("{name}-{trial}.mps")) {
-                std::fs::write(&path, glpk_rs::io::mps::to_string(&model, glpk_rs::io::MpsFormat::Free)).unwrap();
-            }
+        if let Ok(path) = std::env::var("DUMP_TRIAL")
+            && path.ends_with(&format!("{name}-{trial}.mps"))
+        {
+            std::fs::write(&path, feasible::io::mps::to_string(&model, feasible::io::MpsFormat::Free)).unwrap();
         }
         let expected = brute_force(&model);
         for &(cuts, presolve, symmetry) in combos {
@@ -508,8 +518,14 @@ fn network_loading_mips_match_brute_force() {
 }
 
 /// Symmetry handling on and off (with and without cuts and presolve).
-const SYM_COMBOS: [(bool, bool, bool); 6] =
-    [(true, true, true), (false, false, true), (true, false, true), (false, true, true), (true, true, false), (false, false, false)];
+const SYM_COMBOS: [(bool, bool, bool); 6] = [
+    (true, true, true),
+    (false, false, true),
+    (true, false, true),
+    (false, true, true),
+    (true, true, false),
+    (false, false, false),
+];
 
 #[test]
 fn symmetric_bin_packing_matches_brute_force() {

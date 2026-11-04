@@ -531,7 +531,8 @@ fn automorphisms(g: &Graph, budget: Budget) -> (Vec<Vec<u32>>, bool) {
     if !has_col_cell {
         return (Vec::new(), false);
     }
-    let mut s = Search { g, rf, path: vec![p], targets: Vec::new(), lefts: Vec::new(), traces: Vec::new(), budget, aborted: false };
+    let mut s =
+        Search { g, rf, path: vec![p], targets: Vec::new(), lefts: Vec::new(), traces: Vec::new(), budget, aborted: false };
     // left path (the stored partitions are bounded in memory)
     const MAX_STORED: usize = 12_000_000;
     loop {
@@ -1055,7 +1056,13 @@ fn orbitope(gens: &[Vec<usize>], gk: &[usize]) -> Option<Vec<Vec<usize>>> {
         let c2 = (0..q).find(|&c| r[c] == g[r[c1]])?;
         for row in &x {
             for c in 0..q {
-                let want = if c == c1 { row[c2] } else if c == c2 { row[c1] } else { row[c] };
+                let want = if c == c1 {
+                    row[c2]
+                } else if c == c2 {
+                    row[c1]
+                } else {
+                    row[c]
+                };
                 if g[row[c]] != want {
                     return None;
                 }
@@ -1315,10 +1322,10 @@ mod tests {
         let mut x = vec![0.0; m.num_vars()];
         for line in sol.lines() {
             let mut it = line.split_whitespace();
-            if let (Some(name), Some(v), None) = (it.next(), it.next(), it.next()) {
-                if let (Some(var), Ok(v)) = (m.var_by_name(name), v.parse::<f64>()) {
-                    x[var.index()] = v;
-                }
+            if let (Some(name), Some(v), None) = (it.next(), it.next(), it.next())
+                && let (Some(var), Ok(v)) = (m.var_by_name(name), v.parse::<f64>())
+            {
+                x[var.index()] = v;
             }
         }
         let s = detect(&m).unwrap();
@@ -1429,11 +1436,12 @@ mod tests {
                 true
             };
             let feasible = |lb: &[f64], ub: &[f64]| {
-                (0..16u32).filter(|bits| {
-                    let x: Vec<f64> = (0..4).map(|v| ((bits >> v) & 1) as f64).collect();
-                    (0..4).all(|v| x[v] >= lb[v] && x[v] <= ub[v]) && lex_ok(&x)
-                })
-                .collect::<Vec<_>>()
+                (0..16u32)
+                    .filter(|bits| {
+                        let x: Vec<f64> = (0..4).map(|v| ((bits >> v) & 1) as f64).collect();
+                        (0..4).all(|v| x[v] >= lb[v] && x[v] <= ub[v]) && lex_ok(&x)
+                    })
+                    .collect::<Vec<_>>()
             };
             let before = feasible(&lb, &ub);
             let (mut l2, mut u2) = (lb.clone(), ub.clone());

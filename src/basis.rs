@@ -19,7 +19,10 @@ pub(crate) enum Factorization {
     Ok(BasisInverse),
     /// Basis is singular: lists basis positions whose columns are dependent and
     /// rows that were left without a pivot (same length).
-    Singular { bad_positions: Vec<usize>, free_rows: Vec<usize> },
+    Singular {
+        bad_positions: Vec<usize>,
+        free_rows: Vec<usize>,
+    },
 }
 
 const PIVOT_TOL: f64 = 1e-11;

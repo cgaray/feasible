@@ -33,6 +33,7 @@
 mod amd;
 mod chol;
 pub(crate) mod crossover;
+#[allow(clippy::module_inception)] // the IPM iteration itself; mod.rs is the driver
 mod ipm;
 mod normal;
 
@@ -176,11 +177,7 @@ impl Problem {
 }
 
 /// Solve an LP with the barrier method followed by crossover.
-pub(crate) fn solve(
-    data: &LpData,
-    params: &LpParams,
-    col_bounds: Option<(&[f64], &[f64])>,
-) -> Result<LpResult, SolveError> {
+pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64], &[f64])>) -> Result<LpResult, SolveError> {
     let start = Instant::now();
     let (m0, n0) = (data.m, data.n);
     let mut lb = data.lb.clone();
@@ -189,7 +186,7 @@ pub(crate) fn solve(
         lb[m0..].copy_from_slice(l);
         ub[m0..].copy_from_slice(u);
     }
-    let verbose = std::env::var_os("GLPK_RS_IPM_DEBUG").is_some();
+    let verbose = std::env::var_os("FEASIBLE_IPM_DEBUG").is_some();
     let prob = Problem::new(data, &lb, &ub);
     let run = match &prob {
         Some(p) if p.m > 0 && p.n > 0 && (0..p.n).any(|j| p.l[j].is_finite() || p.u[j].is_finite()) => {
@@ -202,12 +199,7 @@ pub(crate) fn solve(
     };
     let p = prob.as_ref().unwrap();
     if verbose {
-        eprintln!(
-            "ipm: {:?} after {} iterations, {:.3}s",
-            res.status,
-            res.iterations,
-            start.elapsed().as_secs_f64()
-        );
+        eprintln!("ipm: {:?} after {} iterations, {:.3}s", res.status, res.iterations, start.elapsed().as_secs_f64());
     }
     if res.status == ipm::Status::Abandoned {
         // Racing: step aside and leave the machine to the simplex. (Handing
@@ -235,10 +227,8 @@ pub(crate) fn solve(
     }
     if res.status == ipm::Status::Failed {
         let r = simplex(data, params, col_bounds, None, res.iterations as u64);
-        if verbose {
-            if let Ok(r) = &r {
-                eprintln!("simplex fallback: {:?}", r.status);
-            }
+        if verbose && let Ok(r) = &r {
+            eprintln!("simplex fallback: {:?}", r.status);
         }
         return r;
     }
@@ -279,10 +269,8 @@ pub(crate) fn solve(
         eprintln!("crossover: {:.3}s", t1.elapsed().as_secs_f64());
     }
     let r = simplex(data, params, col_bounds, Some(&basis), res.iterations as u64);
-    if verbose {
-        if let Ok(r) = &r {
-            eprintln!("simplex clean-up: {:?}, {} iterations total, {:.3}s", r.status, r.iterations, start.elapsed().as_secs_f64());
-        }
+    if verbose && let Ok(r) = &r {
+        eprintln!("simplex clean-up: {:?}, {} iterations total, {:.3}s", r.status, r.iterations, start.elapsed().as_secs_f64());
     }
     r
 }
@@ -308,7 +296,7 @@ fn simplex(
             return Err(SolveError::Numerical("no acceptable pivot in the dual simplex".into()));
         }
     };
-    if std::env::var_os("GLPK_RS_DEBUG").is_some() {
+    if std::env::var_os("FEASIBLE_DEBUG").is_some() {
         eprintln!("engine: {status:?} iterations={} {:?}", e.iterations(), e.diag);
         eprintln!("final: {}", e.quality());
     }

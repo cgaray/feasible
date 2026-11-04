@@ -27,8 +27,8 @@
 //! method removes the (small) remaining infeasibilities of the original one.
 
 use crate::lpdata::LpData;
-use crate::simplex::LpParams;
 use crate::lu::{LuFactor, SparseVec};
+use crate::simplex::LpParams;
 use crate::solution::BasisStatus as St;
 
 const NONE: usize = usize::MAX;
@@ -173,10 +173,7 @@ impl<'a> Cross<'a> {
     fn classify(&mut self) {
         for k in 0..self.nt {
             let (l, u, x, d) = (self.lb[k], self.ub[k], self.x[k], self.d[k]);
-            if l == u {
-                self.fixed[k] = 1;
-                self.x[k] = l;
-            } else if d > DFIX && l.is_finite() && x - l <= d {
+            if l == u || (d > DFIX && l.is_finite() && x - l <= d) {
                 self.fixed[k] = 1;
                 self.x[k] = l;
             } else if d < -DFIX && u.is_finite() && u - x <= -d {
@@ -225,10 +222,8 @@ impl<'a> Cross<'a> {
         let (m, nt) = (self.m, self.nt);
         // free variables away from their bounds, by decreasing distance
         // relative to the (original) reduced cost
-        let mut cand: Vec<(f64, usize)> = (0..nt)
-            .filter(|&k| self.fixed[k] == 0 && self.dist(k) > self.ptol(self.x[k]))
-            .map(|k| (self.dist(k), k))
-            .collect();
+        let mut cand: Vec<(f64, usize)> =
+            (0..nt).filter(|&k| self.fixed[k] == 0 && self.dist(k) > self.ptol(self.x[k])).map(|k| (self.dist(k), k)).collect();
         cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
         // Triangular crash: accept a column if it has a large entry in a row
         // that no accepted column touches; this keeps the basis triangular.
@@ -274,10 +269,7 @@ impl<'a> Cross<'a> {
                 let up = match self.fixed[k] {
                     1 => false,
                     -1 => true,
-                    _ => {
-                        self.ub[k].is_finite()
-                            && (!self.lb[k].is_finite() || self.ub[k] - self.x[k] < self.x[k] - self.lb[k])
-                    }
+                    _ => self.ub[k].is_finite() && (!self.lb[k].is_finite() || self.ub[k] - self.x[k] < self.x[k] - self.lb[k]),
                 };
                 self.stat[k] = self.bound_status(k, up);
             }
@@ -488,11 +480,12 @@ impl<'a> Cross<'a> {
                     if self.stat[j] == St::Basic || a.abs() <= ptol {
                         continue;
                     }
-                    if let Some(lim) = dlim(self.stat[j], self.d[j], s * a, false) {
-                        if lim <= tmax && a.abs() > best {
-                            best = a.abs();
-                            enter = Some((j, lim));
-                        }
+                    if let Some(lim) = dlim(self.stat[j], self.d[j], s * a, false)
+                        && lim <= tmax
+                        && a.abs() > best
+                    {
+                        best = a.abs();
+                        enter = Some((j, lim));
                     }
                 }
             }
@@ -660,11 +653,12 @@ impl<'a> Cross<'a> {
                     continue;
                 }
                 let k = self.head[p];
-                if let Some((t, up)) = lim(self.x[k], wl[k], wu[k], -dir * a, 0.0) {
-                    if t <= tmax && a.abs() > bestp {
-                        bestp = a.abs();
-                        leave = Some((p, t, up));
-                    }
+                if let Some((t, up)) = lim(self.x[k], wl[k], wu[k], -dir * a, 0.0)
+                    && t <= tmax
+                    && a.abs() > bestp
+                {
+                    bestp = a.abs();
+                    leave = Some((p, t, up));
                 }
             }
             it += 1;

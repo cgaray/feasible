@@ -351,11 +351,7 @@ fn run_updates(seed: u64, m: usize, extra: usize, steps: usize) {
         lu.ftran_for_update(&mut alpha);
         // choose the leaving position like a ratio test would: a large |alpha_p|
         let amax = norm_inf(&alpha.val);
-        let Some((p, ap)) = alpha
-            .iter()
-            .filter(|&(_, v)| v.abs() > 0.1 * amax)
-            .nth(rng.below(3))
-            .or_else(|| alpha.iter().next())
+        let Some((p, ap)) = alpha.iter().filter(|&(_, v)| v.abs() > 0.1 * amax).nth(rng.below(3)).or_else(|| alpha.iter().next())
         else {
             continue;
         };
@@ -461,12 +457,9 @@ fn bench_basis(rng: &mut Rng, m: usize, s: usize, banded: bool) -> Cols {
 #[ignore]
 fn lu_bench() {
     use std::time::Instant;
-    for &(m, s, banded) in &[
-        (50_000usize, 15_000usize, false),
-        (50_000, 15_000, true),
-        (200_000, 60_000, false),
-        (200_000, 60_000, true),
-    ] {
+    for &(m, s, banded) in
+        &[(50_000usize, 15_000usize, false), (50_000, 15_000, true), (200_000, 60_000, false), (200_000, 60_000, true)]
+    {
         let mut rng = Rng::new(42);
         let mut cols = bench_basis(&mut rng, m, s, banded);
         let nnz: usize = cols.iter().map(|c| c.len()).sum();
@@ -484,8 +477,7 @@ fn lu_bench() {
 
         // ftran of random 4-nnz columns, btran of unit vectors
         let n = 5000;
-        let rhs: Vec<Vec<(usize, f64)>> =
-            (0..n).map(|_| (0..4).map(|_| (rng.below(m), rng.val())).collect()).collect();
+        let rhs: Vec<Vec<(usize, f64)>> = (0..n).map(|_| (0..4).map(|_| (rng.below(m), rng.val())).collect()).collect();
         let mut x = SparseVec::new(m);
         let t = Instant::now();
         let mut tot = 0;

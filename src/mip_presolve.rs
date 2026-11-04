@@ -159,7 +159,7 @@ impl Work {
                 if useful_u {
                     // min activity of the rest
                     let rest = if lo.is_finite() {
-                        (act.min_inf == 0).then(|| act.min - lo)
+                        (act.min_inf == 0).then_some(act.min - lo)
                     } else {
                         (act.min_inf == 1).then_some(act.min)
                     };
@@ -170,7 +170,7 @@ impl Work {
                 }
                 if useful_l {
                     let rest = if hi.is_finite() {
-                        (act.max_inf == 0).then(|| act.max - hi)
+                        (act.max_inf == 0).then_some(act.max - hi)
                     } else {
                         (act.max_inf == 1).then_some(act.max)
                     };
@@ -330,7 +330,12 @@ impl Work {
     /// Implications found on binaries are reported in `conflicts` as pairs of
     /// literals (`2k` is `x_k = 1`, `2k + 1` is `x_k = 0`) that cannot both
     /// hold.
-    fn probe(&mut self, deadline: Instant, work_limit: u64, mut conflicts: Option<&mut Vec<(usize, usize)>>) -> Result<usize, ()> {
+    fn probe(
+        &mut self,
+        deadline: Instant,
+        work_limit: u64,
+        mut conflicts: Option<&mut Vec<(usize, usize)>>,
+    ) -> Result<usize, ()> {
         let n = self.cols.len();
         let m = self.rows.len();
         let mut cands: Vec<usize> = (0..n).filter(|&j| self.is_binary(j, &self.lb, &self.ub)).collect();
@@ -478,9 +483,9 @@ pub(crate) struct MipPresolveStats {
 /// Apply the MIP reductions; `None` if nothing changed or the model was
 /// found infeasible (left to the solver to establish).
 pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Model, MipPresolveStats)> {
-    // experiment switch: GLPK_RS_MIP_PRESOLVE lists the enabled reductions
+    // experiment switch: FEASIBLE_MIP_PRESOLVE lists the enabled reductions
     // (bounds, coefs, dual, probe); unset enables all
-    let env = std::env::var("GLPK_RS_MIP_PRESOLVE").ok();
+    let env = std::env::var("FEASIBLE_MIP_PRESOLVE").ok();
     let on = |f: &str| env.as_deref().is_none_or(|s| s.split(',').any(|x| x == f));
     if !model.has_integers() || !on("bounds") {
         return None;

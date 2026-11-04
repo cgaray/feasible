@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use super::{Error, fmt_num, parse_err};
 use super::{Bnd, classify};
+use super::{Error, fmt_num, parse_err};
 use crate::model::{Constr, LinExpr, Model, Sense, Var};
 
 /// MPS dialect.
@@ -468,7 +468,7 @@ pub fn to_string(p: &Model, format: MpsFormat) -> String {
     }
 
     let mut w = Writer { out: String::new(), fixed };
-    let _ = writeln!(w.out, "* Problem written by glpk_rs");
+    let _ = writeln!(w.out, "* Problem written by feasible");
     let _ = writeln!(w.out, "NAME          {}", p.name().unwrap_or(""));
     if p.sense() == Sense::Maximize {
         w.out.push_str("OBJSENSE\n    MAX\n");
@@ -556,7 +556,7 @@ pub fn to_string(p: &Model, format: MpsFormat) -> String {
         let c = &cnames[j];
         let (l, u) = (p.cols[j].lb, p.cols[j].ub);
         match classify(p.cols[j].lb, p.cols[j].ub) {
-            Bnd::Lower(v) if v == 0.0 => {}
+            Bnd::Lower(0.0) => {}
             Bnd::Lower(v) => {
                 let s = w.num(v);
                 w.line(&["LO", "BND", c, &s]);

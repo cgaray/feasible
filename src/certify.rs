@@ -137,7 +137,11 @@ fn rigorous_box(model: &Model) -> (Vec<f64>, Vec<f64>) {
             };
             for &(j, a) in row {
                 let (tl, th) = term(a, lb[j], ub[j]);
-                if tl.is_finite() { lo = lo.add(Iv::point(tl)) } else { lo_inf += 1 }
+                if tl.is_finite() {
+                    lo = lo.add(Iv::point(tl))
+                } else {
+                    lo_inf += 1
+                }
                 if th.is_finite() { hi = hi.add(Iv::point(th)) } else { hi_inf += 1 }
             }
             for &(j, a) in row {
@@ -169,11 +173,11 @@ fn rigorous_box(model: &Model) -> (Vec<f64>, Vec<f64>) {
                         changed = true;
                     }
                 }
-                if let Some(v) = xu {
-                    if v < ub[j] - 1e-9 * (1.0 + v.abs()) {
-                        ub[j] = v;
-                        changed = true;
-                    }
+                if let Some(v) = xu
+                    && v < ub[j] - 1e-9 * (1.0 + v.abs())
+                {
+                    ub[j] = v;
+                    changed = true;
                 }
             }
         }

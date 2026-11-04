@@ -53,11 +53,7 @@ fn env_f64(name: &str) -> Option<f64> {
 }
 
 /// Solve an LP with restarted PDHG followed by crossover.
-pub(crate) fn solve(
-    data: &LpData,
-    params: &LpParams,
-    col_bounds: Option<(&[f64], &[f64])>,
-) -> Result<LpResult, SolveError> {
+pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64], &[f64])>) -> Result<LpResult, SolveError> {
     let start = Instant::now();
     let (m, n) = (data.m, data.n);
     let mut lb = data.lb.clone();
@@ -66,7 +62,7 @@ pub(crate) fn solve(
         lb[m..].copy_from_slice(l);
         ub[m..].copy_from_slice(u);
     }
-    let verbose = params.verbose || std::env::var_os("GLPK_RS_PDLP_DEBUG").is_some();
+    let verbose = params.verbose || std::env::var_os("FEASIBLE_PDLP_DEBUG").is_some();
     let nnz = data.vals.len();
     let unsupported = m == 0
         || n == 0
@@ -93,22 +89,20 @@ pub(crate) fn solve(
         0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(MAX_THREADS),
         t => t,
     };
-    let threads = env_f64("GLPK_RS_PDLP_THREADS")
-        .map(|t| t as usize)
-        .unwrap_or_else(|| (nnz / NNZ_PER_THREAD).clamp(1, avail));
+    let threads = env_f64("FEASIBLE_PDLP_THREADS").map(|t| t as usize).unwrap_or_else(|| (nnz / NNZ_PER_THREAD).clamp(1, avail));
     let set = pdhg::Settings {
-        eps: env_f64("GLPK_RS_PDLP_EPS").unwrap_or(EPS),
+        eps: env_f64("FEASIBLE_PDLP_EPS").unwrap_or(EPS),
         eps_infeas: 1e-8,
-        max_iter: env_f64("GLPK_RS_PDLP_MAX_ITER").map_or(params.iteration_limit.min(1_000_000), |v| v as u64),
+        max_iter: env_f64("FEASIBLE_PDLP_MAX_ITER").map_or(params.iteration_limit.min(1_000_000), |v| v as u64),
         deadline: params.deadline,
         interrupt: params.interrupt.clone(),
-        reflect: env_f64("GLPK_RS_PDLP_REFLECT").unwrap_or(1.0),
+        reflect: env_f64("FEASIBLE_PDLP_REFLECT").unwrap_or(1.0),
         check_every: 64,
-        theta: env_f64("GLPK_RS_PDLP_THETA").unwrap_or(0.5),
+        theta: env_f64("FEASIBLE_PDLP_THETA").unwrap_or(0.5),
         beta: [
-            env_f64("GLPK_RS_PDLP_BSUF").unwrap_or(0.2),
-            env_f64("GLPK_RS_PDLP_BNEC").unwrap_or(0.8),
-            env_f64("GLPK_RS_PDLP_BART").unwrap_or(0.36),
+            env_f64("FEASIBLE_PDLP_BSUF").unwrap_or(0.2),
+            env_f64("FEASIBLE_PDLP_BNEC").unwrap_or(0.8),
+            env_f64("FEASIBLE_PDLP_BART").unwrap_or(0.36),
         ],
         verbose,
     };
@@ -141,8 +135,7 @@ pub(crate) fn solve(
             });
         }
         pdhg::Status::PrimalInfeasible | pdhg::Status::DualInfeasible => {
-            let status =
-                if out.status == pdhg::Status::PrimalInfeasible { LpStatus::Infeasible } else { LpStatus::Unbounded };
+            let status = if out.status == pdhg::Status::PrimalInfeasible { LpStatus::Infeasible } else { LpStatus::Unbounded };
             return Ok(LpResult {
                 status,
                 obj: f64::NAN,
@@ -193,13 +186,7 @@ pub(crate) fn solve(
 
 fn slack_basis(m: usize, lb: &[f64], ub: &[f64]) -> Vec<BasisStatus> {
     (0..lb.len())
-        .map(|k| {
-            if k < m {
-                BasisStatus::Basic
-            } else {
-                crate::simplex::nonbasic_status(lb[k], ub[k], BasisStatus::AtLower)
-            }
-        })
+        .map(|k| if k < m { BasisStatus::Basic } else { crate::simplex::nonbasic_status(lb[k], ub[k], BasisStatus::AtLower) })
         .collect()
 }
 

@@ -37,11 +37,15 @@ pub(crate) struct ExactPoint {
     pub dden: BigInt,
 }
 
+#[allow(clippy::large_enum_variant)] // built once per refinement round
 pub(crate) enum KernelOutcome {
     Ok(Kernel),
     /// The kernel is singular: these structurals should leave the basis and
     /// these row variables enter it.
-    Singular { cols: Vec<usize>, rows: Vec<usize> },
+    Singular {
+        cols: Vec<usize>,
+        rows: Vec<usize>,
+    },
     /// The status vector does not describe a basis.
     Invalid,
 }
@@ -91,6 +95,7 @@ fn integerize(v: &[Dy]) -> (Vec<BigInt>, i64) {
 }
 
 impl Kernel {
+    #[allow(clippy::new_ret_no_self)] // construction can fail with repair information
     pub fn new(lp: &LpData, stat: &mut [St]) -> KernelOutcome {
         let (m, n) = (lp.m, lp.n);
         let val = normalize_statuses(lp, stat);

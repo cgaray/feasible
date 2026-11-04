@@ -31,8 +31,8 @@
 //! order and restores primal values, duals and a basis (with the right
 //! number of basic variables) of the problem before the reduction.
 //!
-//! `GLPK_RS_DEBUG` prints reduction counts and timings;
-//! `GLPK_RS_PRESOLVE_OFF` switches rules off for testing (see `Work::off`).
+//! `FEASIBLE_DEBUG` prints reduction counts and timings;
+//! `FEASIBLE_PRESOLVE_OFF` switches rules off for testing (see `Work::off`).
 //!
 //! References: E. D. Andersen and K. D. Andersen, "Presolving in linear
 //! programming", Mathematical Programming 71 (1995); E. D. Andersen,
@@ -152,7 +152,7 @@ pub(crate) struct Restored {
 }
 
 struct Work {
-    /// Rules switched off (`GLPK_RS_PRESOLVE_OFF` bit mask, for testing):
+    /// Rules switched off (`FEASIBLE_PRESOLVE_OFF` bit mask, for testing):
     /// 1 parallel rows, 2 dependent equations, 4 dual bound propagation,
     /// 8 parallel column dominance, 16 non-zero cancellation.
     off: u32,
@@ -237,7 +237,13 @@ impl Work {
         // dual bounds beyond this magnitude are not trusted (round-off)
         const YMAX: f64 = 1e7;
         let support: Vec<usize> = (0..self.cols.len())
-            .filter(|&j| self.col_alive[j] && !self.integer[j] && !self.cols[j].is_empty() && self.cl[j] < self.cu[j] && (self.cl[j] == -inf || self.cu[j] == inf))
+            .filter(|&j| {
+                self.col_alive[j]
+                    && !self.integer[j]
+                    && !self.cols[j].is_empty()
+                    && self.cl[j] < self.cu[j]
+                    && (self.cl[j] == -inf || self.cu[j] == inf)
+            })
             .collect();
         // columns whose dual constraint tightened a bound: they are the
         // exchange directions behind every fixing below, so they are not fixed
@@ -364,7 +370,8 @@ impl Work {
     /// Returns the number of substitutions.
     fn aggregate(&mut self) -> usize {
         use std::cmp::Reverse;
-        let params: Vec<f64> = std::env::var("GLPK_RS_AGG").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+        let params: Vec<f64> =
+            std::env::var("FEASIBLE_AGG").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
         let max_row = params.first().map_or(32, |&v| v as usize);
         let max_fill = params.get(1).map_or(16, |&v| v as i64);
         let min_piv = params.get(2).copied().unwrap_or(0.01);
@@ -777,7 +784,8 @@ impl Work {
     /// infeasibility).
     fn dependent_equations(&mut self) -> bool {
         let n = self.cols.len();
-        let mut eq: Vec<usize> = (0..self.rows.len()).filter(|&i| self.row_alive[i] && self.rl[i] == self.ru[i] && self.rows[i].len() >= 2).collect();
+        let mut eq: Vec<usize> =
+            (0..self.rows.len()).filter(|&i| self.row_alive[i] && self.rl[i] == self.ru[i] && self.rows[i].len() >= 2).collect();
         if eq.len() < 2 || self.off & 2 != 0 {
             return false;
         }
@@ -1127,8 +1135,12 @@ impl Work {
             // dominated column: moving towards one bound never hurts
             // feasibility and does not increase the cost
             let c = self.c[j];
-            let dec_ok = self.cols[j].iter().all(|&(i, a)| if a > 0.0 { self.rl[i] == f64::NEG_INFINITY } else { self.ru[i] == f64::INFINITY });
-            let inc_ok = self.cols[j].iter().all(|&(i, a)| if a > 0.0 { self.ru[i] == f64::INFINITY } else { self.rl[i] == f64::NEG_INFINITY });
+            let dec_ok = self.cols[j]
+                .iter()
+                .all(|&(i, a)| if a > 0.0 { self.rl[i] == f64::NEG_INFINITY } else { self.ru[i] == f64::INFINITY });
+            let inc_ok = self.cols[j]
+                .iter()
+                .all(|&(i, a)| if a > 0.0 { self.ru[i] == f64::INFINITY } else { self.rl[i] == f64::NEG_INFINITY });
             let (l, u) = if self.integer[j] { ((l - 1e-6).ceil(), (u + 1e-6).floor()) } else { (l, u) };
             if c >= 0.0 && dec_ok && l.is_finite() {
                 self.fix_col(j, l, St::AtLower);
@@ -1196,7 +1208,7 @@ impl Work {
         // aggregation of implied free columns through equality rows; after an
         // (almost) unproductive call only now and then, or when all other
         // rules stall (below)
-        let agg_now = !self.agg_idle || self.passes % 8 == 0;
+        let agg_now = !self.agg_idle || self.passes.is_multiple_of(8);
         if agg_now {
             changed |= self.run_aggregate();
         }
@@ -1206,7 +1218,7 @@ impl Work {
         lap(self, 4);
         // The hashing rules (parallel columns and rows) cost a sweep over all
         // non-zeros: run them when the cheap rules stall, and now and then.
-        if !changed || self.passes % 8 == 0 {
+        if !changed || self.passes.is_multiple_of(8) {
             changed |= self.duplicate_columns();
             lap(self, 1);
             changed |= self.parallel_rows()?;
@@ -1232,7 +1244,7 @@ pub(crate) fn presolve(model: &Model) -> Option<Presolved> {
             rows[i].push((j, a));
         }
     }
-    let off = std::env::var("GLPK_RS_PRESOLVE_OFF").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let off = std::env::var("FEASIBLE_PRESOLVE_OFF").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut w = Work {
         off,
         times: [0.0; 8],
@@ -1282,9 +1294,9 @@ pub(crate) fn presolve(model: &Model) -> Option<Presolved> {
     if w.ops.is_empty() {
         return None;
     }
-    if std::env::var_os("GLPK_RS_DEBUG").is_some() {
+    if std::env::var_os("FEASIBLE_DEBUG").is_some() {
         let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
-        let dump = std::env::var_os("GLPK_RS_PRESOLVE_OPS").is_some();
+        let dump = std::env::var_os("FEASIBLE_PRESOLVE_OPS").is_some();
         for op in &w.ops {
             *counts.entry(op.name()).or_default() += 1;
             if dump && !matches!(op, Op::DropRow { .. } | Op::FixCol { .. }) {
@@ -1318,7 +1330,7 @@ pub(crate) fn presolve(model: &Model) -> Option<Presolved> {
         red.cols[v.0].coefs = coefs;
     }
     red.set_obj_offset(model.obj_offset + sign * w.offset);
-    if let Some(path) = std::env::var_os("GLPK_RS_PRESOLVE_DUMP") {
+    if let Some(path) = std::env::var_os("FEASIBLE_PRESOLVE_DUMP") {
         let _ = std::fs::write(path, crate::io::mps::to_string(&red, crate::io::mps::MpsFormat::Free));
     }
     Some(Presolved { model: red, row_map, col_map, ops: w.ops, m, n })
@@ -1328,13 +1340,7 @@ impl Presolved {
     /// Map a solution of the reduced model back to the original model.
     ///
     /// `y` and `basis` are optional (absent for MIP solutions).
-    pub fn postsolve(
-        &self,
-        orig: &Model,
-        x_red: &[f64],
-        y_red: Option<&[f64]>,
-        basis_red: Option<(&[St], &[St])>,
-    ) -> Restored {
+    pub fn postsolve(&self, orig: &Model, x_red: &[f64], y_red: Option<&[f64]>, basis_red: Option<(&[St], &[St])>) -> Restored {
         let (m, n) = (self.m, self.n);
         let mut x = vec![0.0; n];
         for (k, &j) in self.col_map.iter().enumerate() {
@@ -1562,7 +1568,15 @@ impl Presolved {
                     };
                     let (ml, mu) = if lambda > 0.0 { (bk.0 / lambda, bk.1 / lambda) } else { (bk.1 / lambda, bk.0 / lambda) };
                     let i_owns = if lower { bi.0 >= ml } else { bi.1 <= mu };
-                    let stat = |b: (f64, f64), low: bool| if b.0 == b.1 { St::Fixed } else if low { St::AtLower } else { St::AtUpper };
+                    let stat = |b: (f64, f64), low: bool| {
+                        if b.0 == b.1 {
+                            St::Fixed
+                        } else if low {
+                            St::AtLower
+                        } else {
+                            St::AtUpper
+                        }
+                    };
                     if i_owns {
                         rstat[i] = stat(bi, lower);
                     } else {
@@ -1630,11 +1644,6 @@ impl Presolved {
                 })
                 .collect()
         });
-        Restored {
-            x,
-            duals: with_duals.then_some(y),
-            reduced_costs,
-            basis: with_basis.then_some((rstat, cstat)),
-        }
+        Restored { x, duals: with_duals.then_some(y), reduced_costs, basis: with_basis.then_some((rstat, cstat)) }
     }
 }

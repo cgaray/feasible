@@ -3,9 +3,11 @@
 //! verification code: primal feasibility, dual feasibility, complementary
 //! slackness and strong duality for optima; the defining inequalities for
 //! Farkas and unboundedness certificates.
+
+#![allow(clippy::needless_range_loop)] // index loops over several arrays at once
 #![cfg(feature = "exact")]
 
-use glpk_rs::{BigInt, BigRational, ExactOutcome, ExactSolution, Model, Options, Outcome, Sense, SolveError};
+use feasible::{BigInt, BigRational, ExactOutcome, ExactSolution, Model, Options, Outcome, Sense, SolveError};
 use num_traits::{FromPrimitive, One, Signed, Zero};
 
 fn q(v: f64) -> BigRational {
@@ -113,7 +115,7 @@ fn check_farkas(m: &Model, y: &[BigRational]) {
             g += a * &y[*i];
         }
         // subtract max over the box of g x
-        let (l, u) = m.bounds(glpk_rs::Var::from_index(j));
+        let (l, u) = m.bounds(feasible::Var::from_index(j));
         if g.is_positive() {
             assert!(u.is_finite());
             lhs -= &g * q(u);
@@ -152,7 +154,8 @@ fn check_unbounded(m: &Model, point: &[BigRational], ray: &[BigRational]) {
 
 /// Solve exactly, check whatever comes back, and return it.
 fn solve_checked(m: &Model) -> ExactOutcome {
-    let out = m.solve_exact(&Options { verbose: std::env::var_os("EXACT_VERBOSE").is_some(), ..opts() }).expect("exact solve failed");
+    let out =
+        m.solve_exact(&Options { verbose: std::env::var_os("EXACT_VERBOSE").is_some(), ..opts() }).expect("exact solve failed");
     match &out {
         ExactOutcome::Optimal(sol) => check_optimal(m, sol),
         ExactOutcome::Infeasible(c) => check_farkas(m, c.farkas()),
@@ -268,7 +271,7 @@ fn degenerate_vertex() {
 
 struct LinExprHelper;
 impl LinExprHelper {
-    fn one(v: glpk_rs::Var) -> glpk_rs::LinExpr {
+    fn one(v: feasible::Var) -> feasible::LinExpr {
         v.into()
     }
 }
@@ -317,7 +320,7 @@ fn infeasible_lp() {
     let mut m = Model::new(Sense::Minimize);
     let x = m.add_var(0.0..=1.0, 1.0);
     let y = m.add_var(0.0..=1.0, 1.0);
-    m.add_constr(x + y, (2.0 + 2f64.powi(-40)).., );
+    m.add_constr(x + y, (2.0 + 2f64.powi(-40))..);
     match solve_checked(&m) {
         ExactOutcome::Infeasible(_) => {}
         other => panic!("expected infeasible, got {other:?}"),
@@ -413,7 +416,7 @@ fn hilbert(n: usize) -> (bool, f64) {
     let mut m = Model::new(Sense::Minimize);
     let xs: Vec<_> = (0..n).map(|_| m.add_var(.., 1.0)).collect();
     for i in 0..n {
-        let mut e = glpk_rs::LinExpr::new();
+        let mut e = feasible::LinExpr::new();
         let mut rhs = 0.0;
         for (j, &v) in xs.iter().enumerate() {
             let h = 1.0 / (i + j + 1) as f64;
@@ -427,7 +430,7 @@ fn hilbert(n: usize) -> (bool, f64) {
     let mut a: Vec<Vec<BigRational>> = (0..n)
         .map(|i| {
             let mut row: Vec<BigRational> = (0..n).map(|j| q(1.0 / (i + j + 1) as f64)).collect();
-            row.push(q(m.constr_bounds(glpk_rs::Constr::from_index(i)).0));
+            row.push(q(m.constr_bounds(feasible::Constr::from_index(i)).0));
             row
         })
         .collect();
@@ -506,12 +509,12 @@ fn random_lp(seed: u64) -> Model {
     }
     let infeasible = r.below(8) == 0;
     for _ in 0..rows {
-        let mut e = glpk_rs::LinExpr::new();
+        let mut e = feasible::LinExpr::new();
         let mut act = 0.0;
         for j in 0..cols {
             if r.below(3) == 0 {
                 let a = r.coef();
-                e.add_term(glpk_rs::Var::from_index(j), a);
+                e.add_term(feasible::Var::from_index(j), a);
                 act += a * x0[j];
             }
         }
@@ -526,9 +529,9 @@ fn random_lp(seed: u64) -> Model {
     }
     if infeasible {
         // contradict a random row with a parallel one
-        let mut e = glpk_rs::LinExpr::new();
+        let mut e = feasible::LinExpr::new();
         for j in 0..cols {
-            e.add_term(glpk_rs::Var::from_index(j), 1.0);
+            e.add_term(feasible::Var::from_index(j), 1.0);
         }
         m.add_constr(e.clone(), 1.0..);
         m.add_constr(e, ..=1.0 - 2f64.powi(-30));
@@ -548,7 +551,12 @@ fn random_lps() {
                 counts[0] += 1;
                 if let Outcome::Optimal(f) = &float {
                     let tol = 1e-6 * (1.0 + f.objective().abs());
-                    assert!((sol.objective_f64() - f.objective()).abs() <= tol, "seed {seed}: float {} exact {}", f.objective(), sol.objective_f64());
+                    assert!(
+                        (sol.objective_f64() - f.objective()).abs() <= tol,
+                        "seed {seed}: float {} exact {}",
+                        f.objective(),
+                        sol.objective_f64()
+                    );
                 }
             }
             ExactOutcome::Infeasible(_) => counts[1] += 1,
@@ -564,8 +572,8 @@ fn random_lps() {
 fn exact_basis_matches_reported_statuses() {
     let m = random_lp(77);
     if let ExactOutcome::Optimal(sol) = solve_checked(&m) {
-        let basic = m.vars().filter(|&v| sol.basis().var_status(v) == glpk_rs::BasisStatus::Basic).count()
-            + m.constrs().filter(|&c| sol.basis().constr_status(c) == glpk_rs::BasisStatus::Basic).count();
+        let basic = m.vars().filter(|&v| sol.basis().var_status(v) == feasible::BasisStatus::Basic).count()
+            + m.constrs().filter(|&c| sol.basis().constr_status(c) == feasible::BasisStatus::Basic).count();
         assert_eq!(basic, m.num_constrs());
     }
 }
@@ -583,7 +591,7 @@ fn mps_files() {
     }
     for f in files.split_whitespace() {
         let text = std::fs::read_to_string(f).unwrap();
-        let m = glpk_rs::io::mps::parse(&text, glpk_rs::io::MpsFormat::Free).unwrap();
+        let m = feasible::io::mps::parse(&text, feasible::io::MpsFormat::Free).unwrap();
         let t = std::time::Instant::now();
         let out = solve_checked(&m);
         let kind = match &out {

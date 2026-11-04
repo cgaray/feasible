@@ -2,10 +2,12 @@
 //! small MIPs, edge cases, and (when available) differential tests against
 //! the HiGHS command-line solver.
 
+#![allow(clippy::needless_range_loop)] // index loops over several arrays at once
+
 use std::process::Command;
 
-use glpk_rs::io::{MpsFormat, mps};
-use glpk_rs::{Constr, Method, Model, Options, Outcome, Sense, Var};
+use feasible::io::{MpsFormat, mps};
+use feasible::{Constr, Method, Model, Options, Outcome, Sense, Var};
 
 struct Rng(u64);
 
@@ -58,7 +60,7 @@ fn random_lp(rng: &mut Rng, m: usize, n: usize, density: f64) -> Model {
         })
         .collect();
     for _ in 0..m {
-        let mut expr = glpk_rs::LinExpr::new();
+        let mut expr = feasible::LinExpr::new();
         let mut act = 0.0;
         for (j, &v) in vars.iter().enumerate() {
             if rng.chance(density) {
@@ -81,7 +83,7 @@ fn random_lp(rng: &mut Rng, m: usize, n: usize, density: f64) -> Model {
     // Keep most problems bounded: box the free / one-sided columns
     // with a big-ish row half the time.
     if rng.chance(0.5) {
-        let e: glpk_rs::LinExpr = vars.iter().map(|&v| v * 1.0).sum();
+        let e: feasible::LinExpr = vars.iter().map(|&v| v * 1.0).sum();
         let s: f64 = x0.iter().sum();
         model.add_constr(e, (s - 1000.0, s + 1000.0));
     }
@@ -89,7 +91,7 @@ fn random_lp(rng: &mut Rng, m: usize, n: usize, density: f64) -> Model {
 }
 
 /// Verify primal feasibility and KKT conditions of an LP solution.
-fn check_kkt(model: &Model, sol: &glpk_rs::Solution, tol: f64) {
+fn check_kkt(model: &Model, sol: &feasible::Solution, tol: f64) {
     let sgn = if model.sense() == Sense::Minimize { 1.0 } else { -1.0 };
     let x = sol.values();
     let act = model.eval_activities(x);
@@ -187,7 +189,7 @@ fn warm_start_reuses_basis() {
     assert!(s2.stats().iterations <= 1, "warm start took {} iterations", s2.stats().iterations);
     assert!((s1.objective() - s2.objective()).abs() < 1e-7 * (1.0 + s1.objective().abs()));
     // tighten a bound and re-solve: still correct
-    let v = Var::clone(&m.vars().next().unwrap());
+    let v = m.vars().next().unwrap();
     let (l, u) = m.bounds(v);
     if l.is_finite() && u.is_finite() && u > l {
         m.set_bounds(v, (l, (l + u) / 2.0));
@@ -219,8 +221,12 @@ fn random_lps_satisfy_kkt() {
                     let z = a.objective();
                     let tol = 1e-9 * (1.0 + z.abs());
                     match model.sense() {
-                        Sense::Minimize => assert!(cb <= z + tol && z - cb < 1e-6 * (1.0 + z.abs()), "trial {trial}: bound {cb} vs {z}"),
-                        Sense::Maximize => assert!(cb >= z - tol && cb - z < 1e-6 * (1.0 + z.abs()), "trial {trial}: bound {cb} vs {z}"),
+                        Sense::Minimize => {
+                            assert!(cb <= z + tol && z - cb < 1e-6 * (1.0 + z.abs()), "trial {trial}: bound {cb} vs {z}")
+                        }
+                        Sense::Maximize => {
+                            assert!(cb >= z - tol && cb - z < 1e-6 * (1.0 + z.abs()), "trial {trial}: bound {cb} vs {z}")
+                        }
                     }
                 }
                 let tol = 1e-6 * (1.0 + a.objective().abs());
@@ -338,8 +344,7 @@ fn pdlp_random_lps_satisfy_kkt() {
 /// Exhaustive search over a small pure-integer model.
 fn brute_force(model: &Model) -> Option<f64> {
     let n = model.num_vars();
-    let ranges: Vec<(i64, i64)> =
-        model.vars().map(|v| (model.bounds(v).0 as i64, model.bounds(v).1 as i64)).collect();
+    let ranges: Vec<(i64, i64)> = model.vars().map(|v| (model.bounds(v).0 as i64, model.bounds(v).1 as i64)).collect();
     let mut x: Vec<i64> = ranges.iter().map(|r| r.0).collect();
     let max = model.sense() == Sense::Maximize;
     let mut best: Option<f64> = None;
@@ -390,7 +395,7 @@ fn random_mips_match_brute_force() {
             .collect();
         let _rows: Vec<Constr> = (0..m)
             .map(|_| {
-                let mut e = glpk_rs::LinExpr::new();
+                let mut e = feasible::LinExpr::new();
                 for &v in &vars {
                     if rng.chance(0.7) {
                         e.add_term(v, rng.int(-6, 6) as f64);
@@ -428,19 +433,13 @@ fn highs_available() -> bool {
 
 /// Solve with the HiGHS binary; returns (status, objective).
 fn highs_solve(model: &Model, tag: &str) -> (String, Option<f64>) {
-    let dir = std::env::temp_dir().join(format!("glpk_rs_test_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("feasible_test_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{tag}.mps"));
     std::fs::write(&path, mps::to_string(model, MpsFormat::Free)).unwrap();
     let opt_file = dir.join("highs.opt");
     std::fs::write(&opt_file, "mip_rel_gap = 0\nmip_abs_gap = 0\n").unwrap();
-    let out = Command::new("highs")
-        .arg("--model_file")
-        .arg(&path)
-        .arg("--options_file")
-        .arg(&opt_file)
-        .output()
-        .unwrap();
+    let out = Command::new("highs").arg("--model_file").arg(&path).arg("--options_file").arg(&opt_file).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     let mut status = String::new();
     let mut obj = None;
@@ -512,7 +511,7 @@ fn badly_scaled(model: &Model, rng: &mut Rng) -> Model {
             out.add_var((l / t[v.index()], u / t[v.index()]), model.obj(v) * t[v.index()])
         })
         .collect();
-    let mut rows: Vec<glpk_rs::LinExpr> = model.constrs().map(|_| glpk_rs::LinExpr::new()).collect();
+    let mut rows: Vec<feasible::LinExpr> = model.constrs().map(|_| feasible::LinExpr::new()).collect();
     for v in model.vars() {
         for (c, a) in model.column(v) {
             rows[c.index()].add_term(vars[v.index()], a * t[v.index()]);
@@ -568,7 +567,15 @@ fn presolvable_lp(rng: &mut Rng) -> Model {
         let v = vars[rng.int(0, n as i64 - 1) as usize];
         let a = rng.int(1, 4) as f64 * if rng.chance(0.5) { 1.0 } else { -1.0 };
         let (l, u) = model.bounds(v);
-        let mid = if l.is_finite() && u.is_finite() { (l + u) / 2.0 } else if l.is_finite() { l + 1.0 } else if u.is_finite() { u - 1.0 } else { 0.0 };
+        let mid = if l.is_finite() && u.is_finite() {
+            (l + u) / 2.0
+        } else if l.is_finite() {
+            l + 1.0
+        } else if u.is_finite() {
+            u - 1.0
+        } else {
+            0.0
+        };
         let b = match rng.int(0, 2) {
             0 => (f64::NEG_INFINITY, a * mid + 1.0),
             1 => (a * mid - 1.0, f64::INFINITY),
@@ -628,7 +635,7 @@ fn presolvable_lp(rng: &mut Rng) -> Model {
         }
         let s = if free { model.add_var(.., rng.int(-3, 3) as f64) } else { model.add_var((-1e3, 1e3), rng.int(-3, 3) as f64) };
         let piv = [1.0, 2.0, -1.0, 0.5][rng.int(0, 3) as usize];
-        let mut e = glpk_rs::LinExpr::new();
+        let mut e = feasible::LinExpr::new();
         e.add_term(s, piv);
         let coefs: Vec<f64> = picks.iter().map(|_| rng.int(-3, 3) as f64).collect();
         for (&v, &a) in picks.iter().zip(&coefs) {
@@ -659,7 +666,7 @@ fn presolvable_lp(rng: &mut Rng) -> Model {
         }
         let coefs: Vec<f64> = (0..3).map(|_| rng.int(1, 3) as f64 * if rng.chance(0.5) { 1.0 } else { -1.0 }).collect();
         let (mut lo, mut hi) = (0.0, 0.0);
-        let mut e = glpk_rs::LinExpr::new();
+        let mut e = feasible::LinExpr::new();
         for (&v, &a) in picks.iter().zip(&coefs) {
             let (l, u) = model.bounds(v);
             lo += if a > 0.0 { a * l } else { a * u };
@@ -697,15 +704,15 @@ fn presolvable_lp(rng: &mut Rng) -> Model {
     }
     // redundant row
     if rng.chance(0.5) {
-        let e: glpk_rs::LinExpr = vars.iter().map(|&v| v * 0.0).sum::<glpk_rs::LinExpr>() + vars[0];
+        let e: feasible::LinExpr = vars.iter().map(|&v| v * 0.0).sum::<feasible::LinExpr>() + vars[0];
         model.add_constr(e, (f64::NEG_INFINITY, 1e6));
     }
     // rows as coefficient lists (structural columns only)
     let row_of = |model: &Model, c: Constr| -> Vec<(Var, f64)> {
         model.vars().filter_map(|v| model.column(v).find(|&(r, _)| r == c).map(|(_, a)| (v, a))).collect()
     };
-    let expr_of = |row: &[(Var, f64)], s: f64| -> glpk_rs::LinExpr {
-        let mut e = glpk_rs::LinExpr::new();
+    let expr_of = |row: &[(Var, f64)], s: f64| -> feasible::LinExpr {
+        let mut e = feasible::LinExpr::new();
         for &(v, a) in row {
             e.add_term(v, s * a);
         }
@@ -851,29 +858,38 @@ fn presolve_matches_and_restores_duals_and_basis() {
         let off = model.solve(&Options { presolve: false, time_limit: lim, ..Options::default() }).unwrap();
         if matches!(on, Outcome::Stopped { .. }) || matches!(off, Outcome::Stopped { .. }) {
             std::fs::write(std::env::temp_dir().join("stall.mps"), mps::to_string(&model, MpsFormat::Free)).unwrap();
-            panic!("trial {trial}: solve stopped (stall) with presolve {} / without {}", matches!(on, Outcome::Stopped { .. }), matches!(off, Outcome::Stopped { .. }));
+            panic!(
+                "trial {trial}: solve stopped (stall) with presolve {} / without {}",
+                matches!(on, Outcome::Stopped { .. }),
+                matches!(off, Outcome::Stopped { .. })
+            );
         }
         match (&on, &off) {
             (Outcome::Optimal(a), Outcome::Optimal(b)) => {
                 let tol = 1e-6 * (1.0 + b.objective().abs());
                 assert!((a.objective() - b.objective()).abs() < tol, "trial {trial}: {} vs {}", a.objective(), b.objective());
                 if std::env::var_os("DUMP_PRESOLVE").is_some() {
-                    std::fs::write(std::env::temp_dir().join("presolve_kkt.mps"), mps::to_string(&model, MpsFormat::Free)).unwrap();
+                    std::fs::write(std::env::temp_dir().join("presolve_kkt.mps"), mps::to_string(&model, MpsFormat::Free))
+                        .unwrap();
                 }
                 check_kkt(&model, a, 1e-7);
                 // the postsolved basis must be a valid optimal basis
                 let basis = a.basis().unwrap().clone();
-                let nb = model.constrs().filter(|&c| basis.constr_status(c) == glpk_rs::BasisStatus::Basic).count()
-                    + model.vars().filter(|&v| basis.var_status(v) == glpk_rs::BasisStatus::Basic).count();
+                let nb = model.constrs().filter(|&c| basis.constr_status(c) == feasible::BasisStatus::Basic).count()
+                    + model.vars().filter(|&v| basis.var_status(v) == feasible::BasisStatus::Basic).count();
                 assert_eq!(nb, model.num_constrs(), "trial {trial}: basis has {nb} basic variables");
                 let warm = Options { warm_start: Some(basis), ..Options::default() };
                 let w = model.solve(&warm).unwrap().into_optimal().unwrap();
-                assert!(w.stats().iterations <= 2, "trial {trial}: warm start from postsolved basis took {} iterations", w.stats().iterations);
+                assert!(
+                    w.stats().iterations <= 2,
+                    "trial {trial}: warm start from postsolved basis took {} iterations",
+                    w.stats().iterations
+                );
                 compared += 1;
             }
             (Outcome::Infeasible, Outcome::Infeasible) | (Outcome::Unbounded, Outcome::Unbounded) => {}
             (x, y) => {
-                std::fs::write(std::env::temp_dir().join("presolve_fail.lp"), glpk_rs::io::lp::to_string(&model)).unwrap();
+                std::fs::write(std::env::temp_dir().join("presolve_fail.lp"), feasible::io::lp::to_string(&model)).unwrap();
                 std::fs::write(std::env::temp_dir().join("presolve_fail.mps"), mps::to_string(&model, MpsFormat::Free)).unwrap();
                 panic!("trial {trial}: presolve {x:?} vs none {y:?}")
             }
@@ -892,7 +908,7 @@ fn mip_start_keeps_optimum() {
         let vars: Vec<Var> = (0..n).map(|_| model.add_int_var((-2.0, 4.0), rng.int(-5, 5) as f64)).collect();
         let c = model.add_var((0.0, 10.0), rng.int(-3, 3) as f64);
         for _ in 0..rng.int(1, 4) {
-            let mut e = glpk_rs::LinExpr::new();
+            let mut e = feasible::LinExpr::new();
             for &v in &vars {
                 e.add_term(v, rng.int(-4, 4) as f64);
             }

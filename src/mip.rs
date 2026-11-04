@@ -361,7 +361,7 @@ impl CutPool {
     }
 }
 
-/// Node separation settings (overridable with `GLPK_RS_NODE_CUT_<NAME>`
+/// Node separation settings (overridable with `FEASIBLE_NODE_CUT_<NAME>`
 /// environment variables, for experiments).
 #[derive(Clone, Copy, Debug)]
 struct NodeCutCfg {
@@ -396,7 +396,7 @@ struct NodeCutCfg {
 }
 
 fn node_cut_param(name: &str, default: f64) -> f64 {
-    std::env::var(format!("GLPK_RS_NODE_CUT_{name}")).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(format!("FEASIBLE_NODE_CUT_{name}")).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 impl NodeCutCfg {
@@ -428,8 +428,8 @@ fn env_flag0(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v != "0")
 }
 
-static NODE_RC: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("GLPK_RS_NO_NODE_RC"));
-static PASS_FIXINGS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("GLPK_RS_NO_PASS_FIXINGS"));
+static NODE_RC: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("FEASIBLE_NO_NODE_RC"));
+static PASS_FIXINGS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("FEASIBLE_NO_PASS_FIXINGS"));
 
 /// Decay of conflict scores (the weight of new conflicts grows by 1/decay).
 const CONFLICT_DECAY: f64 = 0.98;
@@ -443,7 +443,7 @@ struct HybridW {
 }
 
 static HYBRID_W: std::sync::LazyLock<HybridW> = std::sync::LazyLock::new(|| {
-    let f = |k: &str, d: f64| std::env::var(format!("GLPK_RS_HYB_{k}")).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let f = |k: &str, d: f64| std::env::var(format!("FEASIBLE_HYB_{k}")).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     HybridW { conflict: f("CONFLICT", 0.01), inference: f("INFERENCE", 1e-4), cutoff: f("CUTOFF", 1e-4) }
 });
 
@@ -451,14 +451,15 @@ static HYBRID_W: std::sync::LazyLock<HybridW> = std::sync::LazyLock::new(|| {
 const MAX_CLAUSES: usize = 10_000;
 
 /// Conflict analysis of propagation and LP infeasibility (off with
-/// GLPK_RS_NO_CONFLICT_ANALYSIS=1).
-static CONFLICT_ANALYSIS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("GLPK_RS_NO_CONFLICT_ANALYSIS"));
-static CUTOFF_ANALYSIS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("GLPK_RS_NO_CUTOFF_ANALYSIS"));
+/// FEASIBLE_NO_CONFLICT_ANALYSIS=1).
+static CONFLICT_ANALYSIS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("FEASIBLE_NO_CONFLICT_ANALYSIS"));
+static CUTOFF_ANALYSIS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("FEASIBLE_NO_CUTOFF_ANALYSIS"));
 static CLAUSE_LEN_FRAC: std::sync::LazyLock<f64> =
-    std::sync::LazyLock::new(|| std::env::var("GLPK_RS_CLAUSE_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1));
+    std::sync::LazyLock::new(|| std::env::var("FEASIBLE_CLAUSE_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1));
 
 fn cutoff_proofs() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("GLPK_RS_CUTOFF_PROOF").is_ok_and(|v| v != "0"));
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("FEASIBLE_CUTOFF_PROOF").is_ok_and(|v| v != "0"));
     *ON
 }
 
@@ -477,7 +478,18 @@ enum Ev {
     Clauses,
 }
 const EV_COUNT: usize = 10;
-const EV_NAMES: [&str; EV_COUNT] = ["prune_pop", "prune_prop", "prune_lp_inf", "prune_lp_cutoff", "prune_bound", "branched", "conflicts", "cutoff_proofs", "node_fixings", "clauses"];
+const EV_NAMES: [&str; EV_COUNT] = [
+    "prune_pop",
+    "prune_prop",
+    "prune_lp_inf",
+    "prune_lp_cutoff",
+    "prune_bound",
+    "branched",
+    "conflicts",
+    "cutoff_proofs",
+    "node_fixings",
+    "clauses",
+];
 
 /// Open nodes above which new nodes are stored without a basis.
 const POOL_BASIS_LIMIT: usize = 100_000;
@@ -732,7 +744,7 @@ struct Shared {
     restart: AtomicBool,
     /// Integer columns fixed in the global bounds before the search.
     initially_fixed: usize,
-    /// Store dual proofs of cut-off node LPs (`GLPK_RS_CUTOFF_PROOF=1`;
+    /// Store dual proofs of cut-off node LPs (`FEASIBLE_CUTOFF_PROOF=1`;
     /// always when recording for tests).
     cutoff_proofs: bool,
     /// Learned constraints, recorded for validity tests.
@@ -848,12 +860,13 @@ pub(crate) fn solve(
     });
     let (orig, (model, data)) = (model, fixed.as_ref().map_or((model, data), |(m, d)| (m, d)));
     let sym = sym.as_ref();
-    if opts.cuts && data.c.iter().any(|&c| c != 0.0) {
-        if let Some((work, basis, pool, sep)) = root_cuts(model, opts, params)? {
-            let wdata = LpData::from_model_scaled(&work);
-            let m0 = model.num_constrs();
-            return branch_and_bound(&work, orig, &wdata, opts, params, start, basis, pool, sym, sep, m0);
-        }
+    if opts.cuts
+        && data.c.iter().any(|&c| c != 0.0)
+        && let Some((work, basis, pool, sep)) = root_cuts(model, opts, params)?
+    {
+        let wdata = LpData::from_model_scaled(&work);
+        let m0 = model.num_constrs();
+        return branch_and_bound(&work, orig, &wdata, opts, params, start, basis, pool, sym, sep, m0);
     }
     let warm = opts.warm_start.as_ref().and_then(|b| internal_basis(model, b));
     branch_and_bound(model, orig, data, opts, params, start, warm, Vec::new(), sym, None, model.num_constrs())
@@ -974,10 +987,7 @@ fn root_cuts(
         return Ok(None);
     }
     let kept: Vec<crate::cuts::Cut> = tight.iter().map(|&k| cuts[k].clone()).collect();
-    let pool: Vec<crate::cuts::Cut> = (0..ncut_rows)
-        .filter(|&k| stat[m0 + k] == St::Basic)
-        .map(|k| cuts[k].clone())
-        .collect();
+    let pool: Vec<crate::cuts::Cut> = (0..ncut_rows).filter(|&k| stat[m0 + k] == St::Basic).map(|k| cuts[k].clone()).collect();
     let mut nb = stat[..m0].to_vec();
     nb.extend(tight.iter().map(|&k| stat[m0 + k]));
     nb.extend_from_slice(&stat[m..]);
@@ -1026,7 +1036,8 @@ fn branch_and_bound(
     let params = &node_params;
     // Separation at tree nodes (globally valid families, global bounds).
     let cut_cfg = NodeCutCfg::from_env();
-    let node_cuts = opts.cuts && opts.heuristic_depth == 0 && (cut_cfg.depth > 0 || cut_cfg.freq > 0) && data.c.iter().any(|&c| c != 0.0);
+    let node_cuts =
+        opts.cuts && opts.heuristic_depth == 0 && (cut_cfg.depth > 0 || cut_cfg.freq > 0) && data.c.iter().any(|&c| c != 0.0);
     let sep = node_cuts.then(|| {
         sep.unwrap_or_else(|| {
             let lbm: Vec<f64> = (0..n).map(|j| glb_root[j] * data.col_scale[j]).collect();
@@ -1185,11 +1196,7 @@ fn branch_and_bound(
     }
     let z_inc = f64::from_bits(sh.z_inc.load(AO::SeqCst));
     let incumbent = sh.incumbent.lock().unwrap().clone();
-    let stats = Stats {
-        iterations: sh.iterations.load(AO::SeqCst),
-        nodes: sh.nodes.load(AO::SeqCst),
-        ..Stats::default()
-    };
+    let stats = Stats { iterations: sh.iterations.load(AO::SeqCst), nodes: sh.nodes.load(AO::SeqCst), ..Stats::default() };
     let make = |x: &[f64], bound: f64| make_solution(&ctx, x, bound, &stats);
     if let Some(limit) = *sh.stop.lock().unwrap() {
         let bound = sh.pool.lock().unwrap().min_bound().min(z_inc);
@@ -1222,19 +1229,11 @@ fn restart(c: &Ctx, sh: &Shared) -> Result<Outcome, SolveError> {
     }
     let start = sh.incumbent.lock().unwrap().as_ref().map(|x| (0..c.n).map(|j| x[j] * c.data.col_scale[j]).collect());
     let time_limit = c.params.deadline.map(|d| d.saturating_duration_since(Instant::now()));
-    let opts = Options {
-        restart_depth: c.opts.restart_depth + 1,
-        mip_start: start,
-        warm_start: None,
-        time_limit,
-        ..c.opts.clone()
-    };
+    let opts =
+        Options { restart_depth: c.opts.restart_depth + 1, mip_start: start, warm_start: None, time_limit, ..c.opts.clone() };
     // report activities for the original model's rows
-    let fix = |sol: Solution| Solution {
-        objective: c.orig.eval_objective(&sol.x),
-        activities: c.orig.eval_activities(&sol.x),
-        ..sol
-    };
+    let fix =
+        |sol: Solution| Solution { objective: c.orig.eval_objective(&sol.x), activities: c.orig.eval_activities(&sol.x), ..sol };
     Ok(match sub.solve(&opts)? {
         Outcome::Optimal(sol) => Outcome::Optimal(fix(sol)),
         Outcome::Stopped { limit, best } => Outcome::Stopped { limit, best: best.map(fix) },
@@ -1356,8 +1355,16 @@ impl<'a> Worker<'a> {
         let mut span = 0.0f64;
         for (&j, &a) in idx.iter().zip(val) {
             let (cmin, cmax) = if a > 0.0 { (a * lb[j], a * ub[j]) } else { (a * ub[j], a * lb[j]) };
-            if cmin.is_finite() { lo += cmin } else { lo_inf += 1 }
-            if cmax.is_finite() { hi += cmax } else { hi_inf += 1 }
+            if cmin.is_finite() {
+                lo += cmin
+            } else {
+                lo_inf += 1
+            }
+            if cmax.is_finite() {
+                hi += cmax
+            } else {
+                hi_inf += 1
+            }
             if self.is_int[j] && lb[j] < ub[j] {
                 span = span.max(cmax - cmin);
             }
@@ -1507,7 +1514,14 @@ impl<'a> Worker<'a> {
     /// symmetry handling runs. Bound changes go on the trail with their
     /// reasons. On failure, returns the initial conflict (trail entries
     /// whose bounds make a constraint infeasible; `None` if not known).
-    fn propagate_ev(&self, ix: &mut PropIndex, t: &mut Trail, lb: &mut [f64], ub: &mut [f64], all_rows: bool) -> Result<(), Option<Vec<u32>>> {
+    fn propagate_ev(
+        &self,
+        ix: &mut PropIndex,
+        t: &mut Trail,
+        lb: &mut [f64],
+        ub: &mut [f64],
+        all_rows: bool,
+    ) -> Result<(), Option<Vec<u32>>> {
         let d = self.data;
         let m = self.m;
         let nl = ix.lin.len();
@@ -1595,7 +1609,14 @@ impl<'a> Worker<'a> {
     /// Visit the clauses watching a literal that the new bound `(j, upper)`
     /// may have falsified: move the watch to another literal that is not
     /// false, or propagate the other watched literal, or fail.
-    fn clause_event(ix: &mut PropIndex, t: &mut Trail, lb: &mut [f64], ub: &mut [f64], j: usize, upper: bool) -> Result<(), Option<Vec<u32>>> {
+    fn clause_event(
+        ix: &mut PropIndex,
+        t: &mut Trail,
+        lb: &mut [f64],
+        ub: &mut [f64],
+        j: usize,
+        upper: bool,
+    ) -> Result<(), Option<Vec<u32>>> {
         let key = 2 * j + upper as usize;
         if ix.watch[key].is_empty() {
             return Ok(());
@@ -1653,7 +1674,17 @@ impl<'a> Worker<'a> {
     /// relevant bounds, minus the ones whose global bounds keep the row
     /// infeasible (largest slack used first).
     #[allow(clippy::too_many_arguments)]
-    fn initial_conflict(&self, t: &Trail, idx: &[usize], val: &[f64], rl: f64, ru: f64, lb: &[f64], ub: &[f64], f: Fail) -> Option<Vec<u32>> {
+    fn initial_conflict(
+        &self,
+        t: &Trail,
+        idx: &[usize],
+        val: &[f64],
+        rl: f64,
+        ru: f64,
+        lb: &[f64],
+        ub: &[f64],
+        f: Fail,
+    ) -> Option<Vec<u32>> {
         let before = t.ent.len() as u32;
         let mut out = Vec::new();
         match f {
@@ -1892,7 +1923,7 @@ impl<'a> Worker<'a> {
     }
 
     /// Learn from a node LP whose bound reached the cutoff: optionally store
-    /// its dual proof (`GLPK_RS_CUTOFF_PROOF=1`), and analyze it.
+    /// its dual proof (`FEASIBLE_CUTOFF_PROOF=1`), and analyze it.
     fn learn_cutoff(&self, r: &LpResult, lb: &[f64], ub: &[f64]) {
         let ca = *CONFLICT_ANALYSIS && *CUTOFF_ANALYSIS && !self.trail.last.is_empty();
         if !(ca || self.sh.cutoff_proofs) {
@@ -1954,7 +1985,8 @@ impl<'a> Worker<'a> {
     /// if the bounds become infeasible.
     fn node_rc_fixing(&self, r: &LpResult, lb: &mut [f64], ub: &mut [f64]) -> bool {
         let Some((beta, rhs)) = self.cutoff_row(r) else { return true };
-        let (idx, val): (Vec<usize>, Vec<f64>) = beta.iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(j, &v)| (j, v)).unzip();
+        let (idx, val): (Vec<usize>, Vec<f64>) =
+            beta.iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(j, &v)| (j, v)).unzip();
         self.propagate_row(&idx, &val, f64::NEG_INFINITY, rhs, lb, ub).is_some()
     }
 
@@ -2006,7 +2038,11 @@ impl<'a> Worker<'a> {
         self.sh.pc.lock().unwrap().record_conflict(&idx);
         #[cfg(test)]
         self.record(Learned::Lin(idx.clone(), val.clone(), f64::NEG_INFINITY, rhs, self.cutoff()));
-        self.sh.conflicts.write().unwrap().push(std::sync::Arc::new(Conflict { idx, val, lo: f64::NEG_INFINITY, hi: rhs }), MAX_CONFLICTS);
+        self.sh
+            .conflicts
+            .write()
+            .unwrap()
+            .push(std::sync::Arc::new(Conflict { idx, val, lo: f64::NEG_INFINITY, hi: rhs }), MAX_CONFLICTS);
         self.ev(kind);
     }
 
@@ -2222,7 +2258,7 @@ impl<'a> Worker<'a> {
                     seed ^= seed << 13;
                     seed ^= seed >> 7;
                     seed ^= seed << 17;
-                    if d > 0.0 || seed % 3 == 0 {
+                    if d > 0.0 || seed.is_multiple_of(3) {
                         // push the LP value across the rounding threshold
                         x[j] = if target[j] > x[j] { target[j] - 1.0 } else { target[j] + 1.0 };
                         x[j] = x[j].clamp(lb[j], ub[j]);
@@ -2361,14 +2397,17 @@ impl<'a> Worker<'a> {
             Branching::FirstFractional => return Ok((frac[0], none)),
             Branching::LastFractional => return Ok((*frac.last().unwrap(), none)),
             Branching::MostFractional => {
-                return Ok((*frac
-                    .iter()
-                    .min_by(|&&a, &&b| {
-                        let fa = (x[a] - x[a].floor() - 0.5).abs();
-                        let fb = (x[b] - x[b].floor() - 0.5).abs();
-                        fa.total_cmp(&fb)
-                    })
-                    .unwrap(), none));
+                return Ok((
+                    *frac
+                        .iter()
+                        .min_by(|&&a, &&b| {
+                            let fa = (x[a] - x[a].floor() - 0.5).abs();
+                            let fb = (x[b] - x[b].floor() - 0.5).abs();
+                            fa.total_cmp(&fb)
+                        })
+                        .unwrap(),
+                    none,
+                ));
             }
             Branching::Pseudocost => {}
         }
@@ -2489,7 +2528,7 @@ impl<'a> Worker<'a> {
         if self.sep.is_none() || depth == 0 {
             return false;
         }
-        if !(depth <= cfg.depth || (cfg.freq > 0 && self.local_nodes % cfg.freq == 0)) {
+        if !(depth <= cfg.depth || (cfg.freq > 0 && self.local_nodes.is_multiple_of(cfg.freq))) {
             return false;
         }
         if self.sep_time > cfg.time_frac * self.start.elapsed().as_secs_f64() {
@@ -2509,7 +2548,7 @@ impl<'a> Worker<'a> {
             };
             if avg_gain < cfg.gain_ratio * est {
                 self.cut_skipped += 1;
-                return self.cut_skipped % 64 == 0;
+                return self.cut_skipped.is_multiple_of(64);
             }
         }
         true
@@ -2651,8 +2690,11 @@ impl<'a> Worker<'a> {
                 }
             };
             self.sh.sep_iters.fetch_add(r2.iterations, AO::Relaxed);
-            if std::env::var_os("GLPK_RS_NODE_CUT_DEBUG").is_some() {
-                eprintln!("node cut round: +{} cuts, {} rows, {} its, {:?}, obj {:.6e} -> {:.6e}", ids_added, self.cur.m, r2.iterations, r2.status, r.obj, r2.obj);
+            if std::env::var_os("FEASIBLE_NODE_CUT_DEBUG").is_some() {
+                eprintln!(
+                    "node cut round: +{} cuts, {} rows, {} its, {:?}, obj {:.6e} -> {:.6e}",
+                    ids_added, self.cur.m, r2.iterations, r2.status, r.obj, r2.obj
+                );
             }
             if r2.status != LpStatus::Optimal {
                 self.sep_time += t0.elapsed().as_secs_f64();
@@ -2691,7 +2733,8 @@ impl<'a> Worker<'a> {
         if old == 0 || old < self.cut_cfg.drop_min.min(self.active.len() / 4 + 1) {
             return None;
         }
-        let keep: Vec<usize> = (0..self.active.len()).filter(|&k| stat[m + k] != St::Basic || self.slack_age[k] < self.cut_cfg.age).collect();
+        let keep: Vec<usize> =
+            (0..self.active.len()).filter(|&k| stat[m + k] != St::Basic || self.slack_age[k] < self.cut_cfg.age).collect();
         let basis = self.remap_basis(stat, &keep, 0, St::Basic);
         self.switch_cuts(&keep, Vec::new());
         Some(basis)
@@ -2880,10 +2923,11 @@ impl<'a> Worker<'a> {
             let ok = match res {
                 Ok(()) => true,
                 Err(init) => {
-                    if *CONFLICT_ANALYSIS && !is_root {
-                        if let Some(c) = init.and_then(|init| self.analyze(&t, &init, self.max_clause_len())) {
-                            self.add_clause(c);
-                        }
+                    if *CONFLICT_ANALYSIS
+                        && !is_root
+                        && let Some(c) = init.and_then(|init| self.analyze(&t, &init, self.max_clause_len()))
+                    {
+                        self.add_clause(c);
                     }
                     false
                 }
@@ -2947,7 +2991,13 @@ impl<'a> Worker<'a> {
                 }) else {
                     return Err(e);
                 };
-                let mid = if ub[j].is_finite() && lb[j].is_finite() { ((lb[j] + ub[j]) / 2.0).floor() } else if lb[j].is_finite() { lb[j] } else { ub[j] - 1.0 };
+                let mid = if ub[j].is_finite() && lb[j].is_finite() {
+                    ((lb[j] + ub[j]) / 2.0).floor()
+                } else if lb[j].is_finite() {
+                    lb[j]
+                } else {
+                    ub[j] - 1.0
+                };
                 for bound in [(j, f64::NEG_INFINITY, mid), (j, mid + 1.0, f64::INFINITY)] {
                     self.push(Node {
                         changes: Some(std::sync::Arc::new(Path { bound, parent: node.changes.clone() })),
@@ -2962,65 +3012,69 @@ impl<'a> Worker<'a> {
                 return Ok(None);
             }
         };
-        if let Some((j, up, dist, parent_z)) = node.branch {
-            if r.status == LpStatus::Optimal {
-                self.record_pc(j, up, dist, r.obj - parent_z);
-            }
+        if let Some((j, up, dist, parent_z)) = node.branch
+            && r.status == LpStatus::Optimal
+        {
+            self.record_pc(j, up, dist, r.obj - parent_z);
         }
         let mut cut_pass = false;
         loop {
-        match r.status {
-            LpStatus::TimeLimit => {
-                self.push(node);
-                self.sh.set_stop(Limit::Time);
-                return Ok(None);
-            }
-            LpStatus::IterationLimit => {
-                self.push(node);
-                self.sh.set_stop(Limit::Iterations);
-                return Ok(None);
-            }
-            LpStatus::Unbounded if is_root => {
-                let out = unbounded_or_infeasible(self.model, self.data, self.opts, self.params, self.start);
-                self.sh.set_early(out);
-                return Ok(None);
-            }
-            LpStatus::Infeasible if is_root => {
-                self.sh.set_early(Ok(Outcome::Infeasible));
-                return Ok(None);
-            }
-            LpStatus::Optimal => {}
-            LpStatus::Infeasible => {
-                self.ev(Ev::PruneLpInf);
-                self.record_cutoff(&node);
-                if let Some(rho) = self.eng.farkas.take() {
-                    self.learn_infeasible(&rho, lb, ub);
+            match r.status {
+                LpStatus::TimeLimit => {
+                    self.push(node);
+                    self.sh.set_stop(Limit::Time);
+                    return Ok(None);
                 }
-                return Ok(None);
+                LpStatus::IterationLimit => {
+                    self.push(node);
+                    self.sh.set_stop(Limit::Iterations);
+                    return Ok(None);
+                }
+                LpStatus::Unbounded if is_root => {
+                    let out = unbounded_or_infeasible(self.model, self.data, self.opts, self.params, self.start);
+                    self.sh.set_early(out);
+                    return Ok(None);
+                }
+                LpStatus::Infeasible if is_root => {
+                    self.sh.set_early(Ok(Outcome::Infeasible));
+                    return Ok(None);
+                }
+                LpStatus::Optimal => {}
+                LpStatus::Infeasible => {
+                    self.ev(Ev::PruneLpInf);
+                    self.record_cutoff(&node);
+                    if let Some(rho) = self.eng.farkas.take() {
+                        self.learn_infeasible(&rho, lb, ub);
+                    }
+                    return Ok(None);
+                }
+                LpStatus::Cutoff => {
+                    self.ev(Ev::PruneLpCutoff);
+                    self.record_cutoff(&node);
+                    self.learn_cutoff(&r, lb, ub);
+                    return Ok(None);
+                }
+                _ => return Ok(None),
             }
-            LpStatus::Cutoff => {
-                self.ev(Ev::PruneLpCutoff);
-                self.record_cutoff(&node);
-                self.learn_cutoff(&r, lb, ub);
-                return Ok(None);
+            // cut rounds (once per node; the result goes through the checks above)
+            if !cut_pass
+                && self.want_node_cuts(node.depth)
+                && !self.fractional(&r.x[self.cur.m..]).is_empty()
+                && r.obj < self.cutoff()
+            {
+                cut_pass = true;
+                let z0 = r.obj;
+                r = self.node_cuts(lb, ub, r)?;
+                let gain = match r.status {
+                    LpStatus::Optimal => r.obj - z0,
+                    // pruned: count the whole gap to the incumbent
+                    LpStatus::Infeasible | LpStatus::Cutoff => (self.cutoff() - z0).clamp(0.0, 1e3 * (1.0 + z0.abs())),
+                    _ => 0.0,
+                };
+                self.record_cut_gain(gain.max(0.0));
+                continue;
             }
-            _ => return Ok(None),
-        }
-        // cut rounds (once per node; the result goes through the checks above)
-        if !cut_pass && self.want_node_cuts(node.depth) && !self.fractional(&r.x[self.cur.m..]).is_empty() && r.obj < self.cutoff() {
-            cut_pass = true;
-            let z0 = r.obj;
-            r = self.node_cuts(lb, ub, r)?;
-            let gain = match r.status {
-                LpStatus::Optimal => r.obj - z0,
-                // pruned: count the whole gap to the incumbent
-                LpStatus::Infeasible | LpStatus::Cutoff => (self.cutoff() - z0).clamp(0.0, 1e3 * (1.0 + z0.abs())),
-                _ => 0.0,
-            };
-            self.record_cut_gain(gain.max(0.0));
-            continue;
-        }
-        break;
+            break;
         }
 
         let mut z = r.obj;
@@ -3046,7 +3100,7 @@ impl<'a> Worker<'a> {
             return Ok(None);
         }
         self.simple_rounding(&x);
-        let periodic = self.id == 0 && self.local_nodes % 100 == 0;
+        let periodic = self.id == 0 && self.local_nodes.is_multiple_of(100);
         if is_root || periodic {
             // heuristics are best effort: numerical failures just end them
             let _ = self.dive(lb, ub, &r.stat, &x);
@@ -3057,7 +3111,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        if self.has_incumbent() && (is_root || (self.id == 0 && self.local_nodes % self.rins_interval == 0)) {
+        if self.has_incumbent() && (is_root || (self.id == 0 && self.local_nodes.is_multiple_of(self.rins_interval))) {
             if !self.rins(&x).unwrap_or(false) {
                 self.rins_interval = (self.rins_interval * 2).min(10_000);
             } else if self.opts.verbose {
@@ -3071,8 +3125,12 @@ impl<'a> Worker<'a> {
         // Restart: reduced-cost fixing (with improving incumbents) removed
         // many integer columns, so presolve and cut again on the smaller
         // problem. Checked at the root and periodically, at most once.
-        let check_restart = is_root || (self.id == 0 && self.local_nodes % 1000 == 0);
-        if check_restart && self.opts.restart_depth < MAX_RESTARTS && self.opts.heuristic_depth == 0 && self.sh.incumbent.lock().unwrap().is_some() {
+        let check_restart = is_root || (self.id == 0 && self.local_nodes.is_multiple_of(1000));
+        if check_restart
+            && self.opts.restart_depth < MAX_RESTARTS
+            && self.opts.heuristic_depth == 0
+            && self.sh.incumbent.lock().unwrap().is_some()
+        {
             let fixed = {
                 let b = self.sh.bounds.read().unwrap();
                 self.int_cols.iter().filter(|&&j| b.0[j] == b.1[j]).count()
@@ -3105,7 +3163,11 @@ impl<'a> Worker<'a> {
         if *PASS_FIXINGS {
             for k in 0..self.n {
                 if lb[k] > lb0[k] || ub[k] < ub0[k] {
-                    let bound = (k, if lb[k] > lb0[k] { lb[k] } else { f64::NEG_INFINITY }, if ub[k] < ub0[k] { ub[k] } else { f64::INFINITY });
+                    let bound = (
+                        k,
+                        if lb[k] > lb0[k] { lb[k] } else { f64::NEG_INFINITY },
+                        if ub[k] < ub0[k] { ub[k] } else { f64::INFINITY },
+                    );
                     changes = Some(std::sync::Arc::new(Path { bound, parent: changes }));
                     self.ev(Ev::NodeFixings);
                 }
@@ -3137,7 +3199,7 @@ impl<'a> Worker<'a> {
         let down = child((j, f64::NEG_INFINITY, v.floor()), false);
         let up = child((j, v.ceil(), f64::INFINITY), true);
         let (first, second) = if f > 0.5 { (up, down) } else { (down, up) };
-        if self.opts.verbose && nodes % 1000 == 0 {
+        if self.opts.verbose && nodes.is_multiple_of(1000) {
             let (bound, open) = {
                 let p = self.sh.pool.lock().unwrap();
                 (p.min_bound().min(z), p.len())
@@ -3194,7 +3256,13 @@ fn row_reason(is_int: &[bool], t: &Trail, idx: &[usize], val: &[f64], upper: boo
 /// clause of the negated decisions ("all-decision" conflict; Achterberg
 /// 2007), or `None` if it is longer than `max_len`. `row(i)` gives model
 /// row `i`.
-fn resolve<'r>(t: &Trail, init: &[u32], max_len: usize, is_int: &[bool], row: &dyn Fn(usize) -> (&'r [usize], &'r [f64])) -> Option<Clause> {
+fn resolve<'r>(
+    t: &Trail,
+    init: &[u32],
+    max_len: usize,
+    is_int: &[bool],
+    row: &dyn Fn(usize) -> (&'r [usize], &'r [f64]),
+) -> Option<Clause> {
     let mut mark = vec![false; t.ent.len()];
     for &e in init {
         mark[e as usize] = true;
@@ -3283,7 +3351,13 @@ mod tests {
         // domains, so that branching splits the same domain repeatedly
         let deep = rng.chance(0.3);
         let wide = !deep && rng.chance(0.5);
-        let n = if deep { 3 } else if wide { rng.int(4, 6) } else { rng.int(10, 15) } as usize;
+        let n = if deep {
+            3
+        } else if wide {
+            rng.int(4, 6)
+        } else {
+            rng.int(10, 15)
+        } as usize;
         let v: Vec<crate::Var> = (0..n)
             .map(|_| {
                 let obj = rng.int(-20, 20) as f64;
@@ -3392,15 +3466,23 @@ mod tests {
                             match it {
                                 Learned::Clause(lits, cut) => {
                                     if z < cut - 1e-9 * (1.0 + cut.abs()) {
-                                        let ok = lits.iter().any(|&(j, ge, v)| if ge { xi[j as usize] >= v - 1e-9 } else { xi[j as usize] <= v + 1e-9 });
-                                        assert!(ok, "trial {trial}: clause {lits:?} (cutoff {cut}) cuts off {x:?} (objective {z})");
+                                        let ok = lits.iter().any(|&(j, ge, v)| {
+                                            if ge { xi[j as usize] >= v - 1e-9 } else { xi[j as usize] <= v + 1e-9 }
+                                        });
+                                        assert!(
+                                            ok,
+                                            "trial {trial}: clause {lits:?} (cutoff {cut}) cuts off {x:?} (objective {z})"
+                                        );
                                     }
                                 }
                                 Learned::Lin(idx, val, l, u, cut) => {
                                     if z < cut - 1e-9 * (1.0 + cut.abs()) {
                                         let a: f64 = idx.iter().zip(val).map(|(&j, &v)| v * xi[j]).sum();
                                         let tol = 1e-6 * (1.0 + a.abs());
-                                        assert!(a >= l - tol && a <= u + tol, "trial {trial}: proof {idx:?} {val:?} in [{l}, {u}] (cutoff {cut}) cuts off {x:?} (activity {a}, objective {z})");
+                                        assert!(
+                                            a >= l - tol && a <= u + tol,
+                                            "trial {trial}: proof {idx:?} {val:?} in [{l}, {u}] (cutoff {cut}) cuts off {x:?} (activity {a}, objective {z})"
+                                        );
                                     }
                                 }
                             }

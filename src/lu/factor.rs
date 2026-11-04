@@ -77,15 +77,7 @@ fn reset<T: Clone>(v: &mut Vec<T>, n: usize, x: T) {
 }
 
 impl FactorWork {
-    pub(super) fn run(
-        &mut self,
-        prm: &LuParams,
-        m: usize,
-        cs: &[usize],
-        ri: &[usize],
-        vs: &[f64],
-        l: &mut LStore,
-    ) {
+    pub(super) fn run(&mut self, prm: &LuParams, m: usize, cs: &[usize], ri: &[usize], vs: &[f64], l: &mut LStore) {
         self.init(prm, m, cs, ri, vs);
         self.column_singletons();
         self.row_singletons(prm, l);

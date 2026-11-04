@@ -293,7 +293,7 @@ pub(crate) struct Row {
 /// A linear or mixed-integer optimization model.
 ///
 /// ```
-/// use glpk_rs::{Model, Options, Sense};
+/// use feasible::{Model, Options, Sense};
 ///
 /// let mut m = Model::new(Sense::Maximize);
 /// let x = m.add_var(0.0.., 10.0);

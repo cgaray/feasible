@@ -1,10 +1,14 @@
 [package]
-name = "glpk_rs"
+name = "feasible"
 version = "0.1.0"
 edition = "2024"
-description = "A pure-Rust linear and mixed-integer programming solver with a GLPK-style API (clean-room implementation)"
+# let-chains (1.88); checked by the msrv job in .github/workflows/ci.yml
+rust-version = "1.88"
+description = "A fast pure-Rust linear and mixed-integer programming solver (clean-room implementation)"
+authors = ["Christopher Garay"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
+exclude = ["/bench", "/.github", "/.githooks", "/docs", "/target-dev", "Highs.log"]
 keywords = ["linear-programming", "simplex", "optimization", "mip", "lp"]
 categories = ["mathematics", "science"]
 
@@ -21,3 +25,10 @@ exact = ["dep:num-bigint", "dep:num-rational", "dep:num-traits", "dep:num-intege
 
 [dev-dependencies]
 num-traits = "0.2"
+
+[[example]]
+name = "exact"
+required-features = ["exact"]
+
+[package.metadata.docs.rs]
+all-features = true

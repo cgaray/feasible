@@ -36,8 +36,7 @@ impl Normal {
         let mut is_dense = vec![false; n];
         let mut dense = Vec::new();
         if m > 200 {
-            let mut cand: Vec<(usize, usize)> =
-                (0..n).map(|j| (p.cp[j + 1] - p.cp[j], j)).filter(|&(c, _)| c > thr).collect();
+            let mut cand: Vec<(usize, usize)> = (0..n).map(|j| (p.cp[j + 1] - p.cp[j], j)).filter(|&(c, _)| c > thr).collect();
             cand.sort_unstable_by(|a, b| b.cmp(a));
             cand.truncate(300);
             for &(_, j) in &cand {
@@ -162,7 +161,8 @@ impl Normal {
         self.fac.forward(z);
         let k = self.dense.len();
         if k > 0 {
-            let mut t: Vec<f64> = (0..k).map(|c| self.v[c * m..(c + 1) * m].iter().zip(z.iter()).map(|(a, b)| a * b).sum()).collect();
+            let mut t: Vec<f64> =
+                (0..k).map(|c| self.v[c * m..(c + 1) * m].iter().zip(z.iter()).map(|(a, b)| a * b).sum()).collect();
             // solve S S^T s = t
             for j in 0..k {
                 let mut v = t[j];

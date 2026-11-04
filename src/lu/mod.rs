@@ -159,10 +159,7 @@ impl SparseVec {
     /// Iterate over `(index, value)` of the non-zeros.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
         let (list, dense) = if self.sparse { (&self.idx[..], 0) } else { (&[][..], self.val.len()) };
-        list.iter()
-            .map(|&i| (i, self.val[i]))
-            .chain((0..dense).map(|i| (i, self.val[i])))
-            .filter(|&(_, v)| v != 0.0)
+        list.iter().map(|&i| (i, self.val[i])).chain((0..dense).map(|i| (i, self.val[i]))).filter(|&(_, v)| v != 0.0)
     }
 
     /// Drop explicit zeros from the index list (establishes "idx == non-zeros").
@@ -450,13 +447,7 @@ impl LuFactor {
     ///
     /// On `Err`, the factorization represents the basis with each dependent
     /// column replaced by the corresponding unit column (see [`Singular`]).
-    pub(crate) fn factorize(
-        &mut self,
-        m: usize,
-        col_start: &[usize],
-        row_idx: &[usize],
-        vals: &[f64],
-    ) -> Result<(), Singular> {
+    pub(crate) fn factorize(&mut self, m: usize, col_start: &[usize], row_idx: &[usize], vals: &[f64]) -> Result<(), Singular> {
         assert!(col_start.len() > m, "col_start must have m + 1 entries");
         assert!(m < u32::MAX as usize, "basis dimension too large");
         self.resize(m);
@@ -633,9 +624,7 @@ impl LuFactor {
     /// Choose the DFS (hypersparse) variant for a stage with history slot `h`.
     #[inline]
     fn use_hyper(&self, ws: &SolveWs, x: &SparseVec, h: usize) -> bool {
-        x.sparse
-            && (x.idx.len() as f64) < self.params.hyper_in * self.m as f64
-            && ws.hist[h] < self.params.hyper_out
+        x.sparse && (x.idx.len() as f64) < self.params.hyper_in * self.m as f64 && ws.hist[h] < self.params.hyper_out
     }
 
     /// Solve variant for a stage: DFS for hypersparse results, a sweep
@@ -910,14 +899,7 @@ impl LuFactor {
                 }
             }
         } else if mode == Mode::Hyper {
-            reach(
-                &x.idx,
-                |j| (uc.start[j], uc.start[j] + uc.len[j]),
-                &uc.idx,
-                &mut ws.mark,
-                &mut ws.stack,
-                &mut ws.order,
-            );
+            reach(&x.idx, |j| (uc.start[j], uc.start[j] + uc.len[j]), &uc.idx, &mut ws.mark, &mut ws.stack, &mut ws.order);
             out.clear();
             let u_pos = &self.u_pos;
             let mut moved_work = 0;
@@ -1018,14 +1000,7 @@ impl LuFactor {
                 }
             }
         } else if mode == Mode::Hyper {
-            reach(
-                &x.idx,
-                |i| (ur.start[i], ur.start[i] + ur.len[i]),
-                &ur.idx,
-                &mut ws.mark,
-                &mut ws.stack,
-                &mut ws.order,
-            );
+            reach(&x.idx, |i| (ur.start[i], ur.start[i] + ur.len[i]), &ur.idx, &mut ws.mark, &mut ws.stack, &mut ws.order);
             out.clear();
             for &i in ws.order.iter().rev() {
                 if val[i] != 0.0 {

@@ -110,14 +110,14 @@ pub(crate) fn solve_lp(
             Err(EStop::IterationLimit) => LpStatus::IterationLimit,
             Err(EStop::TimeLimit) => LpStatus::TimeLimit,
             Err(EStop::Numerical) => {
-                if std::env::var_os("GLPK_RS_DEBUG").is_some() {
+                if std::env::var_os("FEASIBLE_DEBUG").is_some() {
                     eprintln!("engine: Numerical iterations={} {:?}", e.iterations(), e.diag);
                     eprintln!("final: {}", e.quality());
                 }
                 return Err(SolveError::Numerical("no acceptable pivot in the dual simplex".into()));
             }
         };
-        if std::env::var_os("GLPK_RS_DEBUG").is_some() {
+        if std::env::var_os("FEASIBLE_DEBUG").is_some() {
             eprintln!("engine: {status:?} iterations={} {:?}", e.iterations(), e.diag);
             eprintln!("final: {}", e.quality());
         }
@@ -174,12 +174,7 @@ struct Lp<'a> {
 }
 
 impl<'a> Lp<'a> {
-    fn new(
-        data: &'a LpData,
-        col_bounds: Option<(&[f64], &[f64])>,
-        basis: Option<&[VarStatus]>,
-        params: &'a LpParams,
-    ) -> Lp<'a> {
+    fn new(data: &'a LpData, col_bounds: Option<(&[f64], &[f64])>, basis: Option<&[VarStatus]>, params: &'a LpParams) -> Lp<'a> {
         let m = data.m;
         let n = data.n;
         let mut lb = data.lb.clone();
@@ -192,12 +187,8 @@ impl<'a> Lp<'a> {
 
         // starting basis
         let mut stat: Vec<VarStatus> = match basis {
-            Some(b) if b.len() == m + n && b.iter().filter(|&&s| s == VarStatus::Basic).count() == m => {
-                b.to_vec()
-            }
-            _ => (0..m + n)
-                .map(|k| if k < m { VarStatus::Basic } else { VarStatus::AtLower })
-                .collect(),
+            Some(b) if b.len() == m + n && b.iter().filter(|&&s| s == VarStatus::Basic).count() == m => b.to_vec(),
+            _ => (0..m + n).map(|k| if k < m { VarStatus::Basic } else { VarStatus::AtLower }).collect(),
         };
         for k in 0..m + n {
             if stat[k] != VarStatus::Basic {
@@ -271,8 +262,7 @@ impl<'a> Lp<'a> {
                     return;
                 }
                 Factorization::Singular { bad_positions, free_rows } => {
-                    let candidates: Vec<usize> =
-                        free_rows.into_iter().filter(|&r| self.stat[r] != VarStatus::Basic).collect();
+                    let candidates: Vec<usize> = free_rows.into_iter().filter(|&r| self.stat[r] != VarStatus::Basic).collect();
                     let mut replacements = candidates.into_iter();
                     for pos in bad_positions {
                         let Some(r) = replacements.next() else { break };
@@ -404,10 +394,11 @@ impl<'a> Lp<'a> {
         if self.iterations >= self.params.iteration_limit {
             return Err(Stop::IterationLimit);
         }
-        if let Some(d) = self.params.deadline {
-            if self.iterations % 16 == 0 && Instant::now() >= d {
-                return Err(Stop::TimeLimit);
-            }
+        if let Some(d) = self.params.deadline
+            && self.iterations.is_multiple_of(16)
+            && Instant::now() >= d
+        {
+            return Err(Stop::TimeLimit);
         }
         Ok(())
     }
@@ -441,7 +432,7 @@ impl<'a> Lp<'a> {
     }
 
     fn log(&self, phase: &str) {
-        if self.params.verbose && self.iterations % 100 == 0 {
+        if self.params.verbose && self.iterations.is_multiple_of(100) {
             eprintln!(
                 "{:>7}: {phase} obj = {:+.9e}  infeas = {:.3e}",
                 self.iterations,
@@ -659,11 +650,7 @@ impl<'a> Lp<'a> {
                 if dist > tmax {
                     continue;
                 }
-                let better = if bland {
-                    self.head[pos] < best_k
-                } else {
-                    r > best_rate
-                };
+                let better = if bland { self.head[pos] < best_k } else { r > best_rate };
                 if better {
                     best_rate = r;
                     best_k = self.head[pos];
@@ -747,11 +734,7 @@ impl<'a> Lp<'a> {
                 } else {
                     continue;
                 };
-                let better = if bland {
-                    leave.is_none_or(|(p, _)| k < self.head[p])
-                } else {
-                    viol > best_viol
-                };
+                let better = if bland { leave.is_none_or(|(p, _)| k < self.head[p]) } else { viol > best_viol };
                 if better {
                     best_viol = viol;
                     leave = Some((pos, to_upper));

@@ -13,8 +13,8 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use super::{Error, fmt_num, parse_err};
 use super::{Bnd, classify};
+use super::{Error, fmt_num, parse_err};
 use crate::model::{Constr, LinExpr, Model, Sense, Var};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -151,11 +151,7 @@ impl Parser {
     }
 
     fn line(&self) -> usize {
-        self.toks
-            .get(self.pos)
-            .or(self.toks.last())
-            .map(|t| t.line)
-            .unwrap_or(0)
+        self.toks.get(self.pos).or(self.toks.last()).map(|t| t.line).unwrap_or(0)
     }
 
     /// If a section keyword starts at the current token, return it with its length.
@@ -522,9 +518,8 @@ fn valid_name(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     // avoid names that could be confused with keywords or infinity
     let reserved = [
-        "inf", "infinity", "free", "st", "s.t.", "st.", "bounds", "bound", "end", "subject", "such", "minimize",
-        "maximize", "min", "max", "minimum", "maximum", "general", "generals", "gen", "binary", "binaries", "bin",
-        "integer", "integers",
+        "inf", "infinity", "free", "st", "s.t.", "st.", "bounds", "bound", "end", "subject", "such", "minimize", "maximize",
+        "min", "max", "minimum", "maximum", "general", "generals", "gen", "binary", "binaries", "bin", "integer", "integers",
     ];
     !reserved.contains(&lower.as_str())
 }
@@ -598,7 +593,7 @@ pub fn to_string(p: &Model) -> String {
     for j in 0..n {
         let c = &cn[j];
         let _ = match classify(p.cols[j].lb, p.cols[j].ub) {
-            Bnd::Lower(v) if v == 0.0 => Ok(()),
+            Bnd::Lower(0.0) => Ok(()),
             Bnd::Lower(v) => writeln!(bounds, " {c} >= {}", fmt_num(v)),
             Bnd::Upper(v) => writeln!(bounds, " -inf <= {c} <= {}", fmt_num(v)),
             Bnd::Double(l, u) => writeln!(bounds, " {} <= {c} <= {}", fmt_num(l), fmt_num(u)),
