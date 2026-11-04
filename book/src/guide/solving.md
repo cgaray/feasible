@@ -1,0 +1,71 @@
+# Solving and options
+
+```rust,noplayground
+let outcome = model.solve(&Options::default())?;
+```
+
+`solve` takes the model by reference, so the same model can be solved again with other options, or after changes.
+
+## Options
+
+`Options` is a plain struct; start from `Options::default()` and change the fields you need:
+
+```rust,noplayground
+use std::time::Duration;
+use feasible::{Method, Options};
+
+let opts = Options {
+    time_limit: Some(Duration::from_secs(60)),
+    threads: 8,
+    mip_gap: 1e-4,
+    ..Options::default()
+};
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `time_limit` | none | Stop after this long and return the best solution found. |
+| `iteration_limit` | none | Stop after this many simplex iterations (in total, for a MIP). |
+| `node_limit` | none | Stop the MIP search after this many nodes. |
+| `mip_gap` | `1e-6` | Relative gap between solution and bound at which a MIP counts as optimal. |
+| `threads` | `0` (all cores, at most 16) | Worker threads for the MIP tree search; 1 runs serially. |
+| `method` | `Auto` | LP algorithm, see below. |
+| `concurrent` | `true` | On multi-core machines, race the simplex against the barrier method on large LPs and use the first result. |
+| `presolve` | `true` | Simplify the model before solving (skipped when warm starting). |
+| `cuts` | `true` | Generate cutting planes for MIPs. |
+| `symmetry` | `true` | Detect and exploit symmetric MIP formulations. |
+| `relax_integrality` | `false` | Ignore integrality and solve the LP relaxation. |
+| `warm_start` | none | Start the simplex from a basis (see below). |
+| `mip_start` | none | A known MIP solution to start from ([Integer variables](integer.md#starting-solutions)). |
+| `branching`, `node_selection` | pseudocost, hybrid | MIP search rules; the defaults are the fastest in general. |
+| `primal_tol`, `dual_tol`, `int_tol` | `1e-7`, `1e-7`, `1e-6` | Feasibility and integrality tolerances. |
+| `verbose` | `false` | Print progress to stderr. |
+
+## LP methods
+
+| `Method` | Algorithm | Best for |
+|---|---|---|
+| `Auto` | Dual simplex (primal when the start basis calls for it) | Almost everything; the default. |
+| `Primal` | Primal simplex | Re-solving after the objective changes. |
+| `Barrier` | Interior point (Mehrotra predictor-corrector), then crossover | Very large, sparse LPs where the simplex needs many iterations. |
+| `Pdlp` | First-order primal-dual method (restarted PDHG), then crossover | Huge LPs where the barrier's factorization is too large to store. |
+
+All methods end with an optimal basis, so duals, reduced costs and warm starts work the same whichever you choose. With `concurrent` on (the default) and more than one core, large LPs run the simplex and the barrier in parallel and take the first to finish, which is usually the best choice; setting a `method` other than `Auto` and turning `concurrent` off forces one algorithm.
+
+## Warm starts
+
+After a solve, `sol.basis()` describes the optimal vertex. Passing it back in `Options::warm_start` lets the next solve start there, so a small change (a bound, a right-hand side, an objective coefficient) usually takes a handful of pivots instead of a full solve:
+
+```rust,noplayground
+{{#include ../../../examples/sensitivity.rs:warm}}
+```
+
+Presolve is skipped when warm starting, since the basis refers to the original model.
+
+## Limits and the result
+
+When a limit stops the solver, the outcome is `Outcome::Stopped { limit, best }`: `limit` says which one (`Limit::Time`, `Limit::Iterations`, `Limit::Nodes`), and `best` holds the best solution found, if any. For a MIP, `best.stats().best_bound` tells you how far from optimal it might be.
+
+## Errors
+
+`solve` returns `Err(SolveError::Numerical(..))` only when the solver cannot recover from numerical trouble after its fallbacks (re-solving without presolve, with another perturbation, with the barrier method). Badly scaled data (coefficients spanning many orders of magnitude) is the usual cause; rescaling units in the model helps.

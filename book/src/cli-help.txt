@@ -1,0 +1,36 @@
+feasible: solve a linear or mixed-integer program
+
+USAGE:
+    feasible FILE [OPTIONS]
+
+FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed
+(.mps, .lp, .mps.gz, .lp.gz; .gz files are read through the system `gzip`).
+
+OPTIONS:
+    --time-limit SECS   stop after SECS seconds (reports the best solution found)
+    --threads N         threads to use (default: all cores; 1 = fully serial)
+    --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)
+    --node-limit N      stop the MIP search after N nodes
+    --relax             ignore integrality (solve the LP relaxation)
+    --barrier           solve LPs with the interior-point method (+ crossover)
+    --pdlp              solve LPs with the first-order PDLP method (+ crossover)
+    --no-presolve       do not simplify the model before solving
+    --no-concurrent     do not race LP methods in parallel
+    --no-symmetry       do not detect and exploit MIP symmetry
+    --exact             solve an LP exactly in rational arithmetic
+                        (binaries built with the `exact` feature)
+    --fixed-mps         read FILE as fixed-format MPS
+    --print-solution    print the non-zero variable values
+    --check             print constraint and bound violations of the solution
+    --verbose           print solver progress to stderr
+    -h, --help          print this help
+    -V, --version       print the version
+
+OUTPUT:
+    status: optimal | infeasible | unbounded | time_limit | node_limit | ...
+    objective: ...      (when a solution is available)
+    iterations, nodes, time (solve seconds), parse_time
+
+EXIT STATUS:
+    0 when the solver finished (whatever the status), 1 on a read or solver
+    error, 2 on invalid arguments.

@@ -1,0 +1,34 @@
+<div class="hero">
+
+# feasible
+
+<p class="tagline">A fast linear and mixed-integer programming solver, written from scratch in Rust. No dependencies, no C, dual licensed MIT or Apache-2.0.</p>
+
+<div class="pills"><span>LP</span><span>MIP</span><span>dual simplex</span><span>interior point</span><span>branch-and-cut</span><span>exact rational mode</span></div>
+
+</div>
+
+`feasible` solves problems of the form
+
+\\[ \min_x \; c^\mathsf{T} x \quad \text{subject to} \quad \ell_r \le A x \le u_r,\quad \ell \le x \le u,\quad x_j \in \mathbb{Z} \text{ for } j \in I \\]
+
+where some or none of the variables are required to be integers. It is a library first, with an idiomatic Rust API, and also ships a command-line tool that reads MPS and LP files.
+
+```rust,noplayground
+{{#include ../../examples/quickstart.rs:model}}
+```
+
+<div class="cards">
+<a href="getting-started.html"><strong>Getting started</strong><span>Install, build a first model, read the answer.</span></a>
+<a href="guide/solving.html"><strong>Solving and options</strong><span>Methods, limits, threads, warm starts.</span></a>
+<a href="how-it-works/simplex.html"><strong>How it works</strong><span>The simplex method and branch-and-bound, step by step.</span></a>
+<a href="performance.html"><strong>Performance</strong><span>Benchmarks against HiGHS, measured fairly.</span></a>
+</div>
+
+## What is inside
+
+- **Linear programs:** a dual simplex with steepest-edge pricing, bound flipping and parallel pivot selection, an interior-point (barrier) method, and a first-order method (PDLP), with presolve and crossover. On multi-core machines the simplex and barrier race, and the first to finish wins.
+- **Mixed-integer programs:** parallel branch-and-bound with strong and reliability branching, cutting planes at the root and in the tree, conflict analysis, symmetry handling, restarts, and primal heuristics.
+- **Trustworthy answers:** every LP solution carries duals and a basis, a rigorously rounded bound is available for LPs, and an optional exact mode returns the exact rational optimum with checkable certificates.
+
+`feasible` is a clean-room implementation: it is built from the published literature and contains no code from other solvers.

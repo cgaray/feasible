@@ -102,7 +102,7 @@ not per candidate.
 
 ### 2.3 Our presolve on pds-20
 
-`GLPK_RS_DEBUG=1` op counts (one presolve): ~2722 Aggregate, ~2261 Doubleton,
+`FEASIBLE_DEBUG=1` op counts (one presolve): ~2722 Aggregate, ~2261 Doubleton,
 ~647 SingletonRow, ~616 ForcingRow, ~99 DupCol -> 27304 rows, 98899 columns,
 216869 non-zeros. Dual simplex: 33767 iterations, 5.35 s (`--no-concurrent`).
 

@@ -1,4 +1,4 @@
-# Literature survey: techniques to make glpk-rs faster
+# Literature survey: techniques to make feasible faster
 
 *Survey date: 2026-11-03. This is a research-only survey. No solver source code was read: only papers, preprints, theses, release notes, documentation and talk slides.*
 
@@ -10,7 +10,7 @@ The survey targets the three measured weaknesses:
 - **W2, LP throughput on irish-electricity.** We need 90k vs 52k iterations, and our aggregator removes 1.3k rows vs 4.6k for HiGHS.
 - **W3, general large speedups.**
 
-Techniques already in glpk-rs are excluded unless the literature has a substantially stronger variant.
+Techniques already in feasible are excluded unless the literature has a substantially stronger variant.
 
 **About the evidence:**
 - "Reported evidence" quotes the paper's own numbers.
