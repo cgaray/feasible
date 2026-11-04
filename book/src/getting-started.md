@@ -56,7 +56,7 @@ Three things to notice:
 
 - **Variables and constraints are handles.** `add_var` returns a `Var` and `add_constr` a `Constr`; you use them to build expressions and to read results (`sol[x]`, `sol.dual(wood)`).
 - **Bounds are Rust ranges.** `0.0..` is "at least 0", `..=24.0` is "at most 24", `2.0..=5.0` is a range, and a plain number fixes the value (for constraints: an equation).
-- **The result says what happened.** `solve` returns an [`Outcome`](guide/results.md): optimal, infeasible, unbounded, or stopped by a limit with the best solution found. Errors (`SolveError`) are reserved for numerical failure.
+- **The result says what happened.** `solve` returns an [`Outcome`](guide/results.md): optimal, infeasible, unbounded, or stopped by a limit with the best solution found. Errors (`Error`) are reserved for numerical failure.
 
 The duals say that one more unit of wood would raise the profit by 0.75, and one more labour hour by 0.5: these are the *shadow prices* of the two resources. The last line is a [certified bound](guide/results.md#certified-bounds): no plan can earn more than 21.000000000000025, whatever rounding errors the solver made.
 

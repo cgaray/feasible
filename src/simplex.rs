@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use crate::basis::{BasisInverse, Factorization};
 use crate::lpdata::LpData;
-use crate::solution::{BasisStatus as VarStatus, Method, SolveError};
+use crate::solution::{BasisStatus as VarStatus, Error, Method};
 
 /// Internal simplex parameters.
 #[derive(Debug, Clone)]
@@ -95,7 +95,7 @@ pub(crate) fn solve_lp(
     col_bounds: Option<(&[f64], &[f64])>,
     basis: Option<&[VarStatus]>,
     cutoff: f64,
-) -> Result<LpResult, SolveError> {
+) -> Result<LpResult, Error> {
     if params.method == Method::Barrier && basis.is_none() && cutoff == f64::INFINITY {
         return crate::ipm::solve(data, params, col_bounds);
     }
@@ -114,7 +114,7 @@ pub(crate) fn solve_lp(
                     eprintln!("engine: Numerical iterations={} {:?}", e.iterations(), e.diag);
                     eprintln!("final: {}", e.quality());
                 }
-                return Err(SolveError::Numerical("no acceptable pivot in the dual simplex".into()));
+                return Err(Error::Numerical("no acceptable pivot in the dual simplex".into()));
             }
         };
         if std::env::var_os("FEASIBLE_DEBUG").is_some() {
@@ -128,7 +128,7 @@ pub(crate) fn solve_lp(
         Ok(s) => s,
         Err(Stop::IterationLimit) => LpStatus::IterationLimit,
         Err(Stop::TimeLimit) => LpStatus::TimeLimit,
-        Err(Stop::Numerical(msg)) => return Err(SolveError::Numerical(msg.to_string())),
+        Err(Stop::Numerical(msg)) => return Err(Error::Numerical(msg.to_string())),
     };
     Ok(lp.into_result(status))
 }

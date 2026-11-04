@@ -41,7 +41,7 @@ fn main() {
     // Here the same basis stays optimal, so no pivot is needed at all; a
     // larger change usually takes a few pivots instead of a full solve.
     m.set_constr_bounds(protein, 8.0..);
-    let opts = Options { warm_start: sol.basis().cloned(), ..Options::default() };
+    let opts = Options::default().warm_start(sol.basis().cloned());
     let sol2 = m.solve(&opts).unwrap().into_optimal().expect("optimal");
     println!("new cost {:.4} after {} iterations", sol2.objective(), sol2.stats().iterations);
     assert_eq!(sol2.basis().unwrap().var_status(milk), BasisStatus::Basic);

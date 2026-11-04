@@ -7,7 +7,7 @@
 #![allow(clippy::needless_range_loop)] // index loops over several arrays at once
 #![cfg(feature = "exact")]
 
-use feasible::{BigInt, BigRational, ExactOutcome, ExactSolution, Model, Options, Outcome, Sense, SolveError};
+use feasible::{BigInt, BigRational, Error, ExactOutcome, ExactSolution, Model, Options, Outcome, Sense};
 use num_traits::{FromPrimitive, One, Signed, Zero};
 
 fn q(v: f64) -> BigRational {
@@ -19,7 +19,7 @@ fn frac(n: i64, d: i64) -> BigRational {
 }
 
 fn opts() -> Options {
-    Options { threads: 1, ..Options::default() }
+    Options::default().threads(1)
 }
 
 /// Columns of the model as exact rationals.
@@ -154,8 +154,7 @@ fn check_unbounded(m: &Model, point: &[BigRational], ray: &[BigRational]) {
 
 /// Solve exactly, check whatever comes back, and return it.
 fn solve_checked(m: &Model) -> ExactOutcome {
-    let out =
-        m.solve_exact(&Options { verbose: std::env::var_os("EXACT_VERBOSE").is_some(), ..opts() }).expect("exact solve failed");
+    let out = m.solve_exact(&opts().verbose(std::env::var_os("EXACT_VERBOSE").is_some())).expect("exact solve failed");
     match &out {
         ExactOutcome::Optimal(sol) => check_optimal(m, sol),
         ExactOutcome::Infeasible(c) => check_farkas(m, c.farkas()),
@@ -377,8 +376,8 @@ fn mip_is_rejected_unless_relaxed() {
     let mut m = Model::new(Sense::Maximize);
     let x = m.add_int_var(0.0..=10.0, 1.0);
     m.add_constr(2.0 * x, ..=7.0);
-    assert!(matches!(m.solve_exact(&opts()), Err(SolveError::Unsupported(_))));
-    let o = Options { relax_integrality: true, ..opts() };
+    assert!(matches!(m.solve_exact(&opts()), Err(Error::Unsupported(_))));
+    let o = opts().relax_integrality(true);
     let sol = m.solve_exact(&o).unwrap().into_optimal().unwrap();
     assert_eq!(sol.value(x), frac(7, 2));
 }

@@ -35,7 +35,7 @@ use std::time::Instant;
 use crate::engine::{Engine, Stop as EStop};
 use crate::lpdata::LpData;
 use crate::simplex::{LpParams, LpResult, LpStatus};
-use crate::solution::{BasisStatus, SolveError};
+use crate::solution::{BasisStatus, Error};
 
 /// Matrix non-zeros per thread below which extra threads do not pay off.
 const NNZ_PER_THREAD: usize = 50_000;
@@ -53,7 +53,7 @@ fn env_f64(name: &str) -> Option<f64> {
 }
 
 /// Solve an LP with restarted PDHG followed by crossover.
-pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64], &[f64])>) -> Result<LpResult, SolveError> {
+pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64], &[f64])>) -> Result<LpResult, Error> {
     let start = Instant::now();
     let (m, n) = (data.m, data.n);
     let mut lb = data.lb.clone();
@@ -197,7 +197,7 @@ fn simplex(
     col_bounds: Option<(&[f64], &[f64])>,
     basis: Option<&[BasisStatus]>,
     extra_iterations: u64,
-) -> Result<LpResult, SolveError> {
+) -> Result<LpResult, Error> {
     let mut e = Engine::new(data, params, crate::lu::LuFactor::new(), col_bounds, basis);
     // from a crossover basis, cost perturbation does more harm than good
     let cutoff = if basis.is_some() { f64::MAX } else { f64::INFINITY };
@@ -207,7 +207,7 @@ fn simplex(
         Err(EStop::IterationLimit) => LpStatus::IterationLimit,
         Err(EStop::TimeLimit) => LpStatus::TimeLimit,
         Err(EStop::Numerical) => {
-            return Err(SolveError::Numerical("no acceptable pivot in the dual simplex".into()));
+            return Err(Error::Numerical("no acceptable pivot in the dual simplex".into()));
         }
     };
     let mut r = e.into_result(status);

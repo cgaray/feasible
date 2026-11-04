@@ -108,15 +108,14 @@ fn run() -> Result<ExitCode, String> {
                 // solve (PAMI helpers); 1 means fully serial
                 let t: usize = value(&mut it, a)?;
                 opts.threads = t;
-                opts.lp_threads = t;
             }
             "--cutoff" => {
                 // objective cutoff (for experiments: e.g. the known optimum)
-                opts.cutoff = Some(value(&mut it, a)?);
+                opts.objective_cutoff = Some(value(&mut it, a)?);
             }
             "--seed" => {
                 // perturbation seed of the dual simplex (iteration-count variance studies)
-                opts.lp_seed = value(&mut it, a)?;
+                opts.seed = value(&mut it, a)?;
             }
             "--fixed-mps" => fixed = true,
             "--verbose" => opts.verbose = true,

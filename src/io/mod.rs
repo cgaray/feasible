@@ -3,46 +3,13 @@
 pub mod lp;
 pub mod mps;
 
-use std::fmt;
 use std::path::Path;
 
 use crate::Model;
 pub use mps::MpsFormat;
 
-/// Error while reading or writing a problem file.
-#[derive(Debug)]
-pub enum Error {
-    Io(std::io::Error),
-    /// Syntax or semantic error at the given (1-based) line.
-    Parse {
-        line: usize,
-        msg: String,
-    },
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Io(e) => write!(f, "{e}"),
-            Error::Parse { line, msg } => write!(f, "line {line}: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Io(e) => Some(e),
-            Error::Parse { .. } => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self {
-        Error::Io(e)
-    }
-}
+/// Errors of the readers and writers are the crate's [`Error`](crate::Error).
+pub use crate::Error;
 
 pub(crate) fn parse_err<T>(line: usize, msg: impl Into<String>) -> Result<T, Error> {
     Err(Error::Parse { line, msg: msg.into() })

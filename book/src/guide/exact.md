@@ -26,6 +26,6 @@ On the 93 Netlib LPs this is typically 2 to 5 times slower than the floating-poi
 
 ## Limitations
 
-- LPs only. A MIP returns `SolveError::Unsupported`, unless `relax_integrality` is set (then its LP relaxation is solved exactly).
+- LPs only. A MIP returns `Error::Unsupported`, unless `relax_integrality` is set (then its LP relaxation is solved exactly).
 - The model's data are the `f64` values you pass. Decimal data such as `0.1` are not exact in binary; reproducing a decimal model digit for digit would need rational input.
 - `time_limit` is not checked inside the exact linear algebra.

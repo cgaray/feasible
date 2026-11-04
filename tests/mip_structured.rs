@@ -407,7 +407,7 @@ fn brute_force(model: &Model) -> Option<f64> {
                 fixed.set_bounds(v, (x[k], x[k]));
                 fixed.set_integer(v, false);
             }
-            let opts = Options { presolve: false, ..Options::default() };
+            let opts = Options::default().presolve(false);
             match fixed.solve(&opts).unwrap() {
                 Outcome::Optimal(s) => Some(s.objective()),
                 Outcome::Infeasible => None,
@@ -465,7 +465,7 @@ fn check_family_with(name: &str, seed: u64, trials: usize, generate: fn(&mut Rng
         }
         let expected = brute_force(&model);
         for &(cuts, presolve, symmetry) in combos {
-            let opts = Options { mip_gap: 0.0, cuts, presolve, symmetry, ..Options::default() };
+            let opts = Options::default().mip_gap(0.0).cuts(cuts).presolve(presolve).symmetry(symmetry);
             let what = format!("{name} trial {trial} (cuts {cuts}, presolve {presolve}, symmetry {symmetry})");
             match (model.solve(&opts).unwrap(), expected) {
                 (Outcome::Optimal(sol), Some(z)) => {

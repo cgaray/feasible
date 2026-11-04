@@ -49,7 +49,7 @@ use super::dy::Dy;
 use super::verify;
 use crate::lpdata::LpData;
 use crate::simplex::{LpParams, LpResult, LpStatus, solve_lp};
-use crate::solution::{BasisStatus as St, Limit, SolveError};
+use crate::solution::{BasisStatus as St, Error, Limit};
 
 const MAX_ROUNDS: usize = 60;
 const MAX_EXACT_PIVOTS: usize = 100_000;
@@ -76,7 +76,7 @@ pub(crate) struct Refiner<'a> {
 }
 
 impl Refiner<'_> {
-    fn float_solve(&mut self, data: &LpData, basis: Option<&[St]>) -> Result<LpResult, SolveError> {
+    fn float_solve(&mut self, data: &LpData, basis: Option<&[St]>) -> Result<LpResult, Error> {
         self.stats.float_solves += 1;
         let r = match solve_lp(data, &self.params, None, basis, f64::INFINITY) {
             Ok(r) => r,
@@ -139,7 +139,7 @@ impl Refiner<'_> {
 
     /// Refine from `start` (or from a fresh floating-point solve) to an
     /// exactly optimal basis.
-    pub fn run(&mut self, start: Option<Vec<St>>) -> Result<CoreOutcome, SolveError> {
+    pub fn run(&mut self, start: Option<Vec<St>>) -> Result<CoreOutcome, Error> {
         let (m, n) = (self.ex.m, self.ex.n);
         let mut stat = match start {
             Some(s) if s.len() == m + n && s.iter().filter(|&&v| v == St::Basic).count() == m => s,
@@ -180,7 +180,7 @@ impl Refiner<'_> {
                         eprintln!("exact: singular basis, repairing {} columns", cols.len());
                     }
                     if self.stats.basis_repairs > 20 {
-                        return Err(SolveError::Numerical("exact: repeated singular bases".into()));
+                        return Err(Error::Numerical("exact: repeated singular bases".into()));
                     }
                     for j in cols {
                         stat[m + j] = St::AtLower;
@@ -201,7 +201,7 @@ impl Refiner<'_> {
             };
             let t = std::time::Instant::now();
             let shift_ref = shift.as_ref().map(|(c, d): &(Vec<Dy>, BigInt)| (&c[..], d));
-            let mut pt = ker.basic_solution(self.ex, &stat, shift_ref).map_err(SolveError::Numerical)?;
+            let mut pt = ker.basic_solution(self.ex, &stat, shift_ref).map_err(Error::Numerical)?;
             self.stats.exact_time += t.elapsed();
             if self.verbose && std::env::var_os("FEASIBLE_EXACT_DEBUG").is_some() {
                 eprintln!(
@@ -227,7 +227,7 @@ impl Refiner<'_> {
                 let ok = verify::optimal(self.ex, &pt.x, &pt.xden, &pt.d[..m], &pt.dden);
                 self.stats.exact_time += t.elapsed();
                 if !ok {
-                    return Err(SolveError::Numerical("exact: optimality certificate failed verification".into()));
+                    return Err(Error::Numerical("exact: optimality certificate failed verification".into()));
                 }
                 if self.verbose && exact_pivots > 0 {
                     eprintln!("exact: optimal after {exact_pivots} exact pivots");
@@ -238,7 +238,7 @@ impl Refiner<'_> {
                 let visits = seen.entry(stat.clone()).or_insert(0);
                 *visits += 1;
                 if *visits > 6 {
-                    return Err(SolveError::Numerical("exact: refinement is stalling".into()));
+                    return Err(Error::Numerical("exact: refinement is stalling".into()));
                 }
                 if *visits > 1 {
                     // floating point cannot leave this basis: pivot exactly
@@ -267,14 +267,14 @@ impl Refiner<'_> {
                     shift = Some((cost, pt.dden.clone()));
                 }
                 let t = std::time::Instant::now();
-                let step = exact_pivot(self.ex, &mut stat, &ker, &pt).map_err(SolveError::Numerical)?;
+                let step = exact_pivot(self.ex, &mut stat, &ker, &pt).map_err(Error::Numerical)?;
                 self.stats.exact_time += t.elapsed();
                 match step {
                     Step::Moved => {
                         exact_pivots += 1;
                         self.stats.exact_pivots += 1;
                         if exact_pivots > MAX_EXACT_PIVOTS {
-                            return Err(SolveError::Numerical("exact: too many exact pivots".into()));
+                            return Err(Error::Numerical("exact: too many exact pivots".into()));
                         }
                         budget = budget.saturating_sub(1);
                         if budget == 0 && shift.is_none() {
@@ -291,13 +291,13 @@ impl Refiner<'_> {
                         if let Some(status) = pending_hint.take() {
                             return Ok(Self::non_optimal(status));
                         }
-                        return Err(SolveError::Numerical("exact: no exact pivot applies".into()));
+                        return Err(Error::Numerical("exact: no exact pivot applies".into()));
                     }
                 }
             }
             float_rounds += 1;
             if float_rounds > MAX_ROUNDS {
-                return Err(SolveError::Numerical("exact: iterative refinement did not converge".into()));
+                return Err(Error::Numerical("exact: iterative refinement did not converge".into()));
             }
             let dp = scale_factor(pv, max_abs_shift(self.ex, &pt, true));
             let dd = scale_factor(dv, max_abs_shift(self.ex, &pt, false));

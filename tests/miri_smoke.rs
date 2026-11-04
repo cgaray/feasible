@@ -26,13 +26,13 @@ fn objective(out: Outcome) -> f64 {
 
 #[test]
 fn simplex() {
-    let opts = Options { threads: 1, ..Options::default() };
+    let opts = Options::default().threads(1);
     assert!((objective(small_lp().solve(&opts).unwrap()) - 21.0).abs() < 1e-7);
 }
 
 #[test]
 fn barrier() {
-    let opts = Options { method: Method::Barrier, threads: 1, ..Options::default() };
+    let opts = Options::default().method(Method::Barrier).threads(1);
     assert!((objective(small_lp().solve(&opts).unwrap()) - 21.0).abs() < 1e-7);
 }
 
@@ -40,7 +40,7 @@ fn barrier() {
 fn pdlp() {
     // two threads so that the PDLP worker pool runs (with
     // FEASIBLE_PDLP_THREADS=2 forwarded under Miri; see miri.yml)
-    let opts = Options { method: Method::Pdlp, threads: 2, ..Options::default() };
+    let opts = Options::default().method(Method::Pdlp).threads(2);
     assert!((objective(small_lp().solve(&opts).unwrap()) - 21.0).abs() < 1e-7);
 }
 
@@ -52,6 +52,6 @@ fn branch_and_bound() {
     let y = m.add_int_var(0.0.., 4.0);
     m.add_constr(6.0 * x + 4.0 * y, ..=24.0);
     m.add_constr(x + 2.0 * y, ..=6.0);
-    let opts = Options { threads: 1, presolve: false, ..Options::default() };
+    let opts = Options::default().threads(1).presolve(false);
     assert!((objective(m.solve(&opts).unwrap()) - 20.0).abs() < 1e-7);
 }

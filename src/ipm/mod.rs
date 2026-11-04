@@ -42,7 +42,7 @@ use std::time::Instant;
 use crate::engine::{Engine, Stop as EStop};
 use crate::lpdata::LpData;
 use crate::simplex::{LpParams, LpResult, LpStatus};
-use crate::solution::SolveError;
+use crate::solution::Error;
 
 const NONE: usize = usize::MAX;
 
@@ -177,7 +177,7 @@ impl Problem {
 }
 
 /// Solve an LP with the barrier method followed by crossover.
-pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64], &[f64])>) -> Result<LpResult, SolveError> {
+pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64], &[f64])>) -> Result<LpResult, Error> {
     let start = Instant::now();
     let (m0, n0) = (data.m, data.n);
     let mut lb = data.lb.clone();
@@ -205,7 +205,7 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
         // Racing: step aside and leave the machine to the simplex. (Handing
         // the slot to PDLP was measured ~50% slower on cuanza/neos-631710:
         // both methods are memory bound and starve each other.)
-        return Err(crate::SolveError::Numerical("barrier abandoned: normal-equations factor too large".into()));
+        return Err(crate::Error::Numerical("barrier abandoned: normal-equations factor too large".into()));
     }
     if res.status == ipm::Status::TimeLimit {
         return Ok(LpResult {
@@ -282,7 +282,7 @@ fn simplex(
     col_bounds: Option<(&[f64], &[f64])>,
     basis: Option<&[crate::solution::BasisStatus]>,
     extra_iterations: u64,
-) -> Result<LpResult, SolveError> {
+) -> Result<LpResult, Error> {
     let mut e = Engine::new(data, params, crate::lu::LuFactor::new(), col_bounds, basis);
     // From a crossover basis, cost perturbation (enabled by an infinite
     // cutoff) does more harm than good: the basis is nearly optimal.
@@ -293,7 +293,7 @@ fn simplex(
         Err(EStop::IterationLimit) => LpStatus::IterationLimit,
         Err(EStop::TimeLimit) => LpStatus::TimeLimit,
         Err(EStop::Numerical) => {
-            return Err(SolveError::Numerical("no acceptable pivot in the dual simplex".into()));
+            return Err(Error::Numerical("no acceptable pivot in the dual simplex".into()));
         }
     };
     if std::env::var_os("FEASIBLE_DEBUG").is_some() {

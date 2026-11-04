@@ -46,7 +46,7 @@ use self::dy::{Dy, ratio};
 use self::refine::{CoreOutcome, Refiner};
 use crate::lpdata::LpData;
 use crate::model::{Constr, Model, Sense, Var};
-use crate::solution::{Basis, BasisStatus as St, Limit, Options, Outcome, SolveError};
+use crate::solution::{Basis, BasisStatus as St, Error, Limit, Options, Outcome};
 
 /// Statistics of an exact solve.
 #[derive(Debug, Clone, Default)]
@@ -262,7 +262,7 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    fn refine(&mut self, model: &Model, start: Option<Vec<St>>) -> Result<(LpData, CoreOutcome), SolveError> {
+    fn refine(&mut self, model: &Model, start: Option<Vec<St>>) -> Result<(LpData, CoreOutcome), Error> {
         let ex = LpData::from_model(model);
         let sc = LpData::from_model_scaled(model);
         let params = crate::solve::lp_params(self.opts, self.start);
@@ -283,7 +283,7 @@ impl Ctx<'_> {
 
     /// Phase 1: `Ok(certificate)` if infeasible, `Err(basis)` with an
     /// exactly feasible basis of `model` if feasible.
-    fn prove_infeasible(&mut self, model: &Model) -> Result<Result<Vec<Dy>, Vec<St>>, SolveError> {
+    fn prove_infeasible(&mut self, model: &Model) -> Result<Result<Vec<Dy>, Vec<St>>, Error> {
         let mut aux = model.clone();
         let mut art_row = Vec::new();
         aux.set_sense(Sense::Minimize);
@@ -318,18 +318,18 @@ impl Ctx<'_> {
                 }
                 let y = pt.d[..model.num_constrs()].to_vec();
                 if !verify::farkas(&LpData::from_model(model), &y) {
-                    return Err(SolveError::Numerical("exact: Farkas certificate failed verification".into()));
+                    return Err(Error::Numerical("exact: Farkas certificate failed verification".into()));
                 }
                 // scaled by the (positive) common denominator: the same proof
                 Ok(Ok(y))
             }
             CoreOutcome::Stopped(l) => Err(stopped(l)),
-            _ => Err(SolveError::Numerical("exact: phase-1 LP not solved to optimality".into())),
+            _ => Err(Error::Numerical("exact: phase-1 LP not solved to optimality".into())),
         }
     }
 
     /// `Ok(Ok((point, ray)))` if unbounded, `Ok(Err(hint))` otherwise.
-    fn prove_unbounded(&mut self, model: &Model) -> Result<Result<(Vec<BigRational>, Vec<BigRational>), Hint>, SolveError> {
+    fn prove_unbounded(&mut self, model: &Model) -> Result<Result<(Vec<BigRational>, Vec<BigRational>), Hint>, Error> {
         let n = model.num_vars();
         let m = model.num_constrs();
         let mut feas = model.clone();
@@ -340,13 +340,13 @@ impl Ctx<'_> {
         let (point, feas_basis) = match out {
             CoreOutcome::Optimal(stat, pt) => {
                 if !verify::primal_feasible(&fex, &pt.x, &pt.xden) {
-                    return Err(SolveError::Numerical("exact: feasible point failed verification".into()));
+                    return Err(Error::Numerical("exact: feasible point failed verification".into()));
                 }
                 ((0..n).map(|j| ratio(&pt.x[m + j], &pt.xden)).collect::<Vec<_>>(), Some(stat))
             }
             CoreOutcome::Infeasible => return Ok(Err(Hint::Infeasible)),
             CoreOutcome::Stopped(l) => return Err(stopped(l)),
-            CoreOutcome::Unbounded => return Err(SolveError::Numerical("exact: zero-objective LP reported unbounded".into())),
+            CoreOutcome::Unbounded => return Err(Error::Numerical("exact: zero-objective LP reported unbounded".into())),
         };
         // ray LP: minimize c^T w over the recession cone within a unit box
         let mut ray = model.clone();
@@ -369,19 +369,19 @@ impl Ctx<'_> {
                     return Ok(Err(Hint::Optimal(feas_basis)));
                 }
                 if !verify::ray(&ex, &pt.x) {
-                    return Err(SolveError::Numerical("exact: unbounded ray failed verification".into()));
+                    return Err(Error::Numerical("exact: unbounded ray failed verification".into()));
                 }
                 let w = (0..n).map(|j| ratio(&pt.x[m + j], &pt.xden)).collect();
                 Ok(Ok((point, w)))
             }
             CoreOutcome::Stopped(l) => Err(stopped(l)),
-            _ => Err(SolveError::Numerical("exact: ray LP not solved to optimality".into())),
+            _ => Err(Error::Numerical("exact: ray LP not solved to optimality".into())),
         }
     }
 }
 
-fn stopped(_l: Limit) -> SolveError {
-    SolveError::Numerical("exact: limit reached".into())
+fn stopped(_l: Limit) -> Error {
+    Error::Numerical("exact: limit reached".into())
 }
 
 impl Model {
@@ -406,9 +406,9 @@ impl Model {
     /// let sol = m.solve_exact(&Options::default()).unwrap().into_optimal().unwrap();
     /// assert_eq!(*sol.objective(), BigRational::new(BigInt::from(2200), BigInt::from(3)));
     /// ```
-    pub fn solve_exact(&self, opts: &Options) -> Result<ExactOutcome, SolveError> {
+    pub fn solve_exact(&self, opts: &Options) -> Result<ExactOutcome, Error> {
         if self.has_integers() && !opts.relax_integrality {
-            return Err(SolveError::Unsupported(
+            return Err(Error::Unsupported(
                 "exact MIP is not yet supported (set relax_integrality to solve the LP relaxation exactly)".into(),
             ));
         }
@@ -473,6 +473,6 @@ impl Model {
                 },
             };
         }
-        Err(SolveError::Numerical("exact: floating-point statuses are inconsistent".into()))
+        Err(Error::Numerical("exact: floating-point statuses are inconsistent".into()))
     }
 }

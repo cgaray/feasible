@@ -184,7 +184,7 @@ fn warm_start_reuses_basis() {
     let Outcome::Optimal(s1) = m.solve(&opts).unwrap() else { return };
     let it_cold = s1.stats().iterations;
     // re-solving from the optimal basis must take (almost) no iterations
-    let warm = Options { warm_start: s1.basis().cloned(), ..Options::default() };
+    let warm = Options::default().warm_start(s1.basis().cloned());
     let s2 = m.solve(&warm).unwrap().into_optimal().unwrap();
     assert!(s2.stats().iterations <= 1, "warm start took {} iterations", s2.stats().iterations);
     assert!((s1.objective() - s2.objective()).abs() < 1e-7 * (1.0 + s1.objective().abs()));
@@ -193,7 +193,7 @@ fn warm_start_reuses_basis() {
     let (l, u) = m.bounds(v);
     if l.is_finite() && u.is_finite() && u > l {
         m.set_bounds(v, (l, (l + u) / 2.0));
-        let warm = Options { warm_start: s1.basis().cloned(), ..Options::default() };
+        let warm = Options::default().warm_start(s1.basis().cloned());
         if let Outcome::Optimal(s3) = m.solve(&warm).unwrap() {
             check_kkt(&m, &s3, 1e-6);
         }
@@ -211,7 +211,7 @@ fn random_lps_satisfy_kkt() {
         let density = rng.range(0.1, 0.6);
         let model = random_lp(&mut rng, m, n, density);
         let auto = model.solve(&Options::default()).unwrap();
-        let primal = model.solve(&Options { method: Method::Primal, ..Options::default() }).unwrap();
+        let primal = model.solve(&Options::default().method(Method::Primal)).unwrap();
         match (&auto, &primal) {
             (Outcome::Optimal(a), Outcome::Optimal(b)) => {
                 check_kkt(&model, a, 1e-7);
@@ -254,7 +254,7 @@ fn barrier_random_lps_satisfy_kkt() {
         let model = random_lp(&mut rng, m, n, density);
         let simplex = model.solve(&Options::default()).unwrap();
         for presolve in [true, false] {
-            let opts = Options { method: Method::Barrier, presolve, concurrent: false, ..Options::default() };
+            let opts = Options::default().method(Method::Barrier).presolve(presolve).concurrent(false);
             let barrier = model.solve(&opts).unwrap();
             match (&simplex, &barrier) {
                 (Outcome::Optimal(a), Outcome::Optimal(b)) => {
@@ -280,7 +280,7 @@ fn barrier_random_lps_satisfy_kkt() {
     let x = m.add_var(0.0.., 1.0);
     m.add_constr(x + 0.0, 2.0..);
     m.add_constr(x + 0.0, ..=1.0);
-    let opts = Options { method: Method::Barrier, presolve: false, concurrent: false, ..Options::default() };
+    let opts = Options::default().method(Method::Barrier).presolve(false).concurrent(false);
     assert!(matches!(m.solve(&opts).unwrap(), Outcome::Infeasible));
     let mut m = Model::new(Sense::Maximize);
     let x = m.add_var(0.0.., 1.0);
@@ -301,9 +301,9 @@ fn pdlp_random_lps_satisfy_kkt() {
         };
         let density = if m > 30 { rng.range(0.02, 0.2) } else { rng.range(0.1, 0.6) };
         let model = random_lp(&mut rng, m, n, density);
-        let simplex = model.solve(&Options { concurrent: false, ..Options::default() }).unwrap();
+        let simplex = model.solve(&Options::default().concurrent(false)).unwrap();
         for presolve in [true, false] {
-            let opts = Options { method: Method::Pdlp, presolve, concurrent: false, ..Options::default() };
+            let opts = Options::default().method(Method::Pdlp).presolve(presolve).concurrent(false);
             let pdlp = model.solve(&opts).unwrap();
             match (&simplex, &pdlp) {
                 (Outcome::Optimal(a), Outcome::Optimal(b)) => {
@@ -325,7 +325,7 @@ fn pdlp_random_lps_satisfy_kkt() {
     }
     assert!(solved > 150, "too few bounded instances ({solved})");
     // infeasible and unbounded models are detected (no presolve)
-    let opts = Options { method: Method::Pdlp, presolve: false, concurrent: false, ..Options::default() };
+    let opts = Options::default().method(Method::Pdlp).presolve(false).concurrent(false);
     let mut m = Model::new(Sense::Minimize);
     let x = m.add_var(0.0.., 1.0);
     let y = m.add_var(0.0..=4.0, 1.0);
@@ -413,7 +413,7 @@ fn random_mips_match_brute_force() {
         let expected = brute_force(&model);
         // alternate between the serial and the parallel tree search
         let threads = if trial % 2 == 0 { 1 } else { 0 };
-        let opts = Options { mip_gap: 0.0, threads, ..Options::default() };
+        let opts = Options::default().mip_gap(0.0).threads(threads);
         match (model.solve(&opts).unwrap(), expected) {
             (Outcome::Optimal(sol), Some(z)) => {
                 assert!((sol.objective() - z).abs() < 1e-6, "trial {trial}: got {} expected {z}", sol.objective());
@@ -482,7 +482,7 @@ fn differential_vs_highs() {
             }
         }
         let (hs, hobj) = highs_solve(&model, &format!("t{trial}"));
-        let ours = model.solve(&Options { mip_gap: 1e-9, ..Options::default() }).unwrap();
+        let ours = model.solve(&Options::default().mip_gap(1e-9)).unwrap();
         match (&ours, hs.as_str()) {
             (Outcome::Optimal(s), "Optimal") => {
                 let h = hobj.unwrap();
@@ -533,7 +533,7 @@ fn badly_scaled_lps_match() {
         let (m, n) = (rng.int(1, 25) as usize, rng.int(1, 25) as usize);
         let model = random_lp(&mut rng, m, n, 0.4);
         let scaled = badly_scaled(&model, &mut rng);
-        let lim = Options { time_limit: Some(std::time::Duration::from_secs(5)), ..Options::default() };
+        let lim = Options::default().time_limit(std::time::Duration::from_secs(5));
         let a = model.solve(&lim).unwrap();
         let b = scaled.solve(&lim).unwrap();
         match (&a, &b) {
@@ -848,14 +848,14 @@ fn presolve_matches_and_restores_duals_and_basis() {
         if std::env::var_os("TRACE_TRIALS").is_some() {
             eprintln!("trial {trial}");
         }
-        let on = match model.solve(&Options { time_limit: lim, ..Options::default() }) {
+        let on = match model.solve(&Options::default().time_limit(lim)) {
             Ok(o) => o,
             Err(e) => {
                 std::fs::write(std::env::temp_dir().join("numfail.mps"), mps::to_string(&model, MpsFormat::Free)).unwrap();
                 panic!("trial {trial}: {e}")
             }
         };
-        let off = model.solve(&Options { presolve: false, time_limit: lim, ..Options::default() }).unwrap();
+        let off = model.solve(&Options::default().presolve(false).time_limit(lim)).unwrap();
         if matches!(on, Outcome::Stopped { .. }) || matches!(off, Outcome::Stopped { .. }) {
             std::fs::write(std::env::temp_dir().join("stall.mps"), mps::to_string(&model, MpsFormat::Free)).unwrap();
             panic!(
@@ -878,7 +878,7 @@ fn presolve_matches_and_restores_duals_and_basis() {
                 let nb = model.constrs().filter(|&c| basis.constr_status(c) == feasible::BasisStatus::Basic).count()
                     + model.vars().filter(|&v| basis.var_status(v) == feasible::BasisStatus::Basic).count();
                 assert_eq!(nb, model.num_constrs(), "trial {trial}: basis has {nb} basic variables");
-                let warm = Options { warm_start: Some(basis), ..Options::default() };
+                let warm = Options::default().warm_start(basis);
                 let w = model.solve(&warm).unwrap().into_optimal().unwrap();
                 assert!(
                     w.stats().iterations <= 2,
@@ -915,11 +915,11 @@ fn mip_start_keeps_optimum() {
             e.add_term(c, 1.0);
             model.add_constr(e, (f64::NEG_INFINITY, rng.int(0, 12) as f64));
         }
-        let base = Options { mip_gap: 0.0, ..Options::default() };
+        let base = Options::default().mip_gap(0.0);
         let Outcome::Optimal(opt) = model.solve(&base).unwrap() else { continue };
         // start from the optimum and from an arbitrary (maybe infeasible) point
         for start in [opt.values().to_vec(), vec![1.0; n + 1]] {
-            let o = Options { mip_start: Some(start), ..base.clone() };
+            let o = base.clone().mip_start(start);
             let s = model.solve(&o).unwrap().into_optimal().unwrap_or_else(|| panic!("trial {trial}: not optimal"));
             assert!((s.objective() - opt.objective()).abs() < 1e-6, "trial {trial}: {} vs {}", s.objective(), opt.objective());
         }

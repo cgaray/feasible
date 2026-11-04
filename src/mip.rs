@@ -47,7 +47,7 @@ use crate::lpdata::LpData;
 use crate::lu::LuFactor;
 use crate::model::Model;
 use crate::simplex::{LpParams, LpResult, LpStatus, solve_lp};
-use crate::solution::{BasisStatus as St, Branching, Limit, NodeSelection, Options, Outcome, Solution, SolveError, Stats};
+use crate::solution::{BasisStatus as St, Branching, Error, Internal, Limit, NodeSelection, Options, Outcome, Solution, Stats};
 use crate::solve::internal_basis;
 
 /// Branching observations before a pseudocost is trusted.
@@ -721,7 +721,7 @@ struct Shared {
     stop: Mutex<Option<Limit>>,
     stopping: AtomicBool,
     /// Early result (root infeasible/unbounded) or error.
-    early: Mutex<Option<Result<Outcome, SolveError>>>,
+    early: Mutex<Option<Result<Outcome, Error>>>,
     conflicts: RwLock<Log<Conflict>>,
     /// Conflict clauses from conflict analysis.
     clauses: RwLock<Log<Clause>>,
@@ -795,7 +795,7 @@ impl Shared {
         self.stopping.store(true, AO::SeqCst);
         self.cv.notify_all();
     }
-    fn set_early(&self, r: Result<Outcome, SolveError>) {
+    fn set_early(&self, r: Result<Outcome, Error>) {
         let mut e = self.early.lock().unwrap();
         if e.is_none() {
             *e = Some(r);
@@ -839,13 +839,7 @@ impl<'a> std::ops::Deref for Worker<'a> {
     }
 }
 
-pub(crate) fn solve(
-    model: &Model,
-    data: &LpData,
-    opts: &Options,
-    params: &LpParams,
-    start: Instant,
-) -> Result<Outcome, SolveError> {
+pub(crate) fn solve(model: &Model, data: &LpData, opts: &Options, params: &LpParams, start: Instant) -> Result<Outcome, Error> {
     // Formulation symmetry: detected before the cut loop; the fixings it
     // implies at the root tighten the searched model (binaries are never
     // scaled, so the internal bounds are set directly).
@@ -883,7 +877,7 @@ fn root_cuts(
     model: &Model,
     opts: &Options,
     params: &LpParams,
-) -> Result<Option<(Model, Option<Vec<St>>, Vec<crate::cuts::Cut>, Option<crate::cuts::SepData>)>, SolveError> {
+) -> Result<Option<(Model, Option<Vec<St>>, Vec<crate::cuts::Cut>, Option<crate::cuts::SepData>)>, Error> {
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let m0 = model.num_constrs();
     let n = model.num_vars();
@@ -1011,7 +1005,7 @@ fn branch_and_bound(
     sym: Option<&crate::symmetry::Symmetry>,
     sep: Option<crate::cuts::SepData>,
     m0: usize,
-) -> Result<Outcome, SolveError> {
+) -> Result<Outcome, Error> {
     let (m, n) = (data.m, data.n);
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let mut glb: Vec<f64> = data.lb[m..].to_vec();
@@ -1036,8 +1030,10 @@ fn branch_and_bound(
     let params = &node_params;
     // Separation at tree nodes (globally valid families, global bounds).
     let cut_cfg = NodeCutCfg::from_env();
-    let node_cuts =
-        opts.cuts && opts.heuristic_depth == 0 && (cut_cfg.depth > 0 || cut_cfg.freq > 0) && data.c.iter().any(|&c| c != 0.0);
+    let node_cuts = opts.cuts
+        && opts.internal.heuristic_depth == 0
+        && (cut_cfg.depth > 0 || cut_cfg.freq > 0)
+        && data.c.iter().any(|&c| c != 0.0);
     let sep = node_cuts.then(|| {
         sep.unwrap_or_else(|| {
             let lbm: Vec<f64> = (0..n).map(|j| glb_root[j] * data.col_scale[j]).collect();
@@ -1090,7 +1086,9 @@ fn branch_and_bound(
         incumbent: Mutex::new(None),
         // an objective cutoff (MIP start) acts as the initial incumbent value
         z_inc: AtomicU64::new(
-            opts.cutoff.map_or(f64::INFINITY, |c| data.sign * (c - model.obj_offset) + 1e-9 * (1.0 + c.abs())).to_bits(),
+            opts.objective_cutoff
+                .map_or(f64::INFINITY, |c| data.sign * (c - model.obj_offset) + 1e-9 * (1.0 + c.abs()))
+                .to_bits(),
         ),
         bounds: RwLock::new((glb, gub)),
         pc: Mutex::new(Pc::new(n)),
@@ -1215,7 +1213,7 @@ const MAX_RESTARTS: u8 = 1;
 
 /// Solve again from scratch on the model with the tightened global bounds,
 /// starting from the incumbent.
-fn restart(c: &Ctx, sh: &Shared) -> Result<Outcome, SolveError> {
+fn restart(c: &Ctx, sh: &Shared) -> Result<Outcome, Error> {
     let mut sub = c.model.clone();
     {
         let b = sh.bounds.read().unwrap();
@@ -1229,8 +1227,13 @@ fn restart(c: &Ctx, sh: &Shared) -> Result<Outcome, SolveError> {
     }
     let start = sh.incumbent.lock().unwrap().as_ref().map(|x| (0..c.n).map(|j| x[j] * c.data.col_scale[j]).collect());
     let time_limit = c.params.deadline.map(|d| d.saturating_duration_since(Instant::now()));
-    let opts =
-        Options { restart_depth: c.opts.restart_depth + 1, mip_start: start, warm_start: None, time_limit, ..c.opts.clone() };
+    let opts = Options {
+        mip_start: start,
+        warm_start: None,
+        time_limit,
+        internal: Internal { restart_depth: c.opts.internal.restart_depth + 1, ..c.opts.internal.clone() },
+        ..c.opts.clone()
+    };
     // report activities for the original model's rows
     let fix =
         |sol: Solution| Solution { objective: c.orig.eval_objective(&sol.x), activities: c.orig.eval_activities(&sol.x), ..sol };
@@ -1287,7 +1290,7 @@ impl<'a> Worker<'a> {
         self.params.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
-    fn lp(&mut self, lb: &[f64], ub: &[f64], basis: Option<&[St]>, iter_limit: Option<u64>) -> Result<LpResult, SolveError> {
+    fn lp(&mut self, lb: &[f64], ub: &[f64], basis: Option<&[St]>, iter_limit: Option<u64>) -> Result<LpResult, Error> {
         let left = self.params.iteration_limit.saturating_sub(self.sh.iterations.load(AO::Relaxed));
         let limit = iter_limit.map_or(left, |l| l.min(left));
         let cutoff = self.cutoff();
@@ -2154,7 +2157,7 @@ impl<'a> Worker<'a> {
 
     /// Fractional diving: repeatedly round the least fractional variable and
     /// re-solve, until the LP solution is integral or the dive fails.
-    fn dive(&mut self, lb: &[f64], ub: &[f64], basis: &[St], x: &[f64]) -> Result<(), SolveError> {
+    fn dive(&mut self, lb: &[f64], ub: &[f64], basis: &[St], x: &[f64]) -> Result<(), Error> {
         let budget = 5000 + self.sh.iterations.load(AO::Relaxed) / 10;
         if self.dive_iterations > budget {
             return Ok(());
@@ -2197,7 +2200,7 @@ impl<'a> Worker<'a> {
     /// Feasibility pump: alternate between rounding the LP point and solving
     /// an LP that minimizes the L1 distance to the rounded point (integer
     /// variables count when the rounded value is at one of their bounds).
-    fn feasibility_pump(&mut self, lb: &[f64], ub: &[f64], basis: &[St], x: &[f64]) -> Result<(), SolveError> {
+    fn feasibility_pump(&mut self, lb: &[f64], ub: &[f64], basis: &[St], x: &[f64]) -> Result<(), Error> {
         let m = self.cur.m;
         let mut fp = (*self.cur).clone();
         let mut basis = basis.to_vec();
@@ -2271,7 +2274,7 @@ impl<'a> Worker<'a> {
 
     /// Solve a sub-MIP (a restricted copy of the model) with node and time
     /// limits; an improving solution becomes the incumbent.
-    fn sub_mip(&mut self, mut sub: Model, node_limit: u64) -> Result<bool, SolveError> {
+    fn sub_mip(&mut self, mut sub: Model, node_limit: u64) -> Result<bool, Error> {
         let elapsed = self.start.elapsed().as_secs_f64();
         // proportional to the effort so far: tiny problems must not spend
         // most of their time in sub-MIPs
@@ -2297,8 +2300,12 @@ impl<'a> Worker<'a> {
             node_limit: Some(node_limit),
             time_limit: Some(std::time::Duration::from_secs_f64(budget)),
             iteration_limit: None,
-            heuristic_depth: self.opts.heuristic_depth + 1,
             threads: 1,
+            internal: Internal {
+                heuristic_depth: self.opts.internal.heuristic_depth + 1,
+                lp_threads: None,
+                ..self.opts.internal.clone()
+            },
             verbose: false,
             warm_start: None,
             ..self.opts.clone()
@@ -2311,8 +2318,8 @@ impl<'a> Worker<'a> {
 
     /// RINS: fix the integer variables on which the LP solution and the
     /// incumbent agree and solve the remaining sub-MIP with a node limit.
-    fn rins(&mut self, x_lp: &[f64]) -> Result<bool, SolveError> {
-        if self.opts.heuristic_depth > 0 {
+    fn rins(&mut self, x_lp: &[f64]) -> Result<bool, Error> {
+        if self.opts.internal.heuristic_depth > 0 {
             return Ok(false);
         }
         let Some(inc) = self.sh.incumbent.lock().unwrap().clone() else { return Ok(false) };
@@ -2333,8 +2340,8 @@ impl<'a> Worker<'a> {
     /// RENS (Berthold 2014): fix the integer variables that are integral in
     /// the LP solution, restrict the fractional ones to their rounding
     /// interval, and solve the resulting sub-MIP.
-    fn rens(&mut self, x_lp: &[f64], lb: &[f64], ub: &[f64]) -> Result<bool, SolveError> {
-        if self.opts.heuristic_depth > 0 {
+    fn rens(&mut self, x_lp: &[f64], lb: &[f64], ub: &[f64]) -> Result<bool, Error> {
+        if self.opts.internal.heuristic_depth > 0 {
             return Ok(false);
         }
         let mut sub = self.model.clone();
@@ -2391,7 +2398,7 @@ impl<'a> Worker<'a> {
         ub: &mut [f64],
         basis: &[St],
         z: f64,
-    ) -> Result<(usize, [f64; 2]), SolveError> {
+    ) -> Result<(usize, [f64; 2]), Error> {
         let none = [0.0f64; 2];
         match self.opts.branching {
             Branching::FirstFractional => return Ok((frac[0], none)),
@@ -2593,7 +2600,7 @@ impl<'a> Worker<'a> {
     /// valid cuts enter the LP (cuts that stayed slack leave it), and the LP
     /// is re-solved. Returns the final LP result, which belongs to the
     /// (possibly changed) active cut set.
-    fn node_cuts(&mut self, lb: &[f64], ub: &[f64], mut r: LpResult) -> Result<LpResult, SolveError> {
+    fn node_cuts(&mut self, lb: &[f64], ub: &[f64], mut r: LpResult) -> Result<LpResult, Error> {
         let t0 = Instant::now();
         self.sh.sep_calls.fetch_add(1, AO::Relaxed);
         let cfg = self.cut_cfg;
@@ -2814,7 +2821,7 @@ impl<'a> Worker<'a> {
                 mip_start: None,
                 warm_start: None,
                 threads: 1,
-                lp_threads: 1,
+                internal: Internal { lp_threads: None, ..self.opts.internal.clone() },
                 concurrent: false,
                 verbose: false,
                 time_limit: Some(budget),
@@ -2847,7 +2854,7 @@ impl<'a> Worker<'a> {
     }
 
     fn run(&mut self) {
-        if self.id == 1 && self.opts.heuristic_depth == 0 && !self.has_incumbent() {
+        if self.id == 1 && self.opts.internal.heuristic_depth == 0 && !self.has_incumbent() {
             self.run_fj();
         }
         let mut lb = vec![0.0; self.n];
@@ -2884,7 +2891,7 @@ impl<'a> Worker<'a> {
     }
 
     /// Process one node; returns the child to continue with (plunging).
-    fn process(&mut self, node: Node, lb: &mut [f64], ub: &mut [f64]) -> Result<Option<Node>, SolveError> {
+    fn process(&mut self, node: Node, lb: &mut [f64], ub: &mut [f64]) -> Result<Option<Node>, Error> {
         if node.bound >= self.z_inc() - self.prune_tol() {
             self.ev(Ev::PrunePop);
             return Ok(None);
@@ -3127,8 +3134,8 @@ impl<'a> Worker<'a> {
         // problem. Checked at the root and periodically, at most once.
         let check_restart = is_root || (self.id == 0 && self.local_nodes.is_multiple_of(1000));
         if check_restart
-            && self.opts.restart_depth < MAX_RESTARTS
-            && self.opts.heuristic_depth == 0
+            && self.opts.internal.restart_depth < MAX_RESTARTS
+            && self.opts.internal.heuristic_depth == 0
             && self.sh.incumbent.lock().unwrap().is_some()
         {
             let fixed = {
@@ -3324,7 +3331,7 @@ fn unbounded_or_infeasible(
     opts: &Options,
     params: &LpParams,
     start: Instant,
-) -> Result<Outcome, SolveError> {
+) -> Result<Outcome, Error> {
     let mut feas = data.clone();
     feas.c.fill(0.0);
     Ok(match solve(model, &feas, opts, params, start)? {

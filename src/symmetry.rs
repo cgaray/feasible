@@ -1114,7 +1114,7 @@ fn is_packing(model: &Model, rows: &[Vec<(usize, f64)>], cols: &[usize]) -> bool
 /// Detection for a MIP solve: skipped inside sub-MIP heuristics and when
 /// disabled; spends at most 5% of the remaining time (and 3 s).
 pub(crate) fn detect_for_mip(model: &Model, opts: &crate::Options, deadline: Option<Instant>) -> Option<Symmetry> {
-    if !opts.symmetry || opts.heuristic_depth > 0 {
+    if !opts.symmetry || opts.internal.heuristic_depth > 0 {
         return None;
     }
     let now = Instant::now();

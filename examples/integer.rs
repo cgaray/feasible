@@ -24,12 +24,10 @@ fn main() {
     let filler = m.add_int_var(0.0..=4.0, 1.5);
     m.set_coef(budget, filler, 1.0);
 
-    let opts = Options {
-        time_limit: Some(Duration::from_secs(10)),
-        mip_gap: 1e-4,                                            // stop within 0.01% of optimal
-        mip_start: Some(vec![1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]), // a known feasible plan
-        ..Options::default()
-    };
+    let opts = Options::default()
+        .time_limit(Duration::from_secs(10))
+        .mip_gap(1e-4) // stop within 0.01% of optimal
+        .mip_start(vec![1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]); // a known feasible plan
 
     match m.solve(&opts).expect("solver error") {
         Outcome::Optimal(sol) => {

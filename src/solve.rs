@@ -8,14 +8,14 @@ use crate::mip_presolve;
 use crate::model::Model;
 use crate::presolve;
 use crate::simplex::{LpParams, LpResult, LpStatus, solve_lp};
-use crate::solution::{Basis, BasisStatus, Limit, Options, Outcome, Solution, SolveError, Stats};
+use crate::solution::{Basis, BasisStatus, Error, Internal, Limit, Options, Outcome, Solution, Stats};
 
 impl Model {
     /// Solve the model: the simplex method for LPs, branch-and-bound for MIPs.
     ///
     /// Returns `Err` only on unrecoverable numerical failure; infeasibility,
     /// unboundedness and limits are reported through [`Outcome`].
-    pub fn solve(&self, opts: &Options) -> Result<Outcome, SolveError> {
+    pub fn solve(&self, opts: &Options) -> Result<Outcome, Error> {
         let threads = match opts.threads {
             0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(16),
             t => t,
@@ -72,7 +72,7 @@ impl Model {
                         return Ok(Outcome::Stopped { limit, best: best.map(restore) });
                     }
                     Ok(other) => return Ok(other),
-                    Err(e) if opts.interrupt.is_some() => return Err(e),
+                    Err(e) if opts.internal.interrupt.is_some() => return Err(e),
                     // numerical trouble on the reduced model: solve the original
                     Err(_) => return self.solve(&Options { presolve: false, ..opts.clone() }),
                 }
@@ -135,7 +135,7 @@ impl Model {
     /// MIP solve from a user-provided start: complete it by fixing its
     /// integer values and solving the LP, then search with its objective as
     /// cutoff; the start is returned if nothing better exists.
-    fn solve_from_start(&self, start: &[f64], opts: &Options) -> Result<Outcome, SolveError> {
+    fn solve_from_start(&self, start: &[f64], opts: &Options) -> Result<Outcome, Error> {
         let base = Options { mip_start: None, ..opts.clone() };
         if start.len() != self.num_vars() {
             return self.solve(&base);
@@ -152,7 +152,7 @@ impl Model {
             Outcome::Optimal(sol) => sol,
             _ => return self.solve(&base), // infeasible start: ignore it
         };
-        let search = Options { cutoff: Some(start_sol.objective()), ..base };
+        let search = Options { objective_cutoff: Some(start_sol.objective()), ..base };
         Ok(match self.solve(&search)? {
             Outcome::Infeasible => Outcome::Optimal(start_sol),
             Outcome::Stopped { limit, best: None } => Outcome::Stopped { limit, best: Some(start_sol) },
@@ -162,7 +162,7 @@ impl Model {
 
     /// Race LP variants in parallel; the first finished result wins and the
     /// others are interrupted.
-    fn solve_concurrent(&self, opts: &Options, k: usize) -> Result<Outcome, SolveError> {
+    fn solve_concurrent(&self, opts: &Options, k: usize) -> Result<Outcome, Error> {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         let flag = Arc::new(AtomicBool::new(false));
@@ -177,11 +177,14 @@ impl Model {
                 // partition the cores: the barrier uses up to 4 threads for
                 // its dense updates, the simplex (PAMI) gets the rest, so the
                 // racers never oversubscribe the machine
-                lp_threads: if v == 1 { 4 } else { avail.saturating_sub(4).max(1) },
                 presolve: if v == 2 { false } else { opts.presolve },
-                lp_seed: seeds[v % seeds.len()],
-                interrupt: Some(flag.clone()),
+                seed: seeds[v % seeds.len()],
                 threads: 1,
+                internal: Internal {
+                    lp_threads: Some(if v == 1 { 4 } else { avail.saturating_sub(4).max(1) }),
+                    interrupt: Some(flag.clone()),
+                    ..opts.internal.clone()
+                },
                 ..opts.clone()
             })
             .collect();
@@ -194,8 +197,8 @@ impl Model {
                 });
             }
             drop(tx);
-            let mut first: Option<Result<Outcome, SolveError>> = None;
-            let mut fallback: Option<Result<Outcome, SolveError>> = None;
+            let mut first: Option<Result<Outcome, Error>> = None;
+            let mut fallback: Option<Result<Outcome, Error>> = None;
             for (_, r) in rx.iter() {
                 let interrupted =
                     matches!(r, Ok(Outcome::Stopped { limit: crate::Limit::Time, .. })) && flag.load(Ordering::SeqCst);
@@ -219,9 +222,9 @@ pub(crate) fn lp_params(opts: &Options, start: Instant) -> LpParams {
         tol_bnd: opts.primal_tol,
         tol_dj: opts.dual_tol,
         verbose: opts.verbose,
-        seed: opts.lp_seed,
-        interrupt: opts.interrupt.clone(),
-        threads: opts.lp_threads,
+        seed: opts.seed,
+        interrupt: opts.internal.interrupt.clone(),
+        threads: opts.lp_threads(),
         ..LpParams::default()
     }
 }

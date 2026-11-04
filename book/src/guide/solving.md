@@ -8,19 +8,19 @@ let outcome = model.solve(&Options::default())?;
 
 ## Options
 
-`Options` is a plain struct; start from `Options::default()` and change the fields you need:
+Start from `Options::default()` and chain the settings you need:
 
 ```rust,noplayground
 use std::time::Duration;
 use feasible::{Method, Options};
 
-let opts = Options {
-    time_limit: Some(Duration::from_secs(60)),
-    threads: 8,
-    mip_gap: 1e-4,
-    ..Options::default()
-};
+let opts = Options::default()
+    .time_limit(Duration::from_secs(60))
+    .threads(8)
+    .mip_gap(1e-4);
 ```
+
+Each setting has a method of the same name; settings that are optional (`time_limit`, `warm_start`, ...) accept a value or an `Option`. The fields are public too, so `opts.threads` reads a setting and `opts.threads = 8` changes it.
 
 | Field | Default | Meaning |
 |---|---|---|
@@ -28,7 +28,7 @@ let opts = Options {
 | `iteration_limit` | none | Stop after this many simplex iterations (in total, for a MIP). |
 | `node_limit` | none | Stop the MIP search after this many nodes. |
 | `mip_gap` | `1e-6` | Relative gap between solution and bound at which a MIP counts as optimal. |
-| `threads` | `0` (all cores, at most 16) | Worker threads for the MIP tree search; 1 runs serially. |
+| `threads` | `0` (all cores) | Threads in total, for the MIP tree search and within one LP solve; `1` runs fully serially. |
 | `method` | `Auto` | LP algorithm, see below. |
 | `concurrent` | `true` | On multi-core machines, race the simplex against the barrier method on large LPs and use the first result. |
 | `presolve` | `true` | Simplify the model before solving (skipped when warm starting). |
@@ -37,8 +37,10 @@ let opts = Options {
 | `relax_integrality` | `false` | Ignore integrality and solve the LP relaxation. |
 | `warm_start` | none | Start the simplex from a basis (see below). |
 | `mip_start` | none | A known MIP solution to start from ([Integer variables](integer.md#starting-solutions)). |
+| `objective_cutoff` | none | Only look for solutions better than this objective value. |
+| `seed` | fixed | Seed of the simplex's random perturbations; another seed gives another, equally valid, solution path. |
 | `branching`, `node_selection` | pseudocost, hybrid | MIP search rules; the defaults are the fastest in general. |
-| `primal_tol`, `dual_tol`, `int_tol` | `1e-7`, `1e-7`, `1e-6` | Feasibility and integrality tolerances. |
+| `primal_tol`, `dual_tol`, `int_tol` | `1e-7`, `1e-7`, `1e-6` | Feasibility and integrality tolerances (set together with `tolerances(primal, dual, int)`). |
 | `verbose` | `false` | Print progress to stderr. |
 
 ## LP methods
@@ -68,4 +70,4 @@ When a limit stops the solver, the outcome is `Outcome::Stopped { limit, best }`
 
 ## Errors
 
-`solve` returns `Err(SolveError::Numerical(..))` only when the solver cannot recover from numerical trouble after its fallbacks (re-solving without presolve, with another perturbation, with the barrier method). Badly scaled data (coefficients spanning many orders of magnitude) is the usual cause; rescaling units in the model helps.
+`solve` returns `Err(Error::Numerical(..))` only when the solver cannot recover from numerical trouble after its fallbacks (re-solving without presolve, with another perturbation, with the barrier method). Badly scaled data (coefficients spanning many orders of magnitude) is the usual cause; rescaling units in the model helps.

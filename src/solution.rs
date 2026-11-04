@@ -42,63 +42,200 @@ pub enum NodeSelection {
     Hybrid,
 }
 
-/// Solver options. Construct with `Options::default()` and adjust fields.
+/// Solver options.
+///
+/// Start from the defaults and chain the settings you need:
+///
+/// ```
+/// use std::time::Duration;
+/// use feasible::Options;
+///
+/// let opts = Options::default().time_limit(Duration::from_secs(60)).threads(4).mip_gap(1e-4);
+/// assert_eq!(opts.threads, 4);
+/// ```
+///
+/// Setters of optional settings take a value or an `Option` (`None` clears
+/// the setting). The fields are public for reading and can also be
+/// assigned directly;
+/// the struct is `#[non_exhaustive]` so that new options can be added
+/// without breaking code.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Options {
+    /// Stop after this long and return the best solution found.
     pub time_limit: Option<Duration>,
+    /// Stop after this many simplex iterations (in total, for a MIP).
     pub iteration_limit: Option<u64>,
+    /// Stop the MIP search after this many nodes.
     pub node_limit: Option<u64>,
-    /// Relative MIP gap at which branch-and-bound stops.
+    /// Relative gap between the best solution and the proven bound at which
+    /// a MIP counts as solved (default `1e-6`).
     pub mip_gap: f64,
-    /// Tolerance used to decide integrality.
+    /// A MIP value counts as integral within this distance (default `1e-6`).
     pub int_tol: f64,
-    /// Primal feasibility tolerance (relative to bound magnitude).
+    /// Primal feasibility tolerance, relative to bound magnitudes (default `1e-7`).
     pub primal_tol: f64,
-    /// Dual feasibility tolerance.
+    /// Dual feasibility (optimality) tolerance (default `1e-7`).
     pub dual_tol: f64,
+    /// LP algorithm (default [`Method::Auto`]).
     pub method: Method,
+    /// MIP branching rule (default pseudocost with strong branching).
     pub branching: Branching,
+    /// MIP node selection (default: best bound with diving).
     pub node_selection: NodeSelection,
-    /// Starting basis (e.g. from a previous [`Solution::basis`]).
+    /// Start the simplex from this basis, e.g. [`Solution::basis`] of an
+    /// earlier solve of a slightly different model.
     pub warm_start: Option<Basis>,
     /// Ignore integrality and solve the LP relaxation.
     pub relax_integrality: bool,
-    /// Simplify the model before solving (skipped when warm starting).
+    /// Simplify the model before solving (default on; skipped when warm
+    /// starting).
     pub presolve: bool,
-    /// Add Gomory cuts at the root of the MIP search.
+    /// Generate cutting planes for MIPs (default on).
     pub cuts: bool,
-    /// Worker threads for the MIP tree search (0 = number of cores, max 16).
+    /// Threads to use in total: MIP tree-search workers and the threads of
+    /// a single LP solve. `0` (the default) uses all cores (at most 16
+    /// MIP workers); `1` runs fully serially.
     pub threads: usize,
-    /// A known solution (values for all variables, model order) to start the
-    /// MIP search from. Its integer values are fixed and the remaining LP is
-    /// solved to complete it; if feasible, it serves as the initial incumbent.
+    /// A known solution (one value per variable, in model order) to start
+    /// the MIP search from. Its integer values are fixed and the remaining
+    /// LP is solved to complete it; if feasible, it becomes the first
+    /// incumbent.
     pub mip_start: Option<Vec<f64>>,
-    /// Objective cutoff for the MIP search, in the model's sense (internal).
-    #[doc(hidden)]
-    pub cutoff: Option<f64>,
-    /// Race several LP variants (presolve on/off, perturbation seeds) in
-    /// parallel threads and return the first result (LPs only).
+    /// Only solutions strictly better than this objective value are of
+    /// interest: the MIP search prunes everything that cannot beat it.
+    pub objective_cutoff: Option<f64>,
+    /// On multi-core machines, race the simplex against the barrier method
+    /// on large LPs and use the first result (default on).
     pub concurrent: bool,
-    /// Thread budget of one LP solve (internal; 0 = all cores).
-    #[doc(hidden)]
-    pub lp_threads: usize,
-    /// Perturbation seed of the simplex (internal).
-    #[doc(hidden)]
-    pub lp_seed: u64,
-    /// External interruption flag (internal).
-    #[doc(hidden)]
-    pub interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// Number of root restarts already performed (internal).
-    #[doc(hidden)]
-    pub restart_depth: u8,
-    /// Nesting depth of sub-MIP heuristics (internal; leave at 0).
-    #[doc(hidden)]
-    pub heuristic_depth: u8,
-    /// Detect formulation symmetry of MIPs and prune symmetric parts of the
-    /// search (orbitopal fixing, lexicographic leader constraints).
+    /// Seed of the random perturbations of the simplex method. Different
+    /// seeds give different (equally valid) solution paths.
+    pub seed: u64,
+    /// Detect symmetric MIP formulations and skip symmetric parts of the
+    /// search (default on).
     pub symmetry: bool,
     /// Print progress to stderr.
     pub verbose: bool,
+    pub(crate) internal: Internal,
+}
+
+/// Settings used by the solver itself (race variants, sub-MIP heuristics,
+/// restarts); not part of the public API.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Internal {
+    /// Thread budget of one LP solve; `None` means `Options::threads`.
+    pub lp_threads: Option<usize>,
+    /// Set from outside to stop the solve (LP races).
+    pub interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Root restarts already performed.
+    pub restart_depth: u8,
+    /// Nesting depth of sub-MIP heuristics.
+    pub heuristic_depth: u8,
+}
+
+impl Options {
+    /// Thread budget of one LP solve.
+    pub(crate) fn lp_threads(&self) -> usize {
+        self.internal.lp_threads.unwrap_or(self.threads)
+    }
+
+    /// Stop after `limit` and return the best solution found.
+    pub fn time_limit(mut self, limit: impl Into<Option<Duration>>) -> Self {
+        self.time_limit = limit.into();
+        self
+    }
+    /// Stop after this many simplex iterations.
+    pub fn iteration_limit(mut self, limit: impl Into<Option<u64>>) -> Self {
+        self.iteration_limit = limit.into();
+        self
+    }
+    /// Stop the MIP search after this many nodes.
+    pub fn node_limit(mut self, limit: impl Into<Option<u64>>) -> Self {
+        self.node_limit = limit.into();
+        self
+    }
+    /// Relative MIP gap at which to stop.
+    pub fn mip_gap(mut self, gap: f64) -> Self {
+        self.mip_gap = gap;
+        self
+    }
+    /// LP algorithm.
+    pub fn method(mut self, method: Method) -> Self {
+        self.method = method;
+        self
+    }
+    /// Threads to use in total (`0` = all cores, `1` = serial).
+    pub fn threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
+        self
+    }
+    /// Start the simplex from this basis.
+    pub fn warm_start(mut self, basis: impl Into<Option<Basis>>) -> Self {
+        self.warm_start = basis.into();
+        self
+    }
+    /// Start the MIP search from this solution (one value per variable).
+    pub fn mip_start(mut self, values: impl Into<Option<Vec<f64>>>) -> Self {
+        self.mip_start = values.into();
+        self
+    }
+    /// Only look for solutions better than this objective value.
+    pub fn objective_cutoff(mut self, value: impl Into<Option<f64>>) -> Self {
+        self.objective_cutoff = value.into();
+        self
+    }
+    /// Ignore integrality and solve the LP relaxation.
+    pub fn relax_integrality(mut self, relax: bool) -> Self {
+        self.relax_integrality = relax;
+        self
+    }
+    /// Simplify the model before solving.
+    pub fn presolve(mut self, presolve: bool) -> Self {
+        self.presolve = presolve;
+        self
+    }
+    /// Generate cutting planes for MIPs.
+    pub fn cuts(mut self, cuts: bool) -> Self {
+        self.cuts = cuts;
+        self
+    }
+    /// Race LP methods on multi-core machines.
+    pub fn concurrent(mut self, concurrent: bool) -> Self {
+        self.concurrent = concurrent;
+        self
+    }
+    /// Exploit MIP symmetry.
+    pub fn symmetry(mut self, symmetry: bool) -> Self {
+        self.symmetry = symmetry;
+        self
+    }
+    /// Seed of the simplex perturbations.
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+    /// Feasibility, optimality and integrality tolerances.
+    pub fn tolerances(mut self, primal: f64, dual: f64, integrality: f64) -> Self {
+        self.primal_tol = primal;
+        self.dual_tol = dual;
+        self.int_tol = integrality;
+        self
+    }
+    /// MIP branching rule.
+    pub fn branching(mut self, branching: Branching) -> Self {
+        self.branching = branching;
+        self
+    }
+    /// MIP node selection.
+    pub fn node_selection(mut self, selection: NodeSelection) -> Self {
+        self.node_selection = selection;
+        self
+    }
+    /// Print progress to stderr.
+    pub fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
 }
 
 impl Default for Options {
@@ -119,16 +256,13 @@ impl Default for Options {
             presolve: true,
             cuts: true,
             threads: 0,
-            heuristic_depth: 0,
-            restart_depth: 0,
             concurrent: true,
             mip_start: None,
-            cutoff: None,
-            lp_seed: 0x2545F4914F6CDD1D,
-            lp_threads: 0,
-            interrupt: None,
+            objective_cutoff: None,
+            seed: 0x2545F4914F6CDD1D,
             symmetry: true,
             verbose: false,
+            internal: Internal::default(),
         }
     }
 }
@@ -288,23 +422,4 @@ impl Index<Var> for Solution {
     }
 }
 
-/// Unrecoverable solver failure.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SolveError {
-    /// Numerical difficulties the solver could not recover from.
-    Numerical(String),
-    /// The requested operation is not supported for this model (e.g. exact
-    /// solving of a MIP).
-    Unsupported(String),
-}
-
-impl std::fmt::Display for SolveError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SolveError::Numerical(s) => write!(f, "numerical failure: {s}"),
-            SolveError::Unsupported(s) => write!(f, "unsupported: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for SolveError {}
+pub(crate) use crate::error::Error;
