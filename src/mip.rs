@@ -447,6 +447,11 @@ static HYBRID_W: std::sync::LazyLock<HybridW> = std::sync::LazyLock::new(|| {
     HybridW { conflict: f("CONFLICT", 0.01), inference: f("INFERENCE", 1e-4), cutoff: f("CUTOFF", 1e-4) }
 });
 
+/// Largest magnitude of a bound that propagation records. Larger bounds
+/// carry no information and, summed into activities, their rounding errors
+/// swamp the tolerances (spurious "infeasible" rows on unbounded integers).
+const BOUND_MAX: f64 = 1e9;
+
 /// Maximum number of stored conflict clauses.
 const MAX_CLAUSES: usize = 10_000;
 
@@ -532,6 +537,10 @@ struct Ctx<'a> {
     /// Number of rows of `model` that are not root cuts.
     m0: usize,
     cut_cfg: NodeCutCfg,
+    /// A known good solution (internal space) that learned constraints are
+    /// checked against (`FEASIBLE_DEBUG_SOLUTION=file` with "name value"
+    /// lines, as written by `feasible --print-solution`; for debugging).
+    debug_x: Option<Vec<f64>>,
 }
 
 /// Pool entry ordered by bound (smallest first), then depth (deepest first).
@@ -750,6 +759,23 @@ struct Shared {
     /// Learned constraints, recorded for validity tests.
     #[cfg(test)]
     learned: Option<Mutex<Vec<Learned>>>,
+}
+
+/// The debug solution named by `FEASIBLE_DEBUG_SOLUTION`, in internal space.
+fn load_debug_solution(model: &Model, data: &LpData) -> Option<Vec<f64>> {
+    let path = std::env::var_os("FEASIBLE_DEBUG_SOLUTION")?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut x = vec![0.0; model.num_vars()];
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        if let (Some(name), Some(v), None) = (it.next(), it.next(), it.next())
+            && let (Some(var), Ok(v)) = (model.var_by_name(name), v.parse::<f64>())
+        {
+            x[var.index()] = v / data.col_scale[var.index()];
+        }
+    }
+    eprintln!("debug solution loaded ({} columns)", x.len());
+    Some(x)
 }
 
 /// Whether the learned constraints of this thread's solves are recorded.
@@ -1057,6 +1083,7 @@ fn branch_and_bound(
         sep,
         m0,
         cut_cfg,
+        debug_x: if opts.internal.heuristic_depth == 0 { load_debug_solution(model, data) } else { None },
     };
     let mut pool = Pool {
         heap: BinaryHeap::new(),
@@ -1246,6 +1273,7 @@ fn restart(c: &Ctx, sh: &Shared) -> Result<Outcome, Error> {
 
 fn make_solution(c: &Ctx, x_int: &[f64], bound: f64, stats: &Stats) -> Solution {
     let x: Vec<f64> = (0..c.n).map(|j| x_int[j] * c.data.col_scale[j]).collect();
+    let x = polish(c, x);
     let mut stats = stats.clone();
     stats.best_bound = c.data.sign * bound + c.model.obj_offset;
     stats.solve_time = c.start.elapsed();
@@ -1258,6 +1286,49 @@ fn make_solution(c: &Ctx, x_int: &[f64], bound: f64, stats: &Stats) -> Solution 
         basis: None,
         stats,
         certified: None,
+    }
+}
+
+/// Clean a MIP solution of tolerance noise: integer columns are rounded
+/// exactly, and the continuous columns are recomputed by the LP over the
+/// original model with the integers fixed (so equations hold to machine
+/// precision instead of to the feasibility tolerance). Keeps `x` if that
+/// LP does not solve to optimality.
+fn polish(c: &Ctx, mut x: Vec<f64>) -> Vec<f64> {
+    let orig = c.orig;
+    if orig.num_vars() != x.len() {
+        return x;
+    }
+    let mut continuous = false;
+    for v in orig.vars() {
+        if orig.is_integer(v) {
+            x[v.index()] = x[v.index()].round();
+        } else {
+            continuous = true;
+        }
+    }
+    if !continuous || c.opts.internal.heuristic_depth > 0 {
+        return x;
+    }
+    let mut fixed = orig.clone();
+    for v in orig.vars() {
+        if orig.is_integer(v) {
+            fixed.set_bounds(v, x[v.index()]);
+        }
+    }
+    let opts = Options {
+        relax_integrality: true,
+        mip_start: None,
+        warm_start: None,
+        concurrent: false,
+        threads: 1,
+        verbose: false,
+        internal: Internal { lp_threads: None, ..c.opts.internal.clone() },
+        ..c.opts.clone()
+    };
+    match fixed.solve(&opts) {
+        Ok(Outcome::Optimal(sol)) => sol.values().to_vec(),
+        _ => x,
     }
 }
 
@@ -1354,17 +1425,21 @@ impl<'a> Worker<'a> {
     ) -> Result<bool, Fail> {
         // activity bounds, counting infinite contributions separately
         let (mut lo, mut hi, mut lo_inf, mut hi_inf) = (0.0, 0.0, 0usize, 0usize);
+        // magnitude of the summed terms (rounding errors scale with it)
+        let mut mag = 0.0f64;
         // largest activity range of a column that could be tightened
         let mut span = 0.0f64;
         for (&j, &a) in idx.iter().zip(val) {
             let (cmin, cmax) = if a > 0.0 { (a * lb[j], a * ub[j]) } else { (a * ub[j], a * lb[j]) };
             if cmin.is_finite() {
-                lo += cmin
+                lo += cmin;
+                mag += cmin.abs();
             } else {
                 lo_inf += 1
             }
             if cmax.is_finite() {
-                hi += cmax
+                hi += cmax;
+                mag += cmax.abs();
             } else {
                 hi_inf += 1
             }
@@ -1372,7 +1447,7 @@ impl<'a> Worker<'a> {
                 span = span.max(cmax - cmin);
             }
         }
-        let tol = 1e-6 * (1.0 + rl.abs().min(ru.abs()));
+        let tol = 1e-6 * (1.0 + rl.abs().min(ru.abs())) + 1e-12 * mag;
         if lo_inf == 0 && lo > ru + tol {
             return Err(Fail::Side(true));
         }
@@ -1407,14 +1482,14 @@ impl<'a> Worker<'a> {
                     let lim = (ru - rest) / a;
                     if a > 0.0 {
                         let nu = (lim + 1e-6).floor();
-                        if nu < ub[j] {
+                        if nu < ub[j] && nu.abs() <= BOUND_MAX {
                             ub[j] = nu;
                             changed = true;
                             rec(j, true, nu, true);
                         }
                     } else {
                         let nl = (lim - 1e-6).ceil();
-                        if nl > lb[j] {
+                        if nl > lb[j] && nl.abs() <= BOUND_MAX {
                             lb[j] = nl;
                             changed = true;
                             rec(j, false, nl, true);
@@ -1433,14 +1508,14 @@ impl<'a> Worker<'a> {
                     let lim = (rl - rest) / a;
                     if a > 0.0 {
                         let nl = (lim - 1e-6).ceil();
-                        if nl > lb[j] {
+                        if nl > lb[j] && nl.abs() <= BOUND_MAX {
                             lb[j] = nl;
                             changed = true;
                             rec(j, false, nl, false);
                         }
                     } else {
                         let nu = (lim + 1e-6).floor();
-                        if nu < ub[j] {
+                        if nu < ub[j] && nu.abs() <= BOUND_MAX {
                             ub[j] = nu;
                             changed = true;
                             rec(j, true, nu, false);
@@ -1757,8 +1832,22 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// Report a learned constraint that cuts off the debug solution although
+    /// that solution is better than the cutoff it was derived under.
+    fn debug_check(&self, what: &str, holds: impl Fn(&[f64]) -> bool) {
+        if let Some(x) = &self.debug_x {
+            let obj: f64 = (0..self.n).map(|j| self.data.c[self.m + j] * x[j]).sum();
+            if obj < self.cutoff() - 1e-7 * (1.0 + obj.abs()) && !holds(x) {
+                eprintln!("DEBUG SOLUTION CUT OFF by {what} (solution obj {obj:.9e} < cutoff {:.9e})", self.cutoff());
+            }
+        }
+    }
+
     /// Store a conflict clause (a unit clause tightens the global bounds).
     fn add_clause(&self, c: Clause) {
+        self.debug_check(&format!("clause {:?}", c.lits), |x| {
+            c.lits.iter().any(|&(j, ge, v)| if ge { x[j as usize] >= v - 1e-6 } else { x[j as usize] <= v + 1e-6 })
+        });
         #[cfg(test)]
         self.record(Learned::Clause(c.lits.clone(), self.cutoff()));
         if let [(j, ge, v)] = c.lits[..] {
@@ -1785,28 +1874,43 @@ impl<'a> Worker<'a> {
     /// relevant bounds that are tighter than the global ones (minus the
     /// ones that can be relaxed, smallest loss first) are resolved to
     /// decisions (Achterberg 2007).
-    fn analyze_proof(&self, t: &Trail, beta: &[f64], rhs: f64, lb: &[f64], ub: &[f64]) {
+    fn analyze_proof(&self, t: &Trail, beta: &[f64], rhs: f64) {
+        // Only bounds on the trail can be explained in a clause, so every
+        // other column counts with its global bound (which is what the
+        // clause will assume), not with the node's bound.
         let before = t.ent.len() as u32;
         let b = self.sh.bounds.read().unwrap();
         let mut act = 0.0;
+        // relaxable trail bounds (loss of activity when relaxed, entry), and
+        // trail bounds whose global counterpart is infinite: those cannot be
+        // relaxed and always belong to the conflict
         let mut cand: Vec<(f64, u32)> = Vec::new();
+        let mut init = Vec::new();
         for j in 0..self.n {
             let v = beta[j];
             if v == 0.0 {
                 continue;
             }
             let use_ub = v < 0.0;
-            let l = v * if use_ub { ub[j] } else { lb[j] };
             let g = v * if use_ub { b.1[j] } else { b.0[j] };
+            let e = if self.is_int[j] { t.at(j, use_ub, before) } else { NONE };
+            if e == NONE {
+                if !g.is_finite() {
+                    return;
+                }
+                act += g;
+                continue;
+            }
+            let l = v * t.ent[e as usize].2;
             if !l.is_finite() {
                 return;
             }
             act += l;
-            let e = if self.is_int[j] { t.at(j, use_ub, before) } else { NONE };
-            if e == NONE || !g.is_finite() {
-                continue;
+            if g.is_finite() {
+                cand.push((l - g, e));
+            } else {
+                init.push(e);
             }
-            cand.push((l - g, e));
         }
         drop(b);
         let slack = act - rhs;
@@ -1816,7 +1920,6 @@ impl<'a> Worker<'a> {
         cand.sort_by(|a, b| a.0.total_cmp(&b.0));
         let budget = slack - 1e-6 * (1.0 + rhs.abs());
         let mut used = 0.0;
-        let mut init = Vec::new();
         for (l, e) in cand {
             if used + l < budget {
                 used += l;
@@ -1894,6 +1997,10 @@ impl<'a> Worker<'a> {
             return;
         }
         self.sh.pc.lock().unwrap().record_conflict(&idx);
+        self.debug_check("dual proof (infeasible LP)", |x| {
+            let s: f64 = idx.iter().zip(&val).map(|(&j, &a)| a * x[j]).sum();
+            s >= lo - 1e-6 * (1.0 + lo.abs()) && s <= hi + 1e-6 * (1.0 + hi.abs())
+        });
         #[cfg(test)]
         self.record(Learned::Lin(idx.clone(), val.clone(), lo, hi, self.cutoff()));
         self.sh.conflicts.write().unwrap().push(std::sync::Arc::new(Conflict { idx, val, lo, hi }), MAX_CONFLICTS);
@@ -1918,10 +2025,10 @@ impl<'a> Worker<'a> {
             }
         }
         if hi.is_finite() && amin > hi {
-            self.analyze_proof(&self.trail, &beta, hi, lb, ub);
+            self.analyze_proof(&self.trail, &beta, hi);
         } else if lo.is_finite() && amax < lo {
             beta.iter_mut().for_each(|v| *v = -*v);
-            self.analyze_proof(&self.trail, &beta, -lo, lb, ub);
+            self.analyze_proof(&self.trail, &beta, -lo);
         }
     }
 
@@ -1933,11 +2040,15 @@ impl<'a> Worker<'a> {
             return;
         }
         let Some((beta, rhs)) = self.cutoff_row(r) else { return };
+        self.debug_check("cutoff row (before analysis)", |x| {
+            let s: f64 = beta.iter().zip(x).map(|(b, v)| b * v).sum();
+            s <= rhs + 1e-6 * (1.0 + rhs.abs())
+        });
         if self.sh.cutoff_proofs {
             self.store_proof(&beta, rhs, lb, ub, Ev::CutoffProofs);
         }
         if ca {
-            self.analyze_proof(&self.trail, &beta, rhs, lb, ub);
+            self.analyze_proof(&self.trail, &beta, rhs);
         }
     }
 
@@ -2039,6 +2150,10 @@ impl<'a> Worker<'a> {
         rhs += 1e-9 * (1.0 + mag);
         let (idx, val): (Vec<usize>, Vec<f64>) = terms.into_iter().unzip();
         self.sh.pc.lock().unwrap().record_conflict(&idx);
+        self.debug_check("cutoff proof", |x| {
+            let s: f64 = idx.iter().zip(&val).map(|(&j, &a)| a * x[j]).sum();
+            s <= rhs + 1e-6 * (1.0 + rhs.abs())
+        });
         #[cfg(test)]
         self.record(Learned::Lin(idx.clone(), val.clone(), f64::NEG_INFINITY, rhs, self.cutoff()));
         self.sh
@@ -3398,6 +3513,18 @@ mod tests {
                 _ => m.add_constr(e, ..=b),
             };
         }
+        // Integer columns without an upper bound, which conflict analysis
+        // must handle: relaxing their branching bounds to the global ones
+        // is impossible (a regression: gen-ip054). The test enumerates
+        // only a finite box of them.
+        if rng.chance(0.35) {
+            for &x in &v {
+                if rng.chance(0.5) {
+                    let (l, _) = m.bounds(x);
+                    m.set_bounds(x, l..);
+                }
+            }
+        }
         m
     }
 
@@ -3431,10 +3558,50 @@ mod tests {
     /// enumeration of the searched model's integer points.
     #[test]
     fn learned_constraints_are_valid() {
-        let mut rng = Rng(0x51ed_270b_27a3_4f15);
+        let (clauses, lins, runs) = check_learned(model, 0x51ed_270b_27a3_4f15, 2500);
+        eprintln!("learned constraints checked: {clauses} clauses, {lins} dual proofs in {runs} runs");
+        assert!(clauses >= 100 && lins >= 20, "too few learned constraints: {clauses} clauses, {lins} proofs");
+    }
+
+    /// General integers without upper bounds, bounded only through rows with
+    /// mixed signs (like gen-ip054): conflict analysis must not treat their
+    /// branching bounds as relaxable, and propagation must not invent huge
+    /// bounds for them.
+    #[test]
+    fn learned_constraints_are_valid_on_unbounded_integers() {
+        let (clauses, lins, runs) = check_learned(unbounded_model, 0x9e37_79b9_7f4a_7c15, 4000);
+        eprintln!("learned constraints checked: {clauses} clauses, {lins} dual proofs in {runs} runs");
+        assert!(clauses >= 50, "too few learned constraints: {clauses} clauses, {lins} proofs");
+    }
+
+    fn unbounded_model(rng: &mut Rng) -> Model {
+        let mut m = Model::new(Sense::Minimize);
+        let n = rng.int(4, 6) as usize;
+        let v: Vec<crate::Var> = (0..n).map(|_| m.add_int_var(0.0.., rng.int(1, 30) as f64)).collect();
+        for _ in 0..rng.int(3, 5) {
+            let mut e = LinExpr::new();
+            for &x in &v {
+                if rng.chance(0.7) {
+                    let a = rng.int(-8, 10) as f64;
+                    if a != 0.0 {
+                        e.add_term(x, a);
+                    }
+                }
+            }
+            // >= rows with mostly positive coefficients force activity
+            m.add_constr(e, rng.int(-10, 25) as f64..);
+        }
+        m
+    }
+
+    /// Solve random models from `generate` and check every learned constraint
+    /// against brute-force enumeration; returns (clauses, proofs, runs).
+    fn check_learned(generate: fn(&mut Rng) -> Model, seed: u64, trials: usize) -> (usize, usize, usize) {
+        let mut rng = Rng(seed);
         let (mut clauses, mut lins, mut runs) = (0usize, 0usize, 0usize);
-        for trial in 0..2500 {
-            let model = model(&mut rng);
+        let trials: usize = std::env::var("TRIALS").ok().and_then(|v| v.parse().ok()).unwrap_or(trials);
+        for trial in 0..trials {
+            let model = generate(&mut rng);
             let opts = Options {
                 mip_gap: 0.0,
                 threads: if trial % 4 == 3 { 2 } else { 1 },
@@ -3454,7 +3621,14 @@ mod tests {
                 }
                 runs += 1;
                 let lo: Vec<f64> = mdl.cols.iter().map(|c| c.lb.ceil()).collect();
-                let hi: Vec<f64> = mdl.cols.iter().map(|c| c.ub.floor()).collect();
+                let mut hi: Vec<f64> = mdl.cols.iter().map(|c| c.ub.floor()).collect();
+                // unbounded columns (see `model`): check the points of a box;
+                // every feasible point in it is a point of the model
+                for j in 0..n {
+                    if !hi[j].is_finite() {
+                        hi[j] = lo[j] + 6.0;
+                    }
+                }
                 let size: f64 = (0..n).map(|j| (hi[j] - lo[j] + 1.0).max(0.0)).product();
                 if size == 0.0 || size > 150_000.0 {
                     continue;
@@ -3513,7 +3687,6 @@ mod tests {
                 }
             }
         }
-        eprintln!("learned constraints checked: {clauses} clauses, {lins} dual proofs in {runs} runs");
-        assert!(clauses >= 100 && lins >= 20, "too few learned constraints: {clauses} clauses, {lins} proofs");
+        (clauses, lins, runs)
     }
 }
