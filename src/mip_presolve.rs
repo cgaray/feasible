@@ -368,7 +368,11 @@ impl Work {
                         queue.push(r);
                     }
                 }
-                results[v] = self.propagate(lb, ub, &mut queue, &mut in_queue, Some(ch), &mut work, u64::MAX);
+                // the probing budget also bounds a single probe: on unbounded
+                // columns propagation can creep a bound by tiny steps for
+                // ever (neos-5107597-kakapo grew to 22 GB); stopping early
+                // only derives fewer bounds
+                results[v] = self.propagate(lb, ub, &mut queue, &mut in_queue, Some(ch), &mut work, work_limit);
             }
             let mut fixed_to = None;
             match (&results[0], &results[1]) {
@@ -439,7 +443,7 @@ impl Work {
                 }
                 let (mut lb, mut ub) = (std::mem::take(&mut self.lb), std::mem::take(&mut self.ub));
                 let mut ch = Vec::new();
-                let r = self.propagate(&mut lb, &mut ub, &mut queue, &mut in_queue, Some(&mut ch), &mut work, u64::MAX);
+                let r = self.propagate(&mut lb, &mut ub, &mut queue, &mut in_queue, Some(&mut ch), &mut work, work_limit);
                 self.lb = lb;
                 self.ub = ub;
                 if r == Prop::Infeasible {
