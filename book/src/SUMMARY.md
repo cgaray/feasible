@@ -12,6 +12,7 @@
 - [Model files](guide/files.md)
 - [Exact solving](guide/exact.md)
 - [Command line](cli.md)
+- [Python (PuLP)](python.md)
 
 # How it works
 

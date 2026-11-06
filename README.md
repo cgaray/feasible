@@ -1,7 +1,16 @@
 # feasible
 
 A fast, pure-Rust linear and mixed-integer programming solver. No dependencies,
-no unsafe C, MIT OR Apache-2.0.
+no C in the library, MIT OR Apache-2.0.
+
+- **One binary, nothing to install around it**: no license server, no per-core
+  fees, no native libraries to build; it runs the same in a container, on CI
+  and on a laptop.
+- **Parallel by default**: the branch-and-bound search and the LP methods use
+  all cores (on our MIPLIB test set, about twice as fast as HiGHS).
+- **Easy to drive**: a Rust API with progress callbacks and interrupts, a
+  command line with a live progress table, and [PuLP](integrations/pulp) for
+  Python models.
 
 It is a clean-room implementation built from the published literature
 (references below), and contains no code from other solvers.
