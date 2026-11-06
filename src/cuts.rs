@@ -2259,8 +2259,10 @@ fn mixed_cover(row: &[(usize, f64)], sign: f64, rhs: f64, x: &[f64], lb: &[f64],
                 b -= a;
                 items.push((j, -a, true));
             }
-        } else if !is_int[j] && a < 0.0 && lb[j].is_finite() {
-            // a x = a l + a (x - l): sigma = -a on x - l >= 0
+        } else if a < 0.0 && lb[j].is_finite() {
+            // a x = a l + a (x - l): sigma = -a on x - l >= 0 (general
+            // integers too, e.g. implied-integer overflow columns: their
+            // integrality is not needed)
             b -= a * lb[j];
             conts.push((j, -a));
         } else {
