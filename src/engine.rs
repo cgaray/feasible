@@ -1137,7 +1137,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             {
                 return Err(Stop::TimeLimit);
             }
-            if self.params.interrupt.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+            if self.params.interrupted() {
                 return Err(Stop::TimeLimit);
             }
         }

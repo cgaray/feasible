@@ -16,6 +16,24 @@ impl Model {
     /// Returns `Err` only on unrecoverable numerical failure; infeasibility,
     /// unboundedness and limits are reported through [`Outcome`].
     pub fn solve(&self, opts: &Options) -> Result<Outcome, Error> {
+        let out = if opts.progress.is_some() && opts.internal.started.is_none() {
+            let mut o = opts.clone();
+            o.internal.started = Some(Instant::now());
+            self.solve_impl(&o)?
+        } else {
+            self.solve_impl(opts)?
+        };
+        // a stop requested through the interrupt handle surfaces as a time
+        // limit from the algorithms
+        Ok(match out {
+            Outcome::Stopped { limit: Limit::Time, best } if opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) => {
+                Outcome::Stopped { limit: Limit::Interrupted, best }
+            }
+            other => other,
+        })
+    }
+
+    fn solve_impl(&self, opts: &Options) -> Result<Outcome, Error> {
         let threads = match opts.threads {
             0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(16),
             t => t,
@@ -224,6 +242,7 @@ pub(crate) fn lp_params(opts: &Options, start: Instant) -> LpParams {
         verbose: opts.verbose,
         seed: opts.seed,
         interrupt: opts.internal.interrupt.clone(),
+        stop: opts.interrupt.as_ref().map(|i| i.0.clone()),
         threads: opts.lp_threads(),
         ..LpParams::default()
     }

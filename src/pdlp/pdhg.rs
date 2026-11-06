@@ -222,6 +222,7 @@ pub(crate) struct Settings {
     pub max_iter: u64,
     pub deadline: Option<Instant>,
     pub interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Reflection parameter `g` in `[0, 1]`.
     pub reflect: f64,
     pub check_every: u64,
@@ -548,6 +549,7 @@ impl<'a, 'p> Solver<'a, 'p> {
             }
             if set.deadline.is_some_and(|d| Instant::now() >= d)
                 || set.interrupt.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                || set.stop.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
             {
                 status = Status::TimeLimit;
                 break;

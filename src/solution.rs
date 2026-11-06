@@ -116,7 +116,93 @@ pub struct Options {
     pub symmetry: bool,
     /// Print progress to stderr.
     pub verbose: bool,
+    /// Stop the solve when this handle is triggered (from another thread);
+    /// see [`Interrupt`].
+    pub interrupt: Option<Interrupt>,
+    /// Called with a [`Progress`] snapshot when the MIP search finds a new
+    /// solution and about once a second while it runs.
+    pub progress: Option<ProgressCallback>,
     pub(crate) internal: Internal,
+}
+
+/// Stops a running solve from another thread (or a Ctrl-C handler): the
+/// solve returns [`Outcome::Stopped`] with [`Limit::Interrupted`] and the
+/// best solution found so far.
+///
+/// ```
+/// let stop = feasible::Interrupt::new();
+/// let opts = feasible::Options::default().interrupt(&stop);
+/// // ... in another thread, while `model.solve(&opts)` runs:
+/// stop.trigger();
+/// # assert!(stop.is_triggered());
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct Interrupt(pub(crate) std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Interrupt {
+    /// A new, untriggered handle.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Ask every solve using this handle to stop as soon as possible.
+    pub fn trigger(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Whether [`trigger`](Self::trigger) has been called.
+    pub fn is_triggered(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// What prompted a [`Progress`] report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProgressEvent {
+    /// The root node is solved (cuts included).
+    Root,
+    /// A new best solution was found.
+    Solution,
+    /// Periodic report while the search runs.
+    Heartbeat,
+}
+
+/// A snapshot of a running MIP solve, passed to [`Options::on_progress`].
+/// Objective values are in the model's own sense and scale.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Progress {
+    pub event: ProgressEvent,
+    /// Time since the solve started.
+    pub elapsed: Duration,
+    /// Branch-and-bound nodes processed.
+    pub nodes: u64,
+    /// Nodes waiting to be processed.
+    pub open_nodes: usize,
+    /// Simplex iterations so far.
+    pub iterations: u64,
+    /// Objective of the best solution found, if any.
+    pub incumbent: Option<f64>,
+    /// Proven bound on the optimal objective.
+    pub bound: f64,
+}
+
+impl Progress {
+    /// Relative gap between the incumbent and the bound (`None` without a
+    /// solution).
+    pub fn gap(&self) -> Option<f64> {
+        let z = self.incumbent?;
+        Some(if z == self.bound { 0.0 } else { (z - self.bound).abs() / z.abs().max(self.bound.abs()).max(1e-10) })
+    }
+}
+
+/// A progress callback (see [`Options::on_progress`]).
+#[derive(Clone)]
+pub struct ProgressCallback(pub(crate) std::sync::Arc<dyn Fn(&Progress) + Send + Sync>);
+
+impl std::fmt::Debug for ProgressCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProgressCallback")
+    }
 }
 
 /// Settings used by the solver itself (race variants, sub-MIP heuristics,
@@ -131,6 +217,8 @@ pub(crate) struct Internal {
     pub restart_depth: u8,
     /// Nesting depth of sub-MIP heuristics.
     pub heuristic_depth: u8,
+    /// Start of the user's solve call (progress reports time from here).
+    pub started: Option<std::time::Instant>,
 }
 
 impl Options {
@@ -142,6 +230,27 @@ impl Options {
     /// Stop after `limit` and return the best solution found.
     pub fn time_limit(mut self, limit: impl Into<Option<Duration>>) -> Self {
         self.time_limit = limit.into();
+        self
+    }
+    /// Stop when `handle` is triggered (see [`Interrupt`]).
+    pub fn interrupt(mut self, handle: &Interrupt) -> Self {
+        self.interrupt = Some(handle.clone());
+        self
+    }
+    /// Call `f` with a [`Progress`] snapshot when a MIP solve finds a new
+    /// solution and about once a second while it runs. `f` runs on solver
+    /// threads, so it should be quick.
+    ///
+    /// ```
+    /// let opts = feasible::Options::default().on_progress(|p| {
+    ///     if let Some(gap) = p.gap() {
+    ///         eprintln!("{:>8} nodes  gap {:.2}%", p.nodes, 100.0 * gap);
+    ///     }
+    /// });
+    /// # let _ = opts;
+    /// ```
+    pub fn on_progress(mut self, f: impl Fn(&Progress) + Send + Sync + 'static) -> Self {
+        self.progress = Some(ProgressCallback(std::sync::Arc::new(f)));
         self
     }
     /// Stop after this many simplex iterations.
@@ -262,6 +371,8 @@ impl Default for Options {
             seed: 0x2545F4914F6CDD1D,
             symmetry: true,
             verbose: false,
+            interrupt: None,
+            progress: None,
             internal: Internal::default(),
         }
     }
@@ -269,10 +380,13 @@ impl Default for Options {
 
 /// Which limit stopped the solver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Limit {
     Time,
     Iterations,
     Nodes,
+    /// An [`Interrupt`] was triggered.
+    Interrupted,
 }
 
 /// Result of [`Model::solve`](crate::Model::solve).

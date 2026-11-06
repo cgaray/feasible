@@ -57,4 +57,7 @@ pub use error::Error;
 #[cfg(feature = "exact")]
 pub use exact::{BigInt, BigRational, ExactOutcome, ExactSolution, ExactStats, InfeasibilityCertificate, UnboundedCertificate};
 pub use model::{Constr, IntoBounds, LinExpr, Model, Sense, Var};
-pub use solution::{Basis, BasisStatus, Branching, Limit, Method, NodeSelection, Options, Outcome, Solution, Stats};
+pub use solution::{
+    Basis, BasisStatus, Branching, Interrupt, Limit, Method, NodeSelection, Options, Outcome, Progress, ProgressCallback,
+    ProgressEvent, Solution, Stats,
+};

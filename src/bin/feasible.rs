@@ -1,51 +1,68 @@
-//! The `feasible` command: solve an LP or MIP from an MPS or LP file.
+//! The `feasible` command: solve, inspect and convert LP/MIP model files.
 //! Run `feasible --help` for the options (see `HELP` below).
 
-use std::io::Read;
-use std::process::{Command, ExitCode};
+use std::io::{IsTerminal, Write};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use feasible::io::{MpsFormat, lp, mps};
-use feasible::{Limit, Method, Options, Outcome};
+use feasible::{Interrupt, Limit, Method, Model, Options, Outcome, Progress, ProgressEvent};
 
 const HELP: &str = "\
-feasible: solve a linear or mixed-integer program
+feasible: solve linear and mixed-integer programs
 
 USAGE:
-    feasible FILE [OPTIONS]
+    feasible [solve] FILE [OPTIONS]     solve a model (the default command)
+    feasible info FILE                  print the model's size and structure
+    feasible convert IN OUT             convert between MPS and LP files
 
 FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed
-(.mps, .lp, .mps.gz, .lp.gz; .gz files are read through the system `gzip`).
+(.mps, .lp, .mps.gz, .lp.gz).
 
-OPTIONS:
-    --time-limit SECS   stop after SECS seconds (reports the best solution found)
-    --threads N         threads to use (default: all cores; 1 = fully serial)
-    --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)
-    --node-limit N      stop the MIP search after N nodes
-    --relax             ignore integrality (solve the LP relaxation)
-    --barrier           solve LPs with the interior-point method (+ crossover)
-    --pdlp              solve LPs with the first-order PDLP method (+ crossover)
-    --no-presolve       do not simplify the model before solving
-    --no-concurrent     do not race LP methods in parallel
-    --no-symmetry       do not detect and exploit MIP symmetry
-    --exact             solve an LP exactly in rational arithmetic
-                        (binaries built with the `exact` feature)
-    --fixed-mps         read FILE as fixed-format MPS
-    --print-solution    print the non-zero variable values
-    --check             print constraint and bound violations of the solution
-    --verbose           print solver progress to stderr
-    -h, --help          print this help
-    -V, --version       print the version
+SOLVE OPTIONS:
+    -t, --time-limit SECS   stop after SECS seconds and report the best solution
+    -j, --threads N         threads to use (default: all cores; 1 = fully serial)
+        --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)
+        --node-limit N      stop the MIP search after N nodes
+    -o, --output FILE       write the solution to FILE (`name value` lines)
+    -f, --format FORMAT     result format: human, kv or json (default: human on
+                            a terminal, kv otherwise)
+    -q, --quiet             no progress table
+        --relax             ignore integrality (solve the LP relaxation)
+        --barrier           solve LPs with the interior-point method (+ crossover)
+        --pdlp              solve LPs with the first-order PDLP method (+ crossover)
+        --no-presolve       do not simplify the model before solving
+        --no-concurrent     do not race LP methods in parallel
+        --no-symmetry       do not detect and exploit MIP symmetry
+        --exact             solve an LP exactly in rational arithmetic
+                            (binaries built with the `exact` feature)
+        --fixed-mps         read FILE as fixed-format MPS
+        --print-solution    print the non-zero variable values
+        --check             print constraint and bound violations of the solution
+        --verbose           print the solver's internal log to stderr
+    -h, --help              print this help
+    -V, --version           print the version
 
-OUTPUT:
-    status: optimal | infeasible | unbounded | time_limit | node_limit | ...
-    objective: ...      (when a solution is available)
-    iterations, nodes, time (solve seconds), parse_time
+Ctrl-C stops the solve and reports the best solution found so far; a second
+Ctrl-C exits at once.
 
 EXIT STATUS:
     0 when the solver finished (whatever the status), 1 on a read or solver
     error, 2 on invalid arguments.
 ";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(msg) => {
+            let style = Style::stderr();
+            eprintln!("{} {msg}\nrun `feasible --help` for usage", style.red("error:"));
+            ExitCode::from(2)
+        }
+    }
+}
 
 /// The value of an option that takes one, or an error message.
 fn value<T: std::str::FromStr>(it: &mut std::slice::Iter<String>, flag: &str) -> Result<T, String> {
@@ -53,24 +70,32 @@ fn value<T: std::str::FromStr>(it: &mut std::slice::Iter<String>, flag: &str) ->
     v.parse().map_err(|_| format!("invalid value for {flag}: {v}"))
 }
 
-fn main() -> ExitCode {
-    match run() {
-        Ok(code) => code,
-        Err(msg) => {
-            eprintln!("feasible: {msg}\nrun `feasible --help` for usage");
-            ExitCode::from(2)
-        }
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum Format {
+    Human,
+    Kv,
+    Json,
 }
 
 fn run() -> Result<ExitCode, String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("info") => return info(&args[1..]),
+        Some("convert") => return convert(&args[1..]),
+        Some("solve") => {
+            args.remove(0);
+        }
+        _ => {}
+    }
     let mut file = None;
     let mut opts = Options::default();
     let mut fixed = false;
     let mut print_solution = false;
     let mut check = false;
     let mut exact = false;
+    let mut quiet = false;
+    let mut output: Option<String> = None;
+    let mut format = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -82,7 +107,7 @@ fn run() -> Result<ExitCode, String> {
                 println!("feasible {}", env!("CARGO_PKG_VERSION"));
                 return Ok(ExitCode::SUCCESS);
             }
-            "--time-limit" => {
+            "-t" | "--time-limit" => {
                 let secs: f64 = value(&mut it, a)?;
                 if !(secs >= 0.0 && secs.is_finite()) {
                     return Err(format!("invalid value for --time-limit: {secs}"));
@@ -103,92 +128,121 @@ fn run() -> Result<ExitCode, String> {
             "--no-presolve" => opts.presolve = false,
             "--no-concurrent" => opts.concurrent = false,
             "--no-symmetry" => opts.symmetry = false,
-            "--threads" => {
-                // total thread budget: MIP workers and the threads of one LP
-                // solve (PAMI helpers); 1 means fully serial
-                let t: usize = value(&mut it, a)?;
-                opts.threads = t;
+            // total thread budget: MIP workers and the threads of one LP
+            // solve (PAMI helpers); 1 means fully serial
+            "-j" | "--threads" => opts.threads = value(&mut it, a)?,
+            // objective cutoff (for experiments: e.g. the known optimum)
+            "--cutoff" => opts.objective_cutoff = Some(value(&mut it, a)?),
+            // perturbation seed of the dual simplex (variance studies)
+            "--seed" => opts.seed = value(&mut it, a)?,
+            "-o" | "--output" => output = Some(value(&mut it, a)?),
+            "-f" | "--format" => {
+                format = Some(match value::<String>(&mut it, a)?.as_str() {
+                    "human" => Format::Human,
+                    "kv" => Format::Kv,
+                    "json" => Format::Json,
+                    f => return Err(format!("unknown format {f} (use human, kv or json)")),
+                })
             }
-            "--cutoff" => {
-                // objective cutoff (for experiments: e.g. the known optimum)
-                opts.objective_cutoff = Some(value(&mut it, a)?);
-            }
-            "--seed" => {
-                // perturbation seed of the dual simplex (iteration-count variance studies)
-                opts.seed = value(&mut it, a)?;
-            }
+            "-q" | "--quiet" => quiet = true,
             "--fixed-mps" => fixed = true,
             "--verbose" => opts.verbose = true,
             "--print-solution" => print_solution = true,
             "--check" => check = true,
             "--exact" => exact = true,
-            f if !f.starts_with("--") => file = Some(f.to_string()),
+            f if !f.starts_with('-') => {
+                if file.is_some() {
+                    return Err(format!("unexpected argument {f} (one model file at a time)"));
+                }
+                file = Some(f.to_string())
+            }
             other => return Err(format!("unknown option {other}")),
         }
     }
     let Some(file) = file else { return Err("no input file".into()) };
+    let format = format.unwrap_or(if std::io::stdout().is_terminal() { Format::Human } else { Format::Kv });
+    let err = Style::stderr();
 
     let t0 = Instant::now();
-    let (text, name) = match read_text(&file) {
-        Ok(x) => x,
-        Err(e) => {
-            println!("status: error\nmessage: {e}");
-            return Ok(ExitCode::from(1));
-        }
-    };
-    let parsed = if name.to_ascii_lowercase().ends_with(".lp") {
-        lp::parse(&text)
-    } else {
-        mps::parse(&text, if fixed { MpsFormat::Fixed } else { MpsFormat::Free })
-    };
-    let model = match parsed {
+    let model = match read_model(&file, fixed) {
         Ok(m) => m,
         Err(e) => {
-            println!("status: error\nmessage: {e}");
+            match format {
+                Format::Human => eprintln!("{} {e}", err.red("error:")),
+                Format::Kv => println!("status: error\nmessage: {e}"),
+                Format::Json => println!("{{\"status\": \"error\", \"message\": {}}}", json_str(&e)),
+            }
             return Ok(ExitCode::from(1));
         }
     };
     let parse_time = t0.elapsed().as_secs_f64();
+    let summary = ModelSummary::of(&model);
     if opts.verbose {
         eprintln!(
             "{}: {} rows, {} columns, {} non-zeros, {} integer",
-            name,
-            model.num_constrs(),
-            model.num_vars(),
-            model.num_nonzeros(),
-            model.vars().filter(|&v| model.is_integer(v)).count()
+            file.strip_suffix(".gz").unwrap_or(&file),
+            summary.rows,
+            summary.cols,
+            summary.nnz,
+            summary.ints
         );
     }
-
     if exact {
         return Ok(solve_exact(&model, &opts, parse_time));
     }
+
+    let human = format == Format::Human;
+    if human {
+        let out = Style::stdout();
+        println!("{} {}", out.bold("feasible"), out.dim(&format!("{} · {file}", env!("CARGO_PKG_VERSION"))));
+        println!("  {}", summary.line(&out));
+    }
+
+    // Ctrl-C: stop the solve, keep the best solution
+    let stop = Interrupt::new();
+    catch_ctrl_c(&stop);
+    opts = opts.interrupt(&stop);
+
+    // live progress table (MIPs, interactive stderr, not with --verbose)
+    let table = (!quiet && !opts.verbose && summary.ints > 0 && !opts.relax_integrality && std::io::stderr().is_terminal())
+        .then(|| Arc::new(Mutex::new(Table::new())));
+    if let Some(t) = &table {
+        let t = t.clone();
+        opts = opts.on_progress(move |p| t.lock().unwrap().row(p));
+    }
+
     let t1 = Instant::now();
     let outcome = model.solve(&opts);
     let solve_time = t1.elapsed().as_secs_f64();
+    if let Some(t) = &table {
+        t.lock().unwrap().finish();
+    }
     let outcome = match outcome {
         Ok(o) => o,
         Err(e) => {
-            println!("status: error\nmessage: {e}\ntime: {solve_time:.6}\nparse_time: {parse_time:.6}");
+            match format {
+                Format::Human => eprintln!("{} {e}", err.red("solver error:")),
+                Format::Kv => println!("status: error\nmessage: {e}\ntime: {solve_time:.6}\nparse_time: {parse_time:.6}"),
+                Format::Json => println!("{{\"status\": \"error\", \"message\": {}}}", json_str(&e.to_string())),
+            }
             return Ok(ExitCode::from(1));
         }
     };
-    let status = match &outcome {
-        Outcome::Optimal(_) => "optimal",
-        Outcome::Infeasible => "infeasible",
-        Outcome::Unbounded => "unbounded",
-        Outcome::Stopped { limit: Limit::Time, .. } => "time_limit",
-        Outcome::Stopped { limit: Limit::Iterations, .. } => "iteration_limit",
-        Outcome::Stopped { limit: Limit::Nodes, .. } => "node_limit",
-    };
-    println!("status: {status}");
-    if let Some(sol) = outcome.solution() {
-        println!("objective: {:.12e}", sol.objective());
-        println!("iterations: {}", sol.stats().iterations);
-        println!("nodes: {}", sol.stats().nodes);
+    let status = status_name(&outcome);
+    match format {
+        Format::Kv => {
+            println!("status: {status}");
+            if let Some(sol) = outcome.solution() {
+                println!("objective: {:.12e}", sol.objective());
+                println!("iterations: {}", sol.stats().iterations);
+                println!("nodes: {}", sol.stats().nodes);
+            }
+            println!("time: {solve_time:.6}");
+            println!("parse_time: {parse_time:.6}");
+        }
+        Format::Json => print_json(&outcome, status, solve_time, parse_time),
+        Format::Human => print_human(&outcome, status, solve_time),
     }
-    println!("time: {solve_time:.6}");
-    println!("parse_time: {parse_time:.6}");
     if check && let Some(sol) = outcome.solution() {
         report_violations(&model, sol);
     }
@@ -196,13 +250,430 @@ fn run() -> Result<ExitCode, String> {
         for v in model.vars() {
             let x = sol[v];
             if x != 0.0 {
-                let name = model.var_name(v).map(str::to_string).unwrap_or_else(|| format!("x{}", v.index()));
-                println!("{name} {x}");
+                println!("{} {x}", var_name(&model, v));
             }
+        }
+    }
+    if let Some(path) = output {
+        match outcome.solution() {
+            Some(sol) => {
+                write_solution(&path, &model, sol, status).map_err(|e| format!("{path}: {e}"))?;
+                if human {
+                    println!("  {}", Style::stdout().dim(&format!("solution written to {path}")));
+                }
+            }
+            None if human => println!("  {}", Style::stdout().dim("no solution to write")),
+            None => {}
         }
     }
     Ok(ExitCode::SUCCESS)
 }
+
+fn status_name(o: &Outcome) -> &'static str {
+    match o {
+        Outcome::Optimal(_) => "optimal",
+        Outcome::Infeasible => "infeasible",
+        Outcome::Unbounded => "unbounded",
+        Outcome::Stopped { limit: Limit::Time, .. } => "time_limit",
+        Outcome::Stopped { limit: Limit::Iterations, .. } => "iteration_limit",
+        Outcome::Stopped { limit: Limit::Nodes, .. } => "node_limit",
+        Outcome::Stopped { limit: Limit::Interrupted, .. } => "interrupted",
+        Outcome::Stopped { .. } => "stopped",
+    }
+}
+
+fn read_model(file: &str, fixed: bool) -> Result<Model, String> {
+    let path = Path::new(file);
+    let text = feasible::io::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
+    let parsed = if feasible::io::is_lp_path(path) {
+        lp::parse(&text)
+    } else {
+        mps::parse(&text, if fixed { MpsFormat::Fixed } else { MpsFormat::Free })
+    };
+    parsed.map_err(|e| format!("{file}: {e}"))
+}
+
+fn var_name(model: &Model, v: feasible::Var) -> String {
+    model.var_name(v).map(str::to_string).unwrap_or_else(|| format!("x{}", v.index()))
+}
+
+// ----- human output ------------------------------------------------------------
+
+/// ANSI styling, active only on a terminal and without `NO_COLOR`.
+struct Style(bool);
+
+impl Style {
+    fn stdout() -> Style {
+        Style(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+    }
+    fn stderr() -> Style {
+        Style(std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+    }
+    fn paint(&self, code: &str, s: &str) -> String {
+        if self.0 { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
+    }
+    fn bold(&self, s: &str) -> String {
+        self.paint("1", s)
+    }
+    fn dim(&self, s: &str) -> String {
+        self.paint("2", s)
+    }
+    fn red(&self, s: &str) -> String {
+        self.paint("1;31", s)
+    }
+    fn green(&self, s: &str) -> String {
+        self.paint("1;32", s)
+    }
+    fn yellow(&self, s: &str) -> String {
+        self.paint("1;33", s)
+    }
+}
+
+/// Thousands separators: 1234567 -> "1,234,567".
+fn group(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// A duration in the most readable unit: 12ms, 3.42s, 2m05s, 1h02m.
+fn human_time(secs: f64) -> String {
+    if secs < 1.0 {
+        format!("{:.0}ms", secs * 1e3)
+    } else if secs < 60.0 {
+        format!("{secs:.2}s")
+    } else if secs < 3600.0 {
+        format!("{}m{:02}s", (secs / 60.0) as u64, secs as u64 % 60)
+    } else {
+        format!("{}h{:02}m", (secs / 3600.0) as u64, (secs as u64 % 3600) / 60)
+    }
+}
+
+/// A value with at most `sig` significant digits, trailing zeros dropped.
+fn sig_num(v: f64, sig: i32) -> String {
+    if v == 0.0 {
+        return "0".into();
+    }
+    let a = v.abs();
+    if (1e-4..1e12).contains(&a) {
+        let decimals = (sig - 1 - a.log10().floor() as i32).max(0) as usize;
+        let s = format!("{v:.decimals$}");
+        if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+    } else {
+        format!("{v:.*e}", (sig - 1).clamp(0, 6) as usize)
+    }
+}
+
+/// An objective value as printed in results (12 significant digits).
+fn human_num(v: f64) -> String {
+    sig_num(v, 12)
+}
+
+struct ModelSummary {
+    rows: usize,
+    cols: usize,
+    nnz: usize,
+    ints: usize,
+    bins: usize,
+}
+
+impl ModelSummary {
+    fn of(m: &Model) -> ModelSummary {
+        let ints = m.vars().filter(|&v| m.is_integer(v)).count();
+        let bins = m
+            .vars()
+            .filter(|&v| {
+                let (l, u) = m.bounds(v);
+                m.is_integer(v) && l >= 0.0 && u <= 1.0
+            })
+            .count();
+        ModelSummary { rows: m.num_constrs(), cols: m.num_vars(), nnz: m.num_nonzeros(), ints, bins }
+    }
+    fn line(&self, s: &Style) -> String {
+        let kind = if self.ints > 0 { "MIP" } else { "LP" };
+        let ints = if self.ints > 0 {
+            let general = self.ints - self.bins;
+            match (self.bins, general) {
+                (b, 0) => format!(" ({} binary)", group(b as u64)),
+                (0, g) => format!(" ({} integer)", group(g as u64)),
+                (b, g) => format!(" ({} binary, {} integer)", group(b as u64), group(g as u64)),
+            }
+        } else {
+            String::new()
+        };
+        format!(
+            "{}  {} rows · {} columns{ints} · {} non-zeros",
+            s.bold(kind),
+            group(self.rows as u64),
+            group(self.cols as u64),
+            group(self.nnz as u64)
+        )
+    }
+}
+
+/// The live progress table (on stderr). Solutions found in quick
+/// succession are coalesced into one row.
+struct Table {
+    style: Style,
+    rows: usize,
+    last_print: Duration,
+    pending: Option<Progress>,
+}
+
+impl Table {
+    fn new() -> Table {
+        Table { style: Style::stderr(), rows: 0, last_print: Duration::ZERO, pending: None }
+    }
+
+    fn row(&mut self, p: &Progress) {
+        const QUIET: Duration = Duration::from_millis(200);
+        match p.event {
+            ProgressEvent::Solution if p.elapsed < self.last_print + QUIET => self.pending = Some(p.clone()),
+            ProgressEvent::Solution => {
+                self.pending = None;
+                self.print(p);
+            }
+            _ => match self.pending.take() {
+                Some(sol) => self.print(&sol),
+                None => self.print(p),
+            },
+        }
+    }
+
+    fn print(&mut self, p: &Progress) {
+        self.last_print = p.elapsed;
+        let s = &self.style;
+        let mut err = std::io::stderr().lock();
+        if self.rows.is_multiple_of(25) {
+            let _ = writeln!(
+                err,
+                "\n  {}",
+                s.dim(&format!(
+                    "{:>9}  {:>11}  {:>9}  {:>18}  {:>18}  {:>8}",
+                    "time", "nodes", "open", "best solution", "bound", "gap"
+                ))
+            );
+        }
+        self.rows += 1;
+        let mark = match p.event {
+            ProgressEvent::Solution => s.green("*"),
+            ProgressEvent::Root => s.dim("r"),
+            _ => " ".into(),
+        };
+        let inc = p.incumbent.map_or("—".into(), |z| sig_num(z, 9));
+        let gap = p.gap().map_or("—".into(), |g| format!("{:.2}%", 100.0 * g));
+        let bound = if p.bound.is_finite() { sig_num(p.bound, 9) } else { "—".into() };
+        let inc = if p.event == ProgressEvent::Solution { s.bold(&format!("{inc:>18}")) } else { format!("{inc:>18}") };
+        let _ = writeln!(
+            err,
+            "{mark} {:>9}  {:>11}  {:>9}  {inc}  {bound:>18}  {gap:>8}",
+            human_time(p.elapsed.as_secs_f64()),
+            group(p.nodes),
+            group(p.open_nodes as u64)
+        );
+    }
+
+    fn finish(&mut self) {
+        if let Some(sol) = self.pending.take() {
+            self.print(&sol);
+        }
+        if self.rows > 0 {
+            eprintln!();
+        }
+    }
+}
+
+fn print_human(outcome: &Outcome, status: &str, solve_time: f64) {
+    let s = Style::stdout();
+    let (icon, label) = match outcome {
+        Outcome::Optimal(_) => (s.green("✓"), s.green("optimal")),
+        Outcome::Infeasible => (s.red("✗"), s.red("infeasible")),
+        Outcome::Unbounded => (s.red("✗"), s.red("unbounded")),
+        Outcome::Stopped { best: Some(_), .. } => (s.yellow("●"), s.yellow(&status.replace('_', " "))),
+        Outcome::Stopped { best: None, .. } => (s.yellow("○"), s.yellow(&status.replace('_', " "))),
+    };
+    println!();
+    match outcome.solution() {
+        Some(sol) => {
+            println!("  {icon} {label}  {}", s.bold(&human_num(sol.objective())));
+            let st = sol.stats();
+            let mut facts = vec![human_time(solve_time)];
+            if st.nodes > 0 {
+                facts.push(format!("{} nodes", group(st.nodes)));
+            }
+            facts.push(format!("{} simplex iterations", group(st.iterations)));
+            if !matches!(outcome, Outcome::Optimal(_)) && st.best_bound.is_finite() {
+                let z = sol.objective();
+                let gap = (z - st.best_bound).abs() / z.abs().max(st.best_bound.abs()).max(1e-10);
+                facts.push(format!("bound {} (gap {:.2}%)", sig_num(st.best_bound, 9), 100.0 * gap));
+            }
+            println!("    {}", s.dim(&facts.join(" · ")));
+        }
+        None => {
+            println!("  {icon} {label}");
+            println!("    {}", s.dim(&human_time(solve_time)));
+        }
+    }
+}
+
+// ----- json output --------------------------------------------------------------
+
+fn json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_num(v: f64) -> String {
+    if v.is_finite() { format!("{v:?}") } else { "null".into() }
+}
+
+fn print_json(outcome: &Outcome, status: &str, solve_time: f64, parse_time: f64) {
+    let mut fields = vec![format!("\"status\": {}", json_str(status))];
+    if let Some(sol) = outcome.solution() {
+        let st = sol.stats();
+        fields.push(format!("\"objective\": {}", json_num(sol.objective())));
+        fields.push(format!("\"bound\": {}", json_num(st.best_bound)));
+        fields.push(format!("\"iterations\": {}", st.iterations));
+        fields.push(format!("\"nodes\": {}", st.nodes));
+    }
+    fields.push(format!("\"time\": {solve_time:.6}"));
+    fields.push(format!("\"parse_time\": {parse_time:.6}"));
+    println!("{{{}}}", fields.join(", "));
+}
+
+// ----- solution files -------------------------------------------------------------
+
+fn write_solution(path: &str, model: &Model, sol: &feasible::Solution, status: &str) -> std::io::Result<()> {
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    writeln!(f, "# feasible {}", env!("CARGO_PKG_VERSION"))?;
+    writeln!(f, "# status {status}")?;
+    writeln!(f, "# objective {:.17e}", sol.objective())?;
+    for v in model.vars() {
+        writeln!(f, "{} {:.17e}", var_name(model, v), sol[v])?;
+    }
+    f.flush()
+}
+
+// ----- other commands -------------------------------------------------------------
+
+fn info(args: &[String]) -> Result<ExitCode, String> {
+    let [file] = args else { return Err("usage: feasible info FILE".into()) };
+    let model = read_model(file, false)?;
+    let s = Style::stdout();
+    let sum = ModelSummary::of(&model);
+    println!("{} {}", s.bold(model.name().unwrap_or("model")), s.dim(&format!("· {file}")));
+    println!("  {}", sum.line(&s));
+    println!("  {:<12}{}", "objective", format!("{:?}", model.sense()).to_lowercase());
+    // row types
+    let (mut eq, mut le, mut ge, mut rng, mut free) = (0, 0, 0, 0, 0);
+    for c in model.constrs() {
+        let (l, u) = model.constr_bounds(c);
+        match (l.is_finite(), u.is_finite()) {
+            (true, true) if l == u => eq += 1,
+            (true, true) => rng += 1,
+            (false, true) => le += 1,
+            (true, false) => ge += 1,
+            (false, false) => free += 1,
+        }
+    }
+    let kinds: Vec<String> = [("=", eq), ("≤", le), ("≥", ge), ("ranged", rng), ("free", free)]
+        .iter()
+        .filter(|k| k.1 > 0)
+        .map(|(k, n)| format!("{} {k}", group(*n as u64)))
+        .collect();
+    println!("  {:<12}{}", "rows", kinds.join(" · "));
+    // coefficient ranges
+    let range = |name: &str, vals: &mut dyn Iterator<Item = f64>| {
+        let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+        for v in vals {
+            let a = v.abs();
+            if a > 0.0 && a.is_finite() {
+                lo = lo.min(a);
+                hi = hi.max(a);
+            }
+        }
+        if hi > 0.0 {
+            println!("  {:<12}[{lo:.0e}, {hi:.0e}]", name);
+        }
+    };
+    range("matrix", &mut model.vars().flat_map(|v| model.column(v).map(|(_, a)| a).collect::<Vec<_>>()));
+    range("costs", &mut model.vars().map(|v| model.obj(v)));
+    range("bounds", &mut model.vars().flat_map(|v| <[f64; 2]>::from(model.bounds(v))));
+    range("rhs", &mut model.constrs().flat_map(|c| <[f64; 2]>::from(model.constr_bounds(c))));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn convert(args: &[String]) -> Result<ExitCode, String> {
+    let (input, output, fixed) = match args {
+        [i, o] => (i, o, false),
+        [i, o, f] | [f, i, o] if f == "--fixed-mps" => (i, o, true),
+        _ => return Err("usage: feasible convert IN OUT  (format from the extensions: .mps, .lp)".into()),
+    };
+    let model = read_model(input, fixed)?;
+    let res = if feasible::io::is_lp_path(Path::new(output)) {
+        model.write_lp(output)
+    } else {
+        model.write_mps(output, MpsFormat::Free)
+    };
+    res.map_err(|e| format!("{output}: {e}"))?;
+    let s = Style::stdout();
+    println!("{} {input} → {output}  {}", s.green("✓"), s.dim(&ModelSummary::of(&model).line(&Style(false))));
+    Ok(ExitCode::SUCCESS)
+}
+
+// ----- Ctrl-C ----------------------------------------------------------------------
+
+/// First Ctrl-C triggers `stop` (the solve returns its best solution), a
+/// second one exits.
+#[cfg(unix)]
+fn catch_ctrl_c(stop: &Interrupt) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static HIT: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    extern "C" fn on_sigint(_: i32) {
+        if HIT.swap(true, Ordering::SeqCst) {
+            // second Ctrl-C: give up at once (async-signal-safe exit)
+            unsafe extern "C" {
+                fn _exit(code: i32) -> !;
+            }
+            unsafe { _exit(130) }
+        }
+    }
+    // SAFETY: installs a handler that only touches an atomic or calls _exit
+    unsafe {
+        signal(SIGINT, on_sigint as extern "C" fn(i32) as usize);
+    }
+    let stop = stop.clone();
+    std::thread::spawn(move || {
+        while !HIT.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("\ninterrupted: stopping (Ctrl-C again to quit)");
+        stop.trigger();
+    });
+}
+
+#[cfg(not(unix))]
+fn catch_ctrl_c(_: &Interrupt) {}
 
 /// `--exact`: exact rational solve (needs the `exact` cargo feature).
 #[cfg(feature = "exact")]
@@ -260,23 +731,6 @@ fn solve_exact(model: &feasible::Model, opts: &Options, parse_time: f64) -> Exit
 fn solve_exact(_: &feasible::Model, _: &Options, _: f64) -> ExitCode {
     eprintln!("--exact needs the `exact` feature (cargo run --features exact --bin feasible)");
     ExitCode::from(2)
-}
-
-/// Read a file, decompressing `.gz` with the system `gzip`. Returns the text
-/// and the file name without the `.gz` suffix.
-fn read_text(path: &str) -> Result<(String, String), String> {
-    if let Some(stripped) = path.strip_suffix(".gz") {
-        let out = Command::new("gzip").args(["-dc", path]).output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
-        }
-        let text = String::from_utf8(out.stdout).map_err(|e| e.to_string())?;
-        Ok((text, stripped.to_string()))
-    } else {
-        let mut s = String::new();
-        std::fs::File::open(path).and_then(|mut f| f.read_to_string(&mut s)).map_err(|e| format!("{path}: {e}"))?;
-        Ok((s, path.to_string()))
-    }
 }
 
 /// Print the largest bound and constraint violations (absolute and relative)

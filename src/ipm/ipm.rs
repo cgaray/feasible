@@ -381,9 +381,7 @@ impl<'a> Ipm<'a> {
         let mut small_steps = 0;
         let mut last_improve = 0;
         for iter in 0..MAX_ITER {
-            if params.deadline.is_some_and(|d| Instant::now() >= d)
-                || params.interrupt.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-            {
+            if params.deadline.is_some_and(|d| Instant::now() >= d) || params.interrupted() {
                 return (Status::TimeLimit, iter);
             }
             // residuals

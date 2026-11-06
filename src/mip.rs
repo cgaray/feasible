@@ -462,6 +462,15 @@ static CUTOFF_ANALYSIS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| 
 static CLAUSE_LEN_FRAC: std::sync::LazyLock<f64> =
     std::sync::LazyLock::new(|| std::env::var("FEASIBLE_CLAUSE_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1));
 
+/// A proof-row coefficient this small next to the largest one is the
+/// round-off left from recomputing `c + y A` for a basic column, whose exact
+/// value is zero; relaxing it with an infinite bound would discard the
+/// whole proof (cutoff analysis almost never ran on models with unbounded
+/// continuous columns, e.g. neos-911970).
+fn is_roundoff(v: f64, bmax: f64) -> bool {
+    v.abs() <= 1e-12 * bmax.max(1.0)
+}
+
 fn cutoff_proofs() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("FEASIBLE_CUTOFF_PROOF").is_ok_and(|v| v != "0"));
@@ -749,6 +758,11 @@ struct Shared {
     ev: [AtomicU64; EV_COUNT],
     /// Set once the tree search is over (no more nodes).
     finished: AtomicBool,
+    /// Bound of the node each worker is processing (`f64` bits; infinite
+    /// when idle), for the global bound in progress reports.
+    held: Vec<AtomicU64>,
+    /// Time of the last progress report (milliseconds since the start).
+    last_report: AtomicU64,
     /// Set when the root fixed enough columns to warrant a restart.
     restart: AtomicBool,
     /// Integer columns fixed in the global bounds before the search.
@@ -940,7 +954,7 @@ fn root_cuts(
     let mut sep = None;
     let mut weak_run = 0usize;
     for round in 0..60 {
-        if params.deadline.is_some_and(|d| Instant::now() >= d) {
+        if params.deadline.is_some_and(|d| Instant::now() >= d) || params.interrupted() {
             break;
         }
         let work = build(&cuts);
@@ -1128,6 +1142,8 @@ fn branch_and_bound(
         stop: Mutex::new(None),
         stopping: AtomicBool::new(false),
         early: Mutex::new(None),
+        held: (0..threads).map(|_| AtomicU64::new(f64::INFINITY.to_bits())).collect(),
+        last_report: AtomicU64::new(0),
         finished: AtomicBool::new(false),
         restart: AtomicBool::new(false),
         initially_fixed: (0..n).filter(|&j| is_int_root[j] && glb_root[j] == gub_root[j]).count(),
@@ -1326,6 +1342,7 @@ fn polish(c: &Ctx, mut x: Vec<f64>) -> Vec<f64> {
         concurrent: false,
         threads: 1,
         verbose: false,
+        progress: None,
         internal: Internal { lp_threads: None, ..c.opts.internal.clone() },
         ..c.opts.clone()
     };
@@ -1361,7 +1378,7 @@ impl<'a> Worker<'a> {
     }
 
     fn timed_out(&self) -> bool {
-        self.params.deadline.is_some_and(|d| Instant::now() >= d)
+        self.params.deadline.is_some_and(|d| Instant::now() >= d) || self.params.interrupted()
     }
 
     fn lp(&mut self, lb: &[f64], ub: &[f64], basis: Option<&[St]>, iter_limit: Option<u64>) -> Result<LpResult, Error> {
@@ -1889,6 +1906,7 @@ impl<'a> Worker<'a> {
         // relaxed and always belong to the conflict
         let mut cand: Vec<(f64, u32)> = Vec::new();
         let mut init = Vec::new();
+        let bmax = beta.iter().fold(0.0f64, |a, v| a.max(v.abs()));
         for j in 0..self.n {
             let v = beta[j];
             if v == 0.0 {
@@ -1899,6 +1917,9 @@ impl<'a> Worker<'a> {
             let e = if self.is_int[j] { t.at(j, use_ub, before) } else { NONE };
             if e == NONE {
                 if !g.is_finite() {
+                    if is_roundoff(v, bmax) {
+                        continue;
+                    }
                     return;
                 }
                 act += g;
@@ -1986,6 +2007,9 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 if v.abs() <= 1e-9 * bmax {
+                    if is_roundoff(v, bmax) && !(b.0[j].is_finite() && b.1[j].is_finite()) {
+                        continue;
+                    }
                     // relax the dropped term with the global bounds
                     let (cmin, cmax) = if v > 0.0 { (v * b.0[j], v * b.1[j]) } else { (v * b.1[j], v * b.0[j]) };
                     lo -= cmax;
@@ -2218,7 +2242,53 @@ impl<'a> Worker<'a> {
         }
         self.reduced_cost_fixing();
         self.propagate_global();
+        self.report(crate::ProgressEvent::Solution);
         true
+    }
+
+    /// Lower bound (internal) over the open and the in-process nodes.
+    fn global_bound(&self) -> f64 {
+        let open = self.sh.pool.lock().unwrap().min_bound();
+        let held = self.sh.held.iter().map(|h| f64::from_bits(h.load(AO::Relaxed))).fold(f64::INFINITY, f64::min);
+        open.min(held).min(self.z_inc())
+    }
+
+    /// Pass a progress snapshot to the user's callback (top-level search only).
+    fn report(&self, event: crate::ProgressEvent) {
+        let Some(cb) = &self.opts.progress else { return };
+        if self.opts.internal.heuristic_depth > 0 {
+            return;
+        }
+        let elapsed = self.opts.internal.started.unwrap_or(self.start).elapsed();
+        self.sh.last_report.store(self.start.elapsed().as_millis() as u64, AO::Relaxed);
+        let z = self.z_inc();
+        let mut bound = self.global_bound();
+        if !bound.is_finite() {
+            // nothing open or held: the search is over (or not yet started)
+            bound = if z.is_finite() { z } else { f64::NEG_INFINITY };
+        }
+        let p = crate::Progress {
+            event,
+            elapsed,
+            nodes: self.sh.nodes.load(AO::Relaxed),
+            open_nodes: self.sh.pool.lock().unwrap().len(),
+            iterations: self.sh.iterations.load(AO::Relaxed),
+            incumbent: z.is_finite().then(|| self.to_user(z)),
+            bound: self.to_user(bound),
+        };
+        (cb.0)(&p);
+    }
+
+    /// A progress report if a second passed since the last one.
+    fn heartbeat(&self) {
+        if self.opts.progress.is_none() {
+            return;
+        }
+        let now = self.start.elapsed().as_millis() as u64;
+        let last = self.sh.last_report.load(AO::Relaxed);
+        if now >= last + 1000 && self.sh.last_report.compare_exchange(last, now, AO::Relaxed, AO::Relaxed).is_ok() {
+            self.report(crate::ProgressEvent::Heartbeat);
+        }
     }
 
     /// Tighten global bounds of integer columns using the root reduced costs.
@@ -2425,6 +2495,7 @@ impl<'a> Worker<'a> {
                 ..self.opts.internal.clone()
             },
             verbose: false,
+            progress: None,
             warm_start: None,
             ..self.opts.clone()
         };
@@ -2942,6 +3013,7 @@ impl<'a> Worker<'a> {
                 internal: Internal { lp_threads: None, ..self.opts.internal.clone() },
                 concurrent: false,
                 verbose: false,
+                progress: None,
                 time_limit: Some(budget),
                 ..self.opts.clone()
             };
@@ -2996,9 +3068,14 @@ impl<'a> Worker<'a> {
                     None => break,
                 },
             };
+            self.sh.held[self.id].store(node.bound.to_bits(), AO::Relaxed);
+            self.heartbeat();
             match self.process(node, &mut lb, &mut ub) {
                 Ok(Some(child)) => next = Some(child),
-                Ok(None) => self.release(None),
+                Ok(None) => {
+                    self.sh.held[self.id].store(f64::INFINITY.to_bits(), AO::Relaxed);
+                    self.release(None)
+                }
                 Err(e) => {
                     self.sh.set_early(Err(e));
                     self.release(None);
@@ -3215,6 +3292,8 @@ impl<'a> Worker<'a> {
         let x = r.x[cm..].to_vec();
         if is_root {
             *self.sh.root.lock().unwrap() = Some((r.obj, x.clone(), r.d[cm..].to_vec()));
+            self.sh.held[self.id].store(r.obj.to_bits(), AO::Relaxed);
+            self.report(crate::ProgressEvent::Root);
             self.reduced_cost_fixing();
             self.propagate_global();
         }

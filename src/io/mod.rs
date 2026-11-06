@@ -1,5 +1,6 @@
 //! Reading and writing problems in MPS and CPLEX LP formats.
 
+mod gzip;
 pub mod lp;
 pub mod mps;
 
@@ -8,7 +9,7 @@ use std::path::Path;
 use crate::Model;
 pub use mps::MpsFormat;
 
-/// Errors of the readers and writers are the crate's [`Error`](crate::Error).
+/// Errors of the readers and writers are the crate's [`Error`].
 pub use crate::Error;
 
 pub(crate) fn parse_err<T>(line: usize, msg: impl Into<String>) -> Result<T, Error> {
@@ -47,21 +48,34 @@ pub(crate) fn classify(l: f64, u: f64) -> Bnd {
     }
 }
 
+/// Read a text file, decompressing it if it is gzip-compressed (detected by
+/// its content, not its name).
+pub fn read_to_string(path: impl AsRef<Path>) -> Result<String, Error> {
+    let path = path.as_ref();
+    let bytes = std::fs::read(path)?;
+    let bytes = if gzip::is_gzip(&bytes) { gzip::decompress(&bytes)? } else { bytes };
+    String::from_utf8(bytes).map_err(|e| Error::Parse { line: 0, msg: format!("not UTF-8 text: {e}") })
+}
+
+/// Whether `path` names a CPLEX LP file (`.lp` or `.lp.gz`, any case).
+pub fn is_lp_path(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    let name = name.strip_suffix(".gz").unwrap_or(&name);
+    name.ends_with(".lp")
+}
+
 impl Model {
     /// Read a model from a file, choosing the format by extension
-    /// (`.lp` for CPLEX LP, anything else is parsed as free MPS).
+    /// (`.lp` for CPLEX LP, anything else is parsed as free MPS). Files may be
+    /// gzip-compressed (`.mps.gz`, `.lp.gz`).
     pub fn read(path: impl AsRef<Path>) -> Result<Model, Error> {
         let path = path.as_ref();
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lp")) {
-            Model::read_lp(path)
-        } else {
-            Model::read_mps(path, MpsFormat::Free)
-        }
+        if is_lp_path(path) { Model::read_lp(path) } else { Model::read_mps(path, MpsFormat::Free) }
     }
 
-    /// Read a problem from an MPS file.
+    /// Read a problem from an MPS file (optionally gzip-compressed).
     pub fn read_mps(path: impl AsRef<Path>, format: MpsFormat) -> Result<Model, Error> {
-        mps::parse(&std::fs::read_to_string(path)?, format)
+        mps::parse(&read_to_string(path)?, format)
     }
 
     /// Write the problem to an MPS file.
@@ -70,9 +84,9 @@ impl Model {
         Ok(())
     }
 
-    /// Read a problem from a CPLEX LP file.
+    /// Read a problem from a CPLEX LP file (optionally gzip-compressed).
     pub fn read_lp(path: impl AsRef<Path>) -> Result<Model, Error> {
-        lp::parse(&std::fs::read_to_string(path)?)
+        lp::parse(&read_to_string(path)?)
     }
 
     /// Write the problem to a CPLEX LP file.

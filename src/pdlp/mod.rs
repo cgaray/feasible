@@ -96,6 +96,7 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
         max_iter: env_f64("FEASIBLE_PDLP_MAX_ITER").map_or(params.iteration_limit.min(1_000_000), |v| v as u64),
         deadline: params.deadline,
         interrupt: params.interrupt.clone(),
+        stop: params.stop.clone(),
         reflect: env_f64("FEASIBLE_PDLP_REFLECT").unwrap_or(1.0),
         check_every: 64,
         theta: env_f64("FEASIBLE_PDLP_THETA").unwrap_or(0.5),

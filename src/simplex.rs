@@ -36,6 +36,8 @@ pub(crate) struct LpParams {
     pub seed: u64,
     /// External interruption request (concurrent solves).
     pub interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The user's [`Interrupt`](crate::Interrupt).
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Threads one dual simplex solve may use (helper threads for the
     /// concurrent FTRANs and PAMI); 0 = automatic, 1 = serial.
     pub threads: usize,
@@ -54,8 +56,17 @@ impl Default for LpParams {
             verbose: false,
             seed: 0x2545F4914F6CDD1D,
             interrupt: None,
+            stop: None,
             threads: 0,
         }
+    }
+}
+
+impl LpParams {
+    /// Whether the race or the user asked the solve to stop.
+    pub(crate) fn interrupted(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.interrupt.as_ref().is_some_and(|f| f.load(Relaxed)) || self.stop.as_ref().is_some_and(|f| f.load(Relaxed))
     }
 }
 
@@ -394,9 +405,8 @@ impl<'a> Lp<'a> {
         if self.iterations >= self.params.iteration_limit {
             return Err(Stop::IterationLimit);
         }
-        if let Some(d) = self.params.deadline
-            && self.iterations.is_multiple_of(16)
-            && Instant::now() >= d
+        if self.iterations.is_multiple_of(16)
+            && (self.params.deadline.is_some_and(|d| Instant::now() >= d) || self.params.interrupted())
         {
             return Err(Stop::TimeLimit);
         }

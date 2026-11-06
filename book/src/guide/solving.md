@@ -41,7 +41,9 @@ Each setting has a method of the same name; settings that are optional (`time_li
 | `seed` | fixed | Seed of the simplex's random perturbations; another seed gives another, equally valid, solution path. |
 | `branching`, `node_selection` | pseudocost, hybrid | MIP search rules; the defaults are the fastest in general. |
 | `primal_tol`, `dual_tol`, `int_tol` | `1e-7`, `1e-7`, `1e-6` | Feasibility and integrality tolerances (set together with `tolerances(primal, dual, int)`). |
-| `verbose` | `false` | Print progress to stderr. |
+| `verbose` | `false` | Print the solver's internal log to stderr. |
+| `interrupt` | none | An `Interrupt` handle that stops the solve (see below). |
+| `progress` | none | A callback for progress reports, set with `on_progress` (see below). |
 
 ## LP methods
 
@@ -66,7 +68,28 @@ Presolve is skipped when warm starting, since the basis refers to the original m
 
 ## Limits and the result
 
-When a limit stops the solver, the outcome is `Outcome::Stopped { limit, best }`: `limit` says which one (`Limit::Time`, `Limit::Iterations`, `Limit::Nodes`), and `best` holds the best solution found, if any. For a MIP, `best.stats().best_bound` tells you how far from optimal it might be.
+When a limit stops the solver, the outcome is `Outcome::Stopped { limit, best }`: `limit` says which one (`Limit::Time`, `Limit::Iterations`, `Limit::Nodes`, `Limit::Interrupted`), and `best` holds the best solution found, if any. For a MIP, `best.stats().best_bound` tells you how far from optimal it might be.
+
+## Watching and stopping a solve
+
+`on_progress` registers a callback that receives a `Progress` snapshot whenever a MIP solve finds a better solution, after the root node, and about once a second in between: elapsed time, nodes processed and open, the best objective so far, the proven bound and the gap between them. It runs on solver threads, so keep it quick (log, update a progress bar, send to a channel).
+
+An `Interrupt` stops a solve from anywhere: create one, pass it with `Options::interrupt`, and call `trigger()` from another thread, a Ctrl-C handler or the progress callback itself (say, once the gap is small enough for your purpose). The solve returns `Outcome::Stopped` with `Limit::Interrupted` and the best solution found.
+
+```rust,noplayground
+use std::time::Duration;
+use feasible::{Interrupt, Options};
+
+let stop = Interrupt::new();
+let watcher = stop.clone();
+let opts = Options::default().interrupt(&stop).on_progress(move |p| {
+    eprintln!("{:>6.1}s {:>9} nodes  best {:?}  gap {:?}", p.elapsed.as_secs_f64(), p.nodes, p.incumbent, p.gap());
+    // good enough: stop at a 1% gap, or after a minute
+    if p.gap().is_some_and(|g| g < 0.01) || p.elapsed > Duration::from_secs(60) {
+        watcher.trigger();
+    }
+});
+```
 
 ## Errors
 

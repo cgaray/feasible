@@ -28,9 +28,12 @@ Models can also be read from and written to MPS (fixed/free) and CPLEX LP files
 ## Command line
 
 ```
-cargo install --path .        # or download a binary from the GitHub releases
-feasible FILE[.mps|.lp][.gz] [--time-limit S] [--threads N]
-    [--relax] [--no-presolve] [--no-concurrent] [--check] [--verbose] [--print-solution]
+cargo install --path .                     # or download a binary from the GitHub releases
+feasible model.mps.gz --time-limit 60      # live progress table; Ctrl-C keeps the best solution
+feasible model.lp --output model.sol       # write the solution
+feasible model.mps --format json           # machine-readable result (kv is the default in pipes)
+feasible info model.mps                    # size, row types, coefficient ranges
+feasible convert model.mps model.lp        # MPS <-> LP
 ```
 
 `--check` reports primal/dual violations measured on the original (unscaled) model.
