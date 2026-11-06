@@ -77,18 +77,7 @@ When a limit stops the solver, the outcome is `Outcome::Stopped { limit, best }`
 An `Interrupt` stops a solve from anywhere: create one, pass it with `Options::interrupt`, and call `trigger()` from another thread, a Ctrl-C handler or the progress callback itself (say, once the gap is small enough for your purpose). The solve returns `Outcome::Stopped` with `Limit::Interrupted` and the best solution found.
 
 ```rust,noplayground
-use std::time::Duration;
-use feasible::{Interrupt, Options};
-
-let stop = Interrupt::new();
-let watcher = stop.clone();
-let opts = Options::default().interrupt(&stop).on_progress(move |p| {
-    eprintln!("{:>6.1}s {:>9} nodes  best {:?}  gap {:?}", p.elapsed.as_secs_f64(), p.nodes, p.incumbent, p.gap());
-    // good enough: stop at a 1% gap, or after a minute
-    if p.gap().is_some_and(|g| g < 0.01) || p.elapsed > Duration::from_secs(60) {
-        watcher.trigger();
-    }
-});
+{{#include ../../../examples/progress.rs:progress}}
 ```
 
 ## Errors
