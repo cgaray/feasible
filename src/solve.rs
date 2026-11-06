@@ -63,7 +63,22 @@ impl Model {
                 eprintln!("mip presolve: {st:?}");
             }
             let base = tightened.as_ref().map_or(self, |t| &t.0);
-            if let Some(pre) = presolve::presolve(base) {
+            let pre = presolve::presolve(base);
+            if opts.verbose {
+                match &pre {
+                    Some(p) => eprintln!(
+                        "presolve: {} rows, {} columns, {} non-zeros -> {} rows, {} columns, {} non-zeros",
+                        base.num_constrs(),
+                        base.num_vars(),
+                        base.num_nonzeros(),
+                        p.model.num_constrs(),
+                        p.model.num_vars(),
+                        p.model.num_nonzeros()
+                    ),
+                    None => eprintln!("presolve: no reductions"),
+                }
+            }
+            if let Some(pre) = pre {
                 let restore = |sol: Solution| {
                     let r = pre.postsolve(
                         base,

@@ -948,10 +948,12 @@ pub(crate) fn solve(model: &Model, data: &LpData, opts: &Options, params: &LpPar
 }
 
 /// Consecutive weak root cut rounds before the loop stops. Progress is
-/// lumpy: on neos17 the bound doubles after three nearly flat rounds, and
-/// at 4 the MIPLIB subset solves 19/20 instead of 16/20 (SGM 6.30 s vs
-/// 6.42 s, single-threaded).
-const CUT_STALL_ROUNDS: usize = 4;
+/// lumpy: on neos17 the bound doubles after three nearly flat rounds, on
+/// rout after four (where a stop at four made all cut families together
+/// weaker than GMI alone). 2 -> 4 took the MIPLIB subset from 16/20 to 19/20
+/// solved; 4 -> 6 solved blend2 at the root and helped 5 of 14 instances by
+/// over 20% in simplex iterations (3 got worse).
+const CUT_STALL_ROUNDS: usize = 6;
 
 /// Root cutting-plane rounds. Returns the model with the cuts that are tight
 /// at the final root LP, a warm-start basis, and the sparse non-binding cuts
