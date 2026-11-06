@@ -38,20 +38,20 @@ jobs:
             fetch: --mip-holdout
             limit: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: bench/data
           key: bench-data-${{ matrix.set }}-${{ hashFiles('bench/fetch.py', 'bench/sha256sums.txt') }}
       - run: python3 -I bench/fetch.py ${{ matrix.fetch }}
       - run: cargo build --release --bin feasible
       - run: python3 -I bench/run.py --solvers ours --set ${{ matrix.set }} --time-limit ${{ matrix.limit }} --jobs 1 --strict --out bench/results/ci-${{ matrix.set }}.csv
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: bench-${{ matrix.set }}
