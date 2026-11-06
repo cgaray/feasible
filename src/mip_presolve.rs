@@ -335,6 +335,7 @@ impl Work {
         deadline: Instant,
         work_limit: u64,
         mut conflicts: Option<&mut Vec<(usize, usize)>>,
+        mut implications: Option<&mut Vec<Implication>>,
     ) -> Result<usize, ()> {
         let n = self.cols.len();
         let m = self.rows.len();
@@ -404,6 +405,23 @@ impl Work {
                         }
                     }
                 }
+                if let Some(imp) = implications.as_deref_mut() {
+                    // x_j = v implies a tighter bound on a non-binary column
+                    for (v, (lb, ub, ch)) in [(0, (&lb0, &ub0, &ch0)), (1, (&lb1, &ub1, &ch1))] {
+                        for &k in ch.iter() {
+                            if k == j || self.is_binary(k, &self.lb, &self.ub) {
+                                continue;
+                            }
+                            let tol = |b: f64| 1e-6 * (1.0 + b.abs());
+                            if ub[k] < self.ub[k] - tol(self.ub[k]) {
+                                imp.push(Implication { bin: j, val: v == 1, col: k, upper: true, bound: ub[k] });
+                            }
+                            if lb[k] > self.lb[k] + tol(self.lb[k]) {
+                                imp.push(Implication { bin: j, val: v == 1, col: k, upper: false, bound: lb[k] });
+                            }
+                        }
+                    }
+                }
                 // bounds implied by both branches
                 for &k in &ch0 {
                     if k == j {
@@ -461,18 +479,29 @@ impl Work {
     }
 }
 
-/// Conflicts between binary literals implied by probing (see
-/// [`Work::probe`]), within a small work budget; empty if probing finds the
-/// model infeasible.
-pub(crate) fn probing_conflicts(model: &Model, deadline: Instant) -> Vec<(usize, usize)> {
+/// Probing found that binary `bin = val` implies `col <= bound` (`upper`)
+/// or `col >= bound` for a non-binary column.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Implication {
+    pub bin: usize,
+    pub val: bool,
+    pub col: usize,
+    pub upper: bool,
+    pub bound: f64,
+}
+
+/// What probing (see [`Work::probe`]) learns within a small work budget:
+/// conflicts between binary literals and implied bounds on other columns.
+/// Empty if probing finds the model infeasible.
+pub(crate) fn probing_info(model: &Model, deadline: Instant) -> (Vec<(usize, usize)>, Vec<Implication>) {
     let mut w = Work::new(model);
-    let mut out = Vec::new();
-    if w.tighten_all() == Prop::Infeasible || w.probe(deadline, PROBE_WORK / 4, Some(&mut out)).is_err() {
-        return Vec::new();
+    let (mut conf, mut imp) = (Vec::new(), Vec::new());
+    if w.tighten_all() == Prop::Infeasible || w.probe(deadline, PROBE_WORK / 4, Some(&mut conf), Some(&mut imp)).is_err() {
+        return (Vec::new(), Vec::new());
     }
-    out.sort_unstable();
-    out.dedup();
-    out
+    conf.sort_unstable();
+    conf.dedup();
+    (conf, imp)
 }
 
 /// Statistics of a MIP presolve run.
@@ -507,7 +536,7 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
         let f = if on("dual") { w.dual_fixing() } else { 0 };
         stats.dual_fixed += f;
         if round == 0 && on("probe") {
-            match w.probe(probe_deadline, PROBE_WORK, None) {
+            match w.probe(probe_deadline, PROBE_WORK, None, None) {
                 Ok(p) => stats.probed += p,
                 Err(()) => return None,
             }

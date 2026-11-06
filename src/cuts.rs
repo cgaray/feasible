@@ -1015,7 +1015,14 @@ impl CliqueTable {
 
     /// Conflicts implied by single rows (relaxed to binary knapsacks): two
     /// literals conflict if their weights exceed the capacity together.
+    #[cfg(test)]
     pub fn from_model(model: &crate::Model, lb: &[f64], ub: &[f64]) -> CliqueTable {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        Self::with_conflicts(model, lb, ub, crate::mip_presolve::probing_info(model, deadline).0)
+    }
+
+    /// As [`from_model`](Self::from_model), with the probing conflicts given.
+    pub fn with_conflicts(model: &crate::Model, lb: &[f64], ub: &[f64], conflicts: Vec<(usize, usize)>) -> CliqueTable {
         let n = model.cols.len();
         let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
         let rows = row_lists(model, model.rows.len());
@@ -1029,12 +1036,10 @@ impl CliqueTable {
                 ct.add_knapsack(&mut kn);
             }
         }
-        // implications from probing that are not already edges (the time
-        // cap is a safety net; the work budget normally ends probing)
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // implications from probing that are not already edges
         let mut stamp = vec![usize::MAX; 2 * n];
         let mut last = usize::MAX;
-        for (p, q) in crate::mip_presolve::probing_conflicts(model, deadline) {
+        for (p, q) in conflicts {
             if p != last {
                 last = p;
                 for &c in &ct.lit_cliques[p] {
@@ -2195,6 +2200,7 @@ fn mixed_cover(row: &[(usize, f64)], sign: f64, rhs: f64, x: &[f64], lb: &[f64],
 /// Structures built once at the root and reused by every separation round.
 pub(crate) struct SepData {
     pub cliques: CliqueTable,
+    implications: Vec<crate::mip_presolve::Implication>,
     flow: Option<FlowNetwork>,
     multi: Option<MultiNetwork>,
     round: usize,
@@ -2204,13 +2210,54 @@ impl SepData {
     pub fn new(model: &crate::Model, lb: &[f64], ub: &[f64]) -> SepData {
         let flow = FlowNetwork::from_model(model, lb, ub);
         let multi = MultiNetwork::from_model(model, lb);
-        SepData { cliques: CliqueTable::from_model(model, lb, ub), flow, multi, round: 0 }
+        // probing within a work budget (the time cap is a safety net)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (conflicts, implications) = crate::mip_presolve::probing_info(model, deadline);
+        let cliques = CliqueTable::with_conflicts(model, lb, ub, conflicts);
+        SepData { cliques, implications, flow, multi, round: 0 }
     }
 }
 
+/// Implied bound cuts: probing found that `z = v` implies `x <= b` (or
+/// `x >= b`) for binary `z`; with the global bounds `[L, U]` of `x`,
+///
+/// - `z = 0 => x <= b`:  `x <= b + (U - b) z`
+/// - `z = 1 => x <= b`:  `x <= U - (U - b) z`
+/// - `z = 0 => x >= b`:  `x >= b - (b - L) z`
+/// - `z = 1 => x >= b`:  `x >= L + (b - L) z`
+///
+/// (exact at both values of `z`). These link continuous columns to the
+/// binaries that switch them on, as in fixed-charge and facility models.
+fn implied_bound_cuts(imps: &[crate::mip_presolve::Implication], x: &[f64], lb: &[f64], ub: &[f64], max_cuts: usize) -> Vec<Cut> {
+    let mut cuts = Vec::new();
+    for im in imps {
+        let (z, k, b) = (im.bin, im.col, im.bound);
+        // the cut in ">=" form: a_x x + a_z z >= rhs
+        let (ax, az, rhs) = match (im.upper, im.val) {
+            (true, false) if ub[k].is_finite() && b < ub[k] => (-1.0, ub[k] - b, -b),
+            (true, true) if ub[k].is_finite() && b < ub[k] => (-1.0, -(ub[k] - b), -ub[k]),
+            (false, false) if lb[k].is_finite() && b > lb[k] => (1.0, b - lb[k], b),
+            (false, true) if lb[k].is_finite() && b > lb[k] => (1.0, -(b - lb[k]), lb[k]),
+            _ => continue,
+        };
+        let viol = rhs - (ax * x[k] + az * x[z]);
+        let norm = (ax * ax + az * az).sqrt();
+        if viol > 1e-6 * (1.0 + rhs.abs()) && viol / norm > 1e-4 {
+            cuts.push(Cut {
+                coefs: vec![(k.min(z), if k < z { ax } else { az }), (k.max(z), if k < z { az } else { ax })],
+                rhs,
+                efficacy: viol / norm,
+            });
+        }
+    }
+    cuts.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
+    cuts.truncate(max_cuts);
+    cuts
+}
+
 /// Whether a cut family is enabled: all are, unless the environment variable
-/// `FEASIBLE_CUTS` lists the enabled ones (`gmi,mir,cover,mixedcover,clique,zerohalf,dicut,cutset`; for
-/// experiments).
+/// `FEASIBLE_CUTS` lists the enabled ones (`gmi,mir,cover,mixedcover,clique,implbd,zerohalf,dicut,cutset`;
+/// for experiments).
 fn family_enabled(name: &str) -> bool {
     static SET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     SET.get_or_init(|| std::env::var("FEASIBLE_CUTS").ok()).as_deref().is_none_or(|s| s.split(',').any(|f| f == name))
@@ -2276,6 +2323,7 @@ pub(crate) fn separate_global(
     run("cover", &mut || knapsack_cover_cuts(work, m0, x, lbm, ubm, cap));
     run("mixedcover", &mut || mixed_cover_cuts(work, m0, x, lbm, ubm, cap));
     run("clique", &mut || clique_cuts(&sep.cliques, x, cap));
+    run("implbd", &mut || implied_bound_cuts(&sep.implications, x, lbm, ubm, cap));
     if let Some(net) = &sep.flow {
         run("dicut", &mut || dicut_cuts(net, x, round, cap));
     }
