@@ -14,6 +14,8 @@ SOLVE OPTIONS:
         --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)
         --node-limit N      stop the MIP search after N nodes
     -o, --output FILE       write the solution to FILE (`name value` lines)
+        --start FILE        start a MIP from the solution in FILE (`name value`
+                            lines, as written by --output; others are 0)
     -f, --format FORMAT     result format: human, kv or json (default: human on
                             a terminal, kv otherwise)
     -q, --quiet             no progress table

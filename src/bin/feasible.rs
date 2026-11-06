@@ -27,6 +27,8 @@ SOLVE OPTIONS:
         --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)
         --node-limit N      stop the MIP search after N nodes
     -o, --output FILE       write the solution to FILE (`name value` lines)
+        --start FILE        start a MIP from the solution in FILE (`name value`
+                            lines, as written by --output; others are 0)
     -f, --format FORMAT     result format: human, kv or json (default: human on
                             a terminal, kv otherwise)
     -q, --quiet             no progress table
@@ -95,6 +97,7 @@ fn run() -> Result<ExitCode, String> {
     let mut exact = false;
     let mut quiet = false;
     let mut output: Option<String> = None;
+    let mut start_file: Option<String> = None;
     let mut format = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -136,6 +139,7 @@ fn run() -> Result<ExitCode, String> {
             // perturbation seed of the dual simplex (variance studies)
             "--seed" => opts.seed = value(&mut it, a)?,
             "-o" | "--output" => output = Some(value(&mut it, a)?),
+            "--start" => start_file = Some(value(&mut it, a)?),
             "-f" | "--format" => {
                 format = Some(match value::<String>(&mut it, a)?.as_str() {
                     "human" => Format::Human,
@@ -176,6 +180,9 @@ fn run() -> Result<ExitCode, String> {
         }
     };
     let parse_time = t0.elapsed().as_secs_f64();
+    if let Some(path) = &start_file {
+        opts.mip_start = Some(read_start(&model, path)?);
+    }
     let summary = ModelSummary::of(&model);
     if opts.verbose {
         eprintln!(
@@ -291,6 +298,27 @@ fn read_model(file: &str, fixed: bool) -> Result<Model, String> {
         mps::parse(&text, if fixed { MpsFormat::Fixed } else { MpsFormat::Free })
     };
     parsed.map_err(|e| format!("{file}: {e}"))
+}
+
+/// A solution file: `name value` lines (`#` comments and other lines are
+/// skipped); unlisted variables are 0.
+fn read_start(model: &Model, path: &str) -> Result<Vec<f64>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut x = vec![0.0; model.num_vars()];
+    let mut found = 0;
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        if let (Some(name), Some(v), None) = (it.next(), it.next(), it.next())
+            && let (Some(var), Ok(v)) = (model.var_by_name(name), v.parse::<f64>())
+        {
+            x[var.index()] = v;
+            found += 1;
+        }
+    }
+    if found == 0 {
+        return Err(format!("{path}: no `name value` lines for this model's variables"));
+    }
+    Ok(x)
 }
 
 fn var_name(model: &Model, v: feasible::Var) -> String {

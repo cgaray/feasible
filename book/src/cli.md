@@ -40,7 +40,7 @@ The table also tells you where a hard model is stuck:
 
 Press **Ctrl-C** to stop: the solve ends at once and reports the best solution found so far (status `interrupted`). A second Ctrl-C exits immediately.
 
-`--output FILE` writes the solution as `name value` lines (with the status and objective as `#` comments), and `--print-solution` prints its non-zero values.
+`--output FILE` writes the solution as `name value` lines (with the status and objective as `#` comments), and `--print-solution` prints its non-zero values. `--start FILE` reads such a file (or any `name value` lines, e.g. a solution from another solver) as a MIP start: the search begins with it as the incumbent, which prunes from the first node on and lets a re-solve after a small model change start where the last one ended.
 
 ## Machine-readable output
 
