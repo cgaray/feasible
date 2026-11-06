@@ -52,6 +52,7 @@ use crate::solve::internal_basis;
 
 /// Branching observations before a pseudocost is trusted.
 const RELIABILITY: u32 = 4;
+
 /// Maximum strong-branching candidates per node (16 hurt air05 in an A/B
 /// run; 8 was best in the earlier tuning sweep).
 const SB_CANDIDATES: usize = 8;
@@ -402,8 +403,11 @@ fn node_cut_param(name: &str, default: f64) -> f64 {
 impl NodeCutCfg {
     fn from_env() -> NodeCutCfg {
         NodeCutCfg {
-            depth: node_cut_param("DEPTH", 5.0) as usize,
-            freq: node_cut_param("FREQ", 0.0) as u64,
+            // depth 10 and every 4th node below: 12% fewer simplex
+            // iterations on 11 MIPLIB instances than depth 5 alone
+            // (neos17 4x fewer nodes, rout 2x; misc07 and aflow30a more)
+            depth: node_cut_param("DEPTH", 10.0) as usize,
+            freq: node_cut_param("FREQ", 4.0) as u64,
             rounds: node_cut_param("ROUNDS", 3.0) as usize,
             max_add: node_cut_param("MAX_ADD", 30.0) as usize,
             age: node_cut_param("AGE", 5.0) as u16,
