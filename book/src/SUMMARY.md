@@ -7,6 +7,7 @@
 - [Getting started](getting-started.md)
 - [Building models](guide/modeling.md)
 - [Integer variables](guide/integer.md)
+- [Modeling recipes](guide/recipes.md)
 - [Solving and options](guide/solving.md)
 - [Reading results](guide/results.md)
 - [Model files](guide/files.md)
