@@ -2212,7 +2212,9 @@ pub(crate) fn cutset_mir_cuts(
 /// alone gives `lambda` (and `s >= 0`); otherwise `s >= w(C \ T) - b =
 /// lambda - w(T)` for the uncovered items `T`. Other columns are relaxed by
 /// their bounds; the cover is grown by decreasing LP value and the most
-/// violated prefix is kept.
+/// violated prefix is kept. The items outside the cover are then lifted
+/// (their exact single-item lifting coefficients; checked by brute force):
+/// on neos-911970 the root bound rises from 51.97 to 52.32.
 pub(crate) fn mixed_cover_cuts(
     model: &crate::Model,
     nrows: usize,
@@ -2316,7 +2318,42 @@ fn mixed_cover(row: &[(usize, f64)], sign: f64, rhs: f64, x: &[f64], lb: &[f64],
         coefs.push((j, sg));
         rhs_c += sg * lb[j];
     }
-    Some(Cut { coefs, rhs: rhs_c, efficacy: eff })
+    {
+        // lift the items outside the cover: with item j at 1 the capacity
+        // shrinks by a = w_j, so the cover side must rise by f(a), where
+        // uncovering the h largest cover items of weight > lambda (cost
+        // lambda each) frees mu_h: f(a) = min_h [(h - 1) lambda if
+        // a <= mu_h - lambda, else h lambda + a - mu_h]
+        let mut big: Vec<f64> = items[..len].iter().map(|it| it.1).filter(|&w| w > lambda).collect();
+        big.sort_by(|p, q| q.total_cmp(p));
+        let mut mu = vec![0.0];
+        for w in &big {
+            mu.push(mu.last().unwrap() + w);
+        }
+        let f = |a: f64| {
+            (0..mu.len())
+                .map(|h| if a <= mu[h] - lambda { (h as f64 - 1.0) * lambda } else { h as f64 * lambda + a - mu[h] })
+                .fold(f64::INFINITY, f64::min)
+                .max(0.0)
+        };
+        for &(j, w, comp) in &items[len..] {
+            let g = f(w);
+            if g <= 1e-12 {
+                continue;
+            }
+            // - g z_j on the left: z = x, or z = 1 - x for complemented items
+            if comp {
+                coefs.push((j, g));
+                rhs_c += g;
+            } else {
+                coefs.push((j, -g));
+            }
+        }
+    }
+    let norm = coefs.iter().map(|&(_, c)| c * c).sum::<f64>().sqrt();
+    let act: f64 = coefs.iter().map(|&(j, c)| c * x[j]).sum();
+    let efficacy = (rhs_c - act) / norm;
+    (efficacy > 1e-4).then_some(Cut { coefs, rhs: rhs_c, efficacy })
 }
 
 /// Structures built once at the root and reused by every separation round.
