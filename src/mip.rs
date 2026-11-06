@@ -2118,6 +2118,14 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        // round-off on basic columns (exactly zero in exact arithmetic) would
+        // make the row's activity bound infinite on unbounded columns
+        let bmax = beta.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        for v in beta.iter_mut() {
+            if is_roundoff(*v, bmax) {
+                *v = 0.0;
+            }
+        }
         Some((beta, rhs + 1e-9 * (1.0 + mag)))
     }
 
