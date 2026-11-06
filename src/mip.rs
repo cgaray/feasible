@@ -2155,9 +2155,13 @@ impl<'a> Worker<'a> {
             rhs = rhs.min(rhs.ceil() - 1.0 + 1e-6);
         }
         let mut mag = rhs.abs();
+        // row duals that are round-off (of basic rows, exactly zero) are
+        // dropped: with an infinite row side they would void the proof
+        // (neos-911970: almost every cutoff proof was lost this way)
+        let dmax = r.d[..cm].iter().fold(0.0f64, |a, v| a.max(v.abs()));
         for i in 0..cm {
             let di = r.d[i];
-            if di == 0.0 {
+            if di == 0.0 || is_roundoff(di, dmax) {
                 continue;
             }
             let (l, u) = (d.lb[i], d.ub[i]);
@@ -2172,7 +2176,7 @@ impl<'a> Worker<'a> {
         let mut beta: Vec<f64> = (0..self.n).map(|j| d.c[cm + j]).collect();
         for i in 0..cm {
             let y = -r.d[i];
-            if y != 0.0 {
+            if y != 0.0 && !is_roundoff(y, dmax) {
                 for p in d.row_start[i]..d.row_start[i + 1] {
                     beta[d.col_idx[p]] += y * d.row_vals[p];
                 }
