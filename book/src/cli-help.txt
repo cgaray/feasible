@@ -29,6 +29,9 @@ SOLVE OPTIONS:
         --no-symmetry       do not detect and exploit MIP symmetry
         --exact             solve an LP exactly in rational arithmetic
                             (binaries built with the `exact` feature)
+        --certificate FILE  write a VIPR proof of the result (optimal or
+                            infeasible) that tools/vipr_check.py verifies
+                            (binaries built with the `exact` feature)
         --fixed-mps         read FILE as fixed-format MPS
         --print-solution    print the non-zero variable values
         --check             print constraint and bound violations of the solution

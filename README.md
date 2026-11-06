@@ -8,6 +8,9 @@ no C in the library, MIT OR Apache-2.0.
   and on a laptop.
 - **Parallel by default**: the branch-and-bound search and the LP methods use
   all cores (on our MIPLIB test set, about twice as fast as HiGHS).
+- **Verifiable**: infeasible models come with a minimal conflicting set of
+  constraints (`feasible iis`), and MIP results with a VIPR certificate that an
+  independent checker verifies in exact arithmetic (`--certificate`).
 - **Easy to drive**: a Rust API with progress callbacks and interrupts, a
   command line with a live progress table, and [PuLP](integrations/pulp) for
   Python models.

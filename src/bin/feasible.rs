@@ -42,6 +42,9 @@ SOLVE OPTIONS:
         --no-symmetry       do not detect and exploit MIP symmetry
         --exact             solve an LP exactly in rational arithmetic
                             (binaries built with the `exact` feature)
+        --certificate FILE  write a VIPR proof of the result (optimal or
+                            infeasible) that tools/vipr_check.py verifies
+                            (binaries built with the `exact` feature)
         --fixed-mps         read FILE as fixed-format MPS
         --print-solution    print the non-zero variable values
         --check             print constraint and bound violations of the solution
@@ -101,6 +104,7 @@ fn run() -> Result<ExitCode, String> {
     let mut quiet = false;
     let mut output: Option<String> = None;
     let mut start_file: Option<String> = None;
+    let mut certificate: Option<String> = None;
     let mut format = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -143,6 +147,7 @@ fn run() -> Result<ExitCode, String> {
             "--seed" => opts.seed = value(&mut it, a)?,
             "-o" | "--output" => output = Some(value(&mut it, a)?),
             "--start" => start_file = Some(value(&mut it, a)?),
+            "--certificate" => certificate = Some(value(&mut it, a)?),
             "-f" | "--format" => {
                 format = Some(match value::<String>(&mut it, a)?.as_str() {
                     "human" => Format::Human,
@@ -222,7 +227,10 @@ fn run() -> Result<ExitCode, String> {
     }
 
     let t1 = Instant::now();
-    let outcome = model.solve(&opts);
+    let outcome = match &certificate {
+        Some(path) => solve_certified(&model, &opts, path),
+        None => model.solve(&opts),
+    };
     let solve_time = t1.elapsed().as_secs_f64();
     if let Some(t) = &table {
         t.lock().unwrap().finish();
@@ -783,6 +791,23 @@ fn catch_ctrl_c(stop: &Interrupt) {
 
 #[cfg(not(unix))]
 fn catch_ctrl_c(_: &Interrupt) {}
+
+/// `--certificate`: solve and write a VIPR certificate.
+#[cfg(feature = "exact")]
+fn solve_certified(model: &Model, opts: &Options, path: &str) -> Result<Outcome, feasible::Error> {
+    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let (outcome, stats) = model.write_certificate(opts, file)?;
+    eprintln!(
+        "certificate: {path} ({} derivations, {} nodes, {} exact LPs); check with `python3 tools/vipr_check.py {path}`",
+        stats.derivations, stats.nodes, stats.exact_lps
+    );
+    Ok(outcome)
+}
+
+#[cfg(not(feature = "exact"))]
+fn solve_certified(_: &Model, _: &Options, _: &str) -> Result<Outcome, feasible::Error> {
+    Err(feasible::Error::Unsupported("--certificate needs the `exact` feature (cargo build --release --features exact)".into()))
+}
 
 /// `--exact`: exact rational solve (needs the `exact` cargo feature).
 #[cfg(feature = "exact")]

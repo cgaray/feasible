@@ -34,6 +34,9 @@ mod dy;
 mod modp;
 mod refine;
 mod verify;
+mod vipr;
+
+pub use vipr::CertificateStats;
 
 use std::time::{Duration, Instant};
 
