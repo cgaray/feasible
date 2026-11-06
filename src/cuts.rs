@@ -181,6 +181,20 @@ pub(crate) fn gmi_from_engine(
     x_model: &[f64],
     max_cuts: usize,
 ) -> Vec<Cut> {
+    gmi_splits_from_engine(eng, data, clb, cub, is_int, x_model, max_cuts).into_iter().map(|(c, _)| c).collect()
+}
+
+/// As [`gmi_from_engine`], with the column whose split (`x_j <= floor`,
+/// `x_j >= ceil` of its LP value) each cut comes from.
+pub(crate) fn gmi_splits_from_engine(
+    eng: &mut Engine<'_, LuFactor>,
+    data: &LpData,
+    clb: &[f64],
+    cub: &[f64],
+    is_int: &[bool],
+    x_model: &[f64],
+    max_cuts: usize,
+) -> Vec<(Cut, usize)> {
     let (m, n) = (data.m, data.n);
     let nt = m + n;
     // candidate rows: fractional basic integer columns, most fractional first
@@ -315,10 +329,10 @@ pub(crate) fn gmi_from_engine(
         let act: f64 = coefs.iter().map(|&(jj, c)| c * x_model[jj]).sum();
         let efficacy = (rhs - act) / norm;
         if efficacy > 1e-4 {
-            cuts.push(Cut { coefs, rhs, efficacy });
+            cuts.push((Cut { coefs, rhs, efficacy }, j));
         }
     }
-    cuts.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
+    cuts.sort_by(|a, b| b.0.efficacy.total_cmp(&a.0.efficacy));
     cuts.truncate(max_cuts);
     cuts
 }
