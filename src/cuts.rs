@@ -41,7 +41,129 @@ pub(crate) fn gomory_cuts(
     let mut all_ub = data.ub.clone();
     all_lb[m..].copy_from_slice(lb);
     all_ub[m..].copy_from_slice(ub);
-    gmi_from_engine(&mut eng, data, &all_lb, &all_ub, is_int, x_model, max_cuts)
+    let mut cuts = gmi_from_engine(&mut eng, data, &all_lb, &all_ub, is_int, x_model, max_cuts);
+    // opt-in: stronger root bounds on rout (987.8 vs 982.2) and misc07, but
+    // no gain in total work on the MIPLIB subset, and aflow30a stalls
+    if family_enabled("tmir") && std::env::var("FEASIBLE_TABLEAU_MIR").is_ok_and(|v| v != "0") {
+        cuts.extend(tmir_from_engine(&mut eng, data, &all_lb, &all_ub, is_int, x_model, max_cuts));
+    }
+    cuts
+}
+
+/// c-MIR on simplex tableau rows (Marchand & Wolsey 2001 apply their
+/// procedure to tableau rows too): the row `x_b + sum alpha_k x_k = 0` of a
+/// fractional basic integer column, over the structural columns and the row
+/// activities (continuous, bounded by the row sides), goes through the same
+/// bound substitution, complementation and divisor search as the
+/// aggregated model rows; the row activities are then replaced by their
+/// rows. Stronger than the GMI cut of the same row when complementing or
+/// another divisor pays off. Works in the scaled space (integer columns are
+/// never scaled), the cuts are returned in model space.
+pub(crate) fn tmir_from_engine(
+    eng: &mut Engine<'_, LuFactor>,
+    data: &LpData,
+    clb: &[f64],
+    cub: &[f64],
+    is_int: &[bool],
+    x_model: &[f64],
+    max_cuts: usize,
+) -> Vec<Cut> {
+    let (m, n) = (data.m, data.n);
+    let nt = m + n;
+    let mut cands: Vec<(usize, f64)> = (0..n)
+        .filter(|&j| is_int[j] && eng.status(m + j) == St::Basic)
+        .filter_map(|j| {
+            let v = eng.value(m + j);
+            let f = v - v.floor();
+            (f > 0.01 && f < 0.99).then_some((j, (f - 0.5).abs()))
+        })
+        .collect();
+    cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // the extended column space: row activities first, then the columns
+    let x_ext: Vec<f64> = (0..nt).map(|k| eng.value(k)).collect();
+    let int_ext: Vec<bool> = (0..nt).map(|k| k >= m && is_int[k - m]).collect();
+    let none: Vec<Option<VBound>> = vec![None; nt];
+    let mut scratch = MirScratch { extra: Vec::new(), coef: vec![0.0; nt], mark: vec![false; nt], list: Vec::new() };
+    let mut agg = vec![0.0; nt];
+    let mut touched: Vec<usize> = Vec::new();
+    let mut structural = vec![0.0; n];
+    let mut cuts = Vec::new();
+    for &(j, _) in cands.iter().take(2 * max_cuts) {
+        let Some((_, row)) = eng.tableau_row(m + j) else { continue };
+        for sign in [1.0, -1.0] {
+            for &k in &touched {
+                agg[k] = 0.0;
+            }
+            touched.clear();
+            agg[m + j] = sign;
+            touched.push(m + j);
+            for &(k, alpha) in &row {
+                if alpha.abs() > 1e-11 && k != m + j {
+                    agg[k] += sign * alpha;
+                    touched.push(k);
+                }
+            }
+            scratch.extra.clear();
+            let Some(cut) = mir_from(&agg, &touched, 0.0, &x_ext, clb, cub, &int_ext, &none, &none, &mut scratch) else {
+                continue;
+            };
+            // row activities -> their rows; scaled -> model space
+            structural.fill(0.0);
+            for &(k, c) in &cut.coefs {
+                if k < m {
+                    for p in data.row_start[k]..data.row_start[k + 1] {
+                        structural[data.col_idx[p]] += c * data.row_vals[p];
+                    }
+                } else {
+                    structural[k - m] += c;
+                }
+            }
+            let mut coefs: Vec<(usize, f64)> = Vec::new();
+            let mut cmax = 0.0f64;
+            for (jj, &c) in structural.iter().enumerate() {
+                let c = c / data.col_scale[jj];
+                if c != 0.0 {
+                    coefs.push((jj, c));
+                    cmax = cmax.max(c.abs());
+                }
+            }
+            if cmax == 0.0 {
+                continue;
+            }
+            // drop tiny coefficients by relaxing them against the bounds
+            let mut rhs = cut.rhs;
+            let mut ok = true;
+            coefs.retain(|&(jj, c)| {
+                if c.abs() > 1e-9 * cmax {
+                    return true;
+                }
+                let (l, u) = (clb[m + jj] * data.col_scale[jj], cub[m + jj] * data.col_scale[jj]);
+                let b = if c > 0.0 { u } else { l };
+                if b.is_finite() {
+                    rhs -= c * b;
+                } else {
+                    ok = false;
+                }
+                false
+            });
+            if !ok || coefs.is_empty() {
+                continue;
+            }
+            let cmin = coefs.iter().fold(f64::INFINITY, |a, &(_, c)| a.min(c.abs()));
+            if cmax / cmin > 1e6 {
+                continue;
+            }
+            let norm = coefs.iter().map(|&(_, c)| c * c).sum::<f64>().sqrt();
+            let act: f64 = coefs.iter().map(|&(jj, c)| c * x_model[jj]).sum();
+            let efficacy = (rhs - act) / norm;
+            if efficacy > 1e-4 {
+                cuts.push(Cut { coefs, rhs, efficacy });
+            }
+        }
+    }
+    cuts.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
+    cuts.truncate(max_cuts);
+    cuts
 }
 
 /// GMI cuts from the tableau rows of an engine at an LP optimum of `data`.
@@ -2256,7 +2378,7 @@ fn implied_bound_cuts(imps: &[crate::mip_presolve::Implication], x: &[f64], lb: 
 }
 
 /// Whether a cut family is enabled: all are, unless the environment variable
-/// `FEASIBLE_CUTS` lists the enabled ones (`gmi,mir,cover,mixedcover,clique,implbd,zerohalf,dicut,cutset`;
+/// `FEASIBLE_CUTS` lists the enabled ones (`gmi,tmir,mir,cover,mixedcover,clique,implbd,zerohalf,dicut,cutset`;
 /// for experiments).
 fn family_enabled(name: &str) -> bool {
     static SET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -2346,7 +2468,19 @@ pub(crate) fn select(cuts: Vec<Cut>, n: usize, nnz: usize, max_cuts: usize) -> V
         .map_or(n / 10, |f| (f * n as f64) as usize)
         .max(500);
     let score = |c: &Cut| c.efficacy * (1.0 - 0.1 * c.coefs.len() as f64 / dense_limit as f64);
-    let mut cuts: Vec<Cut> = cuts.into_iter().filter(|c| c.coefs.len() <= dense_limit).collect();
+    // numerical safety: a cut whose coefficients are all negligible is
+    // round-off (after row scaling it would read as a real constraint), and
+    // every cut is relaxed by a hair so that round-off in its derivation
+    // cannot cut off a feasible point (a rounded-off tableau cut on a knapsack
+    // led a MIR cut built on it to `1e-15 x <= 0`, i.e. `x <= 0`)
+    let mut cuts: Vec<Cut> = cuts
+        .into_iter()
+        .filter(|c| c.coefs.len() <= dense_limit && c.coefs.iter().any(|&(_, a)| a.abs() >= 1e-6))
+        .map(|mut c| {
+            c.rhs -= 1e-9 * c.rhs.abs().max(1.0);
+            c
+        })
+        .collect();
     cuts.sort_by(|a, b| score(b).total_cmp(&score(a)));
     let cuts = filter_parallel(cuts, n);
     let mut budget = (3 * nnz).max(1000);
@@ -2904,5 +3038,86 @@ pub(crate) mod tests {
         }
         eprintln!("node GMI cuts checked: {checked}");
         assert!(checked >= 100, "only {checked} node GMI cuts checked");
+    }
+
+    #[test]
+    fn tableau_mir_cuts_are_valid() {
+        let mut rng = Rng(0x51ed_270b_27a3_e9c5);
+        let params = LpParams::default();
+        let mut checked = 0usize;
+        for trial in 0..1400 {
+            let mut model = structured_mip(&mut rng, trial % 7);
+            for c in &mut model.cols {
+                c.obj = rng.int(-9, 9) as f64;
+            }
+            let data = LpData::from_model_scaled(&model);
+            let (m, n) = (data.m, data.n);
+            let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
+            let (lb, ub) = (data.lb[m..].to_vec(), data.ub[m..].to_vec());
+            let Ok(res) = crate::simplex::solve_lp(&data, &params, Some((&lb, &ub)), None, f64::INFINITY) else { continue };
+            if res.status != crate::simplex::LpStatus::Optimal {
+                continue;
+            }
+            let mut eng = Engine::new(&data, &params, LuFactor::new(), Some((&lb, &ub)), Some(&res.stat));
+            eng.init_tableau();
+            let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * data.col_scale[j]).collect();
+            for cut in tmir_from_engine(&mut eng, &data, &data.lb, &data.ub, &is_int, &x_model, 20) {
+                assert_valid(&model, &cut, &format!("tableau mir trial {trial}"));
+                checked += 1;
+            }
+        }
+        eprintln!("tableau MIR cuts checked: {checked}");
+        assert!(checked >= 100, "only {checked} tableau MIR cuts checked");
+    }
+
+    /// As in the root cut loop: rounds of tableau MIR and MIR cuts, each
+    /// round's cuts added as rows; every cut must be valid for the original
+    /// model.
+    #[test]
+    fn tableau_mir_cuts_over_rounds_are_valid() {
+        let mut rng = Rng(0x7f4a_7c15_9e37_79b9);
+        let params = LpParams::default();
+        let mut checked = 0usize;
+        for trial in 0..700 {
+            let mut orig = structured_mip(&mut rng, trial % 7);
+            for c in &mut orig.cols {
+                c.obj = rng.int(-9, 9) as f64;
+            }
+            let mut work = orig.clone();
+            let is_int: Vec<bool> = orig.cols.iter().map(|c| c.integer).collect();
+            for round in 0..4 {
+                let data = LpData::from_model_scaled(&work);
+                let (m, n) = (data.m, data.n);
+                let (lb, ub) = (data.lb[m..].to_vec(), data.ub[m..].to_vec());
+                let Ok(res) = crate::simplex::solve_lp(&data, &params, Some((&lb, &ub)), None, f64::INFINITY) else { break };
+                if res.status != crate::simplex::LpStatus::Optimal {
+                    break;
+                }
+                let mut eng = Engine::new(&data, &params, LuFactor::new(), Some((&lb, &ub)), Some(&res.stat));
+                eng.init_tableau();
+                let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * data.col_scale[j]).collect();
+                let lbm: Vec<f64> = (0..n).map(|j| lb[j] * data.col_scale[j]).collect();
+                let ubm: Vec<f64> = (0..n).map(|j| ub[j] * data.col_scale[j]).collect();
+                let mut cuts = tmir_from_engine(&mut eng, &data, &data.lb, &data.ub, &is_int, &x_model, 20);
+                let nt = cuts.len();
+                cuts.extend(mir_cuts(&work, &x_model, &lbm, &ubm, 20));
+                if cuts.is_empty() {
+                    break;
+                }
+                for (k, cut) in cuts.iter().enumerate() {
+                    let what = if k < nt { "tableau mir" } else { "mir" };
+                    assert_valid(&orig, cut, &format!("{what} trial {trial} round {round}"));
+                    checked += 1;
+                }
+                for cut in cuts {
+                    let mut e = crate::LinExpr::new();
+                    for &(j, c) in &cut.coefs {
+                        e.add_term(crate::Var(j), c);
+                    }
+                    work.add_constr(e, (cut.rhs, f64::INFINITY));
+                }
+            }
+        }
+        eprintln!("cuts checked over rounds: {checked}");
     }
 }

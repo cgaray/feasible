@@ -924,6 +924,8 @@ pub(crate) fn solve(model: &Model, data: &LpData, opts: &Options, params: &LpPar
     });
     let (orig, (model, data)) = (model, fixed.as_ref().map_or((model, data), |(m, d)| (m, d)));
     let sym = sym.as_ref();
+    // simplex iterations of the root cut loop (reported with the search's)
+    let mut root_iterations = 0;
     // implied integers: integral for cuts and propagation, never branched on
     let implied = {
         let mut m = model.clone();
@@ -941,14 +943,14 @@ pub(crate) fn solve(model: &Model, data: &LpData, opts: &Options, params: &LpPar
     let data = implied_data.as_ref().unwrap_or(data);
     if opts.cuts
         && data.c.iter().any(|&c| c != 0.0)
-        && let Some((work, basis, pool, sep)) = root_cuts(model, opts, params)?
+        && let Some((work, basis, pool, sep)) = root_cuts(model, opts, params, &mut root_iterations)?
     {
         let wdata = LpData::from_model_scaled(&work);
         let m0 = model.num_constrs();
-        return branch_and_bound(&work, orig, &wdata, opts, params, start, basis, pool, sym, sep, m0);
+        return branch_and_bound(&work, orig, &wdata, opts, params, start, basis, pool, sym, sep, m0, root_iterations);
     }
     let warm = opts.warm_start.as_ref().and_then(|b| internal_basis(model, b));
-    branch_and_bound(model, orig, data, opts, params, start, warm, Vec::new(), sym, None, model.num_constrs())
+    branch_and_bound(model, orig, data, opts, params, start, warm, Vec::new(), sym, None, model.num_constrs(), root_iterations)
 }
 
 /// Consecutive weak root cut rounds before the loop stops. Progress is
@@ -967,6 +969,7 @@ fn root_cuts(
     model: &Model,
     opts: &Options,
     params: &LpParams,
+    iterations: &mut u64,
 ) -> Result<Option<(Model, Option<Vec<St>>, Vec<crate::cuts::Cut>, Option<crate::cuts::SepData>)>, Error> {
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let m0 = model.num_constrs();
@@ -1015,6 +1018,7 @@ fn root_cuts(
         let Ok(res) = solve_lp(&d, params, Some((&lb, &ub)), basis.as_deref(), f64::INFINITY) else {
             return Ok(None); // numerical trouble: skip cuts
         };
+        *iterations += res.iterations;
         if res.status != LpStatus::Optimal {
             return Ok(None);
         }
@@ -1095,6 +1099,7 @@ fn branch_and_bound(
     sym: Option<&crate::symmetry::Symmetry>,
     sep: Option<crate::cuts::SepData>,
     m0: usize,
+    root_iterations: u64,
 ) -> Result<Outcome, Error> {
     let (m, n) = (data.m, data.n);
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
@@ -1186,7 +1191,7 @@ fn branch_and_bound(
         pc: Mutex::new(Pc::new(n)),
         root: Mutex::new(None),
         nodes: AtomicU64::new(0),
-        iterations: AtomicU64::new(0),
+        iterations: AtomicU64::new(root_iterations),
         stop: Mutex::new(None),
         stopping: AtomicBool::new(false),
         early: Mutex::new(None),
@@ -1328,9 +1333,14 @@ fn restart(c: &Ctx, sh: &Shared) -> Result<Outcome, Error> {
         internal: Internal { restart_depth: c.opts.internal.restart_depth + 1, ..c.opts.internal.clone() },
         ..c.opts.clone()
     };
-    // report activities for the original model's rows
-    let fix =
-        |sol: Solution| Solution { objective: c.orig.eval_objective(&sol.x), activities: c.orig.eval_activities(&sol.x), ..sol };
+    // report activities for the original model's rows, and the work before
+    // the restart with the work after it
+    let (nodes, iterations) = (sh.nodes.load(AO::SeqCst), sh.iterations.load(AO::SeqCst));
+    let fix = |mut sol: Solution| {
+        sol.stats.nodes += nodes;
+        sol.stats.iterations += iterations;
+        Solution { objective: c.orig.eval_objective(&sol.x), activities: c.orig.eval_activities(&sol.x), ..sol }
+    };
     Ok(match sub.solve(&opts)? {
         Outcome::Optimal(sol) => Outcome::Optimal(fix(sol)),
         Outcome::Stopped { limit, best } => Outcome::Stopped { limit, best: best.map(fix) },
