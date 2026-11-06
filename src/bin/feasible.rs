@@ -455,8 +455,8 @@ impl Table {
                 err,
                 "\n  {}",
                 s.dim(&format!(
-                    "{:>9}  {:>11}  {:>9}  {:>18}  {:>18}  {:>8}",
-                    "time", "nodes", "open", "best solution", "bound", "gap"
+                    "{:>9}  {:>11}  {:>9}  {:>8}  {:>18}  {:>18}  {:>8}",
+                    "time", "nodes", "open", "its/node", "best solution", "bound", "gap"
                 ))
             );
         }
@@ -470,9 +470,12 @@ impl Table {
         let gap = p.gap().map_or("—".into(), |g| format!("{:.2}%", 100.0 * g));
         let bound = if p.bound.is_finite() { sig_num(p.bound, 9) } else { "—".into() };
         let inc = if p.event == ProgressEvent::Solution { s.bold(&format!("{inc:>18}")) } else { format!("{inc:>18}") };
+        // simplex iterations per node: high values mean expensive node LPs
+        // (throughput), a stalled bound with many open nodes a weak relaxation
+        let its = if p.nodes > 0 && p.iterations > 0 { group(p.iterations / p.nodes) } else { "—".into() };
         let _ = writeln!(
             err,
-            "{mark} {:>9}  {:>11}  {:>9}  {inc}  {bound:>18}  {gap:>8}",
+            "{mark} {:>9}  {:>11}  {:>9}  {its:>8}  {inc}  {bound:>18}  {gap:>8}",
             human_time(p.elapsed.as_secs_f64()),
             group(p.nodes),
             group(p.open_nodes as u64)

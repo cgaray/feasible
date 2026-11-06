@@ -20,18 +20,23 @@ On a terminal, `feasible` shows a summary of the model, a live progress table fo
 feasible 0.1.0 · rout.mps.gz
   MIP  291 rows · 556 columns (300 binary, 15 integer) · 2,431 non-zeros
 
-       time        nodes       open       best solution               bound       gap
-r      34ms            1          0                   —          982.172857         —
-*     248ms        1,019        954             1302.15          1010.09623    22.43%
-*     459ms       13,935     12,523             1084.08          1033.81956     4.64%
-*     979ms       37,881     25,478             1079.19          1050.79537     2.63%
-*     1.63s       57,107     23,775             1077.56          1061.81441     1.46%
+       time        nodes       open  its/node       best solution               bound       gap
+r      49ms            1          0         —                   —          982.172857         —
+*     254ms        1,404      1,205        77             1168.79          1013.35263    13.30%
+*     716ms       13,076     10,419        31             1138.38          1033.02976     9.25%
+*     1.42s       30,517      9,767        27             1077.56          1061.84741     1.46%
 
   ✓ optimal  1077.56
-    2.55s · 82,222 nodes · 1,622,847 simplex iterations
+    1.71s · 36,682 nodes · 930,695 simplex iterations
 ```
 
 Rows marked `*` report a new best solution, `r` the root node after its cutting planes; plain rows are written about once a second. `bound` is the proven bound on the optimum, and `gap` the relative distance between the two.
+
+The table also tells you where a hard model is stuck:
+
+- **the bound stalls while `open` keeps growing**: the relaxation is weak (often penalty or slack variables in the objective, or big-M constraints); a tighter formulation helps most.
+- **`best solution` stays empty or far from the bound**: finding solutions is the problem; a known solution passed as a MIP start (`Options::mip_start`) gives the search a head start.
+- **`its/node` is high**: node LPs are expensive; fewer threads per LP or a smaller model (more presolve, fewer redundant rows) helps throughput.
 
 Press **Ctrl-C** to stop: the solve ends at once and reports the best solution found so far (status `interrupted`). A second Ctrl-C exits immediately.
 
