@@ -123,6 +123,8 @@ def run_proc(cmd, timeout, log_path):
 
 def run_ours(inst, path, args, tmp, log_path):
     cmd = [args.ours_bin, path, "--time-limit", str(args.time_limit)] + shlex.split(args.ours_args)
+    if inst.get("seed"):
+        cmd += ["--seed", str(0x9E3779B97F4A7C15 ^ int(inst["seed"]))]
     rc, out, wall = run_proc(cmd, args.time_limit + args.grace, log_path)
     r = dict(status="error", objective=None, solver_time=None, parse_time=None,
              exit_code=rc, wall=wall, note="", cmd=cmd)
@@ -241,6 +243,8 @@ def run_highs(inst, path, args, tmp, log_path, simplex=False):
            "--solution_file", solf]
     if args.highs_threads is not None:
         cmd += ["--threads", str(args.highs_threads)]
+    if inst.get("seed"):
+        cmd += ["--random_seed", str(inst["seed"])]
     if simplex:
         cmd += ["--solver", "simplex"]
     if inst["type"] == "mip" and args.mip_gap is not None:
@@ -354,6 +358,10 @@ def main():
     ap.add_argument("--grace", type=float, default=None,
                     help="extra seconds before a run is hard-killed (default max(5, 0.25*limit))")
     ap.add_argument("--jobs", type=int, default=1, help="parallel runs (default 1 for timing fidelity)")
+    ap.add_argument("--seeds", type=int, default=1,
+                    help="run every instance this many times with different random seeds "
+                         "(as NAME#k; seed 0 is each solver's default) to measure performance "
+                         "variability; the summary covers all runs")
     ap.add_argument("--rtol", type=float, default=1e-6, help="objective tolerance (default 1e-6)")
     ap.add_argument("--mip-gap", type=float, default=1e-6,
                     help="relative MIP gap passed to GLPK/HiGHS (default 1e-6; <0 = solver default)")
@@ -407,6 +415,10 @@ def main():
             solvers.remove(s)
 
     insts = select_instances(args)
+    if args.seeds > 1:
+        # performance variability (Danna; cf. Maher, "How to compute"): the
+        # same instance with other random seeds counts as further runs
+        insts = [dict(i, name=f"{i['name']}#{k}", seed=k) for i in insts for k in range(args.seeds)]
     missing = [i["name"] for i in insts if not os.path.exists(os.path.join(BENCH, i["path"]))]
     if missing:
         notices.append(f"{len(missing)} instance file(s) missing (run bench/fetch.py): "
