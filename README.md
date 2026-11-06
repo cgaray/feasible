@@ -106,7 +106,14 @@ Status (Apple M5 Pro, wall time incl. process start, same session):
 | set | ours | HiGHS 1.15 | GLPK 5.0 |
 |---|---|---|---|
 | Netlib LP (93) | 93 correct, SGM **0.043 s** (faster on 89/93) | 93, SGM 0.066 s | 93, SGM 0.10 s |
-| MIPLIB 2017 subset (20, 30 s) | 18 solved, 0 wrong, SGM **4.2 s** (16 threads) | 20, SGM 4.8 s (1 thread) | 8 (60 s) |
+| MIPLIB 2017 subset (20, 30 s), default settings | 19 solved, 0 wrong, SGM **2.17 s** | 20, SGM 4.38 s | 8 (60 s) |
+| MIPLIB 2017 subset (20, 30 s), 1 thread each | 19 solved, 0 wrong, SGM 6.07 s | 20, SGM **4.33 s** | |
+
+With its default settings feasible uses all cores and is about twice as fast as
+HiGHS on the MIP subset; on one thread HiGHS is still about 1.4x faster (and
+solves neos-911970, which we do not yet). Measured 2026-11-06 on an 18-core
+Apple Silicon machine; `bench/run.py --seeds K` repeats the runs with
+different random seeds to show the run-to-run variability.
 
 SGM = shifted geometric mean (shift 1 s for LP, 10 s for MIP; unsolved
 instances count as the time limit).
