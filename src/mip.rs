@@ -429,6 +429,11 @@ fn env_flag0(name: &str) -> bool {
 }
 
 static NODE_RC: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("FEASIBLE_NO_NODE_RC"));
+/// Branching on partitioning rows on LP plateaus (experimental, opt-in with
+/// `FEASIBLE_GUB_BRANCHING=1`: on neos-911970 it made nodes several times
+/// slower without moving the bound).
+static GUB_BRANCHING: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("FEASIBLE_GUB_BRANCHING").is_ok_and(|v| v != "0"));
 static PASS_FIXINGS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("FEASIBLE_NO_PASS_FIXINGS"));
 
 /// Decay of conflict scores (the weight of new conflicts grows by 1/decay).
@@ -490,8 +495,9 @@ enum Ev {
     CutoffProofs,
     NodeFixings,
     Clauses,
+    GubBranched,
 }
-const EV_COUNT: usize = 10;
+const EV_COUNT: usize = 11;
 const EV_NAMES: [&str; EV_COUNT] = [
     "prune_pop",
     "prune_prop",
@@ -503,6 +509,7 @@ const EV_NAMES: [&str; EV_COUNT] = [
     "cutoff_proofs",
     "node_fixings",
     "clauses",
+    "gub_branched",
 ];
 
 /// Open nodes above which new nodes are stored without a basis.
@@ -538,6 +545,9 @@ struct Ctx<'a> {
     n: usize,
     is_int: Vec<bool>,
     int_cols: Vec<usize>,
+    /// The columns that must be integral (`int_cols` without the implied
+    /// integers): branching candidates.
+    branch_cols: Vec<usize>,
     obj_integral: bool,
     /// Symmetry handling propagated at every node (see `symmetry.rs`).
     sym: Option<&'a crate::symmetry::Symmetry>,
@@ -872,6 +882,18 @@ struct Worker<'a> {
     cut_skipped: u64,
 }
 
+impl Ctx<'_> {
+    /// The searched model (with its cuts) with the original integrality:
+    /// implied integers become continuous again, for sub-solves.
+    fn searched_model(&self) -> Model {
+        let mut m = self.model.clone();
+        for (c, o) in m.cols.iter_mut().zip(&self.orig.cols) {
+            c.integer = o.integer;
+        }
+        m
+    }
+}
+
 impl<'a> std::ops::Deref for Worker<'a> {
     type Target = Ctx<'a>;
     fn deref(&self) -> &Ctx<'a> {
@@ -894,6 +916,21 @@ pub(crate) fn solve(model: &Model, data: &LpData, opts: &Options, params: &LpPar
     });
     let (orig, (model, data)) = (model, fixed.as_ref().map_or((model, data), |(m, d)| (m, d)));
     let sym = sym.as_ref();
+    // implied integers: integral for cuts and propagation, never branched on
+    let implied = {
+        let mut m = model.clone();
+        (crate::mip_presolve::mark_implied_integers(&mut m) > 0).then_some(m)
+    };
+    if let Some(m) = &implied
+        && opts.verbose
+    {
+        let k = (0..m.num_vars()).filter(|&j| m.cols[j].integer && !model.cols[j].integer).count();
+        eprintln!("implied integers: {k}");
+    }
+    // (integer columns are never scaled: rebuild the scaled data)
+    let implied_data = implied.as_ref().map(LpData::from_model_scaled);
+    let model = implied.as_ref().unwrap_or(model);
+    let data = implied_data.as_ref().unwrap_or(data);
     if opts.cuts
         && data.c.iter().any(|&c| c != 0.0)
         && let Some((work, basis, pool, sep)) = root_cuts(model, opts, params)?
@@ -1094,6 +1131,7 @@ fn branch_and_bound(
         m,
         n,
         int_cols: (0..n).filter(|&j| is_int[j]).collect(),
+        branch_cols: (0..n).filter(|&j| orig.cols[j].integer).collect(),
         is_int,
         obj_integral,
         sym,
@@ -1260,7 +1298,7 @@ const MAX_RESTARTS: u8 = 1;
 /// Solve again from scratch on the model with the tightened global bounds,
 /// starting from the incumbent.
 fn restart(c: &Ctx, sh: &Shared) -> Result<Outcome, Error> {
-    let mut sub = c.model.clone();
+    let mut sub = c.searched_model();
     {
         let b = sh.bounds.read().unwrap();
         for j in 0..c.n {
@@ -1377,6 +1415,17 @@ impl<'a> Worker<'a> {
         if z.is_finite() { z - self.prune_tol() } else { f64::MAX }
     }
 
+    /// With 4 or more workers, the last one skips symmetry propagation.
+    /// Symmetry handling keeps one representative per orbit of solutions,
+    /// which can hide good solutions from the search (neos-911970); a worker
+    /// searching the unrestricted space finds them, while the others still
+    /// prune symmetric subtrees. Sound: the restriction is global and
+    /// preserves an optimum, so a node without it is a superset.
+    fn free_worker(&self) -> bool {
+        let workers = self.sh.held.len();
+        workers >= 4 && self.id == workers - 1
+    }
+
     fn timed_out(&self) -> bool {
         self.params.deadline.is_some_and(|d| Instant::now() >= d) || self.params.interrupted()
     }
@@ -1412,7 +1461,7 @@ impl<'a> Worker<'a> {
     }
 
     fn fractional(&self, x: &[f64]) -> Vec<usize> {
-        self.int_cols
+        self.branch_cols
             .iter()
             .copied()
             .filter(|&j| {
@@ -1680,8 +1729,9 @@ impl<'a> Worker<'a> {
                 }
                 continue;
             }
-            // rows and clauses are at a fixpoint: symmetry handling
-            let Some(s) = self.sym else { break };
+            // rows and clauses are at a fixpoint: symmetry handling (except
+            // on the portfolio's free worker, see `free_worker`)
+            let Some(s) = self.sym.filter(|_| !self.free_worker()) else { break };
             let (bl, bu) = sym_buf.get_or_insert_with(|| (lb.to_vec(), ub.to_vec()));
             bl.copy_from_slice(lb);
             bu.copy_from_slice(ub);
@@ -2205,7 +2255,7 @@ impl<'a> Worker<'a> {
     /// make it the incumbent if it is feasible and better.
     fn try_incumbent(&mut self, x: &[f64]) -> bool {
         let mut x = x.to_vec();
-        for &j in &self.int_cols {
+        for &j in &self.branch_cols {
             x[j] = x[j].round();
         }
         for j in 0..self.n {
@@ -2520,7 +2570,7 @@ impl<'a> Worker<'a> {
             return Ok(false);
         }
         let Some(inc) = self.sh.incumbent.lock().unwrap().clone() else { return Ok(false) };
-        let mut sub = self.model.clone();
+        let mut sub = self.searched_model();
         let mut fixed = 0;
         for &j in &self.int_cols {
             if (x_lp[j] - inc[j]).abs() < 1e-6 {
@@ -2541,7 +2591,7 @@ impl<'a> Worker<'a> {
         if self.opts.internal.heuristic_depth > 0 {
             return Ok(false);
         }
-        let mut sub = self.model.clone();
+        let mut sub = self.searched_model();
         let mut fixed = 0;
         for &j in &self.int_cols {
             let v = x_lp[j];
@@ -2559,6 +2609,50 @@ impl<'a> Worker<'a> {
     }
 
     // ----- branching ----------------------------------------------------------------
+
+    /// A partitioning row `sum x_k = 1` over binaries that contains `j`,
+    /// split into two halves of its free columns, each holding part of the
+    /// LP solution's weight (about half): fixing either half to zero cuts
+    /// off the current LP point. `None` if `j` is in no such row.
+    fn gub_split(&self, j: usize, x: &[f64], lb: &[f64], ub: &[f64]) -> Option<(Vec<usize>, Vec<usize>)> {
+        let d = &*self.cur;
+        let binary = |k: usize| self.is_int[k] && d.lb[d.m + k] >= 0.0 && d.ub[d.m + k] <= 1.0;
+        let mut best: Option<(Vec<usize>, Vec<usize>)> = None;
+        for p in d.col_start[j]..d.col_start[j + 1] {
+            let i = d.row_idx[p];
+            let c = d.vals[p];
+            if d.lb[i] != d.ub[i] || (d.ub[i] - c).abs() > 1e-9 * c.abs() {
+                continue;
+            }
+            let row = d.row_start[i]..d.row_start[i + 1];
+            if !row.clone().all(|q| (d.row_vals[q] - c).abs() <= 1e-9 * c.abs() && binary(d.col_idx[q])) {
+                continue;
+            }
+            let free: Vec<usize> = row.map(|q| d.col_idx[q]).filter(|&k| lb[k] < ub[k]).collect();
+            if free.len() < 3 || free.iter().any(|&k| lb[k] > 0.5) {
+                continue;
+            }
+            // split at half of the LP weight (in column order)
+            let total: f64 = free.iter().map(|&k| x[k]).sum();
+            let mut acc = 0.0;
+            let mut cut = 0;
+            while cut < free.len() && acc + x[free[cut]] <= 0.5 * total {
+                acc += x[free[cut]];
+                cut += 1;
+            }
+            let cut = cut.clamp(1, free.len() - 1);
+            let (l, r) = free.split_at(cut);
+            let weight = |s: &[usize]| s.iter().map(|&k| x[k]).sum::<f64>();
+            if weight(l) <= 1e-6 || weight(r) <= 1e-6 {
+                continue;
+            }
+            // prefer the row with the most free columns
+            if best.as_ref().is_none_or(|b| b.0.len() + b.1.len() < free.len()) {
+                best = Some((l.to_vec(), r.to_vec()));
+            }
+        }
+        best
+    }
 
     /// The node's LP proved that its subtree is empty: count a cutoff for
     /// the branching that created it.
@@ -2596,7 +2690,8 @@ impl<'a> Worker<'a> {
         basis: &[St],
         z: f64,
     ) -> Result<(usize, [f64; 2]), Error> {
-        let none = [0.0f64; 2];
+        // gains not measured (no strong branching on the chosen column)
+        let none = [f64::NAN; 2];
         match self.opts.branching {
             Branching::FirstFractional => return Ok((frac[0], none)),
             Branching::LastFractional => return Ok((*frac.last().unwrap(), none)),
@@ -3402,15 +3497,53 @@ impl<'a> Worker<'a> {
                 changes,
                 basis: basis.clone(),
                 cuts: cuts.clone(),
-                bound: if g.is_finite() { z + g } else { f64::INFINITY },
+                bound: if g.is_nan() {
+                    z
+                } else if g.is_finite() {
+                    z + g
+                } else {
+                    f64::INFINITY
+                },
                 depth: node.depth + 1,
                 branch: Some((j, up, if up { 1.0 - f } else { f }, r.obj)),
                 ntight,
             }
         };
-        let down = child((j, f64::NEG_INFINITY, v.floor()), false);
-        let up = child((j, v.ceil(), f64::INFINITY), true);
-        let (first, second) = if f > 0.5 { (up, down) } else { (down, up) };
+        // On an LP plateau (strong branching moved the bound on neither
+        // side), branch on a whole partitioning row containing `j` instead
+        let tiny = 1e-9 * (1.0 + z.abs());
+        let flat_sb = sb_gains.iter().all(|g| g.is_finite() && g.abs() <= tiny);
+        // ... or the branching that created this node did not move it
+        let flat_parent = node.branch.is_some_and(|(_, _, _, parent)| r.obj - parent <= tiny);
+        let plateau = flat_sb || flat_parent;
+        let gub = if plateau && *GUB_BRANCHING { self.gub_split(j, &x, lb, ub) } else { None };
+        let (first, second) = match gub {
+            Some((left, right)) => {
+                self.ev(Ev::GubBranched);
+                // each child sets one half of the row's free columns to zero
+                let side = |fix: &[usize]| {
+                    let mut ch = changes.clone();
+                    for &k in fix {
+                        ch = Some(std::sync::Arc::new(Path { bound: (k, f64::NEG_INFINITY, 0.0), parent: ch }));
+                    }
+                    Node {
+                        changes: ch,
+                        basis: basis.clone(),
+                        cuts: cuts.clone(),
+                        bound: z,
+                        depth: node.depth + 1,
+                        branch: None,
+                        ntight,
+                    }
+                };
+                (side(&left), side(&right))
+            }
+            None => {
+                let down = child((j, f64::NEG_INFINITY, v.floor()), false);
+                let up = child((j, v.ceil(), f64::INFINITY), true);
+                if f > 0.5 { (up, down) } else { (down, up) }
+            }
+        };
         if self.opts.verbose && nodes.is_multiple_of(1000) {
             let (bound, open) = {
                 let p = self.sh.pool.lock().unwrap();

@@ -544,9 +544,92 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
     changed.then_some((out, stats))
 }
 
+/// Mark continuous columns that take integral values in some optimal
+/// solution as integer (a restriction that keeps the optimum; the MIP
+/// search uses it for cuts and propagation but does not branch on them):
+///
+/// - primal: the column is in an equality row whose other columns are
+///   integer, with coefficients and right-hand side integral multiples of
+///   its own coefficient, so it is integral in every feasible solution;
+/// - dual: the column is in that one row only (any row type, integral
+///   ratios as above) and has integral or infinite bounds. With the
+///   integers fixed it is alone in an interval with integral ends, over
+///   which its linear cost is optimal at an end (or anywhere).
+///
+/// Integral columns strengthen the cuts (they can be rounded) and, when
+/// they carry the objective, make objective values integral.
+pub(crate) fn mark_implied_integers(m: &mut Model) -> usize {
+    let integral = |v: f64| !v.is_finite() || (v - v.round()).abs() <= 1e-9 * v.abs().max(1.0);
+    let nrows = m.rows.len();
+    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nrows];
+    for (j, c) in m.cols.iter().enumerate() {
+        for &(i, a) in &c.coefs {
+            if a != 0.0 {
+                rows[i].push((j, a));
+            }
+        }
+    }
+    // whether row `i`, divided by the coefficient of column `j`, has
+    // integral data on its other (integer) columns and integral bounds
+    let fits = |m: &Model, i: usize, j: usize, a: f64| -> bool {
+        let r = &m.rows[i];
+        integral(r.lb / a) && integral(r.ub / a) && rows[i].iter().all(|&(k, b)| k == j || (m.cols[k].integer && integral(b / a)))
+    };
+    let mut marked = 0;
+    // repeat: a newly integral column can make further rows qualify
+    for _ in 0..3 {
+        let mut found = 0;
+        for j in 0..m.cols.len() {
+            let c = &m.cols[j];
+            if c.integer || c.coefs.is_empty() {
+                continue;
+            }
+            let primal = c.coefs.iter().any(|&(i, a)| a != 0.0 && m.rows[i].lb == m.rows[i].ub && fits(m, i, j, a));
+            let dual = c.coefs.len() == 1
+                && integral(c.lb)
+                && integral(c.ub)
+                && c.coefs[0].1 != 0.0
+                && fits(m, c.coefs[0].0, j, c.coefs[0].1);
+            if primal || dual {
+                m.cols[j].integer = true;
+                found += 1;
+            }
+        }
+        marked += found;
+        if found == 0 {
+            break;
+        }
+    }
+    marked
+}
+
 #[cfg(test)]
 mod tests {
     use crate::cuts::tests::{Rng, brute_force, structured_mip};
+    use crate::{LinExpr, Model, Sense};
+
+    #[test]
+    fn implied_integers() {
+        let mut m = Model::new(Sense::Minimize);
+        let x: Vec<_> = (0..3).map(|_| m.add_bin_var(0.0)).collect();
+        // overflow s >= 3 x0 + 2 x1 + 4 x2 - 5 (dual: one row, integral data)
+        let s = m.add_var(0.0.., 1.0);
+        m.add_constr(3.0 * x[0] + 2.0 * x[1] + 4.0 * x[2] - s, ..=5.0);
+        // t = 2 x0 + x2 (primal: equality); t also appears elsewhere
+        let t = m.add_var(0.0..=10.0, 0.0);
+        m.add_constr(2.0 * x[0] + x[2] - t, 0.0);
+        m.add_constr(LinExpr::from(t) + x[1], ..=20.0);
+        // u >= 1.5 x1 - 1: fractional coefficient, not implied integral
+        let u = m.add_var(0.0.., 1.0);
+        m.add_constr(1.5 * x[1] - u, ..=1.0);
+        // v: one row with integral data but a fractional bound
+        let v = m.add_var(0.0..=2.5, 1.0);
+        m.add_constr(LinExpr::from(x[0]) - v, ..=0.0);
+        let mut w = m.clone();
+        assert_eq!(super::mark_implied_integers(&mut w), 2);
+        assert!(w.is_integer(t) && w.is_integer(s));
+        assert!(!w.is_integer(u) && !w.is_integer(v));
+    }
 
     #[test]
     fn presolve_keeps_optimum_and_feasibility() {

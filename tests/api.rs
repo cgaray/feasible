@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use feasible::{Interrupt, LinExpr, Limit, Model, Options, Outcome, ProgressEvent, Sense};
+use feasible::{Interrupt, Limit, LinExpr, Model, Options, Outcome, ProgressEvent, Sense};
 
 /// A multi-dimensional knapsack that needs a search tree.
 fn knapsack() -> Model {
