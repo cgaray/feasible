@@ -368,14 +368,17 @@ impl<'a> Certifier<'a> {
                 return Ok(idx);
             }
         }
-        // branch on the most fractional integer column
-        let x = &r.x[m..];
-        let j = (0..self.n())
+        // branching: strong branching on the most fractional candidates
+        // (only the choice of column matters to the proof, which records
+        // the branching itself)
+        let x = r.x[m..].to_vec();
+        let mut cands: Vec<(usize, f64)> = (0..self.n())
             .filter(|&j| self.model.cols[j].integer)
             .map(|j| (j, (x[j] - x[j].floor() - 0.5).abs()))
             .filter(|&(_, d)| d < 0.5 - 1e-6)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(j, _)| j);
+            .collect();
+        cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let j = self.strong_branch(&cands, &x, &lb, &ub, &r.stat, r.obj, target);
         let Some(j) = j else {
             // integral LP solution below the target: the claimed bound is wrong
             return Err(Error::Numerical("certificate: an integral node beats the incumbent".into()));
@@ -429,6 +432,53 @@ impl<'a> Certifier<'a> {
             refs: vec![left, a_left, right, a_right],
         });
         Ok(idx)
+    }
+
+    /// Strong branching over up to 10 candidates: the column whose two
+    /// children raise the LP bound most (product score); a child that is
+    /// infeasible or reaches the target scores as a large gain.
+    #[allow(clippy::too_many_arguments)]
+    fn strong_branch(
+        &self,
+        cands: &[(usize, f64)],
+        x: &[f64],
+        lb: &[f64],
+        ub: &[f64],
+        basis: &[St],
+        z: f64,
+        target: Option<f64>,
+    ) -> Option<usize> {
+        let first = cands.first()?.0;
+        let params = LpParams { iteration_limit: 500, ..self.params.clone() };
+        let big = target.map_or(1e6, |t| (t - z).abs().max(1e-6) * 10.0 + 1.0);
+        let mut best = (f64::NEG_INFINITY, first);
+        for &(j, _) in cands.iter().take(10) {
+            let mut gain = [0.0f64; 2];
+            for (k, up) in [false, true].into_iter().enumerate() {
+                let (mut l2, mut u2) = (lb.to_vec(), ub.to_vec());
+                if up {
+                    l2[j] = x[j].ceil();
+                } else {
+                    u2[j] = x[j].floor();
+                }
+                gain[k] = match solve_lp(&self.data, &params, Some((&l2, &u2)), Some(basis), f64::INFINITY) {
+                    Ok(c) if c.status == LpStatus::Infeasible => big,
+                    Ok(c) if c.status == LpStatus::Optimal => {
+                        if target.is_some_and(|t| c.obj >= t) {
+                            big
+                        } else {
+                            (c.obj - z).max(0.0)
+                        }
+                    }
+                    _ => 0.0,
+                };
+            }
+            let score = gain[0].max(1e-6) * gain[1].max(1e-6);
+            if score > best.0 {
+                best = (score, j);
+            }
+        }
+        Some(best.1)
     }
 
     /// The constraint index providing the node's lower (`upper = false`)
