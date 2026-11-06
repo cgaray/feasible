@@ -38,6 +38,7 @@ mod error;
 #[cfg(feature = "exact")]
 pub mod exact;
 mod fj;
+mod iis;
 pub mod io;
 mod ipm;
 mod lpdata;
@@ -56,6 +57,7 @@ mod symmetry;
 pub use error::Error;
 #[cfg(feature = "exact")]
 pub use exact::{BigInt, BigRational, ExactOutcome, ExactSolution, ExactStats, InfeasibilityCertificate, UnboundedCertificate};
+pub use iis::{Iis, IisMember};
 pub use model::{Constr, IntoBounds, LinExpr, Model, Sense, Var};
 pub use solution::{
     Basis, BasisStatus, Branching, Interrupt, Limit, Method, NodeSelection, Options, Outcome, Progress, ProgressCallback,

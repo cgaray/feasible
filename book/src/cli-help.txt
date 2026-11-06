@@ -3,6 +3,8 @@ feasible: solve linear and mixed-integer programs
 USAGE:
     feasible [solve] FILE [OPTIONS]     solve a model (the default command)
     feasible info FILE                  print the model's size and structure
+    feasible iis FILE                   explain an infeasible model: a minimal set
+                                        of constraints and bounds that conflict
     feasible convert IN OUT             convert between MPS and LP files
 
 FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed

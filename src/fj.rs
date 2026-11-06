@@ -124,7 +124,9 @@ pub(crate) fn feasibility_jump(
                 }
             }
             ends.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut v = lo[j];
+            // (with no finite lower bound, start from the current value: a
+            // column without lower ends would otherwise jump to -infinity)
+            let mut v = if lo[j].is_finite() { lo[j] } else { x[j] };
             for &(e, wt) in &ends {
                 if slope >= 0.0 {
                     break;
@@ -136,7 +138,7 @@ pub(crate) fn feasibility_jump(
             let cands: [f64; 2] = if model.cols[j].integer { [v.floor().max(lo[j]), v.ceil().min(hi[j])] } else { [v, v] };
             let now = cost_at(j, x[j], &x, &act, &w);
             for c in cands {
-                if (c - x[j]).abs() < 1e-12 {
+                if !c.is_finite() || (c - x[j]).abs() < 1e-12 {
                     continue;
                 }
                 let gain = now - cost_at(j, c, &x, &act, &w);

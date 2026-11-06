@@ -72,6 +72,50 @@ struct Path {
     parent: Option<std::sync::Arc<Path>>,
 }
 
+impl Drop for Path {
+    /// Unlink iteratively: the default recursive drop of a long path (deep
+    /// dives on an unbounded integer lattice) overflows the stack.
+    fn drop(&mut self) {
+        let mut next = self.parent.take();
+        while let Some(p) = next {
+            next = match std::sync::Arc::try_unwrap(p) {
+                Ok(mut inner) => inner.parent.take(),
+                Err(_) => None, // still shared: another path keeps it
+            };
+        }
+    }
+}
+
+/// Whether an equality row over integer columns with integral coefficients
+/// has a right-hand side that is not a multiple of the coefficients' gcd
+/// (e.g. `3x + 3y = 2`): no integer point satisfies it, but with unbounded
+/// columns the search tree would never end.
+fn lattice_infeasible(model: &Model) -> bool {
+    fn gcd(a: u64, b: u64) -> u64 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let integral = |v: f64| v.is_finite() && v.abs() < 1e15 && v.fract() == 0.0;
+    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); model.rows.len()];
+    for (j, col) in model.cols.iter().enumerate() {
+        for &(i, a) in &col.coefs {
+            rows[i].push((j, a));
+        }
+    }
+    rows.iter().zip(&model.rows).any(|(row, r)| {
+        if r.lb != r.ub || !integral(r.lb) || row.is_empty() {
+            return false;
+        }
+        let mut g = 0u64;
+        for &(j, a) in row {
+            if !model.cols[j].integer || !integral(a) {
+                return false;
+            }
+            g = gcd(g, a.abs() as u64);
+        }
+        g > 1 && !(r.lb.abs() as u64).is_multiple_of(g)
+    })
+}
+
 /// Maximum number of stored conflict constraints.
 const MAX_CONFLICTS: usize = 5000;
 
@@ -910,6 +954,9 @@ impl<'a> std::ops::Deref for Worker<'a> {
 }
 
 pub(crate) fn solve(model: &Model, data: &LpData, opts: &Options, params: &LpParams, start: Instant) -> Result<Outcome, Error> {
+    if lattice_infeasible(model) {
+        return Ok(Outcome::Infeasible);
+    }
     // Formulation symmetry: detected before the cut loop; the fixings it
     // implies at the root tighten the searched model (binaries are never
     // scaled, so the internal bounds are set directly).
@@ -3132,6 +3179,9 @@ impl<'a> Worker<'a> {
             let seed = 0x9E37_79B9 ^ (self.id as u64) ^ (round << 32);
             let abort = || self.sh.finished.load(AO::Relaxed) || self.sh.stopping.load(AO::Relaxed);
             let Some(x) = crate::fj::feasibility_jump(&model, deadline, 20_000_000, seed, &abort) else { return };
+            if x.iter().any(|v| !v.is_finite()) {
+                return;
+            }
             // complete the point: fix the integers, solve the LP over the rest
             let mut sub = self.orig.clone();
             for j in 0..self.n {

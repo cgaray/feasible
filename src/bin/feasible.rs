@@ -16,6 +16,8 @@ feasible: solve linear and mixed-integer programs
 USAGE:
     feasible [solve] FILE [OPTIONS]     solve a model (the default command)
     feasible info FILE                  print the model's size and structure
+    feasible iis FILE                   explain an infeasible model: a minimal set
+                                        of constraints and bounds that conflict
     feasible convert IN OUT             convert between MPS and LP files
 
 FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed
@@ -84,6 +86,7 @@ fn run() -> Result<ExitCode, String> {
     match args.first().map(String::as_str) {
         Some("info") => return info(&args[1..]),
         Some("convert") => return convert(&args[1..]),
+        Some("iis") => return iis(&args[1..]),
         Some("solve") => {
             args.remove(0);
         }
@@ -549,6 +552,9 @@ fn print_human(outcome: &Outcome, status: &str, solve_time: f64) {
         None => {
             println!("  {icon} {label}");
             println!("    {}", s.dim(&human_time(solve_time)));
+            if matches!(outcome, Outcome::Infeasible) {
+                println!("    {}", s.dim("run `feasible iis FILE` to see which constraints conflict"));
+            }
         }
     }
 }
@@ -647,6 +653,78 @@ fn info(args: &[String]) -> Result<ExitCode, String> {
     range("costs", &mut model.vars().map(|v| model.obj(v)));
     range("bounds", &mut model.vars().flat_map(|v| <[f64; 2]>::from(model.bounds(v))));
     range("rhs", &mut model.constrs().flat_map(|c| <[f64; 2]>::from(model.constr_bounds(c))));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn iis(args: &[String]) -> Result<ExitCode, String> {
+    let (file, secs) = match args {
+        [f] => (f, None),
+        [f, flag, t] | [flag, t, f] if flag == "-t" || flag == "--time-limit" => {
+            (f, Some(t.parse::<f64>().map_err(|_| format!("invalid value for {flag}: {t}"))?))
+        }
+        _ => return Err("usage: feasible iis FILE [--time-limit SECS]".into()),
+    };
+    let model = read_model(file, false)?;
+    let s = Style::stdout();
+    let mut opts = Options::default();
+    if let Some(t) = secs {
+        opts = opts.time_limit(Duration::from_secs_f64(t));
+    }
+    let t0 = Instant::now();
+    let iis = model.compute_iis(&opts).map_err(|e| e.to_string())?;
+    let Some(iis) = iis else {
+        println!("{} {file} is feasible: nothing to explain", s.green("✓"));
+        return Ok(ExitCode::SUCCESS);
+    };
+    println!(
+        "{} {}  {}",
+        s.red("✗"),
+        s.bold(&if iis.members.len() == 1 {
+            "infeasible: this constraint cannot hold".to_string()
+        } else {
+            format!("infeasible: these {} cannot all hold", iis.members.len())
+        }),
+        s.dim(&format!("({}{})", human_time(t0.elapsed().as_secs_f64()), if iis.minimal { "" } else { ", not proven minimal" }))
+    );
+    let num = |v: f64| sig_num(v, 9);
+    for m in &iis.members {
+        match *m {
+            feasible::IisMember::Constr(c) => {
+                let name = model.constr_name(c).map(str::to_string).unwrap_or_else(|| format!("r{}", c.index()));
+                let mut terms = String::new();
+                let row: Vec<(feasible::Var, f64)> =
+                    model.vars().filter_map(|v| model.column(v).find(|&(r, _)| r == c).map(|(_, a)| (v, a))).collect();
+                for (k, (v, a)) in row.iter().enumerate() {
+                    let sign = if *a < 0.0 {
+                        "- "
+                    } else if k > 0 {
+                        "+ "
+                    } else {
+                        ""
+                    };
+                    let coef = if a.abs() == 1.0 { String::new() } else { format!("{} ", num(a.abs())) };
+                    terms.push_str(&format!("{sign}{coef}{} ", var_name(&model, *v)));
+                }
+                let (l, u) = model.constr_bounds(c);
+                let rel = match (l.is_finite(), u.is_finite()) {
+                    (true, true) if l == u => format!("= {}", num(l)),
+                    (true, true) => format!("in [{}, {}]", num(l), num(u)),
+                    (false, true) => format!("<= {}", num(u)),
+                    _ => format!(">= {}", num(l)),
+                };
+                println!("  {:<14} {}{rel}", s.bold(&name), terms);
+            }
+            feasible::IisMember::Lower(v) => {
+                println!("  {:<14} {} >= {}", s.dim("bound"), var_name(&model, v), num(model.bounds(v).0))
+            }
+            feasible::IisMember::Upper(v) => {
+                println!("  {:<14} {} <= {}", s.dim("bound"), var_name(&model, v), num(model.bounds(v).1))
+            }
+        }
+    }
+    if model.has_integers() {
+        println!("  {}", s.dim("(with the integrality of the integer variables)"));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
