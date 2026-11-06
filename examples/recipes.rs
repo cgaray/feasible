@@ -17,6 +17,7 @@ fn main() {
     lateness();
     either_or();
     piecewise_cost();
+    volume_discount();
     soft_constraint();
     println!("all recipes solved");
 }
@@ -89,6 +90,35 @@ fn piecewise_cost() {
     // ANCHOR_END: piecewise
     let sol = solve(&m);
     assert!((sol.objective() - (50.0 * 2.0 + 20.0 * 3.0)).abs() < 1e-6);
+}
+
+/// A non-convex piecewise-linear cost (volume discounts), with the
+/// incremental formulation: locally ideal, so its LP relaxation is as strong
+/// as possible (Vielma 2015, "Mixed Integer Linear Programming Formulation
+/// Techniques", section 6).
+fn volume_discount() {
+    // ANCHOR: volume_discount
+    // unit price 5 up to 40 units, 3 from 40 to 100, 2 above 100 (up to 200)
+    let breaks = [0.0, 40.0, 100.0, 200.0];
+    let price = [5.0, 3.0, 2.0];
+    let mut m = Model::new(Sense::Minimize);
+    // delta[i]: amount bought in segment i
+    let delta: Vec<Var> = (0..3).map(|i| m.add_var(0.0..=(breaks[i + 1] - breaks[i]), price[i])).collect();
+    // full[i] = 1: segment i is used up, so segment i + 1 may be used
+    let full: Vec<Var> = (0..2).map(|_| m.add_bin_var(0.0)).collect();
+    for i in 0..2 {
+        let len = breaks[i + 1] - breaks[i];
+        let next = breaks[i + 2] - breaks[i + 1];
+        m.add_constr(delta[i] - len * full[i], 0.0..); // full[i] => segment i full
+        m.add_constr(delta[i + 1] - next * full[i], ..=0.0); // segment i + 1 only if segment i is full
+    }
+    let bought = m.add_var(0.0.., 0.0);
+    m.add_constr(delta.iter().copied().sum::<LinExpr>() - bought, 0.0);
+    m.add_constr(LinExpr::from(bought), 120.0..); // need at least 120 units
+    // ANCHOR_END: volume_discount
+    let sol = solve(&m);
+    // 40 * 5 + 60 * 3 + 20 * 2
+    assert!((sol.objective() - 420.0).abs() < 1e-6, "{}", sol.objective());
 }
 
 /// A soft constraint: allowed to be violated at a price.

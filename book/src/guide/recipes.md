@@ -32,6 +32,8 @@ One binary chooses which constraint is enforced; the other is relaxed by its lar
 
 The same pattern gives "at least k of n constraints" (n binaries summing to at least k) and "if this then that" (relax the second constraint when the first one's binary is 0).
 
+Big-M disjunctions are easy to write but weak: the LP relaxation can satisfy both relaxed constraints with a fractional binary. When the alternatives are polyhedra with known bounds, the extended (Balas) formulation, which gives each alternative its own copy of the variables scaled by its binary, is as strong as possible, at the price of more variables; it pays off when the disjunction is central to the model.
+
 ## Piecewise-linear costs
 
 A cost that changes slope with volume is a sum of segment variables, each bounded by its segment's length.
@@ -40,7 +42,13 @@ A cost that changes slope with volume is a sum of segment variables, each bounde
 {{#include ../../../examples/recipes.rs:piecewise}}
 ```
 
-With increasing slopes (convex costs) this is all it takes. With decreasing slopes (volume discounts) the solver would fill the cheap later segment first, so each segment needs a binary that forces the previous one to be full.
+With increasing slopes (convex costs) this is all it takes. With decreasing slopes (volume discounts) the solver would fill the cheap later segment first, so each segment needs a binary that forces the previous one to be full. The *incremental* formulation does this with one binary per breakpoint:
+
+```rust,noplayground
+{{#include ../../../examples/recipes.rs:volume_discount}}
+```
+
+It is *locally ideal*: every vertex of its LP relaxation already satisfies the integrality requirements, so the solver gets the strongest possible bound from it. The textbook alternative (a weight per breakpoint, with binaries choosing the active segment) is much weaker. Vielma's survey [*Mixed Integer Linear Programming Formulation Techniques*](https://juan-pablo-vielma.github.io/publications/Mixed-Integer-Linear-Programming-Formulation-Techniques.pdf) (SIAM Review, 2015) compares the options, including logarithmic formulations that need only log₂(segments) binaries.
 
 ## Soft constraints: violations at a price
 

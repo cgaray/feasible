@@ -3589,8 +3589,21 @@ impl<'a> Worker<'a> {
                 self.push(second);
                 None
             }
-            NodeSelection::DepthFirst | NodeSelection::Hybrid => {
+            NodeSelection::DepthFirst => {
                 self.push(second);
+                Some(first)
+            }
+            NodeSelection::Hybrid => {
+                self.push(second);
+                let q: f64 = std::env::var("XP_PLUNGE_Q").ok().and_then(|v| v.parse().ok()).unwrap_or(f64::INFINITY);
+                let zi = self.z_inc();
+                if q.is_finite() && zi.is_finite() {
+                    let best = self.sh.pool.lock().unwrap().min_bound().min(first.bound);
+                    if first.bound - best > q * (zi - best) {
+                        self.push(first);
+                        return Ok(None);
+                    }
+                }
                 Some(first)
             }
         })
