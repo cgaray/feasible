@@ -31,8 +31,12 @@ The certificates follow the VIPR 1.0 specification, so the VIPR project's own C+
 
 ## How the proof is built
 
-The model is first solved as usual. A separate, deliberately simple branch-and-bound then re-proves the result with only steps the format can express: LP bounds, branching and unsplitting. Presolve, cutting planes, conflict learning and heuristics take no part, so the proof does not depend on them being correct. At each leaf, the duals of the optimal basis are computed exactly (rational arithmetic) from the LP's basis, so that the combination of rows and bounds equals the objective exactly; infeasible nodes get an exact Farkas proof from the basis of an elastic LP.
+The model is first solved as usual. A separate, deliberately simple branch-and-bound then re-proves the result with only steps the format can express, so the proof does not depend on the fast solver's presolve, conflict learning or heuristics being correct:
+
+- **Cutting planes**: a few rounds of Gomory cuts at the root, each certified from the split it comes from (`x_j <= k` or `x_j >= k + 1`): on each side an LP proves the cut, and the two sides are unsplit. The cut's right-hand side is the weaker of the two proven values, so it is exactly valid even if the floating-point cut was not.
+- **Leaves**: the duals of the node LP's optimal basis are computed exactly (rational arithmetic), so the combination of rows and bounds equals the objective exactly; the few round-off mismatches no bound can absorb are repaired exactly. Infeasible nodes get a Farkas proof from the basis of an elastic LP.
+- **Branching**: strong branching chooses the variable; the certificate records the branching as two assumptions and unsplits them.
+
+On the MIPLIB test set, small models certify in seconds (p0201 exactly optimal in 1 s, khb05250 in 25 nodes); hard ones can take far longer than the solve, since the proof search has only these cuts. `Options::node_limit` bounds it.
 
 Numbers are read as the decimals they were written as (0.9 is 9/10, not the nearest binary fraction), so models with decimal data keep their exact solutions.
-
-Because the proof search has no cuts, it can take far longer than the solve on hard models; `Options::node_limit` bounds it.
