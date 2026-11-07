@@ -52,6 +52,19 @@ fn random_model(rng: &mut Rng) -> Model {
             _ => m.add_constr(e, b..),
         };
     }
+    if rng.int(0, 3) == 0 {
+        // the objective as one column defined by an equality over the
+        // integers (on a lattice of step 5/2 here)
+        let z = m.add_var(-1000.0..=1000.0, if sense == Sense::Minimize { 1.0 } else { -1.0 });
+        let mut e = LinExpr::from(z);
+        for (k, &v) in x.iter().enumerate() {
+            m.set_obj(v, 0.0);
+            if k % 3 != 2 {
+                e.add_term(v, -(rng.int(-4, 4) as f64) * 2.5);
+            }
+        }
+        m.add_constr(e, rng.int(-3, 3) as f64 / 2.0);
+    }
     m
 }
 
@@ -68,7 +81,7 @@ fn random_certificates_pass_the_checker() {
     let dir = std::env::temp_dir().join(format!("feasible-vipr-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut rng = Rng(0x5eed_cafe_f00d_d00d);
-    let (mut optimal, mut infeasible) = (0, 0);
+    let (mut optimal, mut infeasible, mut through_row) = (0, 0, 0);
     for trial in 0..120 {
         let model = random_model(&mut rng);
         let path = dir.join(format!("t{trial}.vipr"));
@@ -89,6 +102,8 @@ fn random_certificates_pass_the_checker() {
         // a claim one unit stronger than proven must be rejected
         if let Outcome::Optimal(_) = outcome {
             let text = std::fs::read_to_string(&path).unwrap();
+            // rounding through the equality that defines the objective
+            through_row += usize::from(text.contains("{ rnd 2 "));
             let line = text.lines().find(|l| l.starts_with("RTP range")).unwrap().to_string();
             let parts: Vec<&str> = line.split_whitespace().collect();
             let shift = |v: &str, d: i64| {
@@ -107,6 +122,6 @@ fn random_certificates_pass_the_checker() {
         }
     }
     std::fs::remove_dir_all(&dir).ok();
-    eprintln!("checked {optimal} optimal and {infeasible} infeasible certificates");
-    assert!(optimal >= 30 && infeasible >= 10, "{optimal} optimal, {infeasible} infeasible");
+    eprintln!("checked {optimal} optimal ({through_row} on a row-defined lattice) and {infeasible} infeasible certificates");
+    assert!(optimal >= 30 && infeasible >= 10 && through_row >= 3, "{optimal} optimal, {infeasible} infeasible, {through_row}");
 }

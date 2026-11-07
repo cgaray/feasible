@@ -139,6 +139,14 @@ struct Certifier<'a> {
     pc_cnt: Vec<[u32; 2]>,
 }
 
+/// See `Certifier::objective_lattice`: `w` the integer coefficients, `row`
+/// the defining equality `(constraint index, multiplier, rhs)`.
+struct Lattice {
+    step: Q,
+    w: Vec<(usize, Q)>,
+    row: Option<(usize, Q, Q)>,
+}
+
 impl<'a> Certifier<'a> {
     fn new(model: &'a Model, opts: &'a Options) -> Self {
         let n = model.num_vars();
@@ -512,8 +520,57 @@ impl<'a> Certifier<'a> {
         self.con.len() + self.der.len()
     }
 
-    fn integral_objective(&self) -> bool {
-        self.model.cols.iter().all(|c| c.obj == 0.0 || (c.integer && c.obj.fract() == 0.0))
+    /// The objective's lattice, if its values at integer points lie on one:
+    /// `c x = step * (w x) + const` with integer `w` on integer columns,
+    /// read directly or through an equality row that defines a single
+    /// objective column (`z = sum a_i x_i + b`). `row` is the equality's
+    /// constraint index and the multiplier that eliminates `z` from
+    /// `c x / step`.
+    fn objective_lattice(&self) -> Option<Lattice> {
+        let cols = &self.model.cols;
+        let gcd_all = |v: &[(usize, Q)]| -> Option<Q> {
+            let (mut num, mut den) = (num_bigint::BigInt::zero(), num_bigint::BigInt::one());
+            for (_, a) in v {
+                num = num_integer::Integer::gcd(&num, a.numer());
+                den = num_integer::Integer::lcm(&den, a.denom());
+            }
+            (!num.is_zero()).then(|| Q::new(num, den))
+        };
+        let obj: Vec<(usize, Q)> = (0..cols.len()).filter(|&j| cols[j].obj != 0.0).map(|j| (j, q(cols[j].obj))).collect();
+        if obj.iter().all(|&(j, _)| cols[j].integer) {
+            let step = gcd_all(&obj)?;
+            let w = obj.iter().map(|(j, a)| (*j, a / &step)).collect();
+            return Some(Lattice { step, w, row: None });
+        }
+        let [(z, c0)] = obj.as_slice() else { return None };
+        // an equality row through z whose other entries are integer columns
+        'rows: for &(i, az) in &cols[*z].coefs {
+            let (l, u) = (self.model.rows[i].lb, self.model.rows[i].ub);
+            if l != u || !l.is_finite() || az == 0.0 {
+                continue;
+            }
+            let mut terms = Vec::new();
+            for (j, c) in cols.iter().enumerate() {
+                if j == *z {
+                    continue;
+                }
+                if let Some(&(_, a)) = c.coefs.iter().find(|e| e.0 == i) {
+                    if !c.integer {
+                        continue 'rows;
+                    }
+                    terms.push((j, q(a)));
+                }
+            }
+            let (az, b) = (q(az), q(l));
+            // c0 z = -(c0/az) sum a_i x_i + (c0/az) b
+            let r = c0 / &az;
+            let u: Vec<(usize, Q)> = terms.iter().map(|(j, a)| (*j, -(&r * a))).collect();
+            let step = gcd_all(&u)?;
+            let w = u.iter().map(|(j, a)| (*j, a / &step)).collect();
+            let nu = -(&r / &step);
+            return Some(Lattice { step, w, row: Some((self.row_ge[i]?, nu, b)) });
+        }
+        None
     }
 
     fn certify_optimal(&mut self, x: &[f64]) -> Result<String, Error> {
@@ -523,8 +580,18 @@ impl<'a> Certifier<'a> {
         let z = num_traits::ToPrimitive::to_f64(&zq).unwrap_or(f64::NAN);
         // internal (minimization) objective value and the target bound
         let zi = self.sign * (z - self.model.obj_offset());
-        let integral = self.integral_objective();
-        let target = if integral { zi - 1.0 + 1e-6 } else { zi - self.opts.mip_gap.max(1e-9) * zi.abs().max(1.0) };
+        // on a lattice of step F the bound only has to pass the point below
+        // the optimum (rounded up after the search), when that is no
+        // stricter than the gap (or F >= 1)
+        let slack = self.opts.mip_gap.max(1e-9) * zi.abs().max(1.0);
+        let lattice = self.objective_lattice().filter(|l| {
+            let f = num_traits::ToPrimitive::to_f64(&l.step).unwrap_or(0.0);
+            f >= slack.min(1.0)
+        });
+        let target = match &lattice {
+            Some(l) => zi - num_traits::ToPrimitive::to_f64(&l.step).unwrap_or(0.0) * (1.0 - 1e-6),
+            None => zi - slack,
+        };
         self.implied_bounds();
         self.root_cuts(CUT_ROUNDS)?;
         let lbs: Vec<f64> = self.data.lb[self.data.m..].to_vec();
@@ -535,21 +602,39 @@ impl<'a> Certifier<'a> {
         let off = q(self.model.obj_offset());
         let mut proven_internal = q(target);
         let mut last = root;
-        if integral {
-            // round the internal bound up: OBJ >= ceil (min), <= floor (max)
-            let up = q(target).ceil();
-            let (sense, rhs) = self.objective_constraint(&up);
+        if let Some(l) = lattice {
+            // (c/F) x + nu * row = w x >= T/F + nu b, rounded; then back:
+            // F * (w x) - F nu * row = c x
+            let (sense, t_model) = self.objective_constraint(&q(target));
+            let (row_idx, nu, b) = match &l.row {
+                Some((i, nu, b)) => (Some(*i), nu.clone(), b.clone()),
+                None => (None, Q::zero(), Q::zero()),
+            };
+            let r = &t_model / &l.step + &nu * &b;
+            let r = if sense == 'G' { r.ceil() } else { r.floor() };
             let idx = self.next_index();
-            self.der.push(Line {
-                name: "round".into(),
-                sense,
-                rhs,
-                coefs: None,
-                reason: format!("rnd 1 {last} 1"),
-                refs: vec![last],
-            });
-            last = idx;
-            proven_internal = up;
+            let mut reason = format!("rnd {} {last} {}", 1 + usize::from(row_idx.is_some()), fmt(&(Q::one() / &l.step)));
+            let mut refs = vec![last];
+            if let Some(i) = row_idx {
+                let _ = write!(reason, " {i} {}", fmt(&nu));
+                refs.push(i);
+            }
+            self.der.push(Line { name: "round".into(), sense, rhs: r.clone(), coefs: Some(l.w.clone()), reason, refs });
+            let model_bound = &l.step * &r - &l.step * &nu * &b;
+            if !l.step.is_one() || row_idx.is_some() {
+                let back = self.next_index();
+                let mut reason = format!("lin {} {idx} {}", 1 + usize::from(row_idx.is_some()), fmt(&l.step));
+                let mut refs = vec![idx];
+                if let Some(i) = row_idx {
+                    let _ = write!(reason, " {i} {}", fmt(&-(&l.step * &nu)));
+                    refs.push(i);
+                }
+                self.der.push(Line { name: "lattice".into(), sense, rhs: model_bound.clone(), coefs: None, reason, refs });
+                last = back;
+            } else {
+                last = idx;
+            }
+            proven_internal = if self.sign > 0.0 { model_bound } else { -model_bound };
         }
         let _ = last;
         // claim: model objective (with offset) in [lb, ub]
@@ -713,11 +798,20 @@ impl<'a> Certifier<'a> {
         // numerical trouble from the warm start: retry from scratch
         let r = match solve_lp(&self.data, &self.params, Some((&lb, &ub)), basis.as_deref(), f64::INFINITY) {
             Ok(r) => r,
-            Err(_) => solve_lp(&self.data, &self.params, Some((&lb, &ub)), None, f64::INFINITY)?,
+            Err(_) => match solve_lp(&self.data, &self.params, Some((&lb, &ub)), None, f64::INFINITY) {
+                Ok(r) => r,
+                // still failing: split blindly
+                Err(e) => return self.blind_split(lb, ub, asm_lo, asm_up, target, e),
+            },
         };
         let m = self.data.m;
         match r.status {
-            LpStatus::Infeasible => return self.leaf_infeasible(&lb, &ub, asm_lo, asm_up, target),
+            LpStatus::Infeasible => {
+                return match self.leaf_infeasible(&lb, &ub, asm_lo, asm_up, target) {
+                    Ok(idx) => Ok(idx),
+                    Err(e) => self.blind_split(lb, ub, asm_lo, asm_up, target, e),
+                };
+            }
             LpStatus::Optimal => {}
             _ => return Err(Error::Unsupported("certificate: node LP neither optimal nor infeasible".into())),
         }
@@ -778,6 +872,50 @@ impl<'a> Certifier<'a> {
         };
         // (an integral value at the upper bound is split below it)
         let k = if x[j].floor() >= ub[j] { ub[j] - 1.0 } else { x[j].floor() };
+        self.split(j, k, lb, ub, asm_lo, asm_up, target, Some(r.stat))
+    }
+
+    /// Split the widest unfixed integer domain without LP guidance (when
+    /// the node's LPs fail numerically): any split is a valid proof step,
+    /// and the children's LPs differ. `err` is returned if every integer is
+    /// fixed.
+    fn blind_split(
+        &mut self,
+        lb: Vec<f64>,
+        ub: Vec<f64>,
+        asm_lo: &mut Vec<(usize, usize)>,
+        asm_up: &mut Vec<(usize, usize)>,
+        target: Option<f64>,
+        err: Error,
+    ) -> Result<usize, Error> {
+        let Some(j) = (0..self.n())
+            .filter(|&k| self.model.cols[k].integer && lb[k] < ub[k])
+            .max_by(|&a, &b| (ub[a] - lb[a]).total_cmp(&(ub[b] - lb[b])))
+        else {
+            return Err(err);
+        };
+        let k = match (lb[j].is_finite(), ub[j].is_finite()) {
+            (true, true) => ((lb[j] + ub[j]) / 2.0).floor(),
+            (true, false) => lb[j],
+            _ => ub[j] - 1.0,
+        };
+        self.split(j, k, lb, ub, asm_lo, asm_up, target, None)
+    }
+
+    /// Branch on `x_j <= k | x_j >= k + 1` and combine the children's
+    /// proofs with an unsplit.
+    #[allow(clippy::too_many_arguments)]
+    fn split(
+        &mut self,
+        j: usize,
+        k: f64,
+        lb: Vec<f64>,
+        ub: Vec<f64>,
+        asm_lo: &mut Vec<(usize, usize)>,
+        asm_up: &mut Vec<(usize, usize)>,
+        target: Option<f64>,
+        basis: Option<Vec<St>>,
+    ) -> Result<usize, Error> {
         let one = Q::from_integer(1.into());
         // left: x_j <= k
         let a_left = self.next_index();
@@ -792,7 +930,7 @@ impl<'a> Certifier<'a> {
         let (mut lb2, mut ub2) = (lb.clone(), ub.clone());
         ub2[j] = k;
         asm_up.push((j, a_left));
-        let left = self.bnb(lb.clone(), ub2, asm_lo, asm_up, target, Some(r.stat.clone()))?;
+        let left = self.bnb(lb.clone(), ub2, asm_lo, asm_up, target, basis.clone())?;
         asm_up.pop();
         // right: x_j >= k + 1
         let a_right = self.next_index();
@@ -806,7 +944,7 @@ impl<'a> Certifier<'a> {
         });
         lb2[j] = k + 1.0;
         asm_lo.push((j, a_right));
-        let right = self.bnb(lb2, ub, asm_lo, asm_up, target, Some(r.stat.clone()))?;
+        let right = self.bnb(lb2, ub, asm_lo, asm_up, target, basis)?;
         asm_lo.pop();
         // unsplit
         let idx = self.next_index();
@@ -839,7 +977,7 @@ impl<'a> Certifier<'a> {
         t: f64,
     ) -> Result<Option<usize>, Error> {
         let orig = LpData::from_model(self.model);
-        let r = solve_lp(&orig, &self.params, Some((lb, ub)), None, f64::INFINITY)?;
+        let Ok(r) = solve_lp(&orig, &self.params, Some((lb, ub)), None, f64::INFINITY) else { return Ok(None) };
         if r.status != LpStatus::Optimal {
             return Ok(None);
         }
