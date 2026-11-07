@@ -36,19 +36,16 @@ def num(tok):
 
 
 class Tokens:
-    def __init__(self, text):
-        self.toks = []
-        for line in text.splitlines():
-            if line.lstrip().startswith("%"):
-                continue
-            self.toks.extend(line.split())
-        self.pos = 0
+    """Whitespace-separated tokens, read lazily (certificates can be large);
+    lines starting with % are comments."""
+
+    def __init__(self, lines):
+        self.gen = (t for line in lines if not line.lstrip().startswith("%") for t in line.split())
 
     def next(self):
-        if self.pos >= len(self.toks):
+        t = next(self.gen, None)
+        if t is None:
             raise Invalid("unexpected end of certificate")
-        t = self.toks[self.pos]
-        self.pos += 1
         return t
 
     def int(self):
@@ -127,8 +124,8 @@ def combine(cons, pairs):
     return sense, rhs, coefs
 
 
-def check(text):
-    tk = Tokens(text)
+def check(lines):
+    tk = Tokens(lines)
     tk.expect("VER")
     ver = tk.next()
     if not ver.startswith("1."):
@@ -203,6 +200,9 @@ def check(text):
 
     tk.expect("DER")
     d = tk.int()
+    # derived constraints are dropped after their last use (as stated by
+    # the certificate; a later reference to a dropped one is an error)
+    drop_at = {}
     for k in range(d):
         idx = m + k
         name, s, b, a = read_constraint(tk, obj)
@@ -265,10 +265,20 @@ def check(text):
         tk.expect("}")
         last = tk.int()
         cons.append((s, b, a, asm))
-        # (constraints are not discarded here: memory is not an issue at this scale)
+        if k < d - 1:
+            if last < 0:
+                cons[idx] = None
+            elif last <= idx:
+                raise Invalid(f"{name}: last use {last} precedes the constraint")
+            else:
+                drop_at.setdefault(last, []).append(idx)
+        for i in drop_at.pop(idx, ()):
+            cons[i] = None
 
     if d == 0:
         raise Invalid("no derivations")
+    if cons[-1] is None:
+        raise Invalid("the final constraint was dropped")
     s, b, a, asm = cons[-1]
     if asm:
         raise Invalid(f"the final constraint still depends on assumptions {sorted(asm)}")
@@ -288,10 +298,9 @@ def main():
     if len(sys.argv) != 2:
         print(__doc__.strip().splitlines()[2])
         return 2
-    with open(sys.argv[1]) as f:
-        text = f.read()
     try:
-        claim, best, d = check(text)
+        with open(sys.argv[1]) as f:
+            claim, best, d = check(f)
     except (Invalid, ValueError, ZeroDivisionError) as e:
         print(f"INVALID: {e}")
         return 1

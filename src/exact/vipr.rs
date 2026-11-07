@@ -53,6 +53,19 @@ fn q(v: f64) -> Q {
     if neg { -r } else { r }
 }
 
+/// Sends written bytes to the caller's thread (see `write_certificate`).
+struct Chunks(std::sync::mpsc::SyncSender<Vec<u8>>);
+
+impl Write for Chunks {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.send(buf.to_vec()).map_err(|_| std::io::Error::other("certificate receiver gone"))?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// One constraint of the certificate, in "sense rhs coefs" form.
 struct Line {
     name: String,
@@ -84,29 +97,39 @@ impl Model {
     /// (relative; exactly optimal when the objective is integral); for an
     /// infeasible one that no solution exists.
     ///
-    /// The proof is a separate, simple branch-and-bound without cuts, so it
-    /// can take much longer than the solve itself on hard models;
+    /// The proof is a separate branch-and-bound (with certified root cuts),
+    /// so it can take much longer than the solve itself on hard models;
     /// `opts.node_limit` bounds it.
     pub fn write_certificate(&self, opts: &Options, mut out: impl Write) -> Result<(Outcome, CertificateStats), Error> {
         let outcome = self.solve(opts)?;
-        // the certifying search recurses once per tree level: a big stack
-        let (text, stats) = std::thread::scope(|s| {
-            std::thread::Builder::new()
+        // the certifying search recurses once per tree level: a big stack;
+        // the certificate streams back in chunks (it can be gigabytes)
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+        let stats = std::thread::scope(|s| {
+            let worker = std::thread::Builder::new()
                 .stack_size(1 << 30)
                 .spawn_scoped(s, || {
                     let mut c = Certifier::new(self, opts);
-                    let text = match &outcome {
-                        Outcome::Optimal(sol) => c.certify_optimal(sol.values())?,
-                        Outcome::Infeasible => c.certify_infeasible()?,
+                    let mut w = std::io::BufWriter::with_capacity(1 << 20, Chunks(tx));
+                    match &outcome {
+                        Outcome::Optimal(sol) => c.certify_optimal(sol.values(), &mut w)?,
+                        Outcome::Infeasible => c.certify_infeasible(&mut w)?,
                         _ => return Err(Error::Unsupported("certificates need an optimal or infeasible result".into())),
                     };
-                    Ok((text, c.stats))
+                    w.flush()?;
+                    Ok(c.stats)
                 })
-                .expect("spawn certifier")
-                .join()
-                .expect("certifier panicked")
+                .expect("spawn certifier");
+            let mut written: std::io::Result<()> = Ok(());
+            for chunk in rx {
+                if written.is_ok() {
+                    written = out.write_all(&chunk);
+                }
+            }
+            let stats = worker.join().expect("certifier panicked")?;
+            written?;
+            Ok::<_, Error>(stats)
         })?;
-        out.write_all(text.as_bytes())?;
         Ok((outcome, stats))
     }
 }
@@ -507,7 +530,7 @@ impl<'a> Certifier<'a> {
                 LpStatus::Optimal => {
                     // the side's bound: float duals (the better of the two
                     // sign conventions), else exact basis duals
-                    let mut found = float_duals(&r.d[..sd.m])
+                    let mut found = float_duals(&r.d[..sd.m], 32)
                         .into_iter()
                         .filter_map(|y| self.derive(&t, &y, &asm_lo, &asm_up))
                         .max_by(|a, b| a.1.cmp(&b.1))
@@ -615,7 +638,7 @@ impl<'a> Certifier<'a> {
         None
     }
 
-    fn certify_optimal(&mut self, x: &[f64]) -> Result<String, Error> {
+    fn certify_optimal(&mut self, x: &[f64], w: &mut impl Write) -> Result<(), Error> {
         let sol = self.exact_solution(x)?;
         let n = self.n();
         let zq: Q = (0..n).map(|j| q(self.model.cols[j].obj) * &sol[j]).sum::<Q>() + q(self.model.obj_offset());
@@ -682,16 +705,16 @@ impl<'a> Certifier<'a> {
         // claim: model objective (with offset) in [lb, ub]
         let bound = if self.sign > 0.0 { proven_internal.clone() + &off } else { -proven_internal.clone() + &off };
         let (lb, ub) = if self.sign > 0.0 { (fmt(&bound), fmt(&zq)) } else { (fmt(&zq), fmt(&bound)) };
-        Ok(self.render(&format!("range {lb} {ub}"), Some(&sol)))
+        Ok(self.render(&format!("range {lb} {ub}"), Some(&sol), w)?)
     }
 
-    fn certify_infeasible(&mut self) -> Result<String, Error> {
+    fn certify_infeasible(&mut self, w: &mut impl Write) -> Result<(), Error> {
         self.implied_bounds();
         self.root_cuts(CUT_ROUNDS)?;
         let lbs: Vec<f64> = self.data.lb[self.data.m..].to_vec();
         let ubs: Vec<f64> = self.data.ub[self.data.m..].to_vec();
         self.bnb(lbs, ubs, &mut Vec::new(), &mut Vec::new(), None, None)?;
-        Ok(self.render("infeas", None))
+        Ok(self.render("infeas", None, w)?)
     }
 
     /// `(sense, rhs)` of the model-objective constraint equivalent to the
@@ -864,7 +887,11 @@ impl<'a> Certifier<'a> {
             // cheapest first: the float duals as the exact binary fractions
             // they are (valid by construction when every mismatch has a
             // bound to absorb it), then repaired, then exact basis duals
-            let ys = float_duals(&r.d[..m]);
+            // (coarse duals first: shorter numbers when they suffice)
+            if let Some(idx) = self.try_bound(&float_duals(&r.d[..m], 12), &lb, &ub, asm_lo, asm_up, t) {
+                return Ok(idx);
+            }
+            let ys = float_duals(&r.d[..m], 32);
             if let Some(idx) = self.try_bound(&ys, &lb, &ub, asm_lo, asm_up, t) {
                 return Ok(idx);
             }
@@ -1332,7 +1359,7 @@ impl<'a> Certifier<'a> {
         }
         let zero: Vec<Q> = vec![Q::zero(); n];
         let farkas = |c: &Self, y: &[Q]| c.derive(&zero, y, asm_lo, asm_up).filter(|(_, b)| b.is_positive());
-        let mut found = float_duals(&r.d[..m]).into_iter().find_map(|y| farkas(self, &y));
+        let mut found = [12, 32].into_iter().flat_map(|bits| float_duals(&r.d[..m], bits)).find_map(|y| farkas(self, &y));
         if found.is_none() {
             // the elastic columns in exact numbers (rarely needed)
             let mut cols: Vec<Vec<(usize, Q)>> = self.work_cols().as_ref().clone();
@@ -1369,39 +1396,38 @@ impl<'a> Certifier<'a> {
         Ok(idx)
     }
 
-    fn render(&mut self, rtp: &str, sol: Option<&[Q]>) -> String {
+    fn render(&mut self, rtp: &str, sol: Option<&[Q]>, s: &mut impl Write) -> std::io::Result<()> {
         self.stats.derivations = self.der.len();
         let n = self.n();
-        let mut s = String::new();
-        let _ = writeln!(s, "% VIPR certificate written by feasible {}", env!("CARGO_PKG_VERSION"));
-        let _ = writeln!(s, "VER 1.0");
-        let _ = writeln!(s, "VAR {n}");
+        writeln!(s, "% VIPR certificate written by feasible {}", env!("CARGO_PKG_VERSION"))?;
+        writeln!(s, "VER 1.0")?;
+        writeln!(s, "VAR {n}")?;
         for j in 0..n {
-            let _ = writeln!(s, "x{j}");
+            writeln!(s, "x{j}")?;
         }
         let ints: Vec<usize> = (0..n).filter(|&j| self.model.cols[j].integer).collect();
-        let _ = writeln!(s, "INT {}", ints.len());
-        let _ = writeln!(s, "{}", ints.iter().map(|j| j.to_string()).collect::<Vec<_>>().join(" "));
+        writeln!(s, "INT {}", ints.len())?;
+        writeln!(s, "{}", ints.iter().map(|j| j.to_string()).collect::<Vec<_>>().join(" "))?;
         let obj: Vec<(usize, Q)> =
             (0..n).filter(|&j| self.model.cols[j].obj != 0.0).map(|j| (j, q(self.model.cols[j].obj))).collect();
-        let _ = writeln!(s, "OBJ {}", if self.sign > 0.0 { "min" } else { "max" });
-        let _ = writeln!(s, "{}", sparse(&obj));
+        writeln!(s, "OBJ {}", if self.sign > 0.0 { "min" } else { "max" })?;
+        writeln!(s, "{}", sparse(&obj))?;
         // (bound constraints of the CON section; derived implied bounds
         // are DER entries)
         let nb = self.glo.iter().chain(&self.gup).filter(|b| b.is_some_and(|i| i < self.con.len())).count();
-        let _ = writeln!(s, "CON {} {nb}", self.con.len());
+        writeln!(s, "CON {} {nb}", self.con.len())?;
         for l in &self.con {
-            let _ = writeln!(s, "{} {} {} {}", l.name, l.sense, fmt(&l.rhs), sparse(l.coefs.as_ref().unwrap()));
+            writeln!(s, "{} {} {} {}", l.name, l.sense, fmt(&l.rhs), sparse(l.coefs.as_ref().unwrap()))?;
         }
-        let _ = writeln!(s, "RTP {rtp}");
+        writeln!(s, "RTP {rtp}")?;
         match sol {
             Some(x) => {
                 let nz: Vec<(usize, Q)> =
                     x.iter().enumerate().filter(|(_, v)| !v.is_zero()).map(|(j, v)| (j, v.clone())).collect();
-                let _ = writeln!(s, "SOL 1\nbest {}", sparse(&nz));
+                writeln!(s, "SOL 1\nbest {}", sparse(&nz))?;
             }
             None => {
-                let _ = writeln!(s, "SOL 0");
+                writeln!(s, "SOL 0")?;
             }
         }
         // last use of every constraint (the checker may drop it after that)
@@ -1412,15 +1438,15 @@ impl<'a> Certifier<'a> {
                 last[r] = (self.con.len() + k) as i64;
             }
         }
-        let _ = writeln!(s, "DER {}", self.der.len());
+        writeln!(s, "DER {}", self.der.len())?;
         for (k, l) in self.der.iter().enumerate() {
             let lhs = match &l.coefs {
                 None => "OBJ".to_string(),
                 Some(c) => sparse(c),
             };
-            let _ = writeln!(s, "{} {} {} {} {{ {} }} {}", l.name, l.sense, fmt(&l.rhs), lhs, l.reason, last[self.con.len() + k]);
+            writeln!(s, "{} {} {} {} {{ {} }} {}", l.name, l.sense, fmt(&l.rhs), lhs, l.reason, last[self.con.len() + k])?;
         }
-        s
+        Ok(())
     }
 }
 
@@ -1562,15 +1588,17 @@ fn solve_sparse(rows: Vec<Vec<(usize, Q)>>, mut rhs: Vec<Q>, n: usize) -> Option
 
 /// The LP's row duals as exact binary fractions, in both sign conventions
 /// (the proof's validity does not depend on which is right).
-/// They are rounded to multiples of 2^-32: any multipliers give a valid
-/// proof, and short fractions keep the rational arithmetic cheap.
-fn float_duals(d: &[f64]) -> Vec<Vec<Q>> {
-    // unreduced k / 2^32: sums over the common denominator need no gcd
-    let scale = num_bigint::BigInt::from(1u64 << 32);
+/// They are rounded to multiples of `2^-bits`: any multipliers give a valid
+/// proof, and short fractions keep the rational arithmetic cheap and the
+/// certificate small.
+fn float_duals(d: &[f64], bits: u32) -> Vec<Vec<Q>> {
+    // unreduced k / 2^bits: sums over the common denominator need no gcd
+    let scale = num_bigint::BigInt::from(1u64 << bits);
+    let f = (1u64 << bits) as f64;
     let y: Vec<Q> = d
         .iter()
         .map(|&v| {
-            let k = (v * 4294967296.0).round();
+            let k = (v * f).round();
             if k == 0.0 || !k.is_finite() {
                 Q::zero()
             } else if k.abs() < 9e18 {
