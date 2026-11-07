@@ -369,9 +369,8 @@ impl<'a> Certifier<'a> {
                         continue;
                     }
                     let cy2 = b - m;
-                    let act: f64 = x.map_or(f64::INFINITY, |x| {
-                        row.iter().map(|&(j, a)| if j == y { cy2 * x[j] } else { a * x[j] }).sum()
-                    });
+                    let act: f64 =
+                        x.map_or(f64::INFINITY, |x| row.iter().map(|&(j, a)| if j == y { cy2 * x[j] } else { a * x[j] }).sum());
                     if act <= b + 1e-6 * (1.0 + b.abs()) {
                         continue;
                     }
@@ -473,7 +472,11 @@ impl<'a> Certifier<'a> {
                 let cmax = |j: usize, a: f64, lo: &[f64], up: &[f64]| if a > 0.0 { a * up[j] } else { a * lo[j] };
                 for &(j, a) in &row {
                     let (c1, c2) = (cmin(j, a, &lo, &up), cmax(j, a, &lo, &up));
-                    if c1.is_finite() { mn += c1 } else { mn_inf += 1 }
+                    if c1.is_finite() {
+                        mn += c1
+                    } else {
+                        mn_inf += 1
+                    }
                     if c2.is_finite() { mx += c2 } else { mx_inf += 1 }
                 }
                 for &(j, a) in &row {
@@ -515,7 +518,11 @@ impl<'a> Certifier<'a> {
                             continue;
                         }
                         if let Some(b) = self.derive_bound(i, j, a, upper) {
-                            if upper { up[j] = b } else { lo[j] = b }
+                            if upper {
+                                up[j] = b
+                            } else {
+                                lo[j] = b
+                            }
                             changed = true;
                         }
                     }
@@ -581,7 +588,11 @@ impl<'a> Certifier<'a> {
         if current.is_some_and(|c| if upper { self.line_rhs(c) <= &rhs } else { self.line_rhs(c) >= &rhs }) {
             return None; // (round-off: no better than the bound in place)
         }
-        if upper { self.gup[j] = Some(last) } else { self.glo[j] = Some(last) }
+        if upper {
+            self.gup[j] = Some(last)
+        } else {
+            self.glo[j] = Some(last)
+        }
         let f = num_traits::ToPrimitive::to_f64(&rhs)?;
         // (a float no tighter than the exact bound)
         let slack = if rhs.is_integer() { 0.0 } else { 1e-9 * (1.0 + f.abs()) };
@@ -680,9 +691,11 @@ impl<'a> Certifier<'a> {
                 .chain(
                     crate::cuts::mir_cuts(&self.work, &x, &lbm, &ubm, 150)
                         .into_iter()
-                        .chain(multi.as_ref().map_or_else(Vec::new, |net| {
-                            crate::cuts::cutset_mir_cuts(net, &x, &lbm, &ubm, &is_int, 100)
-                        }))
+                        .chain(
+                            multi
+                                .as_ref()
+                                .map_or_else(Vec::new, |net| crate::cuts::cutset_mir_cuts(net, &x, &lbm, &ubm, &is_int, 100)),
+                        )
                         .filter_map(|mut c| {
                             let (pi, k) = c.split.take()?;
                             Some((c, pi, k))
@@ -744,10 +757,7 @@ impl<'a> Certifier<'a> {
         lb: &[f64],
         ub: &[f64],
     ) -> Result<Option<(usize, Q)>, Error> {
-        if !k.is_finite()
-            || pi.iter().any(|&(j, p)| !self.model.cols[j].integer || p.fract() != 0.0)
-            || k.fract() != 0.0
-        {
+        if !k.is_finite() || pi.iter().any(|&(j, p)| !self.model.cols[j].integer || p.fract() != 0.0) || k.fract() != 0.0 {
             return Ok(None);
         }
         let unit = match pi {
@@ -979,7 +989,11 @@ impl<'a> Certifier<'a> {
     }
 
     /// Unsplit the two sides of `certify_split` into the cut.
-    fn finish_split(&mut self, sides: Vec<(usize, usize, Option<Q>)>, coefs: Vec<(usize, Q)>) -> Result<Option<(usize, Q)>, Error> {
+    fn finish_split(
+        &mut self,
+        sides: Vec<(usize, usize, Option<Q>)>,
+        coefs: Vec<(usize, Q)>,
+    ) -> Result<Option<(usize, Q)>, Error> {
         let beta = match (&sides[0].2, &sides[1].2) {
             (Some(a), Some(b)) => a.min(b).clone(),
             (Some(a), None) | (None, Some(a)) => a.clone(),
@@ -1751,8 +1765,7 @@ impl<'a> Certifier<'a> {
             for _ in 0..n {
                 e.add_var(.., 0.0);
             }
-            let mut exprs: Vec<crate::LinExpr> =
-                self.rows.iter().map(|row| row.iter().map(|&(j, a)| a * Var(j)).sum()).collect();
+            let mut exprs: Vec<crate::LinExpr> = self.rows.iter().map(|row| row.iter().map(|&(j, a)| a * Var(j)).sum()).collect();
             for (i, ex) in exprs.iter_mut().enumerate() {
                 let (l, u) = (self.work.rows[i].lb, self.work.rows[i].ub);
                 for (dir, side) in [(1.0, l), (-1.0, u)] {
@@ -2098,10 +2111,8 @@ impl IntRows {
             }
         }
         // (integer operations only: y may be unreduced)
-        let ys: Vec<(usize, i128)> = used
-            .iter()
-            .map(|&(i, _)| Some((i, (y[i].numer() * (&yd / y[i].denom())).to_i128()?)))
-            .collect::<Option<Vec<_>>>()?;
+        let ys: Vec<(usize, i128)> =
+            used.iter().map(|&(i, _)| Some((i, (y[i].numer() * (&yd / y[i].denom())).to_i128()?))).collect::<Option<Vec<_>>>()?;
         let yd = yd.to_i128()?;
         // g * scale * yd = t * scale * yd - sum_i (y_i yd) (a_ij scale)
         let mut g: Vec<i128> = Vec::with_capacity(n);

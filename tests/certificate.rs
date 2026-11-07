@@ -99,7 +99,10 @@ fn random_certificates_pass_the_checker() {
         // a cut certified on a split over several columns (MIR)
         general += usize::from(std::fs::read_to_string(&path).unwrap().lines().any(|l| {
             let t: Vec<&str> = l.split_whitespace().collect();
-            t.len() > 4 && t[0].starts_with('s') && t[0][1..].parse::<usize>().is_ok() && t[3].parse::<usize>().is_ok_and(|k| k > 1)
+            t.len() > 4
+                && t[0].starts_with('s')
+                && t[0][1..].parse::<usize>().is_ok()
+                && t[3].parse::<usize>().is_ok_and(|k| k > 1)
         }));
         let out = Command::new("python3").arg("tools/vipr_check.py").arg(&path).output().unwrap();
         let msg = String::from_utf8_lossy(&out.stdout);

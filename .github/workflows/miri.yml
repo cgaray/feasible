@@ -4,8 +4,7 @@ name: Miri
 # thread pools) under Miri. Slow, so weekly and on demand, on tiny solves
 # (tests/miri_smoke.rs) and the Cholesky and LU unit tests.
 on:
-  schedule:
-    - cron: "41 3 * * 1"   # Mondays 03:41 UTC
+  # manual only (free-tier minutes)
   workflow_dispatch:
 
 concurrency:

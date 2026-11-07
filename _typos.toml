@@ -1,3 +1,24 @@
 # Spell check (crate-ci/typos), run in CI and by .githooks/pre-commit.
 [files]
 extend-exclude = ["bench/data/", "bench/results/", "bench/instances.csv", "bench/sha256sums.txt", "LICENSE-*", "Cargo.lock"]
+
+# identifiers and abbreviations, not misspellings
+[default.extend-words]
+anc = "anc"     # ancestor (Cholesky elimination tree)
+aways = "aways" # "take-aways"
+ba = "ba"
+clen = "clen"   # column length
+Comput = "Comput" # journal abbreviation (Math. Program. Comput.)
+fo = "fo"
+FOM = "FOM"     # first-order method
+lins = "lins"
+lits = "lits"   # literals
+nd = "nd"       # nested dissection / number of digits
+ND = "ND"
+Ned = "Ned"
+nown = "nown"
+numer = "numer" # numerator (num-rational)
+Numer = "Numer" # journal abbreviation (Numer. Math.)
+pn = "pn"
+solf = "solf"   # solution file
+thr = "thr"     # threshold
