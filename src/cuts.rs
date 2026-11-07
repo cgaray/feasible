@@ -19,6 +19,10 @@ pub(crate) struct Cut {
     pub rhs: f64,
     /// Violation by the current LP solution, relative to the coefficient norm.
     pub efficacy: f64,
+    /// For split cuts (MIR): the disjunction `pi x <= k | pi x >= k + 1`
+    /// (integer `pi` on integer columns, integer `k`) the cut follows from;
+    /// certificates prove the cut from it.
+    pub split: Option<(Vec<(usize, f64)>, f64)>,
 }
 
 /// Generate GMI cuts for the LP optimum given by `basis` under column bounds
@@ -157,7 +161,7 @@ pub(crate) fn tmir_from_engine(
             let act: f64 = coefs.iter().map(|&(jj, c)| c * x_model[jj]).sum();
             let efficacy = (rhs - act) / norm;
             if efficacy > 1e-4 {
-                cuts.push(Cut { coefs, rhs, efficacy });
+                cuts.push(Cut { coefs, rhs, efficacy, split: None });
             }
         }
     }
@@ -261,8 +265,21 @@ pub(crate) fn gmi_splits_from_engine(
         }
         pi.fill(0.0);
         let mut rhs = 1.0;
+        // the split the cut follows from: x_b + sum p_k s_k <= floor(beta) |
+        // >= floor(beta) + 1, with p_k the integer part used for integer
+        // s_k (floor or ceil); in x: s_k = dir (x_k - bound)
+        let mut split: Vec<(usize, f64)> = vec![(j, 1.0)];
+        let mut split_k = beta.floor();
         for &(k, a, dir, bound) in &terms {
             let k_int = k >= m && is_int[k - m] && bound.fract() == 0.0;
+            if k_int {
+                let fk = a - a.floor();
+                let p = if fk <= f0 { a.floor() } else { a.ceil() };
+                if p != 0.0 {
+                    split.push((k - m, p * dir / data.col_scale[k - m]));
+                    split_k += p * dir * bound;
+                }
+            }
             let gamma = if k_int {
                 let fk = a - a.floor();
                 if fk <= f0 { fk / f0 } else { (1.0 - fk) / (1.0 - f0) }
@@ -329,7 +346,19 @@ pub(crate) fn gmi_splits_from_engine(
         let act: f64 = coefs.iter().map(|&(jj, c)| c * x_model[jj]).sum();
         let efficacy = (rhs - act) / norm;
         if efficacy > 1e-4 {
-            cuts.push((Cut { coefs, rhs, efficacy }, j));
+            // (scaled data would make the split's numbers non-integral)
+            let split = (data.col_scale.iter().all(|&c| c == 1.0) && split_k.is_finite()).then(|| {
+                split.sort_unstable_by_key(|e| e.0);
+                split.dedup_by(|b, a| {
+                    if a.0 == b.0 {
+                        a.1 += b.1;
+                    }
+                    a.0 == b.0
+                });
+                split.retain(|e| e.1 != 0.0);
+                (split, split_k)
+            });
+            cuts.push((Cut { coefs, rhs, efficacy, split }, j));
         }
     }
     cuts.sort_by(|a, b| b.0.efficacy.total_cmp(&a.0.efficacy));
@@ -805,7 +834,23 @@ fn mir_try(
     if !(1e-4..=MIR_F0_MAX).contains(&f0) || beta.abs() > 1e9 {
         return None;
     }
-    // cut in x': sum F(a/delta) x'_int + sum min(0, c/delta)/(1-f0) s <= floor(beta)
+    // cut in x': sum F(a/delta) x'_int + sum min(0, c/delta)/(1-f0) s <= floor(beta),
+    // from the split sum floor(a/delta) x' <= floor(beta) | >= floor(beta) + 1
+    let mut split: Vec<(usize, f64)> = Vec::new();
+    let mut split_k = beta.floor();
+    for t in its {
+        let p = (t.a / delta).floor();
+        if p != 0.0 {
+            // x' = u - x or x - l
+            if t.comp {
+                split.push((t.j, -p));
+                split_k -= p * ub[t.j];
+            } else {
+                split.push((t.j, p));
+                split_k += p * lb[t.j];
+            }
+        }
+    }
     pi.clear();
     let mut rhs_x = beta.floor();
     for t in its {
@@ -897,7 +942,17 @@ fn mir_try(
     let lhs: f64 = merged.iter().map(|&(j, c)| c * x[j]).sum();
     let efficacy = (lhs - rhs_x) / norm;
     // stored as ">=": -pi x >= -rhs
-    Some(Cut { coefs: merged.iter().map(|&(j, c)| (j, -c)).collect(), rhs: -rhs_x, efficacy })
+    // (only variable-bound terms can repeat a column in the split)
+    split.sort_unstable_by_key(|&(j, _)| j);
+    split.dedup_by(|b, a| {
+        if a.0 == b.0 {
+            a.1 += b.1;
+        }
+        a.0 == b.0
+    });
+    split.retain(|&(_, p)| p != 0.0);
+    let split = (!split.is_empty() && split_k.is_finite()).then_some((split, split_k));
+    Some(Cut { coefs: merged.iter().map(|&(j, c)| (j, -c)).collect(), rhs: -rhs_x, efficacy, split })
 }
 
 /// A row side relaxed to a binary knapsack `sum w_k z_k <= b` with `w_k > 0`,
@@ -1114,7 +1169,7 @@ fn lifted_cover(kn: &Knapsack, x: &[f64]) -> Option<Cut> {
     let norm = coefs.iter().map(|&(_, c)| c * c).sum::<f64>().sqrt();
     let lhs: f64 = coefs.iter().map(|&(j, c)| c * x[j]).sum();
     let efficacy = (lhs - rhs) / norm;
-    (efficacy > 1e-4).then(|| Cut { coefs: coefs.into_iter().map(|(j, c)| (j, -c)).collect(), rhs: -rhs, efficacy })
+    (efficacy > 1e-4).then(|| Cut { coefs: coefs.into_iter().map(|(j, c)| (j, -c)).collect(), rhs: -rhs, efficacy, split: None })
 }
 
 /// Clique table of a conflict graph on binary literals: literal `2j` is
@@ -1298,7 +1353,7 @@ pub(crate) fn clique_cuts(ct: &CliqueTable, x: &[f64], max_cuts: usize) -> Vec<C
         let neg = clique.iter().filter(|&&l| l % 2 == 1).count() as f64;
         let coefs: Vec<(usize, f64)> = clique.iter().map(|&l| (l / 2, if l % 2 == 0 { -1.0 } else { 1.0 })).collect();
         let efficacy = (total - 1.0) / (clique.len() as f64).sqrt();
-        cuts.push(Cut { coefs, rhs: neg - 1.0, efficacy });
+        cuts.push(Cut { coefs, rhs: neg - 1.0, efficacy, split: None });
     }
     cuts.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
     cuts.truncate(max_cuts);
@@ -1525,7 +1580,7 @@ pub(crate) fn zerohalf_cuts(model: &crate::Model, nrows: usize, x: &[f64], lb: &
         let lhs: f64 = coefs.iter().map(|&(j, c)| c * x[j]).sum();
         let efficacy = (lhs - r) / norm;
         if efficacy > 1e-4 {
-            cuts.push(Cut { coefs: coefs.into_iter().map(|(j, c)| (j, -c)).collect(), rhs: -r, efficacy });
+            cuts.push(Cut { coefs: coefs.into_iter().map(|(j, c)| (j, -c)).collect(), rhs: -r, efficacy, split: None });
         }
     }
     cuts.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
@@ -1889,7 +1944,7 @@ fn dicut_for_set(
     let lhs: f64 = coefs.iter().map(|&(j, c)| c * x[j]).sum();
     let norm = coefs.iter().map(|&(_, c)| c * c).sum::<f64>().sqrt();
     let efficacy = (1.0 - lhs) / norm;
-    (efficacy > 1e-4).then_some(Cut { coefs, rhs: 1.0, efficacy })
+    (efficacy > 1e-4).then_some(Cut { coefs, rhs: 1.0, efficacy, split: None })
 }
 
 /// Multi-commodity network with shared (modular) arc capacities:
@@ -2369,7 +2424,7 @@ fn mixed_cover(row: &[(usize, f64)], sign: f64, rhs: f64, x: &[f64], lb: &[f64],
     let norm = coefs.iter().map(|&(_, c)| c * c).sum::<f64>().sqrt();
     let act: f64 = coefs.iter().map(|&(j, c)| c * x[j]).sum();
     let efficacy = (rhs_c - act) / norm;
-    (efficacy > 1e-4).then_some(Cut { coefs, rhs: rhs_c, efficacy })
+    (efficacy > 1e-4).then_some(Cut { coefs, rhs: rhs_c, efficacy, split: None })
 }
 
 /// Structures built once at the root and reused by every separation round.
@@ -2422,6 +2477,7 @@ fn implied_bound_cuts(imps: &[crate::mip_presolve::Implication], x: &[f64], lb: 
                 coefs: vec![(k.min(z), if k < z { ax } else { az }), (k.max(z), if k < z { az } else { ax })],
                 rhs,
                 efficacy: viol / norm,
+                split: None,
             });
         }
     }

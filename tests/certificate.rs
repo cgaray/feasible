@@ -81,7 +81,7 @@ fn random_certificates_pass_the_checker() {
     let dir = std::env::temp_dir().join(format!("feasible-vipr-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut rng = Rng(0x5eed_cafe_f00d_d00d);
-    let (mut optimal, mut infeasible, mut through_row) = (0, 0, 0);
+    let (mut optimal, mut infeasible, mut through_row, mut general) = (0, 0, 0, 0);
     for trial in 0..120 {
         let model = random_model(&mut rng);
         let path = dir.join(format!("t{trial}.vipr"));
@@ -96,6 +96,11 @@ fn random_certificates_pass_the_checker() {
             Outcome::Infeasible => infeasible += 1,
             _ => unreachable!(),
         }
+        // a cut certified on a split over several columns (MIR)
+        general += usize::from(std::fs::read_to_string(&path).unwrap().lines().any(|l| {
+            let t: Vec<&str> = l.split_whitespace().collect();
+            t.len() > 4 && t[0].starts_with('s') && t[0][1..].parse::<usize>().is_ok() && t[3].parse::<usize>().is_ok_and(|k| k > 1)
+        }));
         let out = Command::new("python3").arg("tools/vipr_check.py").arg(&path).output().unwrap();
         let msg = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "trial {trial}: {msg}\n{}", feasible::io::lp::to_string(&model));
@@ -122,6 +127,11 @@ fn random_certificates_pass_the_checker() {
         }
     }
     std::fs::remove_dir_all(&dir).ok();
-    eprintln!("checked {optimal} optimal ({through_row} on a row-defined lattice) and {infeasible} infeasible certificates");
-    assert!(optimal >= 30 && infeasible >= 10 && through_row >= 3, "{optimal} optimal, {infeasible} infeasible, {through_row}");
+    eprintln!(
+        "checked {optimal} optimal ({through_row} on a row-defined lattice) and {infeasible} infeasible certificates, {general} with cuts on general splits"
+    );
+    assert!(
+        optimal >= 30 && infeasible >= 10 && through_row >= 3 && general >= 5,
+        "{optimal} optimal, {infeasible} infeasible, {through_row}, {general}"
+    );
 }
