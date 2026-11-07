@@ -145,6 +145,9 @@ struct Certifier<'a> {
     elastic: Option<(LpData, Vec<f64>, Vec<f64>)>,
     /// The working model's columns in exact numbers (built on first use).
     cols_q: Option<std::rc::Rc<Vec<Vec<(usize, Q)>>>>,
+    /// A simplex engine on `data` kept across the search's LPs (warm
+    /// starts reuse its factorization; built on first use).
+    eng: Option<crate::engine::Engine<'static, crate::lu::LuFactor>>,
 }
 
 /// See `Certifier::objective_lattice`: `w` the integer coefficients, `row`
@@ -188,6 +191,7 @@ impl<'a> Certifier<'a> {
             pc_cnt: vec![[0; 2]; n],
             elastic: None,
             cols_q: None,
+            eng: None,
         };
         // bound constraints first, then the rows
         for j in 0..n {
@@ -264,6 +268,26 @@ impl<'a> Certifier<'a> {
     }
 
     /// The working model's columns in the certificate's numbers.
+    /// An LP of the search on the working model: `node_lp` re-solves on
+    /// the kept engine, falling back to a fresh solve on numerical trouble.
+    fn node_lp(&mut self, lb: &[f64], ub: &[f64], basis: Option<&[St]>, limit: u64) -> Result<crate::simplex::LpResult, Error> {
+        use crate::engine::Stop;
+        let eng = self.eng.get_or_insert_with(|| {
+            let data = std::sync::Arc::new(self.data.clone());
+            crate::engine::Engine::new(data, &self.params, crate::lu::LuFactor::new(), Some((lb, ub)), basis)
+        });
+        match eng.resolve(lb, ub, basis, f64::INFINITY, limit) {
+            Ok(status) => Ok(eng.result(status)),
+            Err(Stop::IterationLimit) => Ok(eng.result(LpStatus::IterationLimit)),
+            Err(Stop::TimeLimit) => Ok(eng.result(LpStatus::TimeLimit)),
+            Err(Stop::Numerical) => {
+                self.eng = None;
+                let params = LpParams { iteration_limit: limit, ..self.params.clone() };
+                solve_lp(&self.data, &params, Some((lb, ub)), basis, f64::INFINITY)
+            }
+        }
+    }
+
     fn work_cols(&mut self) -> std::rc::Rc<Vec<Vec<(usize, Q)>>> {
         let work = &self.work;
         self.cols_q
@@ -419,6 +443,7 @@ impl<'a> Certifier<'a> {
             self.data = LpData::from_model(&self.work);
             self.elastic = None;
             self.cols_q = None;
+            self.eng = None;
         }
         Ok(())
     }
@@ -813,7 +838,7 @@ impl<'a> Certifier<'a> {
             return Err(Error::Unsupported("certificate: node limit reached".into()));
         }
         // numerical trouble from the warm start: retry from scratch
-        let r = match solve_lp(&self.data, &self.params, Some((&lb, &ub)), basis.as_deref(), f64::INFINITY) {
+        let r = match self.node_lp(&lb, &ub, basis.as_deref(), u64::MAX) {
             Ok(r) => r,
             Err(_) => match solve_lp(&self.data, &self.params, Some((&lb, &ub)), None, f64::INFINITY) {
                 Ok(r) => r,
@@ -947,7 +972,8 @@ impl<'a> Certifier<'a> {
         let (mut lb2, mut ub2) = (lb.clone(), ub.clone());
         ub2[j] = k;
         asm_up.push((j, a_left));
-        let left = self.bnb(lb.clone(), ub2, asm_lo, asm_up, target, basis.clone())?;
+        // (the left child goes first: the engine's current state is warm enough)
+        let left = self.bnb(lb.clone(), ub2, asm_lo, asm_up, target, None)?;
         asm_up.pop();
         // right: x_j >= k + 1
         let a_right = self.next_index();
@@ -1024,7 +1050,6 @@ impl<'a> Certifier<'a> {
         target: Option<f64>,
     ) -> Option<usize> {
         let first = cands.first()?.0;
-        let params = LpParams { iteration_limit: 500, ..self.params.clone() };
         let big = target.map_or(1e6, |t| (t - z).abs().max(1e-6) * 10.0 + 1.0);
         let mut best = (f64::NEG_INFINITY, first);
         let mut evaluated = 0;
@@ -1052,7 +1077,7 @@ impl<'a> Certifier<'a> {
                 } else {
                     u2[j] = x[j].floor();
                 }
-                gain[k] = match solve_lp(&self.data, &params, Some((&l2, &u2)), Some(basis), f64::INFINITY) {
+                gain[k] = match self.node_lp(&l2, &u2, Some(basis), 500) {
                     Ok(c) if c.status == LpStatus::Infeasible => big,
                     Ok(c) if c.status == LpStatus::Optimal => {
                         let g = (c.obj - z).max(0.0);
@@ -1417,52 +1442,122 @@ fn sparse(c: &[(usize, Q)]) -> String {
 /// rational arithmetic (dense elimination; the certified models are small).
 /// `None` if the basis is singular in exact arithmetic.
 fn exact_duals(m: usize, stat: &[St], cols: &[Vec<(usize, Q)>], cost: &[Q]) -> Option<Vec<Q>> {
-    // equations: rows of an m x (m + 1) matrix [M | rhs]
-    let mut eqs: Vec<Vec<Q>> = Vec::with_capacity(m);
-    for (k, st) in stat.iter().enumerate() {
-        if *st != St::Basic {
-            continue;
-        }
-        let mut row = vec![Q::zero(); m + 1];
-        if k < m {
-            row[k] = Q::from_integer(1.into());
-        } else {
-            for (i, a) in &cols[k - m] {
-                row[*i] += a;
-            }
-            row[m] = cost[k - m].clone();
-        }
-        eqs.push(row);
-    }
-    if eqs.len() != m {
+    if stat.iter().filter(|s| **s == St::Basic).count() != m {
         return None;
     }
-    solve_dense(eqs, m)
-}
-
-/// Solve the square system `[M | rhs]` (rows of length `m + 1`) by
-/// Gauss-Jordan elimination in rational arithmetic; `None` if singular.
-fn solve_dense(mut eqs: Vec<Vec<Q>>, m: usize) -> Option<Vec<Q>> {
-    for c in 0..m {
-        let p = (c..m).find(|&r| !eqs[r][c].is_zero())?;
-        eqs.swap(c, p);
-        let piv = eqs[c][c].clone();
-        for v in eqs[c].iter_mut() {
-            *v /= &piv;
-        }
-        let pivot_row = eqs[c].clone();
-        for (r, row) in eqs.iter_mut().enumerate() {
-            if r != c && !row[c].is_zero() {
-                let f = row[c].clone();
-                for (v, pv) in row.iter_mut().zip(&pivot_row) {
-                    if !pv.is_zero() {
-                        *v -= &f * pv;
-                    }
-                }
-            }
+    // a basic slack's equation is y_i = 0: only the rows with nonbasic
+    // slacks are unknowns, one equation per basic structural column
+    let mut unk = vec![usize::MAX; m];
+    let mut rows_of = Vec::new();
+    for i in 0..m {
+        if stat[i] != St::Basic {
+            unk[i] = rows_of.len();
+            rows_of.push(i);
         }
     }
-    Some(eqs.into_iter().map(|row| row[m].clone()).collect())
+    let (mut eqs, mut rhs) = (Vec::new(), Vec::new());
+    for k in m..stat.len() {
+        if stat[k] == St::Basic {
+            eqs.push(cols[k - m].iter().filter(|(i, _)| unk[*i] != usize::MAX).map(|(i, a)| (unk[*i], a.clone())).collect());
+            rhs.push(cost[k - m].clone());
+        }
+    }
+    let sol = solve_sparse(eqs, rhs, rows_of.len())?;
+    let mut y = vec![Q::zero(); m];
+    for (u, i) in rows_of.into_iter().enumerate() {
+        y[i] = sol[u].clone();
+    }
+    Some(y)
+}
+
+/// Solve the square system `[M | rhs]` (rows of length `m + 1`); `None`
+/// if singular.
+fn solve_dense(eqs: Vec<Vec<Q>>, m: usize) -> Option<Vec<Q>> {
+    let mut rows = Vec::with_capacity(m);
+    let mut rhs = Vec::with_capacity(m);
+    for mut row in eqs {
+        rhs.push(row.pop()?);
+        rows.push(row.into_iter().enumerate().filter(|(_, v)| !v.is_zero()).collect());
+    }
+    solve_sparse(rows, rhs, m)
+}
+
+/// Solve the square sparse system `rows[r] . x = rhs[r]` (`n` unknowns) by
+/// Gaussian elimination in rational arithmetic, pivoting on the sparsest
+/// row and, in it, the sparsest column (bases are mostly triangular, so
+/// fill-in stays small); `None` if singular.
+fn solve_sparse(rows: Vec<Vec<(usize, Q)>>, mut rhs: Vec<Q>, n: usize) -> Option<Vec<Q>> {
+    use std::collections::HashMap;
+    if rows.len() != n {
+        return None;
+    }
+    let mut rows: Vec<HashMap<usize, Q>> = rows
+        .into_iter()
+        .map(|r| {
+            let mut h: HashMap<usize, Q> = HashMap::with_capacity(r.len());
+            for (j, a) in r {
+                *h.entry(j).or_insert_with(Q::zero) += a;
+            }
+            h.retain(|_, v| !v.is_zero());
+            h
+        })
+        .collect();
+    let mut col_rows: Vec<std::collections::HashSet<usize>> = vec![Default::default(); n];
+    for (r, row) in rows.iter().enumerate() {
+        for &j in row.keys() {
+            col_rows[j].insert(r);
+        }
+    }
+    let mut done = vec![false; n];
+    // rows by count, lazily (stale entries skipped)
+    let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(usize, usize)>> =
+        rows.iter().enumerate().map(|(r, row)| std::cmp::Reverse((row.len(), r))).collect();
+    let mut order: Vec<(usize, usize)> = Vec::with_capacity(n);
+    while let Some(std::cmp::Reverse((len, r))) = heap.pop() {
+        if done[r] || len != rows[r].len() {
+            continue;
+        }
+        let &c = rows[r].keys().min_by_key(|&&j| (col_rows[j].len(), j))?;
+        done[r] = true;
+        order.push((r, c));
+        let piv = rows[r][&c].clone();
+        let others: Vec<usize> = col_rows[c].iter().copied().filter(|&o| !done[o]).collect();
+        let prow: Vec<(usize, Q)> = rows[r].iter().map(|(j, v)| (*j, v.clone())).collect();
+        for &j in rows[r].keys() {
+            col_rows[j].remove(&r);
+        }
+        for o in others {
+            let f = &rows[o][&c] / &piv;
+            for (j, v) in &prow {
+                let e = rows[o].entry(*j).or_insert_with(Q::zero);
+                *e -= &f * v;
+                if e.is_zero() {
+                    rows[o].remove(j);
+                    col_rows[*j].remove(&o);
+                } else {
+                    col_rows[*j].insert(o);
+                }
+            }
+            let d = &f * &rhs[r];
+            rhs[o] -= d;
+            heap.push(std::cmp::Reverse((rows[o].len(), o)));
+        }
+    }
+    if order.len() != n {
+        return None;
+    }
+    // back substitution: a pivot row holds its column and later ones
+    let mut x = vec![Q::zero(); n];
+    for &(r, c) in order.iter().rev() {
+        let mut v = rhs[r].clone();
+        for (j, a) in &rows[r] {
+            if *j != c {
+                v -= a * &x[*j];
+            }
+        }
+        x[c] = v / &rows[r][&c];
+    }
+    Some(x)
 }
 
 /// The LP's row duals as exact binary fractions, in both sign conventions

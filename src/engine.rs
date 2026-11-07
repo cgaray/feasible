@@ -611,7 +611,7 @@ enum End {
 
 pub(crate) struct Engine<'a, F: Factor> {
     data: DataRef<'a>,
-    params: &'a LpParams,
+    params: LpParams,
     m: usize,
     nt: usize,
     /// Working bounds (phase-1 bounds during dual phase 1).
@@ -730,7 +730,7 @@ pub(crate) struct Engine<'a, F: Factor> {
 impl<'a, F: Factor> Engine<'a, F> {
     pub fn new(
         data: impl Into<DataRef<'a>>,
-        params: &'a LpParams,
+        params: &LpParams,
         factor: F,
         col_bounds: Option<(&[f64], &[f64])>,
         basis: Option<&[St]>,
@@ -774,7 +774,7 @@ impl<'a, F: Factor> Engine<'a, F> {
         let cost = data.c.clone();
         Engine {
             data,
-            params,
+            params: params.clone(),
             dtol: dtol.clone(),
             m,
             nt,
@@ -1106,7 +1106,7 @@ impl<'a, F: Factor> Engine<'a, F> {
     /// Create the helper thread on first use; false if that failed.
     fn helper_ready(&mut self) -> bool {
         if self.helper.is_none() {
-            let n = thread_budget(self.params);
+            let n = thread_budget(&self.params);
             let want = if self.pami_k > 1 { self.pami_k - 1 } else { 1 }.min(n.saturating_sub(1)).max(1);
             self.helper = helper::Pool::new(want);
             if self.helper.is_none() {
@@ -1326,7 +1326,7 @@ impl<'a, F: Factor> Engine<'a, F> {
         self.inf_ok = false;
         self.pami_k = 0;
         if self.par && self.m >= PAMI_MIN_ROWS {
-            self.pami_k = PAMI_CANDIDATES.min(thread_budget(self.params));
+            self.pami_k = PAMI_CANDIDATES.min(thread_budget(&self.params));
         }
         loop {
             self.check_limits()?;
