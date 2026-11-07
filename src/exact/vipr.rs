@@ -251,7 +251,8 @@ impl<'a> Certifier<'a> {
         for _ in 0..rounds {
             let lb: Vec<f64> = self.data.lb[self.data.m..].to_vec();
             let ub: Vec<f64> = self.data.ub[self.data.m..].to_vec();
-            let r = solve_lp(&self.data, &self.params, Some((&lb, &ub)), None, f64::INFINITY)?;
+            // (numerical trouble just ends the cut rounds)
+            let Ok(r) = solve_lp(&self.data, &self.params, Some((&lb, &ub)), None, f64::INFINITY) else { break };
             if r.status != LpStatus::Optimal || r.obj <= last_obj + 1e-7 * (1.0 + r.obj.abs()) {
                 break;
             }
@@ -350,7 +351,7 @@ impl<'a> Certifier<'a> {
             }
             side.set_obj_offset(0.0);
             let sd = LpData::from_model(&side);
-            let r = solve_lp(&sd, &self.params, Some((&l2, &u2)), None, f64::INFINITY)?;
+            let Ok(r) = solve_lp(&sd, &self.params, Some((&l2, &u2)), None, f64::INFINITY) else { return Ok(None) };
             match r.status {
                 LpStatus::Infeasible => {
                     let d = self.leaf_infeasible(&l2, &u2, &asm_lo, &asm_up, None)?;
@@ -479,6 +480,18 @@ impl<'a> Certifier<'a> {
                 fixed.set_bounds(Var(j), rounded[j]);
             }
         }
+        // the basic solution of the fixed-integer LP's optimal basis,
+        // solved exactly in the certificate's numbers
+        let fd = LpData::from_model(&fixed);
+        let flb = fd.lb[fd.m..].to_vec();
+        let fub = fd.ub[fd.m..].to_vec();
+        if let Ok(r) = solve_lp(&fd, &self.params, Some((&flb, &fub)), None, f64::INFINITY)
+            && r.status == LpStatus::Optimal
+            && let Some(v) = self.exact_primal(&fixed, &r.stat)
+            && self.exactly_feasible(&v)
+        {
+            return Ok(v);
+        }
         let o = Options { relax_integrality: true, mip_start: None, warm_start: None, progress: None, ..self.opts.clone() };
         if let ExactOutcome::Optimal(sol) = fixed.solve_exact(&o)? {
             let v = sol.values();
@@ -487,6 +500,70 @@ impl<'a> Certifier<'a> {
             }
         }
         Err(Error::Numerical("certificate: no exactly feasible version of the solution".into()))
+    }
+
+    /// The exact basic solution of a basis of `m` (rows first in `stat`):
+    /// nonbasic columns and row activities at their bounds, the basic ones
+    /// from `A x - r = 0` by rational elimination.
+    fn exact_primal(&self, m: &Model, stat: &[St]) -> Option<Vec<Q>> {
+        let (nr, n) = (m.num_constrs(), m.num_vars());
+        // unknowns: basic columns and basic row activities, in stat order
+        let mut unk = vec![usize::MAX; nr + n];
+        let mut k = 0;
+        for (v, st) in stat.iter().enumerate() {
+            if *st == St::Basic {
+                unk[v] = k;
+                k += 1;
+            }
+        }
+        if k != nr {
+            return None;
+        }
+        let at = |l: f64, u: f64, st: St| -> Q {
+            match st {
+                St::AtUpper => q(u),
+                St::AtLower | St::Fixed => q(l),
+                _ => {
+                    if l.is_finite() {
+                        q(l)
+                    } else if u.is_finite() {
+                        q(u)
+                    } else {
+                        Q::zero()
+                    }
+                }
+            }
+        };
+        // row i: sum_j a_ij x_j - r_i = 0
+        let mut eqs: Vec<Vec<Q>> = vec![vec![Q::zero(); nr + 1]; nr];
+        for (j, col) in m.cols.iter().enumerate() {
+            let v = nr + j;
+            for &(i, a) in &col.coefs {
+                if unk[v] != usize::MAX {
+                    eqs[i][unk[v]] += q(a);
+                } else {
+                    let xv = at(col.lb, col.ub, stat[v]);
+                    eqs[i][nr] -= q(a) * xv;
+                }
+            }
+        }
+        for i in 0..nr {
+            if unk[i] != usize::MAX {
+                eqs[i][unk[i]] -= Q::from_integer(1.into());
+            } else {
+                let rv = at(m.rows[i].lb, m.rows[i].ub, stat[i]);
+                eqs[i][nr] += rv;
+            }
+        }
+        let sol = solve_dense(eqs, nr)?;
+        Some(
+            (0..n)
+                .map(|j| {
+                    let v = nr + j;
+                    if unk[v] != usize::MAX { sol[unk[v]].clone() } else { at(m.cols[j].lb, m.cols[j].ub, stat[v]) }
+                })
+                .collect(),
+        )
     }
 
     /// Whether `x` satisfies every bound and row exactly (with the
@@ -523,7 +600,11 @@ impl<'a> Certifier<'a> {
         if self.opts.node_limit.is_some_and(|l| self.stats.nodes > l) {
             return Err(Error::Unsupported("certificate: node limit reached".into()));
         }
-        let r = solve_lp(&self.data, &self.params, Some((&lb, &ub)), basis.as_deref(), f64::INFINITY)?;
+        // numerical trouble from the warm start: retry from scratch
+        let r = match solve_lp(&self.data, &self.params, Some((&lb, &ub)), basis.as_deref(), f64::INFINITY) {
+            Ok(r) => r,
+            Err(_) => solve_lp(&self.data, &self.params, Some((&lb, &ub)), None, f64::INFINITY)?,
+        };
         let m = self.data.m;
         match r.status {
             LpStatus::Infeasible => return self.leaf_infeasible(&lb, &ub, asm_lo, asm_up, target),
@@ -999,7 +1080,12 @@ fn exact_duals(m: usize, stat: &[St], cols: &[Vec<(usize, Q)>], cost: &[Q]) -> O
     if eqs.len() != m {
         return None;
     }
-    // Gauss-Jordan elimination
+    solve_dense(eqs, m)
+}
+
+/// Solve the square system `[M | rhs]` (rows of length `m + 1`) by
+/// Gauss-Jordan elimination in rational arithmetic; `None` if singular.
+fn solve_dense(mut eqs: Vec<Vec<Q>>, m: usize) -> Option<Vec<Q>> {
     for c in 0..m {
         let p = (c..m).find(|&r| !eqs[r][c].is_zero())?;
         eqs.swap(c, p);
