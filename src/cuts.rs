@@ -2430,6 +2430,29 @@ fn implied_bound_cuts(imps: &[crate::mip_presolve::Implication], x: &[f64], lb: 
     cuts
 }
 
+/// Implied bound cuts of a model with the binary each one splits on (for
+/// certificates: each is valid on both sides of `z <= 0 | z >= 1`).
+#[cfg(feature = "exact")]
+pub(crate) fn implied_bound_cuts_with_split(
+    model: &crate::Model,
+    x: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    max_cuts: usize,
+) -> Vec<(Cut, usize)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (_, imps) = crate::mip_presolve::probing_info(model, deadline);
+    let mut out = Vec::new();
+    for im in &imps {
+        for c in implied_bound_cuts(std::slice::from_ref(im), x, lb, ub, 1) {
+            out.push((c, im.bin));
+        }
+    }
+    out.sort_by(|a, b| b.0.efficacy.total_cmp(&a.0.efficacy));
+    out.truncate(max_cuts);
+    out
+}
+
 /// Whether a cut family is enabled: all are, unless the environment variable
 /// `FEASIBLE_CUTS` lists the enabled ones (`gmi,tmir,mir,cover,mixedcover,clique,implbd,zerohalf,dicut,cutset`;
 /// for experiments).

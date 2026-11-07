@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use std::io::Write;
 
 use num_rational::BigRational;
-use num_traits::{Signed, Zero};
+use num_traits::{One, Signed, Zero};
 
 use crate::lpdata::LpData;
 use crate::model::{Model, Sense, Var};
@@ -31,8 +31,10 @@ use super::ExactOutcome;
 
 type Q = BigRational;
 
-/// Rounds of certified GMI cuts at the root of the certifying search.
-const CUT_ROUNDS: usize = 5;
+/// Maximum rounds of certified cuts at the root of the certifying search
+/// (they stop earlier once a round improves the bound by less than 0.1% of
+/// the progress so far).
+const CUT_ROUNDS: usize = 40;
 
 /// A model number as the exact rational it was written as: the shortest
 /// decimal that rounds to the `f64` (0.9 is 9/10, not the binary value
@@ -117,6 +119,9 @@ struct Certifier<'a> {
     rows: Vec<Vec<(usize, f64)>>,
     /// `rows` in the certificate's numbers (converted once).
     rows_q: Vec<Vec<(usize, Q)>>,
+    /// Fast path of `derive`: the rows and objective scaled by a common
+    /// denominator `scale` to 128-bit integers (`None` if they do not fit).
+    ints: Option<IntRows>,
     /// Constraint index of each column's global lower/upper bound.
     glo: Vec<Option<usize>>,
     gup: Vec<Option<usize>>,
@@ -129,6 +134,9 @@ struct Certifier<'a> {
     /// Internal objective (minimization): `sign * c`.
     sign: f64,
     stats: CertificateStats,
+    /// Pseudocosts (gain per unit of change, down/up) and their counts.
+    pc_sum: Vec<[f64; 2]>,
+    pc_cnt: Vec<[u32; 2]>,
 }
 
 impl<'a> Certifier<'a> {
@@ -149,6 +157,7 @@ impl<'a> Certifier<'a> {
             data: LpData::from_model(model),
             params: LpParams { threads: 1, ..LpParams::default() },
             rows_q: rows.iter().map(|r| r.iter().map(|&(j, a)| (j, q(a))).collect()).collect(),
+            ints: None,
             rows,
             glo: vec![None; n],
             gup: vec![None; n],
@@ -159,6 +168,8 @@ impl<'a> Certifier<'a> {
             der: Vec::new(),
             sign: if model.sense() == Sense::Maximize { -1.0 } else { 1.0 },
             stats: CertificateStats::default(),
+            pc_sum: vec![[0.0; 2]; n],
+            pc_cnt: vec![[0; 2]; n],
         };
         // bound constraints first, then the rows
         for j in 0..n {
@@ -226,6 +237,7 @@ impl<'a> Certifier<'a> {
                 });
             }
         }
+        c.ints = IntRows::new(&c.rows_q, model);
         c
     }
 
@@ -313,6 +325,7 @@ impl<'a> Certifier<'a> {
         }
         let is_int: Vec<bool> = self.model.cols.iter().map(|c| c.integer).collect();
         let mut last_obj = f64::NEG_INFINITY;
+        let mut first_obj = f64::NEG_INFINITY;
         for _ in 0..rounds {
             let lb: Vec<f64> = self.data.lb[self.data.m..].to_vec();
             let ub: Vec<f64> = self.data.ub[self.data.m..].to_vec();
@@ -320,6 +333,12 @@ impl<'a> Certifier<'a> {
             let Ok(r) = solve_lp(&self.data, &self.params, Some((&lb, &ub)), None, f64::INFINITY) else { break };
             if r.status != LpStatus::Optimal || r.obj <= last_obj + 1e-7 * (1.0 + r.obj.abs()) {
                 break;
+            }
+            if first_obj.is_finite() && r.obj - last_obj < 1e-3 * (r.obj - first_obj) {
+                break;
+            }
+            if !first_obj.is_finite() {
+                first_obj = r.obj;
             }
             last_obj = r.obj;
             let m = self.data.m;
@@ -336,9 +355,20 @@ impl<'a> Certifier<'a> {
                 crate::cuts::gmi_splits_from_engine(&mut eng, &self.data, &self.data.lb, &self.data.ub, &is_int, &x, 20)
             };
             // certified against this round's model, added after the round
+            // implied bound cuts split on their binary (at 0 | 1)
+            let lbm: Vec<f64> = lb.clone();
+            let ubm: Vec<f64> = ub.clone();
+            let cuts: Vec<(crate::cuts::Cut, usize, f64)> = cuts
+                .into_iter()
+                .map(|(c, j)| (c, j, x[j].floor()))
+                .chain(
+                    crate::cuts::implied_bound_cuts_with_split(&self.work, &x, &lbm, &ubm, 100)
+                        .into_iter()
+                        .map(|(c, z)| (c, z, 0.0)),
+                )
+                .collect();
             let mut pending: Vec<(Vec<(usize, f64)>, usize, f64)> = Vec::new();
-            for (cut, j) in cuts {
-                let k = x[j].floor();
+            for (cut, j, k) in cuts {
                 let Some((idx, rhs)) = self.certify_split(&cut.coefs, j, k, &lb, &ub)? else { continue };
                 // keep only cuts that still cut off the LP point
                 let act: f64 = cut.coefs.iter().map(|&(jj, a)| a * x[jj]).sum();
@@ -358,6 +388,7 @@ impl<'a> Certifier<'a> {
                 self.work.add_constr(e, (rhs_f - 1e-9 * (1.0 + rhs_f.abs()), f64::INFINITY));
                 self.rows_q.push(coefs.iter().map(|&(j, a)| (j, q(a))).collect());
                 self.rows.push(coefs);
+                self.ints = IntRows::new(&self.rows_q, self.model);
                 self.row_ge.push(Some(idx));
                 self.row_le.push(None);
                 self.row_eq.push(false);
@@ -828,7 +859,7 @@ impl<'a> Certifier<'a> {
     /// infeasible or reaches the target scores as a large gain.
     #[allow(clippy::too_many_arguments)]
     fn strong_branch(
-        &self,
+        &mut self,
         cands: &[(usize, f64)],
         x: &[f64],
         lb: &[f64],
@@ -841,7 +872,23 @@ impl<'a> Certifier<'a> {
         let params = LpParams { iteration_limit: 500, ..self.params.clone() };
         let big = target.map_or(1e6, |t| (t - z).abs().max(1e-6) * 10.0 + 1.0);
         let mut best = (f64::NEG_INFINITY, first);
-        for &(j, _) in cands.iter().take(10) {
+        let mut evaluated = 0;
+        for &(j, _) in cands.iter().take(40) {
+            let f = x[j] - x[j].floor();
+            let dist = [f, 1.0 - f];
+            // reliable pseudocosts replace the two LPs
+            if self.pc_cnt[j].iter().all(|&c| c >= 2) {
+                let est = [0, 1].map(|k| dist[k] * self.pc_sum[j][k] / self.pc_cnt[j][k] as f64);
+                let score = est[0].max(1e-6) * est[1].max(1e-6);
+                if score > best.0 {
+                    best = (score, j);
+                }
+                continue;
+            }
+            if evaluated >= 8 {
+                continue;
+            }
+            evaluated += 1;
             let mut gain = [0.0f64; 2];
             for (k, up) in [false, true].into_iter().enumerate() {
                 let (mut l2, mut u2) = (lb.to_vec(), ub.to_vec());
@@ -853,11 +900,12 @@ impl<'a> Certifier<'a> {
                 gain[k] = match solve_lp(&self.data, &params, Some((&l2, &u2)), Some(basis), f64::INFINITY) {
                     Ok(c) if c.status == LpStatus::Infeasible => big,
                     Ok(c) if c.status == LpStatus::Optimal => {
-                        if target.is_some_and(|t| c.obj >= t) {
-                            big
-                        } else {
-                            (c.obj - z).max(0.0)
+                        let g = (c.obj - z).max(0.0);
+                        if dist[k] > 1e-9 {
+                            self.pc_sum[j][k] += g / dist[k];
+                            self.pc_cnt[j][k] += 1;
                         }
+                        if target.is_some_and(|t| c.obj >= t) { big } else { g }
                     }
                     _ => 0.0,
                 };
@@ -886,7 +934,8 @@ impl<'a> Certifier<'a> {
         let n = self.n();
         let mut pairs: Vec<(usize, Q)> = Vec::new();
         let mut beta = Q::zero();
-        let mut g: Vec<Q> = t.to_vec();
+        // rows used, with their sides
+        let mut used: Vec<(usize, usize)> = Vec::new();
         for (i, yi) in y.iter().enumerate() {
             if yi.is_zero() {
                 continue;
@@ -894,11 +943,45 @@ impl<'a> Certifier<'a> {
             // ">=" side for y > 0, "<=" side for y < 0 (any for equalities)
             let idx = if self.row_eq[i] || yi.is_positive() { self.row_ge[i] } else { self.row_le[i] };
             let Some(idx) = idx else { continue }; // wrong-signed dual of a one-sided row: drop it
-            beta += yi * self.line_rhs(idx);
-            for (j, a) in &self.rows_q[i] {
-                g[*j] -= yi * a;
+            used.push((i, idx));
+        }
+        for &(i, idx) in &used {
+            beta += &y[i] * self.line_rhs(idx);
+            pairs.push((idx, y[i].clone()));
+        }
+        // the mismatch t - A^T y, absorbed by bounds: in scaled integers
+        // when possible (rational arithmetic normalizes after every
+        // operation), with the bound terms summed over one common
+        // denominator and the multipliers left unreduced
+        if let Some((gi, den)) = self.ints.as_ref().and_then(|ir| ir.mismatch(t, y, &used, n)) {
+            use num_integer::Integer;
+            let mut terms: Vec<(i128, &Q)> = Vec::new();
+            let mut lcm = num_bigint::BigInt::from(1);
+            let den_b = num_bigint::BigInt::from(den);
+            for (j, &v) in gi.iter().enumerate() {
+                if v == 0 {
+                    continue;
+                }
+                let idx = self.bound_index(j, v < 0, asm_lo, asm_up)?;
+                let b = self.line_rhs(idx);
+                if !b.denom().is_one() {
+                    lcm = lcm.lcm(b.denom());
+                }
+                terms.push((v, b));
+                pairs.push((idx, Q::new_raw(num_bigint::BigInt::from(v), den_b.clone())));
             }
-            pairs.push((idx, yi.clone()));
+            let mut num = num_bigint::BigInt::zero();
+            for (v, b) in terms {
+                num += num_bigint::BigInt::from(v) * b.numer() * (&lcm / b.denom());
+            }
+            beta += Q::new(num, den_b * lcm);
+            return Some((pairs, beta));
+        }
+        let mut g: Vec<Q> = t.to_vec();
+        for &(i, _) in &used {
+            for (j, a) in &self.rows_q[i] {
+                g[*j] -= &y[i] * a;
+            }
         }
         for j in 0..n {
             if g[j].is_zero() {
@@ -1209,4 +1292,70 @@ fn float_duals(d: &[f64]) -> Vec<Vec<Q>> {
     let y: Vec<Q> = d.iter().map(|&v| Q::from_float((v * 4294967296.0).round()).map_or_else(Q::zero, |n| n / &scale)).collect();
     let neg: Vec<Q> = y.iter().map(|v| -v.clone()).collect();
     vec![neg, y]
+}
+
+/// Rows (and the objective) scaled to 128-bit integers by a common
+/// denominator, for the exact mismatch `t - A^T y` without rational
+/// normalization after every operation.
+struct IntRows {
+    scale: i128,
+    rows: Vec<Vec<(usize, i128)>>,
+}
+
+impl IntRows {
+    fn new(rows_q: &[Vec<(usize, Q)>], model: &Model) -> Option<IntRows> {
+        use num_integer::Integer;
+        use num_traits::ToPrimitive;
+        // common denominator of the row coefficients and the costs
+        let mut scale = num_bigint::BigInt::from(1);
+        let objs: Vec<Q> = model.cols.iter().map(|c| q(c.obj)).collect();
+        for v in rows_q.iter().flatten().map(|(_, a)| a).chain(&objs) {
+            scale = scale.lcm(v.denom());
+            if scale.bits() > 70 {
+                return None;
+            }
+        }
+        let s = Q::from_integer(scale.clone());
+        let rows = rows_q
+            .iter()
+            .map(|r| r.iter().map(|(j, a)| Some((*j, (a * &s).to_integer().to_i128()?))).collect::<Option<Vec<_>>>())
+            .collect::<Option<Vec<_>>>()?;
+        Some(IntRows { scale: scale.to_i128()?, rows })
+    }
+
+    /// `t - A^T y` over the rows `used` (row, side), exactly; `None` when
+    /// the numbers do not fit 128-bit integers (the caller then uses
+    /// rationals).
+    fn mismatch(&self, t: &[Q], y: &[Q], used: &[(usize, usize)], n: usize) -> Option<(Vec<i128>, i128)> {
+        use num_integer::Integer;
+        use num_traits::ToPrimitive;
+        // common denominator of the multipliers
+        let mut yd = num_bigint::BigInt::from(1);
+        for &(i, _) in used {
+            yd = yd.lcm(y[i].denom());
+            if yd.bits() > 40 {
+                return None;
+            }
+        }
+        let yd_q = Q::from_integer(yd.clone());
+        let ys: Vec<(usize, i128)> =
+            used.iter().map(|&(i, _)| Some((i, (&y[i] * &yd_q).to_integer().to_i128()?))).collect::<Option<Vec<_>>>()?;
+        let yd = yd.to_i128()?;
+        // g * scale * yd = t * scale * yd - sum_i (y_i yd) (a_ij scale)
+        let s = Q::from_integer(num_bigint::BigInt::from(self.scale));
+        let mut g: Vec<i128> = Vec::with_capacity(n);
+        for tj in t {
+            let ts = tj * &s;
+            if !ts.is_integer() {
+                return None;
+            }
+            g.push(ts.to_integer().to_i128()?.checked_mul(yd)?);
+        }
+        for &(i, yi) in &ys {
+            for &(j, a) in &self.rows[i] {
+                g[j] = g[j].checked_sub(yi.checked_mul(a)?)?;
+            }
+        }
+        Some((g, self.scale.checked_mul(yd)?))
+    }
 }
