@@ -41,6 +41,9 @@ const CUT_ROUNDS: usize = 40;
 /// nearest to it, so decimal data keeps its exact solutions).
 fn q(v: f64) -> Q {
     assert!(v.is_finite(), "certificate: non-finite number");
+    if v.fract() == 0.0 && v.abs() < 9e15 {
+        return Q::from_integer((v as i64).into());
+    }
     let s = format!("{v}");
     let (neg, s) = s.strip_prefix('-').map_or((false, s.as_str()), |r| (true, r));
     let (int, frac) = s.split_once('.').unwrap_or((s, ""));
@@ -137,6 +140,11 @@ struct Certifier<'a> {
     /// Pseudocosts (gain per unit of change, down/up) and their counts.
     pc_sum: Vec<[f64; 2]>,
     pc_cnt: Vec<[u32; 2]>,
+    /// The elastic LP of `leaf_infeasible` for the current rows (built on
+    /// first use) and its columns' bounds past the model's.
+    elastic: Option<(LpData, Vec<f64>, Vec<f64>)>,
+    /// The working model's columns in exact numbers (built on first use).
+    cols_q: Option<std::rc::Rc<Vec<Vec<(usize, Q)>>>>,
 }
 
 /// See `Certifier::objective_lattice`: `w` the integer coefficients, `row`
@@ -178,6 +186,8 @@ impl<'a> Certifier<'a> {
             stats: CertificateStats::default(),
             pc_sum: vec![[0.0; 2]; n],
             pc_cnt: vec![[0; 2]; n],
+            elastic: None,
+            cols_q: None,
         };
         // bound constraints first, then the rows
         for j in 0..n {
@@ -254,8 +264,13 @@ impl<'a> Certifier<'a> {
     }
 
     /// The working model's columns in the certificate's numbers.
-    fn work_cols(&self) -> Vec<Vec<(usize, Q)>> {
-        self.work.cols.iter().map(|c| c.coefs.iter().map(|&(i, a)| (i, q(a))).collect()).collect()
+    fn work_cols(&mut self) -> std::rc::Rc<Vec<Vec<(usize, Q)>>> {
+        let work = &self.work;
+        self.cols_q
+            .get_or_insert_with(|| {
+                std::rc::Rc::new(work.cols.iter().map(|c| c.coefs.iter().map(|&(i, a)| (i, q(a))).collect()).collect())
+            })
+            .clone()
     }
 
     /// Rounds of certified GMI cuts at the root: each cut comes from the
@@ -402,6 +417,8 @@ impl<'a> Certifier<'a> {
                 self.row_eq.push(false);
             }
             self.data = LpData::from_model(&self.work);
+            self.elastic = None;
+            self.cols_q = None;
         }
         Ok(())
     }
@@ -1083,10 +1100,23 @@ impl<'a> Certifier<'a> {
             let Some(idx) = idx else { continue }; // wrong-signed dual of a one-sided row: drop it
             used.push((i, idx));
         }
+        // beta over unreduced common denominators (the float duals share
+        // 2^32), reduced once
+        let (mut bn, mut bd) = (num_bigint::BigInt::zero(), num_bigint::BigInt::one());
         for &(i, idx) in &used {
-            beta += &y[i] * self.line_rhs(idx);
+            let b = self.line_rhs(idx);
+            if !b.is_zero() {
+                let (tn, td) = (y[i].numer() * b.numer(), y[i].denom() * b.denom());
+                if td == bd {
+                    bn += tn;
+                } else {
+                    bn = bn * &td + tn * &bd;
+                    bd *= td;
+                }
+            }
             pairs.push((idx, y[i].clone()));
         }
+        beta += Q::new(bn, bd);
         // the mismatch t - A^T y, absorbed by bounds: in scaled integers
         // when possible (rational arithmetic normalizes after every
         // operation), with the bound terms summed over one common
@@ -1212,12 +1242,11 @@ impl<'a> Certifier<'a> {
         let (pairs, _) = best;
         // the combination yields c_int x >= beta; in the model's objective
         // (OBJ = c x), for maximization the multipliers are negated
-        let flip = if self.sign > 0.0 { Q::from_integer(1.into()) } else { Q::from_integer((-1).into()) };
         let (sense, rhs) = self.objective_constraint(&tq);
         let idx = self.next_index();
         let mut reason = format!("lin {}", pairs.len());
         for (i, l) in &pairs {
-            let _ = write!(reason, " {i} {}", fmt(&(l * &flip)));
+            let _ = if self.sign > 0.0 { write!(reason, " {i} {}", fmt(l)) } else { write!(reason, " {i} {}", fmt(&-l)) };
         }
         self.der.push(Line {
             name: format!("b{idx}"),
@@ -1245,42 +1274,56 @@ impl<'a> Certifier<'a> {
     ) -> Result<usize, Error> {
         self.stats.exact_lps += 1;
         let (m, n) = (self.data.m, self.n());
-        // elastic model: the node's columns (cost 0), then violation columns
-        let mut e = Model::new(Sense::Minimize);
-        for j in 0..n {
-            e.add_var((lb[j], ub[j]), 0.0);
-        }
-        let mut cols = self.work_cols();
-        let mut cost: Vec<Q> = vec![Q::zero(); n];
-        let mut exprs: Vec<crate::LinExpr> = self.rows.iter().map(|row| row.iter().map(|&(j, a)| a * Var(j)).sum()).collect();
-        for i in 0..m {
-            let (l, u) = (self.work.rows[i].lb, self.work.rows[i].ub);
-            for (dir, side) in [(1.0, l), (-1.0, u)] {
-                if side.is_finite() {
-                    let v = e.add_var(0.0.., 1.0);
-                    exprs[i].add_term(v, dir);
-                    cols.push(vec![(i, q(dir))]);
-                    cost.push(Q::from_integer(1.into()));
+        if self.elastic.is_none() {
+            // elastic model: the columns (cost 0), then violation columns
+            let mut e = Model::new(Sense::Minimize);
+            for _ in 0..n {
+                e.add_var(.., 0.0);
+            }
+            let mut exprs: Vec<crate::LinExpr> =
+                self.rows.iter().map(|row| row.iter().map(|&(j, a)| a * Var(j)).sum()).collect();
+            for (i, ex) in exprs.iter_mut().enumerate() {
+                let (l, u) = (self.work.rows[i].lb, self.work.rows[i].ub);
+                for (dir, side) in [(1.0, l), (-1.0, u)] {
+                    if side.is_finite() {
+                        ex.add_term(e.add_var(0.0.., 1.0), dir);
+                    }
                 }
             }
+            for (i, ex) in exprs.into_iter().enumerate() {
+                e.add_constr(ex, (self.work.rows[i].lb, self.work.rows[i].ub));
+            }
+            let ed = LpData::from_model(&e);
+            let tail_lb = ed.lb[ed.m + n..].to_vec();
+            let tail_ub = ed.ub[ed.m + n..].to_vec();
+            self.elastic = Some((ed, tail_lb, tail_ub));
         }
-        for (i, ex) in exprs.into_iter().enumerate() {
-            e.add_constr(ex, (self.work.rows[i].lb, self.work.rows[i].ub));
-        }
-        let ed = LpData::from_model(&e);
-        let elb = ed.lb[ed.m..].to_vec();
-        let eub = ed.ub[ed.m..].to_vec();
-        let r = solve_lp(&ed, &self.params, Some((&elb, &eub)), None, f64::INFINITY)?;
+        let (ed, tail_lb, tail_ub) = self.elastic.as_ref().unwrap();
+        let elb: Vec<f64> = lb.iter().chain(tail_lb).copied().collect();
+        let eub: Vec<f64> = ub.iter().chain(tail_ub).copied().collect();
+        let r = solve_lp(ed, &self.params, Some((&elb, &eub)), None, f64::INFINITY)?;
         if r.status != LpStatus::Optimal {
             return Err(Error::Numerical("certificate: elastic LP of an infeasible node not solved".into()));
         }
         let zero: Vec<Q> = vec![Q::zero(); n];
         let farkas = |c: &Self, y: &[Q]| c.derive(&zero, y, asm_lo, asm_up).filter(|(_, b)| b.is_positive());
         let mut found = float_duals(&r.d[..m]).into_iter().find_map(|y| farkas(self, &y));
-        if found.is_none()
-            && let Some(y) = exact_duals(m, &r.stat, &cols, &cost)
-        {
-            found = farkas(self, &y).or_else(|| farkas(self, &self.repair(&zero, y, asm_lo, asm_up)));
+        if found.is_none() {
+            // the elastic columns in exact numbers (rarely needed)
+            let mut cols: Vec<Vec<(usize, Q)>> = self.work_cols().as_ref().clone();
+            let mut cost: Vec<Q> = vec![Q::zero(); n];
+            for i in 0..m {
+                let (l, u) = (self.work.rows[i].lb, self.work.rows[i].ub);
+                for (dir, side) in [(1, l), (-1, u)] {
+                    if side.is_finite() {
+                        cols.push(vec![(i, Q::from_integer(dir.into()))]);
+                        cost.push(Q::one());
+                    }
+                }
+            }
+            if let Some(y) = exact_duals(m, &r.stat, &cols, &cost) {
+                found = farkas(self, &y).or_else(|| farkas(self, &self.repair(&zero, y, asm_lo, asm_up)));
+            }
         }
         let Some((pairs, beta)) = found else {
             return Err(Error::Numerical("certificate: no Farkas proof for an infeasible node".into()));
@@ -1357,7 +1400,8 @@ impl<'a> Certifier<'a> {
 }
 
 fn fmt(v: &Q) -> String {
-    v.to_string()
+    // (multipliers may be unreduced)
+    if v.denom().is_one() { v.numer().to_string() } else { v.reduced().to_string() }
 }
 
 fn sparse(c: &[(usize, Q)]) -> String {
@@ -1426,9 +1470,22 @@ fn solve_dense(mut eqs: Vec<Vec<Q>>, m: usize) -> Option<Vec<Q>> {
 /// They are rounded to multiples of 2^-32: any multipliers give a valid
 /// proof, and short fractions keep the rational arithmetic cheap.
 fn float_duals(d: &[f64]) -> Vec<Vec<Q>> {
-    let scale = Q::from_integer(num_bigint::BigInt::from(1u64 << 32));
-    let y: Vec<Q> = d.iter().map(|&v| Q::from_float((v * 4294967296.0).round()).map_or_else(Q::zero, |n| n / &scale)).collect();
-    let neg: Vec<Q> = y.iter().map(|v| -v.clone()).collect();
+    // unreduced k / 2^32: sums over the common denominator need no gcd
+    let scale = num_bigint::BigInt::from(1u64 << 32);
+    let y: Vec<Q> = d
+        .iter()
+        .map(|&v| {
+            let k = (v * 4294967296.0).round();
+            if k == 0.0 || !k.is_finite() {
+                Q::zero()
+            } else if k.abs() < 9e18 {
+                Q::new_raw(num_bigint::BigInt::from(k as i64), scale.clone())
+            } else {
+                Q::from_float(k).map_or_else(Q::zero, |n| n / Q::from_integer(scale.clone()))
+            }
+        })
+        .collect();
+    let neg: Vec<Q> = y.iter().map(|v| Q::new_raw(-v.numer(), v.denom().clone())).collect();
     vec![neg, y]
 }
 
@@ -1475,19 +1532,21 @@ impl IntRows {
                 return None;
             }
         }
-        let yd_q = Q::from_integer(yd.clone());
-        let ys: Vec<(usize, i128)> =
-            used.iter().map(|&(i, _)| Some((i, (&y[i] * &yd_q).to_integer().to_i128()?))).collect::<Option<Vec<_>>>()?;
+        // (integer operations only: y may be unreduced)
+        let ys: Vec<(usize, i128)> = used
+            .iter()
+            .map(|&(i, _)| Some((i, (y[i].numer() * (&yd / y[i].denom())).to_i128()?)))
+            .collect::<Option<Vec<_>>>()?;
         let yd = yd.to_i128()?;
         // g * scale * yd = t * scale * yd - sum_i (y_i yd) (a_ij scale)
-        let s = Q::from_integer(num_bigint::BigInt::from(self.scale));
         let mut g: Vec<i128> = Vec::with_capacity(n);
         for tj in t {
-            let ts = tj * &s;
-            if !ts.is_integer() {
+            let (tn, td) = (tj.numer().to_i128()?, tj.denom().to_i128()?);
+            let ts = tn.checked_mul(self.scale)?;
+            if ts % td != 0 {
                 return None;
             }
-            g.push(ts.to_integer().to_i128()?.checked_mul(yd)?);
+            g.push((ts / td).checked_mul(yd)?);
         }
         for &(i, yi) in &ys {
             for &(j, a) in &self.rows[i] {
