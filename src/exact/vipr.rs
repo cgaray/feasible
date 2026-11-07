@@ -115,6 +115,8 @@ struct Certifier<'a> {
     data: LpData,
     params: LpParams,
     rows: Vec<Vec<(usize, f64)>>,
+    /// `rows` in the certificate's numbers (converted once).
+    rows_q: Vec<Vec<(usize, Q)>>,
     /// Constraint index of each column's global lower/upper bound.
     glo: Vec<Option<usize>>,
     gup: Vec<Option<usize>>,
@@ -146,6 +148,7 @@ impl<'a> Certifier<'a> {
             opts,
             data: LpData::from_model(model),
             params: LpParams { threads: 1, ..LpParams::default() },
+            rows_q: rows.iter().map(|r| r.iter().map(|&(j, a)| (j, q(a))).collect()).collect(),
             rows,
             glo: vec![None; n],
             gup: vec![None; n],
@@ -242,6 +245,68 @@ impl<'a> Certifier<'a> {
     /// gives `alpha x >= min(beta)` without assumptions: exactly valid
     /// whatever the floating-point cut's accuracy. Certified cuts become
     /// rows of the working model.
+    /// Implied bounds for columns without a finite bound: from a row whose
+    /// other columns are bounded, `x_j <= (b - min rest) / a_j` (or `>=`),
+    /// derived as a `lin` combination of the row and those bounds. They
+    /// give float duals' tiny mismatches on unbounded columns a bound to
+    /// be absorbed by, which spares exact basis solves.
+    fn implied_bounds(&mut self) {
+        let n = self.n();
+        let m0 = self.model.num_constrs();
+        let mut col_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        for (i, row) in self.rows.iter().take(m0).enumerate() {
+            for &(j, a) in row {
+                col_rows[j].push((i, a));
+            }
+        }
+        let one = Q::from_integer(1.into());
+        for _pass in 0..2 {
+            for j in 0..n {
+                for upper in [true, false] {
+                    if (if upper { self.gup[j] } else { self.glo[j] }).is_some() {
+                        continue;
+                    }
+                    // t = -e_j (upper: -x_j >= beta) or e_j (lower)
+                    let mut t = vec![Q::zero(); n];
+                    t[j] = if upper { -one.clone() } else { one.clone() };
+                    let mut best: Option<(Vec<(usize, Q)>, Q)> = None;
+                    for &(i, a) in &col_rows[j] {
+                        let mut y = vec![Q::zero(); i + 1];
+                        y[i] = &t[j] / q(a);
+                        if let Some((pairs, beta)) = self.derive(&t, &y, &[], &[]) {
+                            // the tightest: largest beta
+                            if best.as_ref().is_none_or(|b| beta > b.1) {
+                                best = Some((pairs, beta));
+                            }
+                        }
+                    }
+                    let Some((pairs, beta)) = best else { continue };
+                    // upper: -x_j >= beta, written as x_j <= -beta with the
+                    // multipliers negated (a "<=" combination)
+                    let (sense, rhs, flip) = if upper { ('L', -beta, -one.clone()) } else { ('G', beta, one.clone()) };
+                    let idx = self.next_index();
+                    let mut reason = format!("lin {}", pairs.len());
+                    for (k, l) in &pairs {
+                        let _ = write!(reason, " {k} {}", fmt(&(l * &flip)));
+                    }
+                    self.der.push(Line {
+                        name: format!("ib{idx}"),
+                        sense,
+                        rhs,
+                        coefs: Some(vec![(j, one.clone())]),
+                        reason,
+                        refs: pairs.iter().map(|p| p.0).collect(),
+                    });
+                    if upper {
+                        self.gup[j] = Some(idx);
+                    } else {
+                        self.glo[j] = Some(idx);
+                    }
+                }
+            }
+        }
+    }
+
     fn root_cuts(&mut self, rounds: usize) -> Result<(), Error> {
         if !self.model.has_integers() {
             return Ok(());
@@ -291,6 +356,7 @@ impl<'a> Certifier<'a> {
                 // safe); proofs refer to the exact derived constraint
                 let e: crate::LinExpr = coefs.iter().map(|&(jj, a)| a * Var(jj)).sum();
                 self.work.add_constr(e, (rhs_f - 1e-9 * (1.0 + rhs_f.abs()), f64::INFINITY));
+                self.rows_q.push(coefs.iter().map(|&(j, a)| (j, q(a))).collect());
                 self.rows.push(coefs);
                 self.row_ge.push(Some(idx));
                 self.row_le.push(None);
@@ -358,11 +424,22 @@ impl<'a> Certifier<'a> {
                     sides.push((d, a_idx, None));
                 }
                 LpStatus::Optimal => {
-                    let cols = self.work_cols();
-                    let Some(y) = exact_duals(sd.m, &r.stat, &cols, &t) else { return Ok(None) };
-                    let found = self
-                        .derive(&t, &y, &asm_lo, &asm_up)
-                        .or_else(|| self.derive(&t, &self.repair(&t, y, &asm_lo, &asm_up), &asm_lo, &asm_up));
+                    // the side's bound: float duals (the better of the two
+                    // sign conventions), else exact basis duals
+                    let mut found = float_duals(&r.d[..sd.m])
+                        .into_iter()
+                        .filter_map(|y| self.derive(&t, &y, &asm_lo, &asm_up))
+                        .max_by(|a, b| a.1.cmp(&b.1))
+                        .filter(|(_, b)| {
+                            num_traits::ToPrimitive::to_f64(b).unwrap_or(f64::NEG_INFINITY) >= r.obj - 1e-6 * (1.0 + r.obj.abs())
+                        });
+                    if found.is_none() {
+                        let cols = self.work_cols();
+                        let Some(y) = exact_duals(sd.m, &r.stat, &cols, &t) else { return Ok(None) };
+                        found = self
+                            .derive(&t, &y, &asm_lo, &asm_up)
+                            .or_else(|| self.derive(&t, &self.repair(&t, y, &asm_lo, &asm_up), &asm_lo, &asm_up));
+                    }
                     let Some((pairs, beta)) = found else { return Ok(None) };
                     let idx = self.next_index();
                     let mut reason = format!("lin {}", pairs.len());
@@ -417,6 +494,7 @@ impl<'a> Certifier<'a> {
         let zi = self.sign * (z - self.model.obj_offset());
         let integral = self.integral_objective();
         let target = if integral { zi - 1.0 + 1e-6 } else { zi - self.opts.mip_gap.max(1e-9) * zi.abs().max(1.0) };
+        self.implied_bounds();
         self.root_cuts(CUT_ROUNDS)?;
         let lbs: Vec<f64> = self.data.lb[self.data.m..].to_vec();
         let ubs: Vec<f64> = self.data.ub[self.data.m..].to_vec();
@@ -450,6 +528,7 @@ impl<'a> Certifier<'a> {
     }
 
     fn certify_infeasible(&mut self) -> Result<String, Error> {
+        self.implied_bounds();
         self.root_cuts(CUT_ROUNDS)?;
         let lbs: Vec<f64> = self.data.lb[self.data.m..].to_vec();
         let ubs: Vec<f64> = self.data.ub[self.data.m..].to_vec();
@@ -614,10 +693,19 @@ impl<'a> Certifier<'a> {
         if let Some(t) = target
             && r.obj >= t - 1e-9 * (1.0 + t.abs())
         {
-            // exact duals of the optimal basis (in the certificate's
-            // numbers): basic columns then have exactly zero reduced cost
-            self.stats.exact_lps += 1;
             let cost: Vec<Q> = self.model.cols.iter().map(|c| q(self.sign * c.obj)).collect();
+            // cheapest first: the float duals as the exact binary fractions
+            // they are (valid by construction when every mismatch has a
+            // bound to absorb it), then repaired, then exact basis duals
+            let ys = float_duals(&r.d[..m]);
+            if let Some(idx) = self.try_bound(&ys, &lb, &ub, asm_lo, asm_up, t) {
+                return Ok(idx);
+            }
+            let repaired: Vec<Vec<Q>> = ys.into_iter().map(|y| self.repair(&cost, y, asm_lo, asm_up)).collect();
+            if let Some(idx) = self.try_bound(&repaired, &lb, &ub, asm_lo, asm_up, t) {
+                return Ok(idx);
+            }
+            self.stats.exact_lps += 1;
             let cols = self.work_cols();
             if let Some(y) = exact_duals(m, &r.stat, &cols, &cost) {
                 if let Some(idx) = self.try_bound(std::slice::from_ref(&y), &lb, &ub, asm_lo, asm_up, t) {
@@ -807,8 +895,8 @@ impl<'a> Certifier<'a> {
             let idx = if self.row_eq[i] || yi.is_positive() { self.row_ge[i] } else { self.row_le[i] };
             let Some(idx) = idx else { continue }; // wrong-signed dual of a one-sided row: drop it
             beta += yi * self.line_rhs(idx);
-            for &(j, a) in &self.rows[i] {
-                g[j] -= yi * q(a);
+            for (j, a) in &self.rows_q[i] {
+                g[*j] -= yi * a;
             }
             pairs.push((idx, yi.clone()));
         }
@@ -851,8 +939,8 @@ impl<'a> Certifier<'a> {
             let mut g: Vec<Q> = t.to_vec();
             for (i, yi) in y.iter().enumerate() {
                 if !yi.is_zero() {
-                    for &(j, a) in &self.rows[i] {
-                        g[j] -= yi * q(a);
+                    for (j, a) in &self.rows_q[i] {
+                        g[*j] -= yi * a;
                     }
                 }
             }
@@ -965,12 +1053,14 @@ impl<'a> Certifier<'a> {
         if r.status != LpStatus::Optimal {
             return Err(Error::Numerical("certificate: elastic LP of an infeasible node not solved".into()));
         }
-        let Some(y) = exact_duals(m, &r.stat, &cols, &cost) else {
-            return Err(Error::Numerical("certificate: singular basis".into()));
-        };
         let zero: Vec<Q> = vec![Q::zero(); n];
         let farkas = |c: &Self, y: &[Q]| c.derive(&zero, y, asm_lo, asm_up).filter(|(_, b)| b.is_positive());
-        let found = farkas(self, &y).or_else(|| farkas(self, &self.repair(&zero, y, asm_lo, asm_up)));
+        let mut found = float_duals(&r.d[..m]).into_iter().find_map(|y| farkas(self, &y));
+        if found.is_none()
+            && let Some(y) = exact_duals(m, &r.stat, &cols, &cost)
+        {
+            found = farkas(self, &y).or_else(|| farkas(self, &self.repair(&zero, y, asm_lo, asm_up)));
+        }
         let Some((pairs, beta)) = found else {
             return Err(Error::Numerical("certificate: no Farkas proof for an infeasible node".into()));
         };
@@ -1007,7 +1097,9 @@ impl<'a> Certifier<'a> {
             (0..n).filter(|&j| self.model.cols[j].obj != 0.0).map(|j| (j, q(self.model.cols[j].obj))).collect();
         let _ = writeln!(s, "OBJ {}", if self.sign > 0.0 { "min" } else { "max" });
         let _ = writeln!(s, "{}", sparse(&obj));
-        let nb = self.glo.iter().chain(&self.gup).filter(|b| b.is_some()).count();
+        // (bound constraints of the CON section; derived implied bounds
+        // are DER entries)
+        let nb = self.glo.iter().chain(&self.gup).filter(|b| b.is_some_and(|i| i < self.con.len())).count();
         let _ = writeln!(s, "CON {} {nb}", self.con.len());
         for l in &self.con {
             let _ = writeln!(s, "{} {} {} {}", l.name, l.sense, fmt(&l.rhs), sparse(l.coefs.as_ref().unwrap()));
@@ -1106,4 +1198,15 @@ fn solve_dense(mut eqs: Vec<Vec<Q>>, m: usize) -> Option<Vec<Q>> {
         }
     }
     Some(eqs.into_iter().map(|row| row[m].clone()).collect())
+}
+
+/// The LP's row duals as exact binary fractions, in both sign conventions
+/// (the proof's validity does not depend on which is right).
+/// They are rounded to multiples of 2^-32: any multipliers give a valid
+/// proof, and short fractions keep the rational arithmetic cheap.
+fn float_duals(d: &[f64]) -> Vec<Vec<Q>> {
+    let scale = Q::from_integer(num_bigint::BigInt::from(1u64 << 32));
+    let y: Vec<Q> = d.iter().map(|&v| Q::from_float((v * 4294967296.0).round()).map_or_else(Q::zero, |n| n / &scale)).collect();
+    let neg: Vec<Q> = y.iter().map(|v| -v.clone()).collect();
+    vec![neg, y]
 }
