@@ -116,7 +116,7 @@ impl Model {
                     let mut c = Certifier::new(self, opts);
                     // a safety cap on the root cut rounds (their progress
                     // decides when they stop)
-                    c.cut_budget = (2 * solve_time).max(std::time::Duration::from_secs(60));
+                    c.cut_budget = (2 * solve_time).max(std::time::Duration::from_secs(5));
                     c.deadline = opts.time_limit.map(|t| started + t);
                     let mut w = std::io::BufWriter::with_capacity(1 << 20, Chunks(tx));
                     match &outcome {
