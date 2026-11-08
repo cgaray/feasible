@@ -15,7 +15,7 @@ The default build has no dependencies. Exact rational solving is behind a featur
 feasible = { version = "0.1", features = ["exact"] }
 ```
 
-The command-line tool installs with Cargo, or download a prebuilt archive for Linux, macOS or Windows from the GitHub releases (each comes with a `SHA256SUMS` file):
+The command-line tool installs with Cargo, or download a prebuilt Linux archive from the GitHub releases (each comes with a `SHA256SUMS` file):
 
 ```sh
 cargo install feasible

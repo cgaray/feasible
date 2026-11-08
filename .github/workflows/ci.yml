@@ -2,9 +2,9 @@ name: CI
 
 # Feature branches are checked through their pull request only (no separate
 # push run); main is checked on every push. To stay within the free tier's
-# minutes (macOS bills 10x, Windows 2x), pushes and pull requests run only
-# lint, spelling and the Linux tests; the other platforms and checks run on
-# manual dispatch ("Run workflow").
+# minutes, CI runs on Linux only, and pushes and pull requests run only lint,
+# spelling and the tests; the other checks run on manual dispatch ("Run
+# workflow").
 on:
   push:
     branches: [main]
@@ -70,12 +70,8 @@ jobs:
       - run: cargo check --all-features --lib --tests --examples
 
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') || fromJSON('["ubuntu-latest"]') }}
+    name: test
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

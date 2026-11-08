@@ -10,7 +10,7 @@ feasible info model.mps.gz
 feasible convert model.mps model.lp
 ```
 
-Install it with `cargo install feasible`, or download a prebuilt archive for Linux, macOS or Windows from the GitHub releases.
+Install it with `cargo install feasible`, or download a prebuilt Linux archive from the GitHub releases.
 
 ## Solving
 

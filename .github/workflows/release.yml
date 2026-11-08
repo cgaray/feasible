@@ -1,7 +1,7 @@
 name: Release
 
 # Push a tag like v0.2.0 (matching the version in Cargo.toml) to build the
-# `feasible` command line for Linux, macOS and Windows, attach the archives
+# `feasible` command line for Linux (x86_64, aarch64), attach the archives
 # and a SHA256SUMS file to a GitHub release, and (if the
 # CARGO_REGISTRY_TOKEN secret is set) publish the crate to crates.io.
 on:
@@ -42,9 +42,6 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-13, target: x86_64-apple-darwin }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -55,25 +52,18 @@ jobs:
         shell: bash
         run: |
           exe=target/${{ matrix.target }}/release/feasible
-          [ -f "$exe.exe" ] && exe="$exe.exe"
           printf 'NAME T\nROWS\n N obj\n L c1\nCOLUMNS\n x obj -1 c1 1\nRHS\n RHS c1 3\nENDATA\n' > t.mps
           "$exe" t.mps | tee out.txt
           grep -q "status: optimal" out.txt
-      # feasible-<version>-<target>.tar.gz (.zip on Windows) holding the
-      # binary, README and both licenses
+      # feasible-<version>-<target>.tar.gz holding the binary, README and
+      # both licenses (Linux only, for the free tier's minutes)
       - name: Package
         shell: bash
         run: |
           dir=feasible-${GITHUB_REF_NAME#v}-${{ matrix.target }}
           mkdir -p "$dir" dist
-          cp README.md LICENSE-MIT LICENSE-APACHE "$dir/"
-          if [ "${{ runner.os }}" = Windows ]; then
-            cp target/${{ matrix.target }}/release/feasible.exe "$dir/"
-            7z a "dist/$dir.zip" "$dir" > /dev/null
-          else
-            cp target/${{ matrix.target }}/release/feasible "$dir/"
-            tar -czf "dist/$dir.tar.gz" "$dir"
-          fi
+          cp README.md LICENSE-MIT LICENSE-APACHE target/${{ matrix.target }}/release/feasible "$dir/"
+          tar -czf "dist/$dir.tar.gz" "$dir"
       - uses: actions/upload-artifact@v4
         with:
           name: archive-${{ matrix.target }}

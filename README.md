@@ -140,10 +140,10 @@ cargo test --release --features exact
 The hooks run the same commands as CI: `cargo fmt --check` and
 [typos](https://github.com/crate-ci/typos) (if installed) before each commit,
 and `cargo clippy -- -D warnings` before each push. CI
-(`.github/workflows/ci.yml`) also runs the tests on Linux, macOS and Windows,
-the docs build, cargo-deny (licenses, advisories), the MSRV build (Rust 1.88),
-and every Netlib LP against its published optimum. Weekly jobs run the larger
-benchmark sets for correctness and Miri on the `unsafe` code.
+(`.github/workflows/ci.yml`, Linux only) runs lint, spelling and the tests on
+every push; cargo-deny (licenses, advisories), the MSRV build (Rust 1.88) and
+every Netlib LP against its published optimum run on manual dispatch, as do
+the larger benchmark sets and Miri on the `unsafe` code.
 
 Benchmarks: `python3 -I bench/fetch.py` downloads the instances, and
 `python3 -I bench/run.py --set lp|lp-large|mip|mip-holdout` runs them (see the
