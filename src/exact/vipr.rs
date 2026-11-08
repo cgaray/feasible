@@ -98,10 +98,14 @@ impl Model {
     /// infeasible one that no solution exists.
     ///
     /// The proof is a separate branch-and-bound (with certified root cuts),
-    /// so it can take much longer than the solve itself on hard models;
-    /// `opts.node_limit` bounds it.
+    /// so it can take much longer than the solve itself on hard models.
+    /// `opts.time_limit` bounds the solve and the proof together,
+    /// `opts.node_limit` the proof's nodes, and `opts.interrupt` stops it;
+    /// a proof that stops early returns an error and writes nothing.
     pub fn write_certificate(&self, opts: &Options, mut out: impl Write) -> Result<(Outcome, CertificateStats), Error> {
+        let started = std::time::Instant::now();
         let outcome = self.solve(opts)?;
+        let solve_time = started.elapsed();
         // the certifying search recurses once per tree level: a big stack;
         // the certificate streams back in chunks (it can be gigabytes)
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
@@ -110,6 +114,10 @@ impl Model {
                 .stack_size(1 << 30)
                 .spawn_scoped(s, || {
                     let mut c = Certifier::new(self, opts);
+                    // a safety cap on the root cut rounds (their progress
+                    // decides when they stop)
+                    c.cut_budget = (2 * solve_time).max(std::time::Duration::from_secs(60));
+                    c.deadline = opts.time_limit.map(|t| started + t);
                     let mut w = std::io::BufWriter::with_capacity(1 << 20, Chunks(tx));
                     match &outcome {
                         Outcome::Optimal(sol) => c.certify_optimal(sol.values(), &mut w)?,
@@ -127,7 +135,7 @@ impl Model {
                 }
             }
             let stats = worker.join().expect("certifier panicked")?;
-            written?;
+            written.and_then(|()| out.flush())?;
             Ok::<_, Error>(stats)
         })?;
         Ok((outcome, stats))
@@ -170,6 +178,10 @@ struct Certifier<'a> {
     cols_q: Option<std::rc::Rc<Vec<Vec<(usize, Q)>>>>,
     /// The current cut round's LP basis (warm start of the split LPs).
     round_basis: Option<Vec<St>>,
+    /// Time budget of the root cut rounds.
+    cut_budget: std::time::Duration,
+    /// End of `opts.time_limit` (counted from the start of the solve).
+    deadline: Option<std::time::Instant>,
     /// A simplex engine on `data` kept across the search's LPs (warm
     /// starts reuse its factorization; built on first use).
     eng: Option<crate::engine::Engine<'static, crate::lu::LuFactor>>,
@@ -217,6 +229,8 @@ impl<'a> Certifier<'a> {
             elastic: None,
             cols_q: None,
             round_basis: None,
+            cut_budget: std::time::Duration::from_secs(1),
+            deadline: None,
             eng: None,
         };
         // bound constraints first, then the rows
@@ -599,7 +613,8 @@ impl<'a> Certifier<'a> {
         Some(if upper { f + slack } else { f - slack })
     }
 
-    fn root_cuts(&mut self, rounds: usize) -> Result<(), Error> {
+    fn root_cuts(&mut self, rounds: usize, target: Option<f64>) -> Result<(), Error> {
+        let started = std::time::Instant::now();
         if !self.model.has_integers() {
             return Ok(());
         }
@@ -624,11 +639,20 @@ impl<'a> Certifier<'a> {
                     break;
                 }
             };
-            // stop when the bound stops moving, or after 3 weak rounds in a
-            // row (each gaining under 0.1% of the progress so far)
-            let weak_round = first_obj.is_finite() && r.obj - last_obj < 1e-3 * (r.obj - first_obj);
+            // stop when the bound stops moving, after 3 weak rounds in a row
+            // (each gaining under 5% of the gap to the target, or 0.1% of
+            // the progress so far without one), or out of time
+            let weak_round = first_obj.is_finite()
+                && match target {
+                    Some(t) => r.obj - last_obj < 5e-2 * (t - first_obj).max(0.0),
+                    None => r.obj - last_obj < 1e-3 * (r.obj - first_obj),
+                };
             weak = if weak_round { weak + 1 } else { 0 };
-            if r.obj <= last_obj + 1e-7 * (1.0 + r.obj.abs()) || weak >= 3 {
+            if r.obj <= last_obj + 1e-7 * (1.0 + r.obj.abs())
+                || weak >= 3
+                || target.is_some_and(|t| r.obj >= t)
+                || started.elapsed() > self.cut_budget
+            {
                 if self.opts.verbose {
                     eprintln!("certificate: cut rounds end: LP bound {:.6} stalls", r.obj);
                 }
@@ -1090,7 +1114,7 @@ impl<'a> Certifier<'a> {
         };
         self.propagate_bounds();
         self.tighten_rows()?;
-        self.root_cuts(CUT_ROUNDS)?;
+        self.root_cuts(CUT_ROUNDS, Some(target))?;
         let lbs: Vec<f64> = self.data.lb[self.data.m..].to_vec();
         let ubs: Vec<f64> = self.data.ub[self.data.m..].to_vec();
         let root = self.bnb(lbs, ubs, &mut Vec::new(), &mut Vec::new(), Some(target), None)?;
@@ -1143,7 +1167,7 @@ impl<'a> Certifier<'a> {
     fn certify_infeasible(&mut self, w: &mut impl Write) -> Result<(), Error> {
         self.propagate_bounds();
         self.tighten_rows()?;
-        self.root_cuts(CUT_ROUNDS)?;
+        self.root_cuts(CUT_ROUNDS, None)?;
         let lbs: Vec<f64> = self.data.lb[self.data.m..].to_vec();
         let ubs: Vec<f64> = self.data.ub[self.data.m..].to_vec();
         self.bnb(lbs, ubs, &mut Vec::new(), &mut Vec::new(), None, None)?;
@@ -1291,7 +1315,15 @@ impl<'a> Certifier<'a> {
     ) -> Result<usize, Error> {
         self.stats.nodes += 1;
         if self.opts.node_limit.is_some_and(|l| self.stats.nodes > l) {
-            return Err(Error::Unsupported("certificate: node limit reached".into()));
+            return Err(Error::Unsupported("certificate: node limit reached before the proof was complete".into()));
+        }
+        if self.stats.nodes.is_multiple_of(32) {
+            if self.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err(Error::Unsupported("certificate: time limit reached before the proof was complete".into()));
+            }
+            if self.opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
+                return Err(Error::Unsupported("certificate: interrupted before the proof was complete".into()));
+            }
         }
         // numerical trouble from the warm start: retry from scratch
         let r = match self.node_lp(&lb, &ub, basis.as_deref(), u64::MAX) {

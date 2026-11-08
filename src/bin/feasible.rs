@@ -795,8 +795,18 @@ fn catch_ctrl_c(_: &Interrupt) {}
 /// `--certificate`: solve and write a VIPR certificate.
 #[cfg(feature = "exact")]
 fn solve_certified(model: &Model, opts: &Options, path: &str) -> Result<Outcome, feasible::Error> {
-    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-    let (outcome, stats) = model.write_certificate(opts, file)?;
+    // written next to the target and renamed when complete: a proof that
+    // stops early (limits, Ctrl-C, errors) leaves no file behind
+    let partial = format!("{path}.partial");
+    let file = std::io::BufWriter::new(std::fs::File::create(&partial)?);
+    let (outcome, stats) = match model.write_certificate(opts, file) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+    };
+    std::fs::rename(&partial, path)?;
     eprintln!(
         "certificate: {path} ({} derivations, {} nodes, {} exact LPs); check with `python3 tools/vipr_check.py {path}`",
         stats.derivations, stats.nodes, stats.exact_lps

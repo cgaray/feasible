@@ -138,3 +138,18 @@ fn random_certificates_pass_the_checker() {
         "{optimal} optimal, {infeasible} infeasible, {through_row}, {general}"
     );
 }
+
+#[test]
+fn an_interrupted_proof_is_an_error() {
+    // whether the solve or the proof sees the triggered handle first, the
+    // result is an error, not a certificate
+    let mut m = Model::new(Sense::Maximize);
+    let x: Vec<Var> = (0..40).map(|k| m.add_bin_var(10.0 + (k * 7 % 13) as f64)).collect();
+    let e: LinExpr = x.iter().enumerate().map(|(k, &v)| (5.0 + (k * 11 % 17) as f64) * v).sum();
+    m.add_constr(e, ..=100.5);
+    let stop = feasible::Interrupt::new();
+    stop.trigger();
+    let mut out = Vec::new();
+    let r = m.write_certificate(&Options::default().threads(1).interrupt(&stop), &mut out);
+    assert!(r.is_err(), "{:?}", r.map(|(o, s)| (o, s.nodes)));
+}
