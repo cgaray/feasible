@@ -61,3 +61,16 @@ fn untriggered_interrupt_changes_nothing() {
     let opts = Options::default().threads(1).interrupt(&stop);
     assert!(matches!(knapsack().solve(&opts).unwrap(), Outcome::Optimal(_)));
 }
+
+#[test]
+fn relaxation_ignores_integrality_in_presolve() {
+    // x integer in [0, 10] with 2x >= 1: presolve on the MIP may round the
+    // bound up to x >= 1, but the LP relaxation's optimum is x = 0.5
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_int_var(0.0..=10.0, 1.0);
+    let y = m.add_var(0.0..=10.0, 0.0);
+    m.add_constr(2.0 * x + 0.0 * y, 1.0..);
+    let relaxed = m.solve(&Options::default().relax_integrality(true)).unwrap();
+    let Outcome::Optimal(sol) = relaxed else { panic!("{relaxed:?}") };
+    assert!((sol.objective() - 0.5).abs() < 1e-9, "relaxation {}", sol.objective());
+}

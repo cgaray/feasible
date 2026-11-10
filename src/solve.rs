@@ -34,6 +34,15 @@ impl Model {
     }
 
     fn solve_impl(&self, opts: &Options) -> Result<Outcome, Error> {
+        // the relaxation of a MIP is an LP: without the integer flags, which
+        // presolve would otherwise use to round bounds
+        if opts.relax_integrality && self.has_integers() {
+            let mut lp = self.clone();
+            for col in &mut lp.cols {
+                col.integer = false;
+            }
+            return lp.solve_impl(opts);
+        }
         let threads = match opts.threads {
             0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(16),
             t => t,

@@ -547,6 +547,10 @@ impl<'a> Certifier<'a> {
                 break;
             }
         }
+        if self.opts.verbose {
+            let tightened = (0..n).filter(|&j| lo[j] > self.work.cols[j].lb || up[j] < self.work.cols[j].ub).count();
+            eprintln!("certificate: propagation tightened {tightened} columns' bounds");
+        }
         if changed_any {
             for j in 0..n {
                 self.work.set_bounds(Var(j), (lo[j], up[j]));
