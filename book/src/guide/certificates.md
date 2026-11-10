@@ -41,4 +41,27 @@ The model is first solved as usual. A separate branch-and-bound then re-proves t
 
 Because the proof search is separate and has fewer tools than the solver, it can take far longer than the solve. `Options::time_limit` (`--time-limit`) bounds the solve and the proof together, `Options::node_limit` the proof's nodes, and an `Interrupt` (Ctrl-C in the CLI) stops it; a proof that stops early is an error, and the CLI then leaves no file behind (it writes `FILE.partial` and renames it when complete).
 
+## Coverage on the MIPLIB test set
+
+The 20-instance tuning set, one thread, 30 minutes of CPU for solve and proof (November 2026, CPU time; every certificate checked by `tools/vipr_check.py`):
+
+| instance | result | nodes | CPU | certificate |
+|---|---|---:|---:|---:|
+| flugpl | exact optimum | 2,217 | 0.1 s | 356 KB |
+| gr4x6 | within gap | 1 | 0.03 s | 268 KB |
+| gt2 | exact optimum | 21 | 0.6 s | 1.6 MB |
+| khb05250 | within gap | 9 | 3.8 s | 10 MB |
+| fiber | within gap | 577 | 4.8 s | 23 MB |
+| dcmulti | exact optimum | 91 | 8.0 s | 15 MB |
+| p0201 | exact optimum | 223 | 6.2 s | 10 MB |
+| blend2 | within gap | 3,295 | 5.9 s | 22 MB |
+| misc07 | exact optimum | 268,935 | 226 s | 385 MB |
+| pg | within gap | 1,897 | 51 s | 145 MB |
+| aflow30a | exact optimum | 138,577 | 633 s | 1.3 GB |
+| air05 | exact optimum | 285 | 87 s | 161 MB |
+| sp150x300d, neos17, enlight_hard, rout, n5-3, beasleyC3, binkar10_1 | proof incomplete at the limit | | | |
+| neos-911970 | not solved to optimality, nothing to certify | | | |
+
+12 of the 19 solved instances certify. The proof search lacks the solver's conflict analysis, presolve reductions and most cut families, so on the hard ones it needs far more nodes than the solve.
+
 Numbers are read as the decimals they were written as (0.9 is 9/10, not the nearest binary fraction), so models with decimal data keep their exact solutions.
