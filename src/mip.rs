@@ -567,7 +567,20 @@ const EV_NAMES: [&str; EV_COUNT] = [
 /// Open nodes above which new nodes are stored without a basis.
 const POOL_BASIS_LIMIT: usize = 100_000;
 
+/// A branching of the search: node `node` split on `x_col <= k` (child
+/// `down`) and `x_col >= k + 1` (child `up`); the root is node 0.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TreeSplit {
+    pub node: u64,
+    pub col: usize,
+    pub k: f64,
+    pub down: u64,
+    pub up: u64,
+}
+
 struct Node {
+    /// Identifies the node in a recorded tree (`Internal::tree`).
+    id: u64,
     changes: Option<std::sync::Arc<Path>>,
     /// Starting basis, shared between siblings, and the pool cuts that
     /// are rows of the LP it belongs to (in row order).
@@ -827,6 +840,8 @@ struct Shared {
     last_report: AtomicU64,
     /// Set when the root fixed enough columns to warrant a restart.
     restart: AtomicBool,
+    /// Next node id.
+    next_id: AtomicU64,
     /// Integer columns fixed in the global bounds before the search.
     initially_fixed: usize,
     /// Store dual proofs of cut-off node LPs (`FEASIBLE_CUTOFF_PROOF=1`;
@@ -1210,6 +1225,7 @@ fn branch_and_bound(
         done: false,
     };
     pool.push(Node {
+        id: 0,
         changes: None,
         basis: warm.map(std::sync::Arc::new),
         cuts: Default::default(),
@@ -1246,6 +1262,7 @@ fn branch_and_bound(
         last_report: AtomicU64::new(0),
         finished: AtomicBool::new(false),
         restart: AtomicBool::new(false),
+        next_id: AtomicU64::new(1),
         initially_fixed: (0..n).filter(|&j| is_int_root[j] && glb_root[j] == gub_root[j]).count(),
         cut_pool: RwLock::new(cpool),
         sep_nanos: AtomicU64::new(0),
@@ -1468,6 +1485,17 @@ impl<'a> Worker<'a> {
 
     fn has_incumbent(&self) -> bool {
         self.z_inc().is_finite()
+    }
+
+    fn new_id(&self) -> u64 {
+        self.sh.next_id.fetch_add(1, AO::Relaxed)
+    }
+
+    /// Record a branching for a certificate (see `Internal::tree`).
+    fn record_split(&self, b: TreeSplit) {
+        if let Some(t) = &self.opts.internal.tree {
+            t.lock().unwrap().push(b);
+        }
     }
 
     fn prune_tol(&self) -> f64 {
@@ -3384,8 +3412,11 @@ impl<'a> Worker<'a> {
                 } else {
                     ub[j] - 1.0
                 };
-                for bound in [(j, f64::NEG_INFINITY, mid), (j, mid + 1.0, f64::INFINITY)] {
+                let ids = [self.new_id(), self.new_id()];
+                self.record_split(TreeSplit { node: node.id, col: j, k: mid, down: ids[0], up: ids[1] });
+                for (bound, id) in [(j, f64::NEG_INFINITY, mid), (j, mid + 1.0, f64::INFINITY)].into_iter().zip(ids) {
                     self.push(Node {
+                        id,
                         changes: Some(std::sync::Arc::new(Path { bound, parent: node.changes.clone() })),
                         basis: None,
                         cuts: node.cuts.clone(),
@@ -3571,10 +3602,11 @@ impl<'a> Worker<'a> {
         let large = self.sh.pool.lock().unwrap().len() > POOL_BASIS_LIMIT;
         let basis = (!large).then(|| std::sync::Arc::new(stat));
         let cuts = self.active.clone();
-        let child = |bound: (usize, f64, f64), up: bool| {
+        let child = |bound: (usize, f64, f64), up: bool, id: u64| {
             let changes = Some(std::sync::Arc::new(Path { bound, parent: changes.clone() }));
             let g = sb_gains[up as usize];
             Node {
+                id,
                 changes,
                 basis: basis.clone(),
                 cuts: cuts.clone(),
@@ -3608,6 +3640,7 @@ impl<'a> Worker<'a> {
                         ch = Some(std::sync::Arc::new(Path { bound: (k, f64::NEG_INFINITY, 0.0), parent: ch }));
                     }
                     Node {
+                        id: self.new_id(),
                         changes: ch,
                         basis: basis.clone(),
                         cuts: cuts.clone(),
@@ -3620,8 +3653,10 @@ impl<'a> Worker<'a> {
                 (side(&left), side(&right))
             }
             None => {
-                let down = child((j, f64::NEG_INFINITY, v.floor()), false);
-                let up = child((j, v.ceil(), f64::INFINITY), true);
+                let ids = (self.new_id(), self.new_id());
+                self.record_split(TreeSplit { node: node.id, col: j, k: v.floor(), down: ids.0, up: ids.1 });
+                let down = child((j, f64::NEG_INFINITY, v.floor()), false, ids.0);
+                let up = child((j, v.ceil(), f64::INFINITY), true, ids.1);
                 if f > 0.5 { (up, down) } else { (down, up) }
             }
         };

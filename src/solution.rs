@@ -219,6 +219,8 @@ pub(crate) struct Internal {
     pub heuristic_depth: u8,
     /// Start of the user's solve call (progress reports time from here).
     pub started: Option<std::time::Instant>,
+    /// Records the branchings of the search (certificates follow them).
+    pub tree: Option<std::sync::Arc<std::sync::Mutex<Vec<crate::mip::TreeSplit>>>>,
 }
 
 impl Options {

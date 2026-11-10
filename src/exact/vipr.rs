@@ -53,6 +53,50 @@ fn q(v: f64) -> Q {
     if neg { -r } else { r }
 }
 
+/// The branchings of a search by the solver restricted to steps a
+/// certificate can follow: no presolve (the columns stay the model's),
+/// symmetry handling or restarts, one thread, started from the solution.
+/// Limited to ten times the first solve (plus 30 s) and the deadline; a
+/// search stopped early still guides the certificate where it got to.
+fn record_tree(
+    model: &Model,
+    opts: &Options,
+    outcome: &Outcome,
+    solve_time: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+) -> std::collections::HashMap<u64, (usize, f64, u64, u64)> {
+    if !model.has_integers() {
+        return Default::default();
+    }
+    let tree = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut limit = 10 * solve_time + std::time::Duration::from_secs(30);
+    if let Some(d) = deadline {
+        limit = limit.min(d.saturating_duration_since(std::time::Instant::now()));
+    }
+    let o = Options {
+        presolve: false,
+        symmetry: false,
+        concurrent: false,
+        threads: 1,
+        verbose: false,
+        progress: None,
+        warm_start: None,
+        time_limit: Some(limit),
+        mip_start: match outcome {
+            Outcome::Optimal(sol) => Some(sol.values().to_vec()),
+            _ => None,
+        },
+        internal: crate::solution::Internal { restart_depth: u8::MAX, tree: Some(tree.clone()), ..opts.internal.clone() },
+        ..opts.clone()
+    };
+    let _ = model.solve(&o);
+    let splits = std::mem::take(&mut *tree.lock().unwrap());
+    if opts.verbose {
+        eprintln!("certificate: the solver's search recorded {} splits", splits.len());
+    }
+    splits.into_iter().map(|b| (b.node, (b.col, b.k, b.down, b.up))).collect()
+}
+
 /// Sends written bytes to the caller's thread (see `write_certificate`).
 struct Chunks(std::sync::mpsc::SyncSender<Vec<u8>>);
 
@@ -115,9 +159,11 @@ impl Model {
                 .spawn_scoped(s, || {
                     let mut c = Certifier::new(self, opts);
                     // a safety cap on the root cut rounds (their progress
-                    // decides when they stop)
-                    c.cut_budget = (2 * solve_time).max(std::time::Duration::from_secs(5));
+                    // decides when they stop; certifying a cut costs two
+                    // LPs, so a round can take seconds)
+                    c.cut_budget = (2 * solve_time).max(std::time::Duration::from_secs(300));
                     c.deadline = opts.time_limit.map(|t| started + t);
+                    c.tree = record_tree(self, opts, &outcome, solve_time, c.deadline);
                     let mut w = std::io::BufWriter::with_capacity(1 << 20, Chunks(tx));
                     match &outcome {
                         Outcome::Optimal(sol) => c.certify_optimal(sol.values(), &mut w)?,
@@ -182,6 +228,8 @@ struct Certifier<'a> {
     cut_budget: std::time::Duration,
     /// End of `opts.time_limit` (counted from the start of the solve).
     deadline: Option<std::time::Instant>,
+    /// The solver's recorded splits by node id: `(column, k, down, up)`.
+    tree: std::collections::HashMap<u64, (usize, f64, u64, u64)>,
     /// A simplex engine on `data` kept across the search's LPs (warm
     /// starts reuse its factorization; built on first use).
     eng: Option<crate::engine::Engine<'static, crate::lu::LuFactor>>,
@@ -231,6 +279,7 @@ impl<'a> Certifier<'a> {
             round_basis: None,
             cut_budget: std::time::Duration::from_secs(1),
             deadline: None,
+            tree: Default::default(),
             eng: None,
         };
         // bound constraints first, then the rows
@@ -658,7 +707,14 @@ impl<'a> Certifier<'a> {
                 || started.elapsed() > self.cut_budget
             {
                 if self.opts.verbose {
-                    eprintln!("certificate: cut rounds end: LP bound {:.6} stalls", r.obj);
+                    let why = if target.is_some_and(|t| r.obj >= t) {
+                        "reaches the target"
+                    } else if started.elapsed() > self.cut_budget {
+                        "out of time"
+                    } else {
+                        "stalls"
+                    };
+                    eprintln!("certificate: cut rounds end: LP bound {:.6} {why}", r.obj);
                 }
                 break;
             }
@@ -1121,7 +1177,7 @@ impl<'a> Certifier<'a> {
         self.root_cuts(CUT_ROUNDS, Some(target))?;
         let lbs: Vec<f64> = self.data.lb[self.data.m..].to_vec();
         let ubs: Vec<f64> = self.data.ub[self.data.m..].to_vec();
-        let root = self.bnb(lbs, ubs, &mut Vec::new(), &mut Vec::new(), Some(target), None)?;
+        let root = self.bnb(lbs, ubs, &mut Vec::new(), &mut Vec::new(), Some(target), None, Some(0))?;
         // the final constraint: OBJ >= bound (min) / OBJ <= bound (max), in
         // the model's objective (without the constant offset)
         let off = q(self.model.obj_offset());
@@ -1174,7 +1230,7 @@ impl<'a> Certifier<'a> {
         self.root_cuts(CUT_ROUNDS, None)?;
         let lbs: Vec<f64> = self.data.lb[self.data.m..].to_vec();
         let ubs: Vec<f64> = self.data.ub[self.data.m..].to_vec();
-        self.bnb(lbs, ubs, &mut Vec::new(), &mut Vec::new(), None, None)?;
+        self.bnb(lbs, ubs, &mut Vec::new(), &mut Vec::new(), None, None, Some(0))?;
         Ok(self.render("infeas", None, w)?)
     }
 
@@ -1316,6 +1372,7 @@ impl<'a> Certifier<'a> {
         asm_up: &mut Vec<(usize, usize)>,
         target: Option<f64>,
         basis: Option<Vec<St>>,
+        tid: Option<u64>,
     ) -> Result<usize, Error> {
         self.stats.nodes += 1;
         if self.opts.node_limit.is_some_and(|l| self.stats.nodes > l) {
@@ -1381,9 +1438,17 @@ impl<'a> Certifier<'a> {
                 }
             }
         }
-        // branching: strong branching on the most fractional candidates
-        // (only the choice of column matters to the proof, which records
-        // the branching itself)
+        // branching: the solver's own split at this node when it was
+        // recorded (`record_tree`), else strong branching on the most
+        // fractional candidates (only the choice of column matters to the
+        // proof, which records the branching itself)
+        if let Some(&(j, k, down, up)) = tid.and_then(|id| self.tree.get(&id))
+            && self.model.cols[j].integer
+            && lb[j] <= k
+            && k + 1.0 <= ub[j]
+        {
+            return self.split(j, k, lb, ub, asm_lo, asm_up, target, Some(r.stat), [Some(down), Some(up)]);
+        }
         let x = r.x[m..].to_vec();
         let mut cands: Vec<(usize, f64)> = (0..self.n())
             .filter(|&j| self.model.cols[j].integer)
@@ -1410,7 +1475,7 @@ impl<'a> Certifier<'a> {
         };
         // (an integral value at the upper bound is split below it)
         let k = if x[j].floor() >= ub[j] { ub[j] - 1.0 } else { x[j].floor() };
-        self.split(j, k, lb, ub, asm_lo, asm_up, target, Some(r.stat))
+        self.split(j, k, lb, ub, asm_lo, asm_up, target, Some(r.stat), [None, None])
     }
 
     /// Split the widest unfixed integer domain without LP guidance (when
@@ -1437,7 +1502,7 @@ impl<'a> Certifier<'a> {
             (true, false) => lb[j],
             _ => ub[j] - 1.0,
         };
-        self.split(j, k, lb, ub, asm_lo, asm_up, target, None)
+        self.split(j, k, lb, ub, asm_lo, asm_up, target, None, [None, None])
     }
 
     /// Branch on `x_j <= k | x_j >= k + 1` and combine the children's
@@ -1453,6 +1518,7 @@ impl<'a> Certifier<'a> {
         asm_up: &mut Vec<(usize, usize)>,
         target: Option<f64>,
         basis: Option<Vec<St>>,
+        tids: [Option<u64>; 2],
     ) -> Result<usize, Error> {
         let one = Q::from_integer(1.into());
         // left: x_j <= k
@@ -1469,7 +1535,7 @@ impl<'a> Certifier<'a> {
         ub2[j] = k;
         asm_up.push((j, a_left));
         // (the left child goes first: the engine's current state is warm enough)
-        let left = self.bnb(lb.clone(), ub2, asm_lo, asm_up, target, None)?;
+        let left = self.bnb(lb.clone(), ub2, asm_lo, asm_up, target, None, tids[0])?;
         asm_up.pop();
         // right: x_j >= k + 1
         let a_right = self.next_index();
@@ -1483,7 +1549,7 @@ impl<'a> Certifier<'a> {
         });
         lb2[j] = k + 1.0;
         asm_lo.push((j, a_right));
-        let right = self.bnb(lb2, ub, asm_lo, asm_up, target, basis)?;
+        let right = self.bnb(lb2, ub, asm_lo, asm_up, target, basis, tids[1])?;
         asm_lo.pop();
         // unsplit
         let idx = self.next_index();
