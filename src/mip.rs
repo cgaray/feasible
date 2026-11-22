@@ -3508,7 +3508,17 @@ impl<'a> Worker<'a> {
             if p.done || self.sh.stopping.load(AO::Relaxed) {
                 return None;
             }
-            if let Some(n) = p.pop() {
+            let cutoff = self.z_inc() - self.prune_tol();
+            while let Some(n) = p.pop() {
+                if n.bound >= cutoff {
+                    self.ev(Ev::PrunePop);
+                    if !p.depth_first {
+                        // Min-heap ordered by bound: every remaining node is also pruned.
+                        p.heap.clear();
+                        break;
+                    }
+                    continue;
+                }
                 p.active += 1;
                 return Some(n);
             }
@@ -3609,12 +3619,17 @@ impl<'a> Worker<'a> {
     }
 
     fn run(&mut self) {
-        if self.id == 1 && self.opts.internal.heuristic_depth == 0 && !self.has_incumbent() {
+        let workers = self.sh.held.len();
+        let run_root_fj = (self.id == 1 || (workers >= 4 && self.id == 2))
+            && self.opts.internal.heuristic_depth == 0
+            && !self.has_incumbent();
+        if run_root_fj {
             self.run_fj();
         }
         let mut lb = vec![0.0; self.n];
         let mut ub = vec![0.0; self.n];
         let mut next: Option<Node> = None;
+        let mut plunge_len = 0usize;
         loop {
             if self.sh.stopping.load(AO::Relaxed) {
                 if let Some(nd) = next.take() {
@@ -3628,15 +3643,32 @@ impl<'a> Worker<'a> {
             }
             let node = match next.take() {
                 Some(nd) => nd,
-                None => match self.acquire() {
-                    Some(nd) => nd,
-                    None => break,
-                },
+                None => {
+                    plunge_len = 0;
+                    match self.acquire() {
+                        Some(nd) => nd,
+                        None => break,
+                    }
+                }
             };
             self.sh.held[self.id].store(node.bound.to_bits(), AO::Relaxed);
             self.heartbeat();
             match self.process(node, &mut lb, &mut ub) {
-                Ok(Some(child)) => next = Some(child),
+                Ok(Some(child)) => {
+                    plunge_len += 1;
+                    // In parallel hybrid search, worker 0 periodically returns to the
+                    // best-bound pool to drive the global dual bound while siblings plunge.
+                    if workers >= 2
+                        && self.id == 0
+                        && self.opts.node_selection == NodeSelection::Hybrid
+                        && plunge_len >= 8
+                    {
+                        self.sh.held[self.id].store(f64::INFINITY.to_bits(), AO::Relaxed);
+                        self.release(Some(child));
+                    } else {
+                        next = Some(child);
+                    }
+                }
                 Ok(None) => {
                     self.sh.held[self.id].store(f64::INFINITY.to_bits(), AO::Relaxed);
                     self.release(None)
@@ -3872,13 +3904,14 @@ impl<'a> Worker<'a> {
             return Ok(None);
         }
         self.simple_rounding(x, &frac);
-        let periodic = self.id == 0 && self.local_nodes.is_multiple_of(100);
+        let periodic = (self.id == 0 && self.local_nodes.is_multiple_of(100))
+            || (self.id == 1 && self.local_nodes % 150 == 75);
         if is_root || periodic {
             // heuristics are best effort: numerical failures just end them
             let mode = if is_root {
                 DiveMode::Fractional
             } else {
-                match (self.local_nodes / 100) % 3 {
+                match ((self.local_nodes / 50) + self.id as u64) % 3 {
                     0 => DiveMode::Fractional,
                     1 => DiveMode::CoefficientLock,
                     _ => DiveMode::Pseudocost,
@@ -3895,7 +3928,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        if self.has_incumbent() && (is_root || (self.id == 0 && self.local_nodes.is_multiple_of(self.rins_interval))) {
+        if self.has_incumbent() && (is_root || (self.id <= 1 && self.local_nodes.is_multiple_of(self.rins_interval))) {
             if !self.rins(x).unwrap_or(false) {
                 self.rins_interval = (self.rins_interval * 2).min(10_000);
             } else if self.opts.verbose {
