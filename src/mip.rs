@@ -1328,7 +1328,50 @@ fn branch_and_bound(
                 })
                 .collect(),
         )),
-        clauses: RwLock::new(Log::new(Vec::new())),
+        clauses: RwLock::new(Log::new({
+            let mut init_clauses = Vec::new();
+            if let Some(sep) = &ctx.sep {
+                const MAX_PROBING_CLAUSES: usize = 2048;
+                let neg_lit = |l: usize| -> (u32, bool, f64) {
+                    let j = (l / 2) as u32;
+                    if l.is_multiple_of(2) { (j, false, 0.0) } else { (j, true, 1.0) }
+                };
+                // Prioritize conflicts involving higher-degree literals when capping.
+                let mut deg = vec![0u32; 2 * n];
+                for &(p, q) in &sep.probing_conflicts {
+                    if p < 2 * n && q < 2 * n {
+                        deg[p] += 1;
+                        deg[q] += 1;
+                    }
+                }
+                let mut pairs: Vec<(usize, usize)> = sep
+                    .probing_conflicts
+                    .iter()
+                    .copied()
+                    .filter(|&(p, q)| {
+                        let (jp, jq) = (p / 2, q / 2);
+                        jp < n
+                            && jq < n
+                            && jp != jq
+                            && ctx.is_int[jp]
+                            && ctx.is_int[jq]
+                            && glb_root[jp] == 0.0
+                            && gub_root[jp] == 1.0
+                            && glb_root[jq] == 0.0
+                            && gub_root[jq] == 1.0
+                    })
+                    .collect();
+                if pairs.len() > MAX_PROBING_CLAUSES {
+                    pairs.sort_by(|&(p1, q1), &(p2, q2)| (deg[p2] + deg[q2]).cmp(&(deg[p1] + deg[q1])));
+                    pairs.truncate(MAX_PROBING_CLAUSES);
+                }
+                init_clauses.reserve(pairs.len());
+                for (p, q) in pairs {
+                    init_clauses.push(std::sync::Arc::new(Clause { lits: vec![neg_lit(p), neg_lit(q)] }));
+                }
+            }
+            init_clauses
+        })),
         cutoff_proofs: cutoff_proofs() || recording(),
         #[cfg(test)]
         learned: LEARNED.with(|l| l.borrow().is_some()).then(Default::default),

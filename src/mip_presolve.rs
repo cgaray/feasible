@@ -517,7 +517,7 @@ pub(crate) fn probing_info(model: &Model, deadline: Instant) -> (Vec<(usize, usi
         return (Vec::new(), Vec::new());
     };
     let (mut conf, mut imp) = (Vec::new(), Vec::new());
-    if w.tighten_all() == Prop::Infeasible || w.probe(deadline, PROBE_WORK / 4, Some(&mut conf), Some(&mut imp)).is_err() {
+    if w.tighten_all() == Prop::Infeasible || w.probe(deadline, PROBE_WORK / 2, Some(&mut conf), Some(&mut imp)).is_err() {
         return (Vec::new(), Vec::new());
     }
     conf.sort_unstable();

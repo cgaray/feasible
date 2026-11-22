@@ -2479,6 +2479,9 @@ fn mixed_cover(row: &[(usize, f64)], sign: f64, rhs: f64, x: &[f64], lb: &[f64],
 /// Structures built once at the root and reused by every separation round.
 pub(crate) struct SepData {
     pub cliques: CliqueTable,
+    /// Deduplicated binary literal conflicts `(p, q)` discovered by probing,
+    /// where `2j` is `x_j = 1` and `2j + 1` is `x_j = 0`.
+    pub probing_conflicts: Vec<(usize, usize)>,
     implications: Vec<crate::mip_presolve::Implication>,
     flow: Option<FlowNetwork>,
     multi: Option<MultiNetwork>,
@@ -2492,8 +2495,15 @@ impl SepData {
         // probing within a work budget (the time cap is a safety net)
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let (conflicts, implications) = crate::mip_presolve::probing_info(model, deadline);
+        let mut probing_conflicts: Vec<(usize, usize)> = conflicts
+            .iter()
+            .filter(|&&(p, q)| p / 2 != q / 2)
+            .map(|&(p, q)| (p.min(q), p.max(q)))
+            .collect();
+        probing_conflicts.sort_unstable();
+        probing_conflicts.dedup();
         let cliques = CliqueTable::with_conflicts(model, lb, ub, conflicts);
-        SepData { cliques, implications, flow, multi, round: 0 }
+        SepData { cliques, probing_conflicts, implications, flow, multi, round: 0 }
     }
 }
 
