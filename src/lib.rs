@@ -44,6 +44,7 @@ mod ipm;
 mod lpdata;
 #[allow(dead_code)]
 mod lu;
+pub mod mcp;
 mod mip;
 mod mip_presolve;
 mod model;

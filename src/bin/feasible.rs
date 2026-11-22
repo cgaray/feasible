@@ -19,6 +19,7 @@ USAGE:
     feasible iis FILE                   explain an infeasible model: a minimal set
                                         of constraints and bounds that conflict
     feasible convert IN OUT             convert between MPS and LP files
+    feasible mcp                        run an MCP (Model Context Protocol) server over stdio
 
 FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed
 (.mps, .lp, .mps.gz, .lp.gz).
@@ -102,6 +103,10 @@ fn run() -> Result<ExitCode, CliError> {
         Some("info") => return info(&args[1..]),
         Some("convert") => return convert(&args[1..]),
         Some("iis") => return iis(&args[1..]),
+        Some("mcp") => {
+            feasible::mcp::serve_stdio().map_err(|e| CliError::Runtime(e.to_string()))?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Some("solve") => {
             args.remove(0);
         }
