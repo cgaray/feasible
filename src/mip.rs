@@ -2913,6 +2913,18 @@ impl<'a> Worker<'a> {
                     fp.c[m + j] = -1.0;
                     d_sq += 1.0;
                     any = true;
+                } else {
+                    // Subgradient of |x_j - target[j]| for interior general integers.
+                    let diff = x[j] - target[j];
+                    if diff > self.opts.int_tol {
+                        fp.c[m + j] = 1.0;
+                        d_sq += 1.0;
+                        any = true;
+                    } else if diff < -self.opts.int_tol {
+                        fp.c[m + j] = -1.0;
+                        d_sq += 1.0;
+                        any = true;
+                    }
                 }
             }
             if !any {
@@ -3592,11 +3604,12 @@ impl<'a> Worker<'a> {
         self.sh.cv.notify_one();
     }
 
-    /// Feasibility Jump on a spare worker while the root is processed;
-    /// after each feasible point, search again with an objective cutoff.
-    fn run_fj(&mut self) {
+    /// Feasibility Jump on a spare worker while the root is processed (or a
+    /// brief serial pass when running single-threaded); after each feasible
+    /// point, search again with an objective cutoff.
+    fn run_fj(&mut self, max_secs: f64) {
         let limit = self.opts.time_limit.map_or(40.0, |t| t.as_secs_f64());
-        let budget = std::time::Duration::from_secs_f64((0.05 * limit).clamp(0.3, 2.0));
+        let budget = std::time::Duration::from_secs_f64((0.05 * limit).clamp(0.05, max_secs));
         let mut deadline = Instant::now() + budget;
         if let Some(d) = self.params.deadline {
             deadline = deadline.min(d);
@@ -3661,11 +3674,12 @@ impl<'a> Worker<'a> {
 
     fn run(&mut self) {
         let workers = self.sh.held.len();
-        let run_root_fj = (self.id == 1 || (workers >= 4 && self.id == 2))
-            && self.opts.internal.heuristic_depth == 0
-            && !self.has_incumbent();
-        if run_root_fj {
-            self.run_fj();
+        if self.opts.internal.heuristic_depth == 0 && !self.has_incumbent() {
+            if self.id == 1 || (workers >= 4 && self.id == 2) {
+                self.run_fj(2.0);
+            } else if workers == 1 {
+                self.run_fj(0.15);
+            }
         }
         let mut lb = vec![0.0; self.n];
         let mut ub = vec![0.0; self.n];

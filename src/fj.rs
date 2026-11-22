@@ -78,14 +78,21 @@ pub(crate) fn feasibility_jump(
         rng ^= rng << 17;
         rng
     };
-    // weighted violation of column j's rows if x_j were v
+    let sign = match model.sense {
+        crate::Sense::Minimize => 1.0,
+        crate::Sense::Maximize => -1.0,
+    };
+    let c_scale = model.cols.iter().fold(0.0f64, |a, c| a.max(c.obj.abs()));
+    let obj_w = if c_scale > 0.0 { 1e-4 / c_scale } else { 0.0 };
+    // weighted violation + mild objective guidance of column j's rows if x_j were v
     let cost_at = |j: usize, v: f64, x: &[f64], act: &[f64], w: &[f64]| -> f64 {
-        let mut f = 0.0;
+        let mut f = obj_w * sign * model.cols[j].obj * v;
         for &(i, a) in &model.cols[j].coefs {
             f += w[i] * viol(i, act[i] + a * (v - x[j]));
         }
         f
     };
+    let mut max_w = 1.0f64;
     let mut ends: Vec<(f64, f64)> = Vec::new();
     for mv in 0..max_moves {
         if violated.is_empty() {
@@ -106,7 +113,7 @@ pub(crate) fn feasibility_jump(
             }
             // weighted median of the intervals where each row is satisfied
             ends.clear();
-            let mut slope = 0.0;
+            let mut slope = obj_w * sign * model.cols[j].obj;
             for &(i, a) in &model.cols[j].coefs {
                 let rest = act[i] - a * x[j];
                 let (rl, ru) = (model.rows[i].lb, model.rows[i].ub);
@@ -175,9 +182,18 @@ pub(crate) fn feasibility_jump(
                 }
             }
             _ => {
-                // local minimum: make the violated rows more expensive
+                // local minimum: make the violated rows more expensive, with periodic decay
                 for &i in &violated {
                     w[i] += 1.0;
+                    if w[i] > max_w {
+                        max_w = w[i];
+                    }
+                }
+                if max_w > 1e6 {
+                    for wi in &mut w {
+                        *wi = (*wi * 0.5).max(1.0);
+                    }
+                    max_w *= 0.5;
                 }
             }
         }
