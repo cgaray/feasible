@@ -12,12 +12,16 @@ const SPIN: Duration = Duration::from_micros(300);
 
 type Job = *const (dyn Fn(usize) + Sync + 'static);
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 pub(crate) struct Shared {
     epoch: AtomicU64,
-    done: AtomicUsize,
     quit: AtomicBool,
     panicked: AtomicBool,
     job: UnsafeCell<Option<Job>>,
+    done: CachePadded<AtomicUsize>,
+    parked: CachePadded<AtomicUsize>,
 }
 
 // The job slot is written by the owner only while all workers are idle and
@@ -29,10 +33,11 @@ impl Shared {
     pub(crate) fn new() -> Shared {
         Shared {
             epoch: AtomicU64::new(0),
-            done: AtomicUsize::new(0),
             quit: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
             job: UnsafeCell::new(None),
+            done: CachePadded(AtomicUsize::new(0)),
+            parked: CachePadded(AtomicUsize::new(0)),
         }
     }
 }
@@ -74,16 +79,18 @@ impl<'s> Pool<'s> {
         // wait (also when `f(0)` panics) until every worker has finished.
         let ptr: Job = unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), Job>(f) };
         unsafe { *sh.job.get() = Some(ptr) };
-        sh.done.store(0, Ordering::Relaxed);
-        sh.epoch.fetch_add(1, Ordering::Release);
-        for w in &self.workers {
-            w.unpark();
+        sh.done.0.store(0, Ordering::Relaxed);
+        sh.epoch.fetch_add(1, Ordering::SeqCst);
+        if sh.parked.0.load(Ordering::SeqCst) > 0 {
+            for w in &self.workers {
+                w.unpark();
+            }
         }
         struct Wait<'a>(&'a Shared, usize);
         impl Drop for Wait<'_> {
             fn drop(&mut self) {
                 let mut spins = 0u32;
-                while self.0.done.load(Ordering::Acquire) < self.1 {
+                while self.0.done.0.load(Ordering::Acquire) < self.1 {
                     spins += 1;
                     if spins < 1 << 14 {
                         std::hint::spin_loop();
@@ -116,21 +123,34 @@ impl Drop for Pool<'_> {
 fn worker(sh: &Shared, t: usize) {
     let mut seen = 0u64;
     loop {
-        let t0 = Instant::now();
-        let mut n = 0u32;
-        loop {
-            let e = sh.epoch.load(Ordering::Acquire);
-            if e != seen {
-                seen = e;
-                break;
-            }
-            n += 1;
-            if n.is_multiple_of(64) && t0.elapsed() > SPIN {
-                std::thread::park_timeout(Duration::from_millis(5));
-            } else {
-                std::hint::spin_loop();
+        let mut e = sh.epoch.load(Ordering::Acquire);
+        if e == seen {
+            let mut n = 0u32;
+            let mut t0: Option<Instant> = None;
+            loop {
+                e = sh.epoch.load(Ordering::Acquire);
+                if e != seen {
+                    break;
+                }
+                n += 1;
+                if n.is_multiple_of(64) {
+                    let start = *t0.get_or_insert_with(Instant::now);
+                    if start.elapsed() > SPIN {
+                        sh.parked.0.fetch_add(1, Ordering::SeqCst);
+                        e = sh.epoch.load(Ordering::SeqCst);
+                        if e != seen {
+                            sh.parked.0.fetch_sub(1, Ordering::Relaxed);
+                            break;
+                        }
+                        std::thread::park_timeout(Duration::from_millis(5));
+                        sh.parked.0.fetch_sub(1, Ordering::Relaxed);
+                    }
+                } else {
+                    std::hint::spin_loop();
+                }
             }
         }
+        seen = e;
         if sh.quit.load(Ordering::Acquire) {
             return;
         }
@@ -139,7 +159,7 @@ fn worker(sh: &Shared, t: usize) {
         if !ok {
             sh.panicked.store(true, Ordering::Relaxed);
         }
-        sh.done.fetch_add(1, Ordering::Release);
+        sh.done.0.fetch_add(1, Ordering::Release);
     }
 }
 

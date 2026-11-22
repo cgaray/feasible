@@ -69,7 +69,7 @@ impl Pool {
         let need = self.len[l] + extra;
         let new_cap = need + need / 2 + 4;
         let s = self.start[l];
-        if s + self.cap[l] == self.idx.len() {
+        if self.cap[l] > 0 && s + self.cap[l] == self.idx.len() {
             // last region: extend in place
             self.idx.resize(s + new_cap, 0);
             if self.has_val {
@@ -84,10 +84,14 @@ impl Pool {
         let s = self.start[l];
         let n = self.len[l];
         let ns = self.idx.len();
-        self.idx.extend_from_within(s..s + n);
+        if n > 0 {
+            self.idx.extend_from_within(s..s + n);
+        }
         self.idx.resize(ns + new_cap, 0);
         if self.has_val {
-            self.val.extend_from_within(s..s + n);
+            if n > 0 {
+                self.val.extend_from_within(s..s + n);
+            }
             self.val.resize(ns + new_cap, 0.0);
         }
         self.garbage += self.cap[l];
@@ -99,7 +103,13 @@ impl Pool {
     fn compact(&mut self) {
         let mut order = std::mem::take(&mut self.order);
         order.clear();
-        order.extend((0..self.start.len()).filter(|&l| self.cap[l] > 0));
+        for l in 0..self.start.len() {
+            if self.cap[l] > 0 {
+                order.push(l);
+            } else {
+                self.start[l] = 0;
+            }
+        }
         order.sort_unstable_by_key(|&l| self.start[l]);
         let mut dst = 0;
         for &l in &order {
@@ -163,6 +173,9 @@ impl Pool {
 
     #[inline]
     pub(super) fn clear(&mut self, l: usize) {
+        self.garbage += self.cap[l];
         self.len[l] = 0;
+        self.cap[l] = 0;
+        self.start[l] = 0;
     }
 }

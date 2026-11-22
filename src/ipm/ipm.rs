@@ -83,6 +83,19 @@ fn inf_norm(v: &[f64]) -> f64 {
     v.iter().fold(0.0f64, |a, x| a.max(x.abs()))
 }
 
+/// `out = A v` (n -> m).
+fn mul_a(p: &Problem, v: &[f64], out: &mut [f64]) {
+    out.fill(0.0);
+    for j in 0..p.n {
+        let s = v[j];
+        if s != 0.0 {
+            for q in p.cp[j]..p.cp[j + 1] {
+                out[p.ri[q]] += p.cv[q] * s;
+            }
+        }
+    }
+}
+
 pub(crate) fn run(p: &Problem, params: &LpParams, verbose: bool) -> IpmResult {
     let t0 = Instant::now();
     let ne = Normal::new(p);
@@ -135,20 +148,6 @@ pub(crate) fn run(p: &Problem, params: &LpParams, verbose: bool) -> IpmResult {
 }
 
 impl<'a> Ipm<'a> {
-    /// `out = A v` (n -> m).
-    fn mul_a(&self, v: &[f64], out: &mut [f64]) {
-        let p = self.p;
-        out.fill(0.0);
-        for j in 0..p.n {
-            let s = v[j];
-            if s != 0.0 {
-                for q in p.cp[j]..p.cp[j + 1] {
-                    out[p.ri[q]] += p.cv[q] * s;
-                }
-            }
-        }
-    }
-
     /// `A_j^T v`.
     #[inline]
     fn col_dot(&self, j: usize, v: &[f64]) -> f64 {
@@ -177,7 +176,7 @@ impl<'a> Ipm<'a> {
             .collect();
         // x = x0 + A^T (A A^T)^{-1} (b - A x0)
         let mut r = vec![0.0; m];
-        self.mul_a(&x0, &mut r);
+        mul_a(p, &x0, &mut r);
         for i in 0..m {
             r[i] = p.b[i] - r[i];
         }
@@ -185,7 +184,7 @@ impl<'a> Ipm<'a> {
         self.ne.solve(p, &theta, &r, &mut w);
         let mut x: Vec<f64> = (0..n).map(|j| x0[j] + self.col_dot(j, &w)).collect();
         // y = (A A^T)^{-1} A c, z = c - A^T y
-        self.mul_a(&p.c, &mut r);
+        mul_a(p, &p.c, &mut r);
         let mut y = vec![0.0; m];
         self.ne.solve(p, &theta, &r, &mut y);
         let z: Vec<f64> = (0..n).map(|j| p.c[j] - self.col_dot(j, &y)).collect();
@@ -302,16 +301,12 @@ impl<'a> Ipm<'a> {
             d.dx[j] = r;
             self.wn[j] = self.theta[j] * r;
         }
-        let mut rhs = std::mem::take(&mut self.rhs);
-        let wn = std::mem::take(&mut self.wn);
-        self.mul_a(&wn, &mut rhs);
-        self.wn = wn;
+        mul_a(p, &self.wn, &mut self.rhs);
         for i in 0..m {
-            rhs[i] += rb[i];
+            self.rhs[i] += rb[i];
         }
-        let res = self.ne.solve(p, &self.theta, &rhs, &mut d.dy);
+        let res = self.ne.solve(p, &self.theta, &self.rhs, &mut d.dy);
         self.max_res = self.max_res.max(res);
-        self.rhs = rhs;
         for j in 0..n {
             let dx = self.theta[j] * (self.col_dot(j, &d.dy) - d.dx[j]);
             d.dx[j] = dx;
@@ -377,7 +372,9 @@ impl<'a> Ipm<'a> {
         let mut corr = Dir::new(m, n);
         let zero_m = vec![0.0; m];
         let zero_n = vec![0.0; n];
-        let mut best = (f64::INFINITY, Vec::new(), Vec::new());
+        let mut best_merit = f64::INFINITY;
+        let mut best_x = vec![0.0; n];
+        let mut best_y = vec![0.0; m];
         let mut small_steps = 0;
         let mut last_improve = 0;
         for iter in 0..MAX_ITER {
@@ -385,7 +382,7 @@ impl<'a> Ipm<'a> {
                 return (Status::TimeLimit, iter);
             }
             // residuals
-            self.mul_a(&self.x.clone(), &mut rb);
+            mul_a(p, &self.x, &mut rb);
             for i in 0..m {
                 rb[i] = p.b[i] - rb[i];
             }
@@ -419,18 +416,20 @@ impl<'a> Ipm<'a> {
                 self.max_res = 0.0;
             }
             if !(pobj.is_finite() && dobj.is_finite() && mu.is_finite()) {
-                return self.finish(best, iter);
+                return self.finish((best_merit, best_x, best_y), iter);
             }
             let merit = pinf.max(dinf).max(gap);
-            if merit < best.0 {
-                if merit < 0.5 * best.0 {
+            if merit < best_merit {
+                if merit < 0.5 * best_merit {
                     last_improve = iter;
                 }
-                best = (merit, self.x.clone(), self.y.clone());
+                best_merit = merit;
+                best_x.copy_from_slice(&self.x);
+                best_y.copy_from_slice(&self.y);
             }
             // stagnation: no substantial progress for several iterations
-            if (iter >= last_improve + 6 && best.0 < 1e-5) || (iter >= last_improve + 3 && best.0 < 1e-7) {
-                return self.finish(best, iter);
+            if (iter >= last_improve + 6 && best_merit < 1e-5) || (iter >= last_improve + 3 && best_merit < 1e-7) {
+                return self.finish((best_merit, best_x, best_y), iter);
             }
             if pinf < TOL_FEAS && dinf < TOL_FEAS && gap < TOL_GAP {
                 return (Status::Optimal, iter);
@@ -438,10 +437,10 @@ impl<'a> Ipm<'a> {
             let xn = inf_norm(&self.x);
             let yn = inf_norm(&self.y);
             if xn > 1e30 || yn > 1e30 {
-                return self.finish(best, iter);
+                return self.finish((best_merit, best_x, best_y), iter);
             }
             if small_steps >= 5 {
-                return self.finish(best, iter);
+                return self.finish((best_merit, best_x, best_y), iter);
             }
 
             // factorize
@@ -459,7 +458,7 @@ impl<'a> Ipm<'a> {
             let (ap, ad) = self.max_steps(&aff);
             let (ap, ad) = (ap.min(1.0), ad.min(1.0));
             let mu_aff = self.mu_after(&aff, ap, ad, ncomp);
-            let sigma = (mu_aff / mu).powi(3).clamp(0.0, 1.0);
+            let sigma = if mu > 0.0 && mu_aff.is_finite() { (mu_aff / mu).powi(3).clamp(0.0, 1.0) } else { 0.0 };
 
             // corrector
             let smu = sigma * mu;
@@ -541,23 +540,39 @@ impl<'a> Ipm<'a> {
                 self.x[j] += ap * dir.dx[j];
                 if self.hl[j] {
                     self.zl[j] = (self.zl[j] + ad * dir.dzl[j]).max(1e-300);
-                    // keep strictly interior
-                    if self.x[j] <= p.l[j] {
-                        self.x[j] = p.l[j] + 1e-300f64.max((p.l[j].abs()) * 1e-16);
-                    }
                 }
                 if self.hu[j] {
                     self.zu[j] = (self.zu[j] + ad * dir.dzu[j]).max(1e-300);
-                    if self.x[j] >= p.u[j] {
-                        self.x[j] = p.u[j] - 1e-300f64.max((p.u[j].abs()) * 1e-16);
+                }
+                // keep strictly interior
+                match (self.hl[j], self.hu[j]) {
+                    (true, true) => {
+                        if self.x[j] <= p.l[j] {
+                            let nudged = p.l[j].next_up();
+                            self.x[j] = if nudged < p.u[j] { nudged } else { 0.5 * (p.l[j] + p.u[j]) };
+                        } else if self.x[j] >= p.u[j] {
+                            let nudged = p.u[j].next_down();
+                            self.x[j] = if nudged > p.l[j] { nudged } else { 0.5 * (p.l[j] + p.u[j]) };
+                        }
                     }
+                    (true, false) => {
+                        if self.x[j] <= p.l[j] {
+                            self.x[j] = p.l[j].next_up();
+                        }
+                    }
+                    (false, true) => {
+                        if self.x[j] >= p.u[j] {
+                            self.x[j] = p.u[j].next_down();
+                        }
+                    }
+                    (false, false) => {}
                 }
             }
             for i in 0..m {
                 self.y[i] += ad * dir.dy[i];
             }
         }
-        self.finish(best, MAX_ITER)
+        self.finish((best_merit, best_x, best_y), MAX_ITER)
     }
 
     fn finish(&mut self, best: (f64, Vec<f64>, Vec<f64>), iter: usize) -> (Status, usize) {

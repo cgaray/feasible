@@ -563,13 +563,13 @@ fn automorphisms(g: &Graph, budget: Budget) -> (Vec<Vec<u32>>, bool) {
             let pl = &s.path[l];
             pl.lab[t..t + pl.len[t] as usize].to_vec()
         };
-        let mut failed: Vec<u32> = Vec::new();
+        let mut failed_roots: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for &w in &cell {
             if w == v || uf.find(w as usize) == uf.find(v as usize) {
                 continue;
             }
             let rw = uf.find(w as usize);
-            if failed.iter().any(|&f| uf.find(f as usize) == rw) {
+            if failed_roots.contains(&rw) {
                 continue;
             }
             if s.out_of_budget() {
@@ -585,9 +585,14 @@ fn automorphisms(g: &Graph, budget: Budget) -> (Vec<Vec<u32>>, bool) {
                             uf.union(x, gamma[x] as usize);
                         }
                     }
+                    if !failed_roots.is_empty() {
+                        failed_roots = failed_roots.into_iter().map(|f| uf.find(f)).collect();
+                    }
                     gens.push(gamma);
                 }
-                None => failed.push(w),
+                None => {
+                    failed_roots.insert(rw);
+                }
             }
         }
     }
@@ -689,11 +694,23 @@ fn propagate_packing(x: &[Vec<usize>], lb: &mut [f64], ub: &mut [f64]) -> Option
             return None;
         }
         if bound < p {
-            let cands: Vec<usize> = (lo[j]..=bound).filter(|&i| ub[x[i][j]] > 0.5).collect();
-            match cands.len() {
+            let mut count = 0usize;
+            let mut first_idx = 0usize;
+            for i in lo[j]..=bound {
+                if ub[x[i][j]] > 0.5 {
+                    if count == 0 {
+                        first_idx = i;
+                    }
+                    count += 1;
+                    if count > 1 {
+                        break;
+                    }
+                }
+            }
+            match count {
                 0 => return None,
                 1 => {
-                    let v = x[cands[0]][j];
+                    let v = x[first_idx][j];
                     if lb[v] < 0.5 {
                         lb[v] = 1.0;
                         changed = true;
@@ -768,13 +785,13 @@ impl Symmetry {
             lex: Vec::new(),
             stats: SymStats { aborted, ..SymStats::default() },
         };
-        sym.analyze(model);
+        sym.analyze(model, deadline);
         sym.stats.time = t0.elapsed();
         (!sym.packing.is_empty() || !sym.lex.is_empty()).then_some(sym)
     }
 
     /// Orbits, components, orbitopes and lexicographic constraints.
-    fn analyze(&mut self, model: &Model) {
+    fn analyze(&mut self, model: &Model, deadline: Instant) {
         let n = model.cols.len();
         let gens = &self.generators;
         self.stats.generators = gens.len();
@@ -829,7 +846,7 @@ impl Symmetry {
             // component's group under this order, so they are compatible.
             let mut order: Vec<usize> = Vec::new();
             let mut handled = vec![false; gens.len()];
-            for (cg, x) in orbitope_clusters(gens, gk) {
+            for (cg, x) in orbitope_clusters(gens, gk, deadline) {
                 self.orbitope_matrices.push(x.clone());
                 let bin: Vec<Vec<usize>> = x.into_iter().filter(|r| is_binary(model, r[0])).collect();
                 if bin.is_empty() {
@@ -914,40 +931,72 @@ impl Symmetry {
 /// the columns of a matrix (orbitopes), with their matrices; the largest
 /// first. Generators that also permute rows of such a matrix (e.g. identical
 /// items next to identical bins) are left out of the clusters.
-fn orbitope_clusters(gens: &[Vec<usize>], gk: &[usize]) -> Vec<(Vec<usize>, Vec<Vec<usize>>)> {
-    if let Some(x) = orbitope(gens, gk) {
+fn orbitope_clusters(gens: &[Vec<usize>], gk: &[usize], deadline: Instant) -> Vec<(Vec<usize>, Vec<Vec<usize>>)> {
+    let gk_sup: Vec<Vec<usize>> = gk.iter().map(|&k| (0..gens[k].len()).filter(|&j| gens[k][j] != j).collect()).collect();
+    let gk_sup_refs: Vec<&[usize]> = gk_sup.iter().map(|s| s.as_slice()).collect();
+    if let Some(x) = orbitope(gens, gk, &gk_sup_refs) {
         return vec![(gk.to_vec(), x)];
     }
-    let support = |k: usize| -> Vec<usize> { (0..gens[k].len()).filter(|&j| gens[k][j] != j).collect() };
-    let inv: Vec<usize> = gk.iter().copied().filter(|&k| support(k).iter().all(|&j| gens[k][gens[k][j]] == j)).collect();
+    let mut inv: Vec<usize> = Vec::new();
+    let mut sup: Vec<&[usize]> = Vec::new();
+    for (&k, s) in gk.iter().zip(&gk_sup) {
+        if s.iter().all(|&j| gens[k][gens[k][j]] == j) {
+            inv.push(k);
+            sup.push(s.as_slice());
+        }
+    }
     if inv.is_empty() || inv.len() > 64 {
         return Vec::new();
     }
-    let sup: Vec<Vec<usize>> = inv.iter().map(|&k| support(k)).collect();
     let overlaps = |a: &[usize], b: &[usize]| a.iter().any(|j| b.binary_search(j).is_ok());
-    // grow a cluster greedily from every generator
+    // grow a cluster greedily from every uncovered generator
     let mut cands: Vec<(usize, Vec<usize>, Vec<Vec<usize>>)> = Vec::new();
+    let mut covered = vec![false; inv.len()];
+    let mut ks: Vec<usize> = Vec::new();
+    let mut ks_sup: Vec<&[usize]> = Vec::new();
     for s in 0..inv.len() {
+        if covered[s] {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
         let mut members = vec![s];
-        let mut x = match orbitope(gens, &[inv[s]]) {
+        let mut x = match orbitope(gens, &[inv[s]], &[sup[s]]) {
             Some(x) => x,
             None => continue,
         };
         let mut grown = true;
         while grown {
+            if Instant::now() >= deadline {
+                break;
+            }
             grown = false;
             for h in 0..inv.len() {
-                if members.contains(&h) || !members.iter().any(|&a| overlaps(&sup[a], &sup[h])) {
+                if Instant::now() >= deadline {
+                    grown = false;
+                    break;
+                }
+                if members.contains(&h) || !members.iter().any(|&a| overlaps(sup[a], sup[h])) {
                     continue;
                 }
-                let mut ks: Vec<usize> = members.iter().map(|&a| inv[a]).collect();
+                ks.clear();
+                ks_sup.clear();
+                for &a in &members {
+                    ks.push(inv[a]);
+                    ks_sup.push(sup[a]);
+                }
                 ks.push(inv[h]);
-                if let Some(x2) = orbitope(gens, &ks) {
+                ks_sup.push(sup[h]);
+                if let Some(x2) = orbitope(gens, &ks, &ks_sup) {
                     members.push(h);
                     x = x2;
                     grown = true;
                 }
             }
+        }
+        for &a in &members {
+            covered[a] = true;
         }
         members.sort_unstable();
         if cands.iter().any(|c| c.1 == members) {
@@ -973,16 +1022,16 @@ fn orbitope_clusters(gens: &[Vec<usize>], gk: &[usize]) -> Vec<(Vec<usize>, Vec<
 
 /// If the generators `gk` act as transpositions of the columns of a matrix
 /// whose rows are their orbits, return the matrix (orbit rows, column order).
-fn orbitope(gens: &[Vec<usize>], gk: &[usize]) -> Option<Vec<Vec<usize>>> {
+fn orbitope(gens: &[Vec<usize>], gk: &[usize], sups: &[&[usize]]) -> Option<Vec<Vec<usize>>> {
     // orbits of the generated group on the moved columns
-    let mut moved: Vec<usize> = gk.iter().flat_map(|&k| (0..gens[k].len()).filter(move |&j| gens[k][j] != j)).collect();
+    let mut moved: Vec<usize> = sups.iter().flat_map(|s| s.iter().copied()).collect();
     moved.sort_unstable();
     moved.dedup();
     let mut uf = Uf::new(moved.len());
     let idx = |j: usize| moved.binary_search(&j).unwrap();
-    for &k in gk {
-        for (a, &j) in moved.iter().enumerate() {
-            uf.union(a, idx(gens[k][j]));
+    for (&k, &sup) in gk.iter().zip(sups) {
+        for &j in sup {
+            uf.union(idx(j), idx(gens[k][j]));
         }
     }
     let mut by_root: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();

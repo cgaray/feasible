@@ -483,6 +483,9 @@ pub(crate) trait Factor: Default + Send + Sync {
     fn ftran_partial(&mut self, _v: &mut WorkVec, _targets: &[usize]) -> Option<usize> {
         None
     }
+    /// Fold update solve work accumulated in external workspaces into this
+    /// factorization's refactorization heuristic (and reset the workspaces).
+    fn fold_ws_work(&mut self, _wss: &mut [Self::Ws]) {}
 }
 
 impl Factor for crate::lu::LuFactor {
@@ -539,6 +542,14 @@ impl Factor for crate::lu::LuFactor {
 
     fn ftran_partial(&mut self, v: &mut WorkVec, targets: &[usize]) -> Option<usize> {
         crate::lu::LuFactor::ftran_partial(self, v, targets)
+    }
+
+    fn fold_ws_work(&mut self, wss: &mut [Self::Ws]) {
+        let mut total = 0u64;
+        for ws in wss {
+            total = total.saturating_add(ws.take_upd_work());
+        }
+        self.add_upd_work(total);
     }
 
     fn tighten(&mut self) -> bool {
@@ -1338,10 +1349,22 @@ impl<'a, F: Factor> Engine<'a, F> {
             // the objective costs O(m + n): evaluate it less often on large
             // problems (cutoff and stall detection only need a sample)
             if self.iterations.is_multiple_of(obj_every) {
-                let obj = self.objective();
+                let mut obj = self.objective();
                 // The dual objective is a valid bound only for the true costs.
-                if cutoff.is_finite() && !self.perturbed && obj > cutoff {
-                    return Ok(End::Cutoff);
+                let cutoff_tol = 1e-9 * (1.0 + cutoff.abs());
+                if cutoff.is_finite() && !self.perturbed && obj > cutoff + cutoff_tol {
+                    if !self.fresh {
+                        self.refresh();
+                        seen_refactors = self.recomputes;
+                        self.repair_dual();
+                        obj = self.objective();
+                    }
+                    if !self.perturbed
+                        && obj > cutoff + cutoff_tol
+                        && !(0..self.nt).any(|k| self.dual_infeasible(k))
+                    {
+                        return Ok(End::Cutoff);
+                    }
                 }
                 if obj > best_obj + 1e-9 * (1.0 + obj.abs()) {
                     best_obj = obj;
@@ -1499,15 +1522,6 @@ impl<'a, F: Factor> Engine<'a, F> {
                 continue;
             }
             let alpha_r = self.row.val[q];
-            // A slightly dual infeasible (or free) entering variable would
-            // make the dual step go backwards (or overshoot other
-            // breakpoints): shift its cost so that the step is zero.
-            if (sigma * alpha_r) * self.d[q] < 0.0 || (self.stat[q] == St::Free && self.d[q] != 0.0) {
-                self.cost[q] -= self.d[q];
-                self.d[q] = 0.0;
-                self.perturbed = true;
-                self.diag.cost_shifts += 1;
-            }
 
             self.tick(4);
             // FTRAN on the entering column
@@ -1570,6 +1584,15 @@ impl<'a, F: Factor> Engine<'a, F> {
                     self.set_taboo(p);
                     continue;
                 }
+            }
+            // A slightly dual infeasible (or free) entering variable would
+            // make the dual step go backwards (or overshoot other
+            // breakpoints): shift its cost so that the step is zero.
+            if (sigma * alpha_r) * self.d[q] < 0.0 || (self.stat[q] == St::Free && self.d[q] != 0.0) {
+                self.cost[q] -= self.d[q];
+                self.d[q] = 0.0;
+                self.perturbed = true;
+                self.diag.cost_shifts += 1;
             }
 
             self.tick(5);
@@ -1770,20 +1793,29 @@ impl<'a, F: Factor> Engine<'a, F> {
         if !self.part.ok {
             self.part.build(&self.data, &self.stat);
         }
+        if !self.inf_ok {
+            self.inf_rebuild();
+        }
         let k = self.pami_k;
         let mut top: Vec<(f64, usize)> = Vec::with_capacity(k + 1);
-        for pos in 0..self.m {
+        let mut t = 0;
+        while t < self.inf_list.len() {
+            let pos = self.inf_list[t];
+            let s = self.inf_sq[pos];
+            if s == 0.0 {
+                self.in_inf[pos] = false;
+                self.inf_list.swap_remove(t);
+                continue;
+            }
+            t += 1;
             if self.taboo[pos] {
                 continue;
             }
-            let inf = self.primal_infeasible(self.head[pos]);
-            if inf != 0.0 {
-                let score = inf * inf / self.w[pos];
-                if top.len() < k || score > top[top.len() - 1].0 {
-                    let at = top.partition_point(|e| e.0 >= score);
-                    top.insert(at, (score, pos));
-                    top.truncate(k);
-                }
+            let score = s / self.w[pos];
+            if top.len() < k || score > top[top.len() - 1].0 {
+                let at = top.partition_point(|e| e.0 >= score);
+                top.insert(at, (score, pos));
+                top.truncate(k);
             }
         }
         if top.is_empty() {
@@ -1846,6 +1878,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             let mut refs: Vec<&mut (dyn FnMut() + Send)> = rest.iter_mut().map(|j| j as &mut (dyn FnMut() + Send)).collect();
             pool.join(&mut refs, first);
         }
+        self.factor.fold_ws_work(&mut self.wss);
         self.diag.new_cands += newc.len() as u64;
         self.cands.append(&mut newc);
         self.cand_new = newc;
@@ -1875,7 +1908,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 c.row.add(leaving, -ratio);
                 rho.for_each(|i, v| c.rho.add(i, -ratio * v));
             }
-            c.row.val[q] = 0.0;
+            c.row.remove(q);
         };
         let nthreads = self.helper.as_ref().map_or(0, |h| h.size()) + 1;
         let nc = self.cands.len();
@@ -1926,6 +1959,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 fac.ftran_ws(aux, ws0, None);
             });
         }
+        self.factor.fold_ws_work(&mut self.wss);
         self.use_spike = true;
     }
 
@@ -2070,15 +2104,24 @@ impl<'a, F: Factor> Engine<'a, F> {
     fn primal_loop(&mut self) -> Result<End, Stop> {
         let tol_piv = self.params.tol_piv;
         let tol_bnd = self.params.tol_bnd;
+        let mut stalled = 0usize;
+        let mut recoveries = 0usize;
         loop {
             self.check_limits()?;
-            // CHUZC: Dantzig
+            let bland = stalled > 50;
+            // CHUZC: Dantzig (or Bland's rule when stalling)
             let mut q = NONE;
             let mut best = 0.0;
             for k in 0..self.nt {
-                if !self.ptaboo[k] && self.dual_infeasible(k) && self.d[k].abs() > best {
-                    best = self.d[k].abs();
-                    q = k;
+                if !self.ptaboo[k] && self.dual_infeasible(k) {
+                    if bland {
+                        q = k;
+                        break;
+                    }
+                    if self.d[k].abs() > best {
+                        best = self.d[k].abs();
+                        q = k;
+                    }
                 }
             }
             if q == NONE {
@@ -2088,6 +2131,26 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
                 if !self.ptaboo_list.is_empty() {
                     return Err(Stop::Numerical);
+                }
+                if (0..self.m).any(|pos| self.primal_infeasible(self.head[pos]) != 0.0) {
+                    if recoveries >= 3 {
+                        return Err(Stop::Numerical);
+                    }
+                    recoveries += 1;
+                    match self.dual_with_shifts(f64::INFINITY)? {
+                        End::Infeasible => return Ok(End::Infeasible),
+                        End::Optimal => {
+                            if self.perturbed {
+                                self.perturbed = false;
+                                self.cost.copy_from_slice(&self.data.c);
+                                self.compute_dual();
+                            }
+                            self.w.fill(1.0);
+                            stalled = 0;
+                            continue;
+                        }
+                        _ => return Err(Stop::Numerical),
+                    }
                 }
                 return Ok(End::Optimal);
             }
@@ -2107,10 +2170,12 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
             self.factor.ftran(&mut self.col, true);
 
-            // Harris ratio test
+            // Ratio test: Harris two-pass normally, exact min-ratio + smallest
+            // variable index under Bland's rule.
             let mut tmax = f64::INFINITY;
             {
                 let (col, head, x, lb, ub) = (&self.col, &self.head, &self.x, &self.lb, &self.ub);
+                let tol = if bland { 0.0 } else { tol_bnd };
                 col.for_each(|i, a| {
                     if a.abs() <= tol_piv {
                         return;
@@ -2118,9 +2183,9 @@ impl<'a, F: Factor> Engine<'a, F> {
                     let k = head[i];
                     let rate = -dir * a;
                     let r = if rate < 0.0 {
-                        if lb[k].is_finite() { (x[k] - lb[k] + tol_bnd) / -rate } else { f64::INFINITY }
+                        if lb[k].is_finite() { ((x[k] - lb[k] + tol) / -rate).max(0.0) } else { f64::INFINITY }
                     } else if ub[k].is_finite() {
-                        (ub[k] - x[k] + tol_bnd) / rate
+                        ((ub[k] - x[k] + tol) / rate).max(0.0)
                     } else {
                         f64::INFINITY
                     };
@@ -2129,10 +2194,12 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
             let mut p = NONE;
             let mut best_a = 0.0;
+            let mut best_k = usize::MAX;
             let mut step = 0.0;
             let mut to_upper = false;
             {
                 let (col, head, x, lb, ub) = (&self.col, &self.head, &self.x, &self.lb, &self.ub);
+                let lim = if bland { tmax + 1e-12 * (1.0 + tmax) } else { tmax };
                 col.for_each(|i, a| {
                     if a.abs() <= tol_piv {
                         return;
@@ -2143,18 +2210,22 @@ impl<'a, F: Factor> Engine<'a, F> {
                         if !lb[k].is_finite() {
                             return;
                         }
-                        ((x[k] - lb[k]) / -rate, false)
+                        (((x[k] - lb[k]) / -rate).max(0.0), false)
                     } else {
                         if !ub[k].is_finite() {
                             return;
                         }
-                        ((ub[k] - x[k]) / rate, true)
+                        (((ub[k] - x[k]) / rate).max(0.0), true)
                     };
-                    if dist <= tmax && a.abs() > best_a {
-                        best_a = a.abs();
-                        p = i;
-                        step = dist.max(0.0);
-                        to_upper = up;
+                    if dist <= lim {
+                        let better = if bland { k < best_k } else { a.abs() > best_a };
+                        if better {
+                            best_a = a.abs();
+                            best_k = k;
+                            p = i;
+                            step = dist;
+                            to_upper = up;
+                        }
                     }
                 });
             }
@@ -2166,6 +2237,11 @@ impl<'a, F: Factor> Engine<'a, F> {
                 self.x[q] += dx;
                 let (col, x, head) = (&self.col, &mut self.x, &self.head);
                 col.for_each(|i, v| x[head[i]] -= v * dx);
+                if range > 1e-12 {
+                    stalled = 0;
+                } else {
+                    stalled += 1;
+                }
                 self.iterations += 1;
                 self.diag.primal_flips += 1;
                 self.fresh = false;
@@ -2207,6 +2283,11 @@ impl<'a, F: Factor> Engine<'a, F> {
             {
                 let (col, x, head) = (&self.col, &mut self.x, &self.head);
                 col.for_each(|i, v| x[head[i]] -= v * dq);
+            }
+            if step > 1e-12 {
+                stalled = 0;
+            } else {
+                stalled += 1;
             }
             self.x[q] += dq;
             self.w[p] = 1.0;
@@ -2409,8 +2490,9 @@ impl<'a, F: Factor> Engine<'a, F> {
                 self.w.fill(1.0);
                 match self.primal_loop()? {
                     End::Optimal => {}
+                    End::Infeasible => return Ok(LpStatus::Infeasible),
                     End::Unbounded => return Ok(LpStatus::Unbounded),
-                    _ => unreachable!(),
+                    End::Cutoff => unreachable!(),
                 }
             }
         }
@@ -2479,6 +2561,11 @@ impl<'a, F: Factor> Engine<'a, F> {
         self.shifts.clear();
         self.lb.copy_from_slice(&self.orig_lb);
         self.ub.copy_from_slice(&self.orig_ub);
+        if self.perturbed {
+            self.cost.copy_from_slice(&self.data.c);
+            self.perturbed = false;
+            self.compute_dual();
+        }
         for k in 0..self.nt {
             if self.stat[k] == St::Basic {
                 continue;
@@ -2518,8 +2605,9 @@ impl<'a, F: Factor> Engine<'a, F> {
         self.w.fill(1.0);
         Ok(match self.primal_loop()? {
             End::Optimal => LpStatus::Optimal,
+            End::Infeasible => LpStatus::Infeasible,
             End::Unbounded => LpStatus::Unbounded,
-            _ => unreachable!(),
+            End::Cutoff => unreachable!(),
         })
     }
 
@@ -2673,7 +2761,11 @@ impl<'a, F: Factor> Engine<'a, F> {
         let mut seed = self.seed;
         let scale = self.perturb_scale;
         let mut changed = false;
-        for k in self.m..self.nt {
+        for k in 0..self.nt {
+            match self.stat[k] {
+                St::AtLower | St::AtUpper => {}
+                _ => continue,
+            }
             let rand = {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
@@ -2684,7 +2776,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             match self.stat[k] {
                 St::AtLower => self.cost[k] += xi,
                 St::AtUpper => self.cost[k] -= xi,
-                _ => continue,
+                _ => unreachable!(),
             }
             changed = true;
         }
@@ -2764,6 +2856,12 @@ impl<'a, F: Factor> Engine<'a, F> {
 
     pub fn iterations(&self) -> u64 {
         self.iterations
+    }
+
+    /// Whether the current basis is unperturbed and dual-feasible for the
+    /// original objective `data.c` (so `c^T x` is a valid dual lower bound).
+    pub fn is_dual_feasible(&self) -> bool {
+        !self.perturbed && self.shifts.is_empty() && !(0..self.nt).any(|k| self.dual_infeasible(k))
     }
 
     /// Result of the last solve (iterations counted since its start).

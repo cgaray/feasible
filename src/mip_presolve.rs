@@ -45,19 +45,22 @@ struct Act {
     min_inf: u32,
     max: f64,
     max_inf: u32,
+    mag: f64,
 }
 
 fn activity(row: &[(usize, f64)], lb: &[f64], ub: &[f64]) -> Act {
-    let mut a = Act { min: 0.0, min_inf: 0, max: 0.0, max_inf: 0 };
+    let mut a = Act { min: 0.0, min_inf: 0, max: 0.0, max_inf: 0, mag: 0.0 };
     for &(j, c) in row {
         let (lo, hi) = if c > 0.0 { (c * lb[j], c * ub[j]) } else { (c * ub[j], c * lb[j]) };
         if lo.is_finite() {
             a.min += lo;
+            a.mag += lo.abs();
         } else {
             a.min_inf += 1;
         }
         if hi.is_finite() {
             a.max += hi;
+            a.mag += hi.abs();
         } else {
             a.max_inf += 1;
         }
@@ -73,7 +76,7 @@ enum Prop {
 }
 
 impl Work {
-    fn new(model: &Model) -> Work {
+    fn new(model: &Model) -> Option<Work> {
         let m = model.rows.len();
         let n = model.cols.len();
         let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
@@ -95,8 +98,19 @@ impl Work {
                 lb[j] = (lb[j] - 1e-6).ceil();
                 ub[j] = (ub[j] + 1e-6).floor();
             }
+            if lb[j] > ub[j] + 1e-9 * (1.0 + lb[j].abs().min(ub[j].abs())) {
+                return None;
+            }
+            if lb[j] > ub[j] {
+                if is_int[j] {
+                    return None;
+                }
+                let mid = 0.5 * (lb[j] + ub[j]);
+                lb[j] = mid;
+                ub[j] = mid;
+            }
         }
-        Work {
+        Some(Work {
             rows,
             cols,
             rl: model.rows.iter().map(|r| r.lb).collect(),
@@ -105,7 +119,7 @@ impl Work {
             ub,
             is_int,
             cost: model.cols.iter().map(|c| sign * c.obj).collect(),
-        }
+        })
     }
 
     fn is_binary(&self, j: usize, lb: &[f64], ub: &[f64]) -> bool {
@@ -139,8 +153,9 @@ impl Work {
             *work += 2 * row.len() as u64;
             let act = activity(row, lb, ub);
             let (rl, ru) = (self.rl[i], self.ru[i]);
-            let scale = 1.0 + rl.abs().min(ru.abs()).min(1e6);
-            if act.min_inf == 0 && act.min > ru + 1e-6 * scale || act.max_inf == 0 && act.max < rl - 1e-6 * scale {
+            let err = 1e-12 * act.mag;
+            let tol = 1e-6 * (1.0 + rl.abs().min(ru.abs()).min(1e6)) + err;
+            if act.min_inf == 0 && act.min > ru + tol || act.max_inf == 0 && act.max < rl - tol {
                 result = Prop::Infeasible;
                 continue;
             }
@@ -150,7 +165,7 @@ impl Work {
                 continue;
             }
             for &(j, a) in row {
-                if a.abs() < 1e-7 {
+                if a.abs() < 1e-6 || err / a.abs() > 1e-3 {
                     continue;
                 }
                 let (lo, hi) = if a > 0.0 { (a * lb[j], a * ub[j]) } else { (a * ub[j], a * lb[j]) };
@@ -164,7 +179,7 @@ impl Work {
                         (act.min_inf == 1).then_some(act.min)
                     };
                     if let Some(r) = rest {
-                        let v = (ru - r) / a;
+                        let v = (ru + err - r) / a;
                         if a > 0.0 { nu = nu.min(v) } else { nl = nl.max(v) }
                     }
                 }
@@ -175,7 +190,7 @@ impl Work {
                         (act.max_inf == 1).then_some(act.max)
                     };
                     if let Some(r) = rest {
-                        let v = (rl - r) / a;
+                        let v = (rl - err - r) / a;
                         if a > 0.0 { nl = nl.max(v) } else { nu = nu.min(v) }
                     }
                 }
@@ -250,16 +265,16 @@ impl Work {
                 _ => continue,
             };
             let mut rhs = rhs;
-            let mut act = activity(&self.rows[i], &self.lb, &self.ub);
+            let act = activity(&self.rows[i], &self.lb, &self.ub);
+            // max activity of sign * row
+            let (mut maxact, inf) = if sign > 0.0 { (act.max, act.max_inf) } else { (-act.min, act.min_inf) };
+            if inf > 0 {
+                continue;
+            }
             for k in 0..self.rows[i].len() {
                 let (j, a0) = self.rows[i][k];
                 if !self.is_binary(j, &self.lb, &self.ub) {
                     continue;
-                }
-                // max activity of sign * row
-                let (maxact, inf) = if sign > 0.0 { (act.max, act.max_inf) } else { (-act.min, act.min_inf) };
-                if inf > 0 {
-                    break;
                 }
                 let eps = 1e-9 * (1.0 + rhs.abs());
                 if maxact <= rhs + eps {
@@ -284,7 +299,7 @@ impl Work {
                 rhs = new_rhs;
                 self.rows[i][k].1 = sign * new_a;
                 count += 1;
-                act = activity(&self.rows[i], &self.lb, &self.ub);
+                maxact = maxact - a.max(0.0) + new_a.max(0.0);
             }
             if sign > 0.0 {
                 self.ru[i] = rhs;
@@ -295,10 +310,14 @@ impl Work {
         count
     }
 
-    /// Dual fixing; returns the number of fixed columns.
-    fn dual_fixing(&mut self) -> usize {
+    /// Dual fixing; returns the number of fixed columns, or `Err(())` if
+    /// infeasible.
+    fn dual_fixing(&mut self) -> Result<usize, ()> {
         let mut count = 0;
         for j in 0..self.cols.len() {
+            if self.lb[j] > self.ub[j] {
+                return Err(());
+            }
             if self.lb[j] == self.ub[j] {
                 continue;
             }
@@ -322,7 +341,7 @@ impl Work {
                 count += 1;
             }
         }
-        count
+        Ok(count)
     }
 
     /// Probing on binaries; returns the number of tightened bounds, or
@@ -494,7 +513,9 @@ pub(crate) struct Implication {
 /// conflicts between binary literals and implied bounds on other columns.
 /// Empty if probing finds the model infeasible.
 pub(crate) fn probing_info(model: &Model, deadline: Instant) -> (Vec<(usize, usize)>, Vec<Implication>) {
-    let mut w = Work::new(model);
+    let Some(mut w) = Work::new(model) else {
+        return (Vec::new(), Vec::new());
+    };
     let (mut conf, mut imp) = (Vec::new(), Vec::new());
     if w.tighten_all() == Prop::Infeasible || w.probe(deadline, PROBE_WORK / 4, Some(&mut conf), Some(&mut imp)).is_err() {
         return (Vec::new(), Vec::new());
@@ -523,7 +544,7 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
     if !model.has_integers() || !on("bounds") {
         return None;
     }
-    let mut w = Work::new(model);
+    let mut w = Work::new(model)?;
     let mut stats = MipPresolveStats::default();
     let probe_deadline = Instant::now() + PROBE_TIME;
     let probe_deadline = deadline.map_or(probe_deadline, |d| d.min(probe_deadline));
@@ -533,7 +554,14 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
         }
         let c = if on("coefs") { w.tighten_coefficients() } else { 0 };
         stats.coefs += c;
-        let f = if on("dual") { w.dual_fixing() } else { 0 };
+        let f = if on("dual") {
+            match w.dual_fixing() {
+                Ok(f) => f,
+                Err(()) => return None,
+            }
+        } else {
+            0
+        };
         stats.dual_fixed += f;
         if round == 0 && on("probe") {
             match w.probe(probe_deadline, PROBE_WORK, None, None) {
@@ -558,6 +586,9 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
             changed = true;
             col.lb = col.lb.max(w.lb[j]);
             col.ub = col.ub.min(w.ub[j]);
+            if col.lb > col.ub {
+                return None;
+            }
         }
         for &(i, p) in &w.cols[j] {
             let a = w.rows[i][p].1;

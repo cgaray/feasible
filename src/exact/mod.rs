@@ -256,6 +256,7 @@ enum Hint {
     Optimal(Option<Vec<St>>),
     Infeasible,
     Unbounded,
+    Stopped(Limit),
 }
 
 struct Ctx<'a> {
@@ -284,9 +285,10 @@ impl Ctx<'_> {
         obj
     }
 
-    /// Phase 1: `Ok(certificate)` if infeasible, `Err(basis)` with an
-    /// exactly feasible basis of `model` if feasible.
-    fn prove_infeasible(&mut self, model: &Model) -> Result<Result<Vec<Dy>, Vec<St>>, Error> {
+    /// Phase 1: `Ok(certificate)` if infeasible, `Err(hint)` with an
+    /// exactly feasible basis of `model` if feasible (or `Hint::Stopped` on
+    /// a limit).
+    fn prove_infeasible(&mut self, model: &Model) -> Result<Result<Vec<Dy>, Hint>, Error> {
         let mut aux = model.clone();
         let mut art_row = Vec::new();
         aux.set_sense(Sense::Minimize);
@@ -317,7 +319,7 @@ impl Ctx<'_> {
                             basis[i] = St::Basic;
                         }
                     }
-                    return Ok(Err(basis));
+                    return Ok(Err(Hint::Optimal(Some(basis))));
                 }
                 let y = pt.d[..model.num_constrs()].to_vec();
                 if !verify::farkas(&LpData::from_model(model), &y) {
@@ -326,7 +328,7 @@ impl Ctx<'_> {
                 // scaled by the (positive) common denominator: the same proof
                 Ok(Ok(y))
             }
-            CoreOutcome::Stopped(l) => Err(stopped(l)),
+            CoreOutcome::Stopped(l) => Ok(Err(Hint::Stopped(l))),
             _ => Err(Error::Numerical("exact: phase-1 LP not solved to optimality".into())),
         }
     }
@@ -348,7 +350,7 @@ impl Ctx<'_> {
                 ((0..n).map(|j| ratio(&pt.x[m + j], &pt.xden)).collect::<Vec<_>>(), Some(stat))
             }
             CoreOutcome::Infeasible => return Ok(Err(Hint::Infeasible)),
-            CoreOutcome::Stopped(l) => return Err(stopped(l)),
+            CoreOutcome::Stopped(l) => return Ok(Err(Hint::Stopped(l))),
             CoreOutcome::Unbounded => return Err(Error::Numerical("exact: zero-objective LP reported unbounded".into())),
         };
         // ray LP: minimize c^T w over the recession cone within a unit box
@@ -377,14 +379,10 @@ impl Ctx<'_> {
                 let w = (0..n).map(|j| ratio(&pt.x[m + j], &pt.xden)).collect();
                 Ok(Ok((point, w)))
             }
-            CoreOutcome::Stopped(l) => Err(stopped(l)),
+            CoreOutcome::Stopped(l) => Ok(Err(Hint::Stopped(l))),
             _ => Err(Error::Numerical("exact: ray LP not solved to optimality".into())),
         }
     }
-}
-
-fn stopped(_l: Limit) -> Error {
-    Error::Numerical("exact: limit reached".into())
 }
 
 impl Model {
@@ -465,15 +463,18 @@ impl Model {
                             stats: ctx.stats,
                         }));
                     }
-                    Err(basis) => Hint::Optimal(Some(basis)),
+                    Err(Hint::Stopped(l)) => return Ok(ExactOutcome::Stopped(l)),
+                    Err(h) => h,
                 },
                 Hint::Unbounded => match ctx.prove_unbounded(&model)? {
                     Ok((point, ray)) => {
                         ctx.stats.solve_time = start.elapsed();
                         return Ok(ExactOutcome::Unbounded(UnboundedCertificate { point, ray, stats: ctx.stats }));
                     }
+                    Err(Hint::Stopped(l)) => return Ok(ExactOutcome::Stopped(l)),
                     Err(h) => h,
                 },
+                Hint::Stopped(l) => return Ok(ExactOutcome::Stopped(l)),
             };
         }
         Err(Error::Numerical("exact: floating-point statuses are inconsistent".into()))

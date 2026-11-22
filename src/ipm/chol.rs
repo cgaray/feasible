@@ -407,7 +407,7 @@ impl Factor {
                 // and columns to consecutive columns)
                 tmp.clear();
                 tmp.resize(mr * q, 0.0);
-                gemm_nt_sub(lk, nrk, p, mr, p, q, nck, &mut tmp, mr);
+                gemm_nt_sub::<true>(lk, nrk, p, mr, p, q, nck, &mut tmp, mr);
                 for c in 0..q {
                     let tc = rk[p + c] - f;
                     let dst = &mut block[tc * nr..(tc + 1) * nr];
@@ -511,7 +511,7 @@ fn factor_block(block: &mut [f64], nr: usize, nc: usize, diag0: &[f64], tol: f64
         let w = c1 - c0;
         if c0 > 0 {
             let (left, right) = block.split_at_mut(c0 * nr);
-            gemm_nt_sub(left, nr, c0, nr - c0, c0, w, c0, &mut right[c0..], nr);
+            gemm_nt_sub::<true>(left, nr, c0, nr - c0, c0, w, c0, &mut right[c0..], nr);
         }
         for j in c0..c1 {
             // update column j by panel columns c0..j
@@ -546,111 +546,60 @@ fn factor_block(block: &mut [f64], nr: usize, nc: usize, diag0: &[f64], tol: f64
 /// `C[i + j*ldc] -= sum_k A[ar + i + k*lda] * A[br + j + k*lda]` for
 /// `i < mr`, `j < q`, `k < kd`.
 #[allow(clippy::too_many_arguments)]
-fn gemm_nt_sub(a: &[f64], lda: usize, ar: usize, mr: usize, br: usize, q: usize, kd: usize, c: &mut [f64], ldc: usize) {
+fn gemm_nt_sub<const LOWER: bool>(
+    a: &[f64],
+    lda: usize,
+    ar: usize,
+    mr: usize,
+    br: usize,
+    q: usize,
+    kd: usize,
+    c: &mut [f64],
+    ldc: usize,
+) {
     if mr == 0 || q == 0 || kd == 0 {
         return;
     }
     assert!(ar + mr <= lda && br + q <= lda && a.len() >= lda * kd);
     assert!(c.len() >= ldc * (q - 1) + mr);
-    const MR: usize = 8;
-    const NR: usize = 4;
-    let qb = q / NR * NR;
-    let mb = mr / MR * MR;
-    if qb > 0 && mb > 0 {
-        PACK.with(|cell| {
-            let (bp, ap) = &mut *cell.borrow_mut();
-            // pack B: for each block of 4 columns, kd x 4 contiguous
-            bp.clear();
-            bp.resize(qb * kd, 0.0);
-            for jb in 0..qb / NR {
-                let dst = &mut bp[jb * kd * NR..(jb + 1) * kd * NR];
-                for k in 0..kd {
-                    let src = &a[br + jb * NR + k * lda..br + jb * NR + k * lda + NR];
-                    dst[k * NR..k * NR + NR].copy_from_slice(src);
-                }
-            }
-            let nblk = mb / MR;
-            let flops = 2.0 * (mb * qb * kd) as f64;
-            let nt = if flops > 4e6 { threads().min(nblk / 4).max(1) } else { 1 };
-            let cp = SendPtr(c.as_mut_ptr());
-            let run = |b0: usize, b1: usize, ap: &mut Vec<f64>| {
-                ap.clear();
-                ap.resize(MR * kd, 0.0);
-                for blk in b0..b1 {
-                    let i = blk * MR;
-                    for k in 0..kd {
-                        let src = &a[ar + i + k * lda..ar + i + k * lda + MR];
-                        ap[k * MR..k * MR + MR].copy_from_slice(src);
-                    }
-                    for jb in 0..qb / NR {
-                        // SAFETY: packed buffers have kd*MR / kd*NR entries,
-                        // the C block lies within the asserted bounds, and
-                        // concurrent calls write disjoint row blocks.
-                        // (rebinding makes the closure capture the whole
-                        // Send wrapper, not its raw-pointer field)
-                        #[allow(clippy::redundant_locals)]
-                        unsafe {
-                            let cp = cp;
-                            kernel_8x4(ap.as_ptr(), bp.as_ptr().add(jb * kd * NR), kd, cp.0.add(i + jb * NR * ldc), ldc)
-                        };
-                    }
-                }
-            };
-            if nt <= 1 {
-                run(0, nblk, ap);
-            } else {
-                let chunk = nblk.div_ceil(nt);
-                std::thread::scope(|sc| {
-                    for t in 1..nt {
-                        let (b0, b1) = (t * chunk, ((t + 1) * chunk).min(nblk));
-                        if b0 < b1 {
-                            let run = &run;
-                            sc.spawn(move || {
-                                let mut ap = Vec::new();
-                                run(b0, b1, &mut ap)
-                            });
-                        }
-                    }
-                    run(0, chunk.min(nblk), ap);
-                });
-            }
-        });
-    }
-    // remaining rows of the 4-column blocks
-    if mb < mr {
-        for jj in 0..qb {
-            for ii in mb..mr {
-                let mut s = 0.0;
-                for k in 0..kd {
-                    s += a[ar + ii + k * lda] * a[br + jj + k * lda];
-                }
-                c[ii + jj * ldc] -= s;
-            }
-        }
-    }
-    for jj in qb..q {
-        // single column: axpy form
-        let col = &mut c[jj * ldc..jj * ldc + mr];
-        for k in 0..kd {
-            let b = a[br + jj + k * lda];
-            if b != 0.0 {
-                let ak = &a[ar + k * lda..ar + k * lda + mr];
-                for (ci, &x) in col.iter_mut().zip(ak) {
-                    *ci -= x * b;
-                }
-            }
-        }
+    let flops = (mr as u64).saturating_mul(q as u64).saturating_mul(kd as u64);
+    let nt = threads();
+    let par = if nt > 1 && flops >= 250_000 {
+        gemm::Parallelism::Rayon(nt)
+    } else {
+        gemm::Parallelism::None
+    };
+    // SAFETY: bounds asserted above; `a` and `c` are disjoint slices.
+    // lhs(i, k) = a[ar + i + k * lda] -> rs = 1, cs = lda
+    // rhs(k, j) = a[br + j + k * lda] -> rs = lda, cs = 1
+    // dst(i, j) = c[i + j * ldc]      -> rs = 1, cs = ldc
+    unsafe {
+        gemm::gemm(
+            mr,
+            q,
+            kd,
+            c.as_mut_ptr(),
+            ldc as isize,
+            1,
+            true,
+            a.as_ptr().add(ar),
+            lda as isize,
+            1,
+            a.as_ptr().add(br),
+            1,
+            lda as isize,
+            1.0f64,
+            -1.0f64,
+            false,
+            false,
+            false,
+            par,
+        );
     }
 }
 
-#[derive(Clone, Copy)]
-struct SendPtr(*mut f64);
-// SAFETY: used only to write disjoint blocks from scoped threads.
-unsafe impl Send for SendPtr {}
-unsafe impl Sync for SendPtr {}
-
 /// Worker threads for large dense updates.
-fn threads() -> usize {
+pub(crate) fn threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         if let Some(n) = std::env::var("FEASIBLE_IPM_THREADS").ok().and_then(|s| s.parse().ok()) {
@@ -658,47 +607,6 @@ fn threads() -> usize {
         }
         std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4)
     })
-}
-
-thread_local! {
-    static PACK: std::cell::RefCell<(Vec<f64>, Vec<f64>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-}
-
-#[inline(always)]
-fn fma(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(target_arch = "aarch64")]
-    {
-        a.mul_add(b, c)
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        a * b + c
-    }
-}
-
-#[inline(always)]
-unsafe fn kernel_8x4(a: *const f64, b: *const f64, kd: usize, c: *mut f64, ldc: usize) {
-    let mut acc = [[0.0f64; 8]; 4];
-    let mut ap = a;
-    let mut bp = b;
-    for _ in 0..kd {
-        let av: [f64; 8] = unsafe { std::ptr::read_unaligned(ap as *const [f64; 8]) };
-        let bv: [f64; 4] = unsafe { std::ptr::read_unaligned(bp as *const [f64; 4]) };
-        for jj in 0..4 {
-            for ii in 0..8 {
-                acc[jj][ii] = fma(av[ii], bv[jj], acc[jj][ii]);
-            }
-        }
-        ap = unsafe { ap.add(8) };
-        bp = unsafe { bp.add(4) };
-    }
-    for jj in 0..4 {
-        for ii in 0..8 {
-            unsafe {
-                *c.add(ii + jj * ldc) -= acc[jj][ii];
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -797,7 +705,7 @@ mod bench {
             for _ in 0..15 {
                 let t = std::time::Instant::now();
                 for _ in 0..reps {
-                    super::gemm_nt_sub(&a, lda, 0, mr, 5, q, kd, &mut c, mr);
+                    super::gemm_nt_sub::<false>(&a, lda, 0, mr, 5, q, kd, &mut c, mr);
                 }
                 s = s.min(t.elapsed().as_secs_f64());
             }

@@ -135,16 +135,20 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
                 iterations: iters,
             });
         }
-        pdhg::Status::PrimalInfeasible | pdhg::Status::DualInfeasible => {
-            let status = if out.status == pdhg::Status::PrimalInfeasible { LpStatus::Infeasible } else { LpStatus::Unbounded };
+        pdhg::Status::PrimalInfeasible => {
             return Ok(LpResult {
-                status,
+                status: LpStatus::Infeasible,
                 obj: f64::NAN,
                 x: vec![0.0; m + n],
                 d: vec![0.0; m + n],
                 stat: slack_basis(m, &lb, &ub),
                 iterations: iters,
             });
+        }
+        pdhg::Status::DualInfeasible => {
+            // Dual infeasibility alone does not distinguish Unbounded from
+            // Primal-and-Dual Infeasible; confirm with simplex.
+            return simplex(data, params, col_bounds, None, iters);
         }
         pdhg::Status::Optimal | pdhg::Status::IterationLimit => {}
     }

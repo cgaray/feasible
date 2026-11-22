@@ -217,7 +217,7 @@ impl Work {
     /// supports (their dual constraints do not hold for the MIP), but may be
     /// fixed: with the other integers at their values in an optimal MIP
     /// solution, the remaining LP fixes the column at its (integral) bound.
-    fn dual_bound_domination(&mut self) -> bool {
+    fn dual_bound_domination(&mut self) -> Result<bool, Abandon> {
         let m = self.rows.len();
         let inf = f64::INFINITY;
         let mut ylo = vec![-inf; m];
@@ -316,7 +316,7 @@ impl Work {
         }
         if (0..m).any(|i| ylo[i] > yhi[i] + 1e-9 * (1.0 + ylo[i].abs())) {
             // the dual is infeasible: the problem is unbounded or infeasible
-            return false;
+            return Ok(false);
         }
         let mut changed = false;
         for j in 0..self.cols.len() {
@@ -342,11 +342,10 @@ impl Work {
                 }
             }
             let tol = 1e-9 * (1.0 + self.c[j].abs()) + 1e-12 * mag;
-            let (l, u) = if self.integer[j] {
-                ((self.cl[j] - 1e-6).ceil(), (self.cu[j] + 1e-6).floor())
-            } else {
-                (self.cl[j], self.cu[j])
-            };
+            let (l, u) = self.round_int(j, self.cl[j], self.cu[j]);
+            if l > u {
+                return Err(Abandon);
+            }
             if dmin > tol && l.is_finite() {
                 self.fix_col(j, l, St::AtLower);
                 changed = true;
@@ -355,7 +354,7 @@ impl Work {
                 changed = true;
             }
         }
-        changed
+        Ok(changed)
     }
 
     /// Substitute continuous columns implied free by an equality row out of
@@ -522,7 +521,7 @@ impl Work {
     /// known from the bounds of a continuous `x_j` (`d_j >= 0` if
     /// `u_j = inf`, `<= 0` if `l_j = -inf`), `x_k` is dominated and fixed at
     /// a bound (and symmetrically with the roles swapped).
-    fn duplicate_columns(&mut self) -> bool {
+    fn duplicate_columns(&mut self) -> Result<bool, Abandon> {
         use std::collections::HashMap;
         let n = self.cols.len();
         let mut groups: HashMap<Vec<(usize, i64)>, Vec<usize>> = HashMap::new();
@@ -581,24 +580,27 @@ impl Work {
                         }
                     };
                     // fix `k` given d_k = delta + mu d_j
-                    let try_fix = |w: &mut Work, k: usize, j: usize, delta: f64, mu: f64| -> bool {
+                    let try_fix = |w: &mut Work, k: usize, j: usize, delta: f64, mu: f64| -> Result<bool, Abandon> {
                         let sj = dsign(w, j);
                         let nonneg = sj == 2.0 || sj * mu > 0.0; // mu d_j >= 0
                         let nonpos = sj == 2.0 || sj * mu < 0.0;
                         let (l, u) = w.round_int(k, w.cl[k], w.cu[k]);
+                        if l > u {
+                            return Err(Abandon);
+                        }
                         if delta > tol && nonneg && l.is_finite() {
                             w.fix_col(k, l, St::AtLower);
-                            true
+                            Ok(true)
                         } else if delta < -tol && nonpos && u.is_finite() {
                             w.fix_col(k, u, St::AtUpper);
-                            true
+                            Ok(true)
                         } else {
-                            false
+                            Ok(false)
                         }
                     };
-                    if try_fix(self, k, j, delta, lambda) {
+                    if try_fix(self, k, j, delta, lambda)? {
                         changed = true;
-                    } else if try_fix(self, j, k, -delta / lambda, 1.0 / lambda) {
+                    } else if try_fix(self, j, k, -delta / lambda, 1.0 / lambda)? {
                         changed = true;
                         j = k;
                     }
@@ -626,7 +628,7 @@ impl Work {
                 changed = true;
             }
         }
-        changed
+        Ok(changed)
     }
 
     /// Non-zero cancellation (Chang & McCormick 1992; Achterberg et al.
@@ -654,8 +656,8 @@ impl Work {
             // the two shortest columns of q (pivot candidates)
             let mut keys: Vec<(usize, usize)> = self.rows[q].iter().map(|&(k, _)| (self.cols[k].len(), k)).collect();
             keys.sort_unstable();
-            let piv: Vec<usize> = keys.iter().take(2).map(|e| e.1).collect();
-            if self.cols[piv[0]].len() > 200 {
+            let piv: Vec<usize> = keys.iter().take(2).filter(|&&(clen, _)| clen <= 200).map(|e| e.1).collect();
+            if piv.is_empty() {
                 continue;
             }
             for &(k, v) in &self.rows[q] {
@@ -671,7 +673,11 @@ impl Work {
                 }
             }
             let bq = self.rl[q];
+            let mut q_entries: Option<Vec<(usize, f64)>> = None;
             for r in cand {
+                if budget <= 0 {
+                    break;
+                }
                 if !self.row_alive[r] {
                     continue;
                 }
@@ -703,8 +709,8 @@ impl Work {
                     }
                 }
                 let Some((s, _)) = best else { continue };
-                let entries = self.rows[q].clone();
-                for (k, v) in entries {
+                let entries = q_entries.get_or_insert_with(|| self.rows[q].clone());
+                for &(k, v) in entries.iter() {
                     self.add_coef(r, k, -s * v);
                 }
                 self.rl[r] -= s * bq;
@@ -800,6 +806,7 @@ impl Work {
         let mut piv: Vec<(usize, Vec<(usize, f64)>, f64)> = Vec::new();
         let mut piv_of = vec![usize::MAX; n];
         let mut work = vec![0.0f64; n];
+        let mut max_contrib = vec![0.0f64; n];
         let mut mark = vec![false; n];
         let mut touched: Vec<usize> = Vec::new();
         let mut heap = std::collections::BinaryHeap::new();
@@ -810,12 +817,12 @@ impl Work {
             if budget <= 0 || stored > 20_000_000 {
                 break;
             }
-            let scale = self.rows[i].iter().fold(0.0f64, |m, &(_, a)| m.max(a.abs()));
             let mut rhs = self.rl[i];
             let mut rhs_scale = rhs.abs();
             touched.clear();
             for &(j, a) in &self.rows[i] {
                 work[j] = a;
+                max_contrib[j] = a.abs();
                 mark[j] = true;
                 touched.push(j);
                 if piv_of[j] != usize::MAX {
@@ -843,7 +850,9 @@ impl Work {
                         touched.push(q);
                     }
                     let was = work[q];
-                    work[q] -= f * aq;
+                    let delta = f * aq;
+                    work[q] -= delta;
+                    max_contrib[q] = max_contrib[q].max(delta.abs());
                     if was == 0.0 && piv_of[q] != usize::MAX {
                         heap.push(std::cmp::Reverse(piv_of[q]));
                     }
@@ -852,14 +861,14 @@ impl Work {
                 rhs -= f * prhs;
                 rhs_scale = rhs_scale.max((f * prhs).abs());
             }
-            let tol = 1e-9 * scale;
             let mut entries: Vec<(usize, f64)> = Vec::new();
             for &q in &touched {
                 let v = work[q];
-                if v.abs() > tol {
+                if v.abs() > 1e-9 * max_contrib[q] {
                     entries.push((q, v));
                 }
                 work[q] = 0.0;
+                max_contrib[q] = 0.0;
                 mark[q] = false;
             }
             if entries.is_empty() {
@@ -884,18 +893,25 @@ impl Work {
     /// Row `i` is forcing: every column sits at the bound that attains the
     /// minimum activity (`at_upper`, activity equals the row upper bound) or
     /// the maximum activity. Fix them all and remove the row.
-    fn forcing_row(&mut self, i: usize, at_upper: bool) {
+    fn forcing_row(&mut self, i: usize, at_upper: bool) -> Result<(), Abandon> {
         let entries = self.rows[i].clone();
         let mut cols = Vec::with_capacity(entries.len());
         for &(j, a) in &entries {
+            let (l, u) = self.round_int(j, self.cl[j], self.cu[j]);
+            if l > u {
+                return Err(Abandon);
+            }
             let lower = (a > 0.0) == at_upper;
-            let (v, st) = if self.cl[j] == self.cu[j] {
-                (self.cl[j], St::Fixed)
+            let (v, st) = if l == u {
+                (l, St::Fixed)
             } else if lower {
-                (self.cl[j], St::AtLower)
+                (l, St::AtLower)
             } else {
-                (self.cu[j], St::AtUpper)
+                (u, St::AtUpper)
             };
+            if self.integer[j] && (v - v.round()).abs() > 1e-6 {
+                return Err(Abandon);
+            }
             cols.push((j, a, v, st, Snapshot { entries: self.cols[j].clone(), cost: self.c[j] }));
         }
         let (rl, ru) = (self.rl[i], self.ru[i]);
@@ -909,6 +925,7 @@ impl Work {
             self.offset += self.c[j] * v;
             self.remove_col(j);
         }
+        Ok(())
     }
 
     /// Add `v` to the coefficient of column `j` in row `i` (dropping it if
@@ -1043,7 +1060,7 @@ impl Work {
                     (l, u) = self.round_int(j, l, u);
                     let before = (self.cl[j], self.cu[j]);
                     let after = (before.0.max(l), before.1.min(u));
-                    if after.0 > after.1 + FEAS_TOL * (1.0 + after.0.abs()) {
+                    if after.0 > after.1 + FEAS_TOL * (1.0 + after.0.abs()) || (self.integer[j] && after.0 > after.1) {
                         return Err(Abandon);
                     }
                     let after = if after.0 > after.1 { (after.0, after.0) } else { after };
@@ -1065,10 +1082,10 @@ impl Work {
                         self.remove_row(i);
                         changed = true;
                     } else if lo.is_finite() && ru.is_finite() && (lo - ru).abs() <= FEAS_TOL * (1.0 + ru.abs()) {
-                        self.forcing_row(i, true);
+                        self.forcing_row(i, true)?;
                         changed = true;
                     } else if hi.is_finite() && rl.is_finite() && (hi - rl).abs() <= FEAS_TOL * (1.0 + rl.abs()) {
-                        self.forcing_row(i, false);
+                        self.forcing_row(i, false)?;
                         changed = true;
                     }
                 }
@@ -1079,8 +1096,14 @@ impl Work {
             if !self.col_alive[j] {
                 continue;
             }
-            let (l, u) = (self.cl[j], self.cu[j]);
+            let (l, u) = self.round_int(j, self.cl[j], self.cu[j]);
+            if l > u {
+                return Err(Abandon);
+            }
             if l == u {
+                if self.integer[j] && (l - l.round()).abs() > 1e-6 {
+                    return Err(Abandon);
+                }
                 self.fix_col(j, l, St::Fixed);
                 changed = true;
                 continue;
@@ -1099,7 +1122,7 @@ impl Work {
                 } else {
                     (0.0, St::Free)
                 };
-                if !v.is_finite() {
+                if !v.is_finite() || (self.integer[j] && (v - v.round()).abs() > 1e-6) {
                     return Err(Abandon); // unbounded (or infeasible)
                 }
                 self.fix_col(j, v, st);
@@ -1141,7 +1164,6 @@ impl Work {
             let inc_ok = self.cols[j]
                 .iter()
                 .all(|&(i, a)| if a > 0.0 { self.ru[i] == f64::INFINITY } else { self.rl[i] == f64::NEG_INFINITY });
-            let (l, u) = if self.integer[j] { ((l - 1e-6).ceil(), (u + 1e-6).floor()) } else { (l, u) };
             if c >= 0.0 && dec_ok && l.is_finite() {
                 self.fix_col(j, l, St::AtLower);
                 changed = true;
@@ -1214,12 +1236,12 @@ impl Work {
         }
         lap(self, 3);
         // columns dominated through implied dual bounds
-        changed |= self.dual_bound_domination();
+        changed |= self.dual_bound_domination()?;
         lap(self, 4);
         // The hashing rules (parallel columns and rows) cost a sweep over all
         // non-zeros: run them when the cheap rules stall, and now and then.
         if !changed || self.passes.is_multiple_of(8) {
-            changed |= self.duplicate_columns();
+            changed |= self.duplicate_columns()?;
             lap(self, 1);
             changed |= self.parallel_rows()?;
             lap(self, 2);
@@ -1263,6 +1285,21 @@ pub(crate) fn presolve(model: &Model) -> Option<Presolved> {
         offset: 0.0,
         ops: Vec::new(),
     };
+    for j in 0..n {
+        if w.integer[j] {
+            w.cl[j] = (w.cl[j] - 1e-6).ceil();
+            w.cu[j] = (w.cu[j] + 1e-6).floor();
+        }
+        if w.cl[j] > w.cu[j] + FEAS_TOL * (1.0 + w.cl[j].abs().min(w.cu[j].abs())) {
+            return None;
+        }
+        if w.cl[j] > w.cu[j] {
+            if w.integer[j] {
+                return None;
+            }
+            w.cu[j] = w.cl[j];
+        }
+    }
     let t0 = std::time::Instant::now();
     // Dependent equations only for LPs: on MIPs a dropped (dependent) flow
     // conservation row breaks the network structure the cut separators
@@ -1473,7 +1510,28 @@ impl Presolved {
                             St::Basic
                         }
                     };
-                    if st == St::Basic {
+                    let mut done = false;
+                    if (with_duals || with_basis) && st != St::Basic {
+                        let (xj, xk, sj, sk) = if st == St::Free {
+                            (0.0, 0.0, St::Free, St::Free)
+                        } else {
+                            let lower = st != St::AtUpper;
+                            let (xj, xk) = if lower {
+                                (bj.0, if lambda > 0.0 { bk.0 } else { bk.1 })
+                            } else {
+                                (bj.1, if lambda > 0.0 { bk.1 } else { bk.0 })
+                            };
+                            (xj, xk, stat_of(xj, bj), stat_of(xk, bk))
+                        };
+                        if xj.is_finite() && xk.is_finite() && (xj + lambda * xk - v).abs() <= 1e-7 * (1.0 + v.abs()) {
+                            x[j] = xj;
+                            x[k] = xk;
+                            cstat[j] = sj;
+                            cstat[k] = sk;
+                            done = true;
+                        }
+                    }
+                    if !done {
                         // put x_k on a bound that leaves x_j feasible; x_j stays basic
                         let fits = |xk: f64| {
                             let xj = v - lambda * xk;
@@ -1498,23 +1556,6 @@ impl Presolved {
                             cstat[j] = if bj.0.is_finite() || bj.1.is_finite() { stat_of(xj, bj) } else { St::Free };
                             cstat[k] = St::Basic;
                         }
-                    } else if st == St::Free {
-                        x[j] = 0.0;
-                        x[k] = 0.0;
-                        cstat[j] = St::Free;
-                        cstat[k] = St::Free;
-                    } else {
-                        // merged column at a bound: both parts at matching bounds
-                        let lower = st != St::AtUpper;
-                        let (xj, xk) = if lower {
-                            (bj.0, if lambda > 0.0 { bk.0 } else { bk.1 })
-                        } else {
-                            (bj.1, if lambda > 0.0 { bk.1 } else { bk.0 })
-                        };
-                        x[j] = xj;
-                        x[k] = xk;
-                        cstat[j] = stat_of(xj, bj);
-                        cstat[k] = stat_of(xk, bk);
                     }
                 }
                 Op::ForcingRow { i, at_upper, rl, ru, ref cols } => {

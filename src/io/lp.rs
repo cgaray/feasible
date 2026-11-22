@@ -10,7 +10,7 @@
 //! The writer follows GLPK's conventions: ranged rows get a `~r_<i>` slack
 //! column and free rows are omitted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::{Bnd, classify};
@@ -97,8 +97,8 @@ fn tokenize(text: &str) -> Result<Vec<Token>, Error> {
                 }
                 let s: String = chars[start..i].iter().collect();
                 match s.parse::<f64>() {
-                    Ok(v) => Tok::Num(v),
-                    Err(_) => return parse_err(line, format!("invalid number '{s}'")),
+                    Ok(v) if v.is_finite() => Tok::Num(v),
+                    _ => return parse_err(line, format!("invalid number '{s}'")),
                 }
             } else if is_name_start(c) {
                 while i < chars.len() && is_name_char(chars[i]) {
@@ -280,10 +280,7 @@ impl Parser {
                 Some(n) => {
                     self.pos += 1;
                     let j = self.col(&n);
-                    match terms.iter_mut().find(|(k, _)| *k == j) {
-                        Some(t) => t.1 += coef,
-                        None => terms.push((j, coef)),
-                    }
+                    terms.push((j, coef));
                 }
                 None if saw_num => constant += coef,
                 None if saw_sign => return parse_err(self.line(), "term expected after sign"),
@@ -307,12 +304,22 @@ impl Parser {
     }
 
     fn objective(&mut self) -> Result<(), Error> {
+        let line = self.line();
         if let Some(name) = self.label() {
             self.p.set_obj_name(name);
         }
         let (terms, constant) = self.expr()?;
+        if !constant.is_finite() {
+            return parse_err(line, "non-finite objective constant");
+        }
         for (j, c) in terms {
+            if !c.is_finite() {
+                return parse_err(line, "non-finite objective coefficient");
+            }
             self.p.cols[j].obj += c;
+            if !self.p.cols[j].obj.is_finite() {
+                return parse_err(line, "non-finite objective coefficient");
+            }
         }
         self.p.set_obj_offset(constant);
         Ok(())
@@ -334,6 +341,9 @@ impl Parser {
                 }
             };
             let (terms, constant) = self.expr()?;
+            if !constant.is_finite() {
+                return parse_err(line, "non-finite constraint constant");
+            }
             if terms.is_empty() {
                 return parse_err(line, "constraint has no variables");
             }
@@ -373,11 +383,19 @@ impl Parser {
                     }
                 }
             }
-            if lo > hi {
+            if lo.is_nan() || hi.is_nan() || lo == f64::INFINITY || hi == f64::NEG_INFINITY || lo > hi {
                 return parse_err(line, "inconsistent constraint bounds");
             }
             let mut e = LinExpr::new();
             for (j, a) in terms {
+                e.add_term(Var(j), a);
+            }
+            let (norm_terms, _) = e.normalized();
+            if norm_terms.iter().any(|&(_, a)| !a.is_finite()) {
+                return parse_err(line, "non-finite constraint coefficient");
+            }
+            let mut e = LinExpr::new();
+            for (j, a) in norm_terms {
                 e.add_term(Var(j), a);
             }
             let c = self.p.add_constr(e, (lo, hi));
@@ -455,14 +473,21 @@ impl Parser {
 
     fn names_section(&mut self, binary: bool) -> Result<(), Error> {
         while self.pos < self.toks.len() && self.keyword().is_none() {
+            let line = self.line();
             let Some(Tok::Name(n)) = self.peek().cloned() else {
-                return parse_err(self.line(), "variable name expected");
+                return parse_err(line, "variable name expected");
             };
             self.pos += 1;
             let j = self.col(&n);
             self.p.set_integer(Var(j), true);
             if binary {
-                self.p.set_bounds(Var(j), 0.0..=1.0);
+                let (l, u) = self.p.bounds(Var(j));
+                let nl = l.max(0.0);
+                let nu = u.min(1.0);
+                if nl > nu {
+                    return parse_err(line, format!("inconsistent bounds for binary variable '{n}'"));
+                }
+                self.p.set_bounds(Var(j), (nl, nu));
             }
         }
         Ok(())
@@ -528,18 +553,40 @@ fn valid_name(s: &str) -> bool {
 pub fn to_string(p: &Model) -> String {
     let m = p.num_constrs();
     let n = p.num_vars();
-    let rn: Vec<String> = (0..m)
-        .map(|i| match p.constr_name(Constr(i)) {
-            Some(s) if valid_name(s) => s.to_string(),
-            _ => format!("r_{}", i + 1),
-        })
+    let mut used_constrs: HashSet<String> = (0..m)
+        .filter_map(|i| p.constr_name(Constr(i)).filter(|s| valid_name(s)).map(str::to_string))
         .collect();
-    let cn: Vec<String> = (0..n)
-        .map(|j| match p.var_name(Var(j)) {
-            Some(s) if valid_name(s) => s.to_string(),
-            _ => format!("x_{}", j + 1),
-        })
+    let mut rn: Vec<String> = Vec::with_capacity(m);
+    let mut next_row = 1usize;
+    for i in 0..m {
+        if let Some(s) = p.constr_name(Constr(i)).filter(|s| valid_name(s)) {
+            rn.push(s.to_string());
+        } else {
+            let mut cand = format!("r_{}", i + 1);
+            while !used_constrs.insert(cand.clone()) {
+                cand = format!("r_{next_row}");
+                next_row += 1;
+            }
+            rn.push(cand);
+        }
+    }
+    let mut used_vars: HashSet<String> = (0..n)
+        .filter_map(|j| p.var_name(Var(j)).filter(|s| valid_name(s)).map(str::to_string))
         .collect();
+    let mut cn: Vec<String> = Vec::with_capacity(n);
+    let mut next_var = 1usize;
+    for j in 0..n {
+        if let Some(s) = p.var_name(Var(j)).filter(|s| valid_name(s)) {
+            cn.push(s.to_string());
+        } else {
+            let mut cand = format!("x_{}", j + 1);
+            while !used_vars.insert(cand.clone()) {
+                cand = format!("x_{next_var}");
+                next_var += 1;
+            }
+            cn.push(cand);
+        }
+    }
 
     let mut out = String::new();
     let _ = writeln!(out, "\\* Problem: {} *\\\n", p.name().unwrap_or("Unknown"));
@@ -566,6 +613,7 @@ pub fn to_string(p: &Model) -> String {
         }
     }
     let mut slacks: Vec<(String, f64)> = Vec::new();
+    let mut next_slack = 1usize;
     for i in 0..m {
         let (op, rhs) = match classify(p.rows[i].lb, p.rows[i].ub) {
             Bnd::Free => continue,
@@ -573,7 +621,11 @@ pub fn to_string(p: &Model) -> String {
             Bnd::Upper(v) => ("<=", v),
             Bnd::Fixed(v) => ("=", v),
             Bnd::Double(l, u) => {
-                let s = format!("~r_{}", i + 1);
+                let mut s = format!("~r_{}", i + 1);
+                while !used_vars.insert(s.clone()) {
+                    s = format!("~r_{next_slack}");
+                    next_slack += 1;
+                }
                 row_terms[i].push((s.clone(), -1.0));
                 slacks.push((s, u - l));
                 ("=", l)

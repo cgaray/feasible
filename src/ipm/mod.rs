@@ -72,7 +72,7 @@ impl Problem {
     /// Build from the internal LP; `None` if some bounds are inconsistent.
     fn new(data: &LpData, lb: &[f64], ub: &[f64]) -> Option<Problem> {
         let (m0, n0) = (data.m, data.n);
-        if (0..m0 + n0).any(|k| lb[k] > ub[k]) {
+        if (0..m0 + n0).any(|k| !(lb[k] <= ub[k]) || lb[k] == f64::INFINITY || ub[k] == f64::NEG_INFINITY) {
             return None;
         }
         let mut contrib = vec![0.0; m0];

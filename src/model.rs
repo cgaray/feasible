@@ -404,12 +404,16 @@ impl Model {
     /// into the bounds.
     pub fn add_constr(&mut self, expr: impl Into<LinExpr>, bounds: impl IntoBounds) -> Constr {
         let (terms, constant) = expr.into().normalized();
+        assert!(constant.is_finite(), "constant must be finite");
         let (lb, ub) = checked_bounds(bounds);
-        let i = self.rows.len();
-        self.rows.push(Row { lb: lb - constant, ub: ub - constant });
-        for (j, a) in terms {
+        let (lb, ub) = checked_bounds((lb - constant, ub - constant));
+        for &(j, a) in &terms {
             assert!(j < self.cols.len(), "variable does not belong to this model");
             assert!(a.is_finite(), "coefficient must be finite");
+        }
+        let i = self.rows.len();
+        self.rows.push(Row { lb, ub });
+        for (j, a) in terms {
             self.cols[j].coefs.push((i, a));
         }
         Constr(i)
@@ -477,6 +481,11 @@ impl Model {
     /// Replace the objective by `expr` (its constant becomes the offset).
     pub fn set_objective(&mut self, expr: impl Into<LinExpr>) {
         let (terms, constant) = expr.into().normalized();
+        assert!(constant.is_finite(), "objective offset must be finite");
+        for &(j, a) in &terms {
+            assert!(j < self.cols.len(), "variable does not belong to this model");
+            assert!(a.is_finite(), "objective coefficient must be finite");
+        }
         for c in &mut self.cols {
             c.obj = 0.0;
         }

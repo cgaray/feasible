@@ -571,3 +571,41 @@ fn lu_bench() {
         println!("  final relative residual {r:.1e}");
     }
 }
+
+#[test]
+fn sparse_vec_remove_prevents_duplicate_indices() {
+    let mut v = SparseVec::new(10);
+    v.add(3, 1.5);
+    v.add(7, -2.0);
+    v.remove(3);
+    assert_eq!(v.val[3], 0.0);
+    assert!(!v.idx.contains(&3));
+    // Re-adding a previously removed index must not create duplicates in idx
+    v.add(3, 4.0);
+    assert_eq!(v.idx.iter().filter(|&&i| i == 3).count(), 1);
+    assert_eq!(v.val[3], 4.0);
+}
+
+#[test]
+fn pool_compact_resets_empty_line_starts() {
+    use super::pool::Pool;
+    let mut p = Pool::default();
+    p.reset(64, true);
+    // Allocate enough garbage (> 4096) to trigger compaction, with an empty line at the end.
+    for l in 0..50 {
+        p.alloc(l, 100);
+        p.push(l, l, 1.0);
+    }
+    // Empty line whose start sits past the post-compaction length
+    p.alloc(50, 0);
+    for l in 0..45 {
+        p.clear(l);
+    }
+    // Growing line 50 triggers compact() and must not panic on stale start[50]
+    p.ensure(50, 4);
+    p.push(50, 50, 2.0);
+    assert_eq!(p.range(50).len(), 1);
+    // Empty line 51 must have a valid in-bounds empty range after compaction
+    assert_eq!(p.range(51).len(), 0);
+    assert!(p.range(51).end <= p.idx.len());
+}

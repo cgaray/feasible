@@ -134,6 +134,20 @@ impl SparseVec {
         self.val[i] = if new == 0.0 { TINY } else { new };
     }
 
+    /// Set `val[i] = 0.0` and remove `i` from `idx` when sparse, preserving
+    /// the invariant that `val[i] == 0.0 => i not in idx` for [`add`](Self::add).
+    #[inline]
+    pub(crate) fn remove(&mut self, i: usize) {
+        if self.val[i] != 0.0 {
+            self.val[i] = 0.0;
+            if self.sparse
+                && let Some(pos) = self.idx.iter().position(|&x| x == i)
+            {
+                self.idx.swap_remove(pos);
+            }
+        }
+    }
+
     /// Load from a dense slice (index list rebuilt).
     pub(crate) fn set_dense(&mut self, x: &[f64]) {
         self.val.clear();
@@ -414,6 +428,12 @@ impl SolveWs {
             }
         }
     }
+
+    /// Take and reset the accumulated update solve work.
+    #[inline]
+    pub(crate) fn take_upd_work(&mut self) -> u64 {
+        std::mem::replace(&mut self.upd_work, 0)
+    }
 }
 
 const FL: usize = 0;
@@ -609,6 +629,13 @@ impl LuFactor {
         self.num_updates >= self.params.update_limit
             || (self.num_updates >= self.params.update_min && self.ws.upd_work as f64 > self.fac_size)
             || self.u_nnz + self.r.idx.len() > 2 * (self.u_nnz0 + self.l.idx.len()) + self.m
+    }
+
+    /// Fold update solve work accumulated in external workspaces into the
+    /// refactorization heuristic.
+    #[inline]
+    pub(crate) fn add_upd_work(&mut self, work: u64) {
+        self.ws.upd_work = self.ws.upd_work.saturating_add(work);
     }
 
     // -----------------------------------------------------------------------

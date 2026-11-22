@@ -29,7 +29,14 @@ pub(crate) struct LpData {
 }
 
 impl LpData {
+    #[cfg_attr(not(feature = "exact"), allow(dead_code))]
     pub fn from_model(model: &Model) -> LpData {
+        let mut d = LpData::from_model_raw(model);
+        d.build_rows();
+        d
+    }
+
+    fn from_model_raw(model: &Model) -> LpData {
         let m = model.rows.len();
         let n = model.cols.len();
         let sign = match model.sense {
@@ -58,7 +65,7 @@ impl LpData {
             ub.push(col.ub);
             c[m + j] = sign * col.obj;
         }
-        let mut d = LpData {
+        LpData {
             m,
             n,
             col_start,
@@ -73,9 +80,7 @@ impl LpData {
             row_start: Vec::new(),
             col_idx: Vec::new(),
             row_vals: Vec::new(),
-        };
-        d.build_rows();
-        d
+        }
     }
 
     /// Rebuild the row-wise copy from the column-wise matrix.
@@ -108,9 +113,10 @@ impl LpData {
     /// Like [`LpData::from_model`], then scale the matrix. Integer columns are
     /// never scaled so that integrality is preserved.
     pub fn from_model_scaled(model: &Model) -> LpData {
-        let mut d = LpData::from_model(model);
+        let mut d = LpData::from_model_raw(model);
         let fixed: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
         d.scale(&fixed);
+        d.build_rows();
         d
     }
 
@@ -155,7 +161,7 @@ impl LpData {
             }
             for i in 0..m {
                 if rmax[i] > 0.0 {
-                    r[i] = 1.0 / (rmin[i] * rmax[i]).sqrt();
+                    r[i] = 1.0 / (rmin[i].sqrt() * rmax[i].sqrt());
                 }
             }
             // columns
@@ -170,7 +176,7 @@ impl LpData {
                     hi = hi.max(a);
                 }
                 if hi > 0.0 {
-                    s[j] = 1.0 / (lo * hi).sqrt();
+                    s[j] = 1.0 / (lo.sqrt() * hi.sqrt());
                 }
             }
         }
@@ -224,7 +230,6 @@ impl LpData {
         }
         self.row_scale = r;
         self.col_scale = s;
-        self.build_rows();
     }
 
     /// Copy of `base` with rows `lo <= sum val x[idx] <= hi` (internal,

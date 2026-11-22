@@ -60,21 +60,33 @@ EXIT STATUS:
     error, 2 on invalid arguments.
 ";
 
+enum CliError {
+    /// Invalid command-line arguments (exit code 2).
+    Args(String),
+    /// Read, write or solver error (exit code 1).
+    Runtime(String),
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
-        Err(msg) => {
+        Err(CliError::Args(msg)) => {
             let style = Style::stderr();
             eprintln!("{} {msg}\nrun `feasible --help` for usage", style.red("error:"));
             ExitCode::from(2)
+        }
+        Err(CliError::Runtime(msg)) => {
+            let style = Style::stderr();
+            eprintln!("{} {msg}", style.red("error:"));
+            ExitCode::from(1)
         }
     }
 }
 
 /// The value of an option that takes one, or an error message.
-fn value<T: std::str::FromStr>(it: &mut std::slice::Iter<String>, flag: &str) -> Result<T, String> {
-    let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
-    v.parse().map_err(|_| format!("invalid value for {flag}: {v}"))
+fn value<T: std::str::FromStr>(it: &mut std::slice::Iter<String>, flag: &str) -> Result<T, CliError> {
+    let v = it.next().ok_or_else(|| CliError::Args(format!("{flag} needs a value")))?;
+    v.parse().map_err(|_| CliError::Args(format!("invalid value for {flag}: {v}")))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -84,7 +96,7 @@ enum Format {
     Json,
 }
 
-fn run() -> Result<ExitCode, String> {
+fn run() -> Result<ExitCode, CliError> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("info") => return info(&args[1..]),
@@ -120,7 +132,7 @@ fn run() -> Result<ExitCode, String> {
             "-t" | "--time-limit" => {
                 let secs: f64 = value(&mut it, a)?;
                 if !(secs >= 0.0 && secs.is_finite()) {
-                    return Err(format!("invalid value for --time-limit: {secs}"));
+                    return Err(CliError::Args(format!("invalid value for --time-limit: {secs}")));
                 }
                 opts.time_limit = Some(Duration::from_secs_f64(secs));
             }
@@ -153,7 +165,7 @@ fn run() -> Result<ExitCode, String> {
                     "human" => Format::Human,
                     "kv" => Format::Kv,
                     "json" => Format::Json,
-                    f => return Err(format!("unknown format {f} (use human, kv or json)")),
+                    f => return Err(CliError::Args(format!("unknown format {f} (use human, kv or json)"))),
                 })
             }
             "-q" | "--quiet" => quiet = true,
@@ -164,14 +176,14 @@ fn run() -> Result<ExitCode, String> {
             "--exact" => exact = true,
             f if !f.starts_with('-') => {
                 if file.is_some() {
-                    return Err(format!("unexpected argument {f} (one model file at a time)"));
+                    return Err(CliError::Args(format!("unexpected argument {f} (one model file at a time)")));
                 }
                 file = Some(f.to_string())
             }
-            other => return Err(format!("unknown option {other}")),
+            other => return Err(CliError::Args(format!("unknown option {other}"))),
         }
     }
-    let Some(file) = file else { return Err("no input file".into()) };
+    let Some(file) = file else { return Err(CliError::Args("no input file".into())) };
     let format = format.unwrap_or(if std::io::stdout().is_terminal() { Format::Human } else { Format::Kv });
     let err = Style::stderr();
 
@@ -189,7 +201,7 @@ fn run() -> Result<ExitCode, String> {
     };
     let parse_time = t0.elapsed().as_secs_f64();
     if let Some(path) = &start_file {
-        opts.mip_start = Some(read_start(&model, path)?);
+        opts.mip_start = Some(read_start(&model, path).map_err(CliError::Runtime)?);
     }
     let summary = ModelSummary::of(&model);
     if opts.verbose {
@@ -275,7 +287,7 @@ fn run() -> Result<ExitCode, String> {
     if let Some(path) = output {
         match outcome.solution() {
             Some(sol) => {
-                write_solution(&path, &model, sol, status).map_err(|e| format!("{path}: {e}"))?;
+                write_solution(&path, &model, sol, status).map_err(|e| CliError::Runtime(format!("{path}: {e}")))?;
                 if human {
                     println!("  {}", Style::stdout().dim(&format!("solution written to {path}")));
                 }
@@ -315,14 +327,19 @@ fn read_model(file: &str, fixed: bool) -> Result<Model, String> {
 /// skipped); unlisted variables are 0.
 fn read_start(model: &Model, path: &str) -> Result<Vec<f64>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let name_to_idx: std::collections::HashMap<&str, usize> =
+        model.vars().filter_map(|v| model.var_name(v).map(|n| (n, v.index()))).collect();
     let mut x = vec![0.0; model.num_vars()];
     let mut found = 0;
-    for line in text.lines() {
+    for (idx, line) in text.lines().enumerate() {
         let mut it = line.split_whitespace();
-        if let (Some(name), Some(v), None) = (it.next(), it.next(), it.next())
-            && let (Some(var), Ok(v)) = (model.var_by_name(name), v.parse::<f64>())
+        if let (Some(name), Some(val_s), None) = (it.next(), it.next(), it.next())
+            && let (Some(&j), Ok(v)) = (name_to_idx.get(name), val_s.parse::<f64>())
         {
-            x[var.index()] = v;
+            if !v.is_finite() {
+                return Err(format!("{path}:{}: non-finite value '{val_s}' for '{name}'", idx + 1));
+            }
+            x[j] = v;
             found += 1;
         }
     }
@@ -617,9 +634,9 @@ fn write_solution(path: &str, model: &Model, sol: &feasible::Solution, status: &
 
 // ----- other commands -------------------------------------------------------------
 
-fn info(args: &[String]) -> Result<ExitCode, String> {
-    let [file] = args else { return Err("usage: feasible info FILE".into()) };
-    let model = read_model(file, false)?;
+fn info(args: &[String]) -> Result<ExitCode, CliError> {
+    let [file] = args else { return Err(CliError::Args("usage: feasible info FILE".into())) };
+    let model = read_model(file, false).map_err(CliError::Runtime)?;
     let s = Style::stdout();
     let sum = ModelSummary::of(&model);
     println!("{} {}", s.bold(model.name().unwrap_or("model")), s.dim(&format!("· {file}")));
@@ -664,22 +681,26 @@ fn info(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn iis(args: &[String]) -> Result<ExitCode, String> {
+fn iis(args: &[String]) -> Result<ExitCode, CliError> {
     let (file, secs) = match args {
         [f] => (f, None),
         [f, flag, t] | [flag, t, f] if flag == "-t" || flag == "--time-limit" => {
-            (f, Some(t.parse::<f64>().map_err(|_| format!("invalid value for {flag}: {t}"))?))
+            let v = t.parse::<f64>().map_err(|_| CliError::Args(format!("invalid value for {flag}: {t}")))?;
+            if !(v >= 0.0 && v.is_finite()) {
+                return Err(CliError::Args(format!("invalid value for {flag}: {t}")));
+            }
+            (f, Some(v))
         }
-        _ => return Err("usage: feasible iis FILE [--time-limit SECS]".into()),
+        _ => return Err(CliError::Args("usage: feasible iis FILE [--time-limit SECS]".into())),
     };
-    let model = read_model(file, false)?;
+    let model = read_model(file, false).map_err(CliError::Runtime)?;
     let s = Style::stdout();
     let mut opts = Options::default();
     if let Some(t) = secs {
         opts = opts.time_limit(Duration::from_secs_f64(t));
     }
     let t0 = Instant::now();
-    let iis = model.compute_iis(&opts).map_err(|e| e.to_string())?;
+    let iis = model.compute_iis(&opts).map_err(|e| CliError::Runtime(e.to_string()))?;
     let Some(iis) = iis else {
         println!("{} {file} is feasible: nothing to explain", s.green("✓"));
         return Ok(ExitCode::SUCCESS);
@@ -700,8 +721,13 @@ fn iis(args: &[String]) -> Result<ExitCode, String> {
             feasible::IisMember::Constr(c) => {
                 let name = model.constr_name(c).map(str::to_string).unwrap_or_else(|| format!("r{}", c.index()));
                 let mut terms = String::new();
-                let row: Vec<(feasible::Var, f64)> =
-                    model.vars().filter_map(|v| model.column(v).find(|&(r, _)| r == c).map(|(_, a)| (v, a))).collect();
+                let row: Vec<(feasible::Var, f64)> = model
+                    .vars()
+                    .filter_map(|v| {
+                        let a = model.coef(c, v);
+                        (a != 0.0).then_some((v, a))
+                    })
+                    .collect();
                 for (k, (v, a)) in row.iter().enumerate() {
                     let sign = if *a < 0.0 {
                         "- "
@@ -736,19 +762,19 @@ fn iis(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn convert(args: &[String]) -> Result<ExitCode, String> {
+fn convert(args: &[String]) -> Result<ExitCode, CliError> {
     let (input, output, fixed) = match args {
         [i, o] => (i, o, false),
         [i, o, f] | [f, i, o] if f == "--fixed-mps" => (i, o, true),
-        _ => return Err("usage: feasible convert IN OUT  (format from the extensions: .mps, .lp)".into()),
+        _ => return Err(CliError::Args("usage: feasible convert IN OUT  (format from the extensions: .mps, .lp)".into())),
     };
-    let model = read_model(input, fixed)?;
+    let model = read_model(input, fixed).map_err(CliError::Runtime)?;
     let res = if feasible::io::is_lp_path(Path::new(output)) {
         model.write_lp(output)
     } else {
         model.write_mps(output, MpsFormat::Free)
     };
-    res.map_err(|e| format!("{output}: {e}"))?;
+    res.map_err(|e| CliError::Runtime(format!("{output}: {e}")))?;
     let s = Style::stdout();
     println!("{} {input} → {output}  {}", s.green("✓"), s.dim(&ModelSummary::of(&model).line(&Style(false))));
     Ok(ExitCode::SUCCESS)

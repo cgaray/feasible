@@ -26,6 +26,8 @@
 //! The resulting basis is optimal for the perturbed problem; the simplex
 //! method removes the (small) remaining infeasibilities of the original one.
 
+use std::time::Instant;
+
 use crate::lpdata::LpData;
 use crate::lu::{LuFactor, SparseVec};
 use crate::simplex::LpParams;
@@ -97,8 +99,8 @@ pub(crate) fn crossover(
     };
     c.classify();
     c.initial_basis();
-    let nsuper = c.primal_push();
-    let ndual = c.dual_push();
+    let nsuper = c.primal_push(params);
+    let ndual = if Cross::should_stop(params) { 0 } else { c.dual_push(params) };
     if verbose {
         eprintln!(
             "crossover: {nsuper} primal pushes, {ndual} dual pushes, {} pivots, {} refactorizations",
@@ -106,7 +108,7 @@ pub(crate) fn crossover(
         );
         c.report();
     }
-    let it = c.primal_cleanup(params, verbose);
+    let it = if Cross::should_stop(params) { 0 } else { c.primal_cleanup(params, verbose) };
     if verbose {
         eprintln!("crossover: {it} primal simplex iterations");
         c.report();
@@ -115,6 +117,11 @@ pub(crate) fn crossover(
 }
 
 impl<'a> Cross<'a> {
+    #[inline]
+    fn should_stop(params: &LpParams) -> bool {
+        params.deadline.is_some_and(|d| Instant::now() >= d) || params.interrupted()
+    }
+
     #[inline]
     fn for_col(&self, k: usize, mut f: impl FnMut(usize, f64)) {
         if k < self.m {
@@ -314,7 +321,7 @@ impl<'a> Cross<'a> {
     }
 
     /// Move non-basic variables strictly between their bounds to a bound.
-    fn primal_push(&mut self) -> usize {
+    fn primal_push(&mut self, params: &LpParams) -> usize {
         let nt = self.nt;
         let mut sup: Vec<(f64, usize)> = Vec::new();
         for k in 0..nt {
@@ -333,6 +340,9 @@ impl<'a> Cross<'a> {
         sup.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut col = SparseVec::new(self.m);
         for &(_, j) in &sup {
+            if Self::should_stop(params) {
+                break;
+            }
             if self.stat[j] == St::Basic {
                 continue;
             }
@@ -404,7 +414,7 @@ impl<'a> Cross<'a> {
     }
 
     /// Drive the reduced costs of basic variables to zero.
-    fn dual_push(&mut self) -> usize {
+    fn dual_push(&mut self, params: &LpParams) -> usize {
         let (m, nt) = (self.m, self.nt);
         let data = self.data;
         let mut list: Vec<(f64, usize)> =
@@ -416,6 +426,9 @@ impl<'a> Cross<'a> {
         let mut col = SparseVec::new(m);
         let mut count = 0;
         for &(_, k) in &list {
+            if Self::should_stop(params) {
+                break;
+            }
             if self.stat[k] != St::Basic || self.d[k] == 0.0 {
                 continue;
             }
@@ -574,14 +587,37 @@ impl<'a> Cross<'a> {
         let mut it = 0;
         let mut flips = 0;
         let mut taboo = vec![false; nt];
+        let mut need_duals = true;
         while it < max_iter {
-            // duals and pricing
-            for p in 0..m {
-                cb[p] = data.c[self.head[p]];
+            if Self::should_stop(params) {
+                break;
             }
-            self.v.set_dense(&cb);
-            self.lu.btran(&mut self.v);
-            let pi = &self.v.val;
+            // duals and pricing (recompute only when the basis changed)
+            if need_duals {
+                for p in 0..m {
+                    cb[p] = data.c[self.head[p]];
+                }
+                self.v.set_dense(&cb);
+                self.lu.btran(&mut self.v);
+                let pi = &self.v.val;
+                for k in 0..nt {
+                    let st = self.stat[k];
+                    if st == St::Basic || st == St::Fixed {
+                        continue;
+                    }
+                    let mut dk = data.c[k];
+                    if k < m {
+                        dk -= pi[k];
+                    } else {
+                        let j = k - m;
+                        for t in data.col_start[j]..data.col_start[j + 1] {
+                            dk += pi[data.row_idx[t]] * data.vals[t];
+                        }
+                    }
+                    dvec[k] = dk;
+                }
+                need_duals = false;
+            }
             let mut best = 0.0;
             let mut q = NONE;
             for k in 0..nt {
@@ -589,16 +625,7 @@ impl<'a> Cross<'a> {
                 if st == St::Basic || st == St::Fixed || taboo[k] {
                     continue;
                 }
-                let mut dk = data.c[k];
-                if k < m {
-                    dk -= pi[k];
-                } else {
-                    let j = k - m;
-                    for t in data.col_start[j]..data.col_start[j + 1] {
-                        dk += pi[data.row_idx[t]] * data.vals[t];
-                    }
-                }
-                dvec[k] = dk;
+                let dk = dvec[k];
                 let viol = match st {
                     St::AtLower => -dk,
                     St::AtUpper => dk,
@@ -687,6 +714,7 @@ impl<'a> Cross<'a> {
                     self.exchange(p, q, ls);
                     wl[q] = wl[q].min(self.x[q]);
                     wu[q] = wu[q].max(self.x[q]);
+                    need_duals = true;
                 }
                 _ => {
                     // bound flip

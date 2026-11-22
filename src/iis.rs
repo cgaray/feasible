@@ -78,6 +78,9 @@ impl Model {
         let all = self.all_members();
         let mut oracle = Oracle { model: self, opts, deadline, undecided: false, checks: 0 };
         if oracle.feasible(&all)? {
+            if oracle.undecided {
+                return Err(Error::Unsupported("iis: limit reached before feasibility could be decided".into()));
+            }
             return Ok(None);
         }
         // candidates: the support of an elastic LP's duals when the LP
@@ -86,6 +89,7 @@ impl Model {
             Some(support) if !oracle.feasible(&support)? => support,
             _ => all,
         };
+        oracle.undecided = false;
         let members = quickxplain(&mut oracle, &[], &cands, false)?;
         let minimal = !oracle.undecided;
         if opts.verbose {

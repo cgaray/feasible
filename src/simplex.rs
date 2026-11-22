@@ -646,7 +646,7 @@ impl<'a> Lp<'a> {
             };
             let target = if target_upper { u } else { l };
             let dist = ((target - v) / rate).max(0.0);
-            let relaxed = ((target - v).abs() + self.tol_at(target)) / rate.abs();
+            let relaxed = ((target - v) / rate + self.tol_at(target) / rate.abs()).max(0.0);
             tmax = tmax.min(relaxed);
             cands.push((pos, dist, rate.abs(), target_upper));
         }
@@ -654,17 +654,23 @@ impl<'a> Lp<'a> {
         let range = self.ub[q] - self.lb[q];
         let mut chosen: Option<(usize, f64, bool)> = None;
         if !cands.is_empty() {
-            let mut best_rate = 0.0;
-            let mut best_k = usize::MAX;
-            for &(pos, dist, r, up) in &cands {
-                if dist > tmax {
-                    continue;
+            if bland {
+                let tmin = cands.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+                let lim = tmin + 1e-12 * (1.0 + tmin);
+                let mut best_k = usize::MAX;
+                for &(pos, dist, _, up) in &cands {
+                    if dist <= lim && self.head[pos] < best_k {
+                        best_k = self.head[pos];
+                        chosen = Some((pos, dist, up));
+                    }
                 }
-                let better = if bland { self.head[pos] < best_k } else { r > best_rate };
-                if better {
-                    best_rate = r;
-                    best_k = self.head[pos];
-                    chosen = Some((pos, dist, up));
+            } else {
+                let mut best_rate = 0.0;
+                for &(pos, dist, r, up) in &cands {
+                    if dist <= tmax && r > best_rate {
+                        best_rate = r;
+                        chosen = Some((pos, dist, up));
+                    }
                 }
             }
         }
@@ -777,20 +783,26 @@ impl<'a> Lp<'a> {
                 let d = self.d[k];
                 let ratio = if st == VarStatus::Free { 0.0 } else { (d / beta).max(0.0) };
                 let t = tol_dj * (1.0 + self.c[k].abs());
-                let relaxed = if st == VarStatus::Free { 0.0 } else { (d.abs() + t) / beta.abs() };
+                let relaxed = if st == VarStatus::Free { 0.0 } else { (d / beta + t / beta.abs()).max(0.0) };
                 tmax = tmax.min(relaxed);
                 cands.push((k, ratio, beta.abs()));
             }
             let mut q = usize::MAX;
-            let mut best_beta = 0.0;
-            for &(k, ratio, b) in &cands {
-                if ratio > tmax {
-                    continue;
+            if bland {
+                let tmin = cands.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+                let lim = tmin + 1e-12 * (1.0 + tmin);
+                for &(k, ratio, _) in &cands {
+                    if ratio <= lim && k < q {
+                        q = k;
+                    }
                 }
-                let better = if bland { k < q } else { b > best_beta };
-                if better {
-                    best_beta = b;
-                    q = k;
+            } else {
+                let mut best_beta = 0.0;
+                for &(k, ratio, b) in &cands {
+                    if ratio <= tmax && b > best_beta {
+                        best_beta = b;
+                        q = k;
+                    }
                 }
             }
             if q == usize::MAX {

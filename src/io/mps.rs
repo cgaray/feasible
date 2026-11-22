@@ -7,7 +7,7 @@
 //! constant (the CPLEX/HiGHS convention). Only the first RHS, RANGES and
 //! BOUNDS vector is used.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::{Bnd, classify};
@@ -49,6 +49,7 @@ struct ColInfo {
     lb: f64,
     ub: f64,
     lb_set: bool,
+    ub_set: bool,
 }
 
 /// Split a fixed-format data line into its six fields.
@@ -98,6 +99,11 @@ pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
             continue;
         }
         if !line.starts_with(|c: char| c.is_whitespace()) {
+            if section == Section::ObjSense && let Ok(s) = parse_sense(line.trim(), ln) {
+                dir = s;
+                section = Section::None;
+                continue;
+            }
             // section header
             let mut it = line.split_whitespace();
             let head = it.next().unwrap().to_ascii_uppercase();
@@ -148,20 +154,24 @@ pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
             continue;
         }
 
-        let f: Vec<String> = match format {
-            MpsFormat::Fixed => fixed_fields(line),
-            MpsFormat::Free => line.split_whitespace().map(str::to_string).collect(),
+        let fixed_buf: Vec<String>;
+        let f: Vec<&str> = match format {
+            MpsFormat::Fixed => {
+                fixed_buf = fixed_fields(line);
+                fixed_buf.iter().map(String::as_str).collect()
+            }
+            MpsFormat::Free => line.split_whitespace().collect(),
         };
-        let field = |i: usize| f.get(i).map(String::as_str).unwrap_or("");
+        let field = |i: usize| f.get(i).copied().unwrap_or("");
 
         match section {
             Section::None => return parse_err(ln, "data line outside of a section"),
-            Section::ObjSense => dir = parse_sense(line.trim(), ln)?,
+            Section::ObjSense => {
+                dir = parse_sense(line.trim(), ln)?;
+                section = Section::None;
+            }
             Section::Rows => {
-                let (kind, rname) = match format {
-                    MpsFormat::Fixed => (field(0), field(1)),
-                    MpsFormat::Free => (field(0), field(1)),
-                };
+                let (kind, rname) = (field(0), field(1));
                 let kind = kind.to_ascii_uppercase();
                 let k = match kind.as_str() {
                     "N" | "L" | "G" | "E" => kind.chars().next().unwrap(),
@@ -181,9 +191,9 @@ pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
                 rows.push((rname.to_string(), RowInfo { kind: k, rhs: 0.0, range: None }));
             }
             Section::Columns => {
-                let fs: Vec<&str> = match format {
-                    MpsFormat::Fixed => (1..6).map(field).collect(),
-                    MpsFormat::Free => f.iter().map(String::as_str).collect(),
+                let fs: &[&str] = match format {
+                    MpsFormat::Fixed => &f[1..6],
+                    MpsFormat::Free => &f,
                 };
                 let cname = fs.first().copied().unwrap_or("");
                 if cname.is_empty() {
@@ -202,6 +212,7 @@ pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
                             lb: 0.0,
                             ub: f64::INFINITY,
                             lb_set: false,
+                            ub_set: false,
                         });
                         cols.len() - 1
                     }
@@ -217,25 +228,20 @@ pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
                     if obj_row.as_deref() == Some(pair[0]) {
                         cols[j].obj = v;
                     } else if let Some(&i) = row_ix.get(pair[0]) {
-                        if cols[j].coefs.iter().any(|&(r, _)| r == i) {
-                            return parse_err(ln, format!("duplicate coefficient in row '{}'", pair[0]));
-                        }
-                        if v != 0.0 {
-                            cols[j].coefs.push((i, v));
-                        }
+                        cols[j].coefs.push((i, v));
                     } else {
                         return parse_err(ln, format!("unknown row '{}'", pair[0]));
                     }
                 }
             }
             Section::Rhs | Section::Ranges => {
-                let (set, pairs): (&str, Vec<&str>) = match format {
-                    MpsFormat::Fixed => (field(1), (2..6).map(field).collect()),
+                let (set, pairs): (&str, &[&str]) = match format {
+                    MpsFormat::Fixed => (field(1), &f[2..6]),
                     MpsFormat::Free => {
                         if f.len() % 2 == 1 {
-                            (field(0), f[1..].iter().map(String::as_str).collect())
+                            (field(0), &f[1..])
                         } else {
-                            ("", f.iter().map(String::as_str).collect())
+                            ("", &f)
                         }
                     }
                 };
@@ -300,6 +306,7 @@ pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
                 match typ.as_str() {
                     "UP" | "UI" => {
                         c.ub = v;
+                        c.ub_set = true;
                         if v < 0.0 && c.lb == 0.0 && !c.lb_set {
                             c.lb = f64::NEG_INFINITY;
                         }
@@ -318,22 +325,31 @@ pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
                         c.lb = v;
                         c.ub = v;
                         c.lb_set = true;
+                        c.ub_set = true;
                     }
                     "FR" => {
                         c.lb = f64::NEG_INFINITY;
                         c.ub = f64::INFINITY;
                         c.lb_set = true;
+                        c.ub_set = true;
                     }
                     "MI" => {
                         c.lb = f64::NEG_INFINITY;
                         c.lb_set = true;
+                        if !c.ub_set {
+                            c.ub = 0.0;
+                        }
                     }
-                    "PL" => c.ub = f64::INFINITY,
+                    "PL" => {
+                        c.ub = f64::INFINITY;
+                        c.ub_set = true;
+                    }
                     "BV" => {
                         c.int = true;
                         c.lb = 0.0;
                         c.ub = 1.0;
                         c.lb_set = true;
+                        c.ub_set = true;
                     }
                     other => return parse_err(ln, format!("unsupported bound type '{other}'")),
                 }
@@ -369,13 +385,20 @@ pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
         let c = p.add_constr(LinExpr::new(), (l, u));
         p.set_constr_name(c, rname.clone());
     }
-    for c in cols {
+    for mut c in cols {
+        if c.int && !c.lb_set && !c.ub_set {
+            c.ub = 1.0;
+        }
         if c.lb > c.ub {
             return parse_err(0, format!("column '{}' has lower bound above upper bound", c.name));
         }
-        let v = if c.int { p.add_int_var((c.lb, c.ub), c.obj) } else { p.add_var((c.lb, c.ub), c.obj) };
         let mut coefs = c.coefs;
         coefs.sort_unstable_by_key(|&(i, _)| i);
+        if let Some(w) = coefs.windows(2).find(|w| w[0].0 == w[1].0) {
+            return parse_err(0, format!("duplicate coefficient in row '{}'", rows[w[0].0].0));
+        }
+        coefs.retain(|&(_, a)| a != 0.0);
+        let v = if c.int { p.add_int_var((c.lb, c.ub), c.obj) } else { p.add_var((c.lb, c.ub), c.obj) };
         p.cols[v.0].coefs = coefs;
         p.set_var_name(v, c.name);
     }
@@ -459,11 +482,14 @@ pub fn to_string(p: &Model, format: MpsFormat) -> String {
     let fixed = format == MpsFormat::Fixed;
     let rnames = names((0..p.num_constrs()).map(|i| p.constr_name(Constr(i)).map(str::to_string)), 'R', fixed);
     let cnames = names((0..p.num_vars()).map(|j| p.var_name(Var(j)).map(str::to_string)), 'C', fixed);
-    let mut obj = p.obj_name().unwrap_or("obj").to_string();
-    if (fixed && obj.len() > 8) || obj.contains(char::is_whitespace) || rnames.contains(&obj) {
-        obj = "obj".to_string();
-        while rnames.contains(&obj) {
-            obj.push('_');
+    let rname_set: HashSet<&str> = rnames.iter().map(String::as_str).collect();
+    let mut obj = p.obj_name().filter(|s| !s.is_empty()).unwrap_or("OBJ").to_string();
+    if (fixed && obj.len() > 8) || obj.contains(char::is_whitespace) || rname_set.contains(obj.as_str()) {
+        obj = "OBJ".to_string();
+        let mut k = 0usize;
+        while rname_set.contains(obj.as_str()) {
+            obj = if fixed && k >= 100_000 { format!("O{k}") } else { format!("OBJ{k}") };
+            k += 1;
         }
     }
 
@@ -488,6 +514,7 @@ pub fn to_string(p: &Model, format: MpsFormat) -> String {
     w.out.push_str("COLUMNS\n");
     let mut in_int = false;
     let mut marker = 0;
+    let mut entries: Vec<(&str, f64)> = Vec::new();
     for j in 0..p.num_vars() {
         let is_int = p.cols[j].integer;
         if is_int != in_int {
@@ -497,24 +524,24 @@ pub fn to_string(p: &Model, format: MpsFormat) -> String {
             w.line(&["", &mname, "'MARKER'", "", tag]);
             in_int = is_int;
         }
-        let mut entries: Vec<(String, f64)> = Vec::new();
+        entries.clear();
         if p.cols[j].obj != 0.0 {
-            entries.push((obj.clone(), p.cols[j].obj));
+            entries.push((&obj, p.cols[j].obj));
         }
         for &(i, a) in &p.cols[j].coefs {
-            entries.push((rnames[i].clone(), a));
+            entries.push((&rnames[i], a));
         }
         if entries.is_empty() {
-            entries.push((obj.clone(), 0.0));
+            entries.push((&obj, 0.0));
         }
         for chunk in entries.chunks(2) {
             let v0 = w.num(chunk[0].1);
             match chunk.get(1) {
-                Some((r1, a1)) => {
-                    let v1 = w.num(*a1);
-                    w.line(&["", &cnames[j], &chunk[0].0, &v0, r1, &v1]);
+                Some(&(r1, a1)) => {
+                    let v1 = w.num(a1);
+                    w.line(&["", &cnames[j], chunk[0].0, &v0, r1, &v1]);
                 }
-                None => w.line(&["", &cnames[j], &chunk[0].0, &v0]),
+                None => w.line(&["", &cnames[j], chunk[0].0, &v0]),
             }
         }
     }
@@ -556,7 +583,11 @@ pub fn to_string(p: &Model, format: MpsFormat) -> String {
         let c = &cnames[j];
         let (l, u) = (p.cols[j].lb, p.cols[j].ub);
         match classify(p.cols[j].lb, p.cols[j].ub) {
-            Bnd::Lower(0.0) => {}
+            Bnd::Lower(0.0) => {
+                if p.cols[j].integer {
+                    w.line(&["PL", "BND", c]);
+                }
+            }
             Bnd::Lower(v) => {
                 let s = w.num(v);
                 w.line(&["LO", "BND", c, &s]);
@@ -634,7 +665,7 @@ ENDATA
         assert_eq!(p.constr_bounds(Constr(2)), (7.0, 7.0));
         assert_eq!(p.bounds(Var(0)), (0.0, 4.0));
         assert_eq!(p.bounds(Var(1)), (-1.0, 1.0));
-        assert_eq!(p.bounds(Var(2)), (-inf, inf));
+        assert_eq!(p.bounds(Var(2)), (-inf, 0.0));
         assert!(p.is_integer(Var(1)));
         assert!(!p.is_integer(Var(2)));
         assert_eq!(p.column(Var(1)).collect::<Vec<_>>(), vec![(Constr(0), 1.0), (Constr(2), -1.0)]);
@@ -654,6 +685,62 @@ ENDATA
             let s = to_string(&p, fmt);
             let q = parse(&s, fmt).unwrap_or_else(|e| panic!("{e}\n{s}"));
             check(&q);
+        }
+    }
+
+    #[test]
+    fn bounds_fr_mi_and_intorg_defaults() {
+        let doc = "\
+NAME          BNDS
+OBJSENSE
+MAX
+ROWS
+ N  OBJ
+ L  R1
+COLUMNS
+    X_FR      OBJ  1.0  R1  1.0
+    X_MI      OBJ  1.0  R1  1.0
+    X_MIUP    OBJ  1.0  R1  1.0
+    M0        'MARKER'  'INTORG'
+    I_BIN     OBJ  1.0  R1  1.0
+    I_GEN     OBJ  1.0  R1  1.0
+    I_LI      OBJ  1.0  R1  1.0
+    M1        'MARKER'  'INTEND'
+RHS
+    RHS       R1  10.0
+BOUNDS
+ FR BND       X_FR
+ MI BND       X_MI
+ MI BND       X_MIUP
+ UP BND       X_MIUP  5.0
+ PL BND       I_GEN
+ LI BND       I_LI    2.0
+ENDATA
+";
+        let inf = f64::INFINITY;
+        let p = parse(doc, MpsFormat::Free).unwrap();
+        assert_eq!(p.sense(), Sense::Maximize);
+        assert_eq!(p.bounds(p.var_by_name("X_FR").unwrap()), (-inf, inf));
+        assert_eq!(p.bounds(p.var_by_name("X_MI").unwrap()), (-inf, 0.0));
+        assert_eq!(p.bounds(p.var_by_name("X_MIUP").unwrap()), (-inf, 5.0));
+        assert_eq!(p.bounds(p.var_by_name("I_BIN").unwrap()), (0.0, 1.0));
+        assert!(p.is_integer(p.var_by_name("I_BIN").unwrap()));
+        assert_eq!(p.bounds(p.var_by_name("I_GEN").unwrap()), (0.0, inf));
+        assert!(p.is_integer(p.var_by_name("I_GEN").unwrap()));
+        assert_eq!(p.bounds(p.var_by_name("I_LI").unwrap()), (2.0, inf));
+        assert!(p.is_integer(p.var_by_name("I_LI").unwrap()));
+
+        // round-trip preserves general [0, +inf) integer variables and MI/FR bounds
+        for fmt in [MpsFormat::Free, MpsFormat::Fixed] {
+            let s = to_string(&p, fmt);
+            let q = parse(&s, fmt).unwrap_or_else(|e| panic!("{e}\n{s}"));
+            assert_eq!(q.sense(), Sense::Maximize);
+            assert_eq!(q.bounds(Var(0)), (-inf, inf));
+            assert_eq!(q.bounds(Var(1)), (-inf, 0.0));
+            assert_eq!(q.bounds(Var(2)), (-inf, 5.0));
+            assert_eq!(q.bounds(Var(3)), (0.0, 1.0));
+            assert_eq!(q.bounds(Var(4)), (0.0, inf));
+            assert_eq!(q.bounds(Var(5)), (2.0, inf));
         }
     }
 }

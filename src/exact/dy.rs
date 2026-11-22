@@ -89,7 +89,23 @@ impl Dy {
     }
 
     pub fn sub_assign(&mut self, o: &Dy) {
-        self.add_assign(&o.neg());
+        if o.m.is_zero() {
+            return;
+        }
+        if self.m.is_zero() {
+            self.m = -&o.m;
+            self.e = o.e;
+            return;
+        }
+        match self.e.cmp(&o.e) {
+            Ordering::Equal => self.m -= &o.m,
+            Ordering::Less => self.m -= &o.m << ((o.e - self.e) as usize),
+            Ordering::Greater => {
+                self.m <<= (self.e - o.e) as usize;
+                self.m -= &o.m;
+                self.e = o.e;
+            }
+        }
     }
 
     pub fn sub(&self, o: &Dy) -> Dy {
@@ -122,7 +138,24 @@ impl Dy {
     }
 
     pub fn cmp(&self, o: &Dy) -> Ordering {
-        self.sub(o).signum().cmp(&0)
+        let s1 = self.signum();
+        let s2 = o.signum();
+        if s1 != s2 {
+            return s1.cmp(&s2);
+        }
+        if s1 == 0 {
+            return Ordering::Equal;
+        }
+        let hi1 = self.m.bits() as i128 + self.e as i128;
+        let hi2 = o.m.bits() as i128 + o.e as i128;
+        if hi1 != hi2 {
+            return if s1 > 0 { hi1.cmp(&hi2) } else { hi2.cmp(&hi1) };
+        }
+        match self.e.cmp(&o.e) {
+            Ordering::Equal => self.m.cmp(&o.m),
+            Ordering::Less => self.m.cmp(&(&o.m << ((o.e - self.e) as usize))),
+            Ordering::Greater => (&self.m << ((self.e - o.e) as usize)).cmp(&o.m),
+        }
     }
 
     /// The integer `self * 2^-s`, which must be integral.

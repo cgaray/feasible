@@ -71,6 +71,7 @@ pub(crate) fn factor(k: usize, cols: &[Vec<(usize, u64)>], p: u64) -> LuOutcome 
     }
     let mut row_done = vec![false; k];
     let mut col_done = vec![false; k];
+    let mut col_dirty = vec![false; k];
     let mut heap: BinaryHeap<Reverse<(usize, usize)>> = (0..k).map(|j| Reverse((col_cnt[j], j))).collect();
     let mut lu = LuModP {
         p,
@@ -100,12 +101,14 @@ pub(crate) fn factor(k: usize, cols: &[Vec<(usize, u64)>], p: u64) -> LuOutcome 
         }
         // sparsest active row holding column c
         let mut best: Option<(usize, usize)> = None;
-        col_rows[c].retain(|&i| {
-            let i = i as usize;
-            !row_done[i] && rows[i].iter().any(|&(j, _)| j as usize == c)
-        });
-        col_rows[c].sort_unstable();
-        col_rows[c].dedup();
+        col_rows[c].retain(|&i| !row_done[i as usize]);
+        if col_dirty[c] {
+            col_rows[c].sort_unstable();
+            col_rows[c].dedup();
+            if col_rows[c].len() > cnt {
+                col_rows[c].retain(|&i| rows[i as usize].iter().any(|&(j, _)| j as usize == c));
+            }
+        }
         for &i in &col_rows[c] {
             let len = rows[i as usize].len();
             if best.is_none_or(|(_, l)| len < l) {
@@ -120,19 +123,22 @@ pub(crate) fn factor(k: usize, cols: &[Vec<(usize, u64)>], p: u64) -> LuOutcome 
         for &i in &others {
             let i = i as usize;
             let row = std::mem::take(&mut rows[i]);
-            let aic = row.iter().find(|&&(j, _)| j as usize == c).unwrap().1;
-            let f = mul_mod(aic, pinv, p);
-            lu.l_row.push(i as u32);
-            lu.l_val.push(f);
             stamp = stamp.wrapping_add(1);
             let mut new_row: Vec<(u32, u64)> = Vec::with_capacity(row.len() + prow.len());
+            let mut aic = 0u64;
             for &(j, v) in &row {
-                if j as usize != c {
+                if j as usize == c {
+                    aic = v;
+                } else {
                     work[j as usize] = v;
                     mark[j as usize] = stamp;
                     new_row.push((j, 0));
                 }
             }
+            debug_assert!(aic != 0);
+            let f = mul_mod(aic, pinv, p);
+            lu.l_row.push(i as u32);
+            lu.l_val.push(f);
             for &(j, u) in &prow {
                 let ju = j as usize;
                 if ju == c {
@@ -147,7 +153,6 @@ pub(crate) fn factor(k: usize, cols: &[Vec<(usize, u64)>], p: u64) -> LuOutcome 
                     new_row.push((j, 0));
                     col_cnt[ju] += 1;
                     col_rows[ju].push(i as u32);
-                    heap.push(Reverse((col_cnt[ju], ju)));
                 }
             }
             new_row.retain_mut(|e| {
@@ -155,7 +160,7 @@ pub(crate) fn factor(k: usize, cols: &[Vec<(usize, u64)>], p: u64) -> LuOutcome 
                 if e.1 == 0 {
                     let ju = e.0 as usize;
                     col_cnt[ju] -= 1;
-                    heap.push(Reverse((col_cnt[ju], ju)));
+                    col_dirty[ju] = true;
                     false
                 } else {
                     true

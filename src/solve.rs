@@ -58,7 +58,6 @@ impl Model {
         }
         if opts.presolve && opts.warm_start.is_none() {
             let start = Instant::now();
-            let sub = Options { presolve: false, ..opts.clone() };
             // MIP reductions keep the variable space: solutions of the
             // tightened model are solutions of this one
             let tightened = if self.has_integers() && !opts.relax_integrality {
@@ -73,6 +72,8 @@ impl Model {
             }
             let base = tightened.as_ref().map_or(self, |t| &t.0);
             let pre = presolve::presolve(base);
+            let remaining = || opts.time_limit.map(|t| t.saturating_sub(start.elapsed()));
+            let sub = Options { presolve: false, time_limit: remaining(), ..opts.clone() };
             if opts.verbose {
                 match &pre {
                     Some(p) => eprintln!(
@@ -116,7 +117,7 @@ impl Model {
                     Ok(other) => return Ok(other),
                     Err(e) if opts.internal.interrupt.is_some() => return Err(e),
                     // numerical trouble on the reduced model: solve the original
-                    Err(_) => return self.solve(&Options { presolve: false, ..opts.clone() }),
+                    Err(_) => return self.solve(&Options { presolve: false, time_limit: remaining(), ..opts.clone() }),
                 }
             }
             if tightened.is_some() {
@@ -178,6 +179,8 @@ impl Model {
     /// integer values and solving the LP, then search with its objective as
     /// cutoff; the start is returned if nothing better exists.
     fn solve_from_start(&self, start: &[f64], opts: &Options) -> Result<Outcome, Error> {
+        let t0 = Instant::now();
+        let remaining = || opts.time_limit.map(|t| t.saturating_sub(t0.elapsed()));
         let base = Options { mip_start: None, ..opts.clone() };
         if start.len() != self.num_vars() {
             return self.solve(&base);
@@ -185,19 +188,59 @@ impl Model {
         let mut fixed = self.clone();
         for v in self.vars() {
             if self.is_integer(v) {
+                let val = start[v.0];
+                if !val.is_finite() {
+                    return self.solve(&base);
+                }
                 let (l, u) = self.bounds(v);
-                fixed.set_bounds(v, start[v.0].round().clamp(l, u));
+                let il = l.ceil();
+                let iu = u.floor();
+                if il > iu {
+                    return self.solve(&base);
+                }
+                fixed.set_bounds(v, val.round().clamp(il, iu));
             }
         }
         let lp_opts = Options { relax_integrality: true, ..base.clone() };
-        let start_sol = match fixed.solve(&lp_opts)? {
+        let mut start_sol = match fixed.solve(&lp_opts)? {
             Outcome::Optimal(sol) => sol,
-            _ => return self.solve(&base), // infeasible start: ignore it
+            _ => return self.solve(&Options { time_limit: remaining(), ..base }), // infeasible start: ignore it
         };
-        let search = Options { objective_cutoff: Some(start_sol.objective()), ..base };
+        let obj = start_sol.objective();
+        if let Some(uc) = opts.objective_cutoff {
+            let tol = 1e-9 * (1.0 + uc.abs());
+            let violates = match self.sense() {
+                crate::model::Sense::Minimize => obj > uc + tol,
+                crate::model::Sense::Maximize => obj < uc - tol,
+            };
+            if violates {
+                return self.solve(&Options { time_limit: remaining(), ..base });
+            }
+        }
+        // strip fixed-LP duals/basis before returning as a MIP solution
+        start_sol.duals = None;
+        start_sol.reduced_costs = None;
+        start_sol.basis = None;
+        start_sol.certified = None;
+        let cutoff = match (opts.objective_cutoff, self.sense()) {
+            (Some(uc), crate::model::Sense::Minimize) => obj.min(uc),
+            (Some(uc), crate::model::Sense::Maximize) => obj.max(uc),
+            (None, _) => obj,
+        };
+        let search = Options { objective_cutoff: Some(cutoff), time_limit: remaining(), ..base };
         Ok(match self.solve(&search)? {
-            Outcome::Infeasible => Outcome::Optimal(start_sol),
-            Outcome::Stopped { limit, best: None } => Outcome::Stopped { limit, best: Some(start_sol) },
+            Outcome::Infeasible => {
+                start_sol.stats.solve_time = t0.elapsed();
+                Outcome::Optimal(start_sol)
+            }
+            Outcome::Stopped { limit, best: None } => {
+                start_sol.stats.best_bound = match self.sense() {
+                    crate::model::Sense::Minimize => f64::NEG_INFINITY,
+                    crate::model::Sense::Maximize => f64::INFINITY,
+                };
+                start_sol.stats.solve_time = t0.elapsed();
+                Outcome::Stopped { limit, best: Some(start_sol) }
+            }
             other => other,
         })
     }
@@ -211,7 +254,12 @@ impl Model {
         let seeds = [0x2545F4914F6CDD1D_u64, 0x9E3779B97F4A7C15, 0xD1B54A32D192ED03, 0x8CB92BA72F3D8DD7];
         // variants: dual simplex; barrier + crossover; dual simplex without
         // presolve; dual simplex with another perturbation seed
-        let avail = std::thread::available_parallelism().map_or(1, |p| p.get());
+        let avail = match opts.threads {
+            0 => std::thread::available_parallelism().map_or(1, |p| p.get()),
+            t => t,
+        };
+        let barrier_threads = avail.saturating_sub(1).clamp(1, 4);
+        let simplex_threads = avail.saturating_sub(barrier_threads).max(1);
         let variants: Vec<Options> = (0..k)
             .map(|v| Options {
                 concurrent: false,
@@ -223,7 +271,7 @@ impl Model {
                 seed: seeds[v % seeds.len()],
                 threads: 1,
                 internal: Internal {
-                    lp_threads: Some(if v == 1 { 4 } else { avail.saturating_sub(4).max(1) }),
+                    lp_threads: Some(if v == 1 { barrier_threads } else { simplex_threads }),
                     interrupt: Some(flag.clone()),
                     ..opts.internal.clone()
                 },

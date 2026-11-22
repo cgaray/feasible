@@ -188,9 +188,12 @@ pub struct Progress {
 
 impl Progress {
     /// Relative gap between the incumbent and the bound (`None` without a
-    /// solution).
+    /// solution or finite bound).
     pub fn gap(&self) -> Option<f64> {
         let z = self.incumbent?;
+        if !z.is_finite() || !self.bound.is_finite() {
+            return None;
+        }
         Some(if z == self.bound { 0.0 } else { (z - self.bound).abs() / z.abs().max(self.bound.abs()).max(1e-10) })
     }
 }

@@ -1,0 +1,262 @@
+//! Regression tests for correctness bugs fixed across simplex, presolve,
+//! MIP, IPM, PDLP, IO parsers, and VIPR certification.
+
+use feasible::{Method, Model, Options, Outcome, Sense, io};
+
+#[test]
+fn dup_col_mip_postsolve_preserves_primal_feasibility() {
+    // Two parallel continuous columns merged by duplicate_columns, then forced
+    // to a sum of 10 via a singleton row after fixing the binary variable.
+    let mut m = Model::new(Sense::Minimize);
+    let x0 = m.add_var(0.0..=10.0, 1.0);
+    let x1 = m.add_var(0.0..=10.0, 1.0);
+    let y = m.add_bin_var(1.0);
+    m.add_constr(x0 + x1 - 10.0 * y, 0.0);
+    m.add_constr(y, 1.0..);
+
+    match m.solve(&Options::default().threads(1)).unwrap() {
+        Outcome::Optimal(sol) => {
+            let v0 = sol.value(x0);
+            let v1 = sol.value(x1);
+            let vy = sol.value(y);
+            assert!((vy - 1.0).abs() < 1e-6, "y={vy}");
+            assert!((v0 + v1 - 10.0).abs() < 1e-6, "x0={v0}, x1={v1}, sum={}", v0 + v1);
+            assert!((sol.objective() - 11.0).abs() < 1e-6, "obj={}", sol.objective());
+        }
+        other => panic!("expected Optimal, got {other:?}"),
+    }
+}
+
+#[test]
+fn fractional_infeasible_integer_bounds_detected() {
+    // Integer variable with no integer in [0.2, 0.8] must be Infeasible both
+    // with and without presolve (tests mip_presolve dual_fixing and presolve).
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_int_var(0.2..=0.8, 1.0);
+    let y = m.add_var(0.0..=10.0, 1.0);
+    m.add_constr(x + y, ..=10.0);
+
+    for pre in [true, false] {
+        let out = m.solve(&Options::default().presolve(pre).threads(1)).unwrap();
+        assert!(matches!(out, Outcome::Infeasible), "presolve={pre}: expected Infeasible, got {out:?}");
+    }
+
+    // Isolated integer variable with fractional bounds [0.2, 2.8]: optimum must
+    // be integer x = 1.0, never fractional 0.2.
+    let mut m2 = Model::new(Sense::Minimize);
+    let xi = m2.add_int_var(0.2..=2.8, 1.0);
+    match m2.solve(&Options::default().threads(1)).unwrap() {
+        Outcome::Optimal(sol) => {
+            assert!((sol.value(xi) - 1.0).abs() < 1e-6, "got non-integer {}", sol.value(xi));
+        }
+        other => panic!("expected Optimal(1.0), got {other:?}"),
+    }
+}
+
+#[test]
+fn dependent_equations_preserves_ill_scaled_independent_row() {
+    // Row 0: x0 + x2 = 0
+    // Row 1: 1e8*x0 + 1e8*x2 + 0.05*x1 = 0  => forces x1 = 0 despite 0.05 < 1e-9 * 1e8
+    let mut m = Model::new(Sense::Minimize);
+    let x0 = m.add_var(-10.0..=10.0, 0.0);
+    let x1 = m.add_var(-10.0..=10.0, -1.0);
+    let x2 = m.add_var(-10.0..=10.0, 0.0);
+    m.add_constr(x0 + x2, 0.0);
+    m.add_constr(1e8 * x0 + 1e8 * x2 + 0.05 * x1, 0.0);
+
+    match m.solve(&Options::default().presolve(true).threads(1)).unwrap() {
+        Outcome::Optimal(sol) => {
+            assert!(sol.value(x1).abs() < 1e-6, "independent row dropped: x1={}", sol.value(x1));
+            assert!(sol.objective().abs() < 1e-6, "obj={}", sol.objective());
+        }
+        other => panic!("expected Optimal(0), got {other:?}"),
+    }
+}
+
+#[test]
+fn ipm_power_of_two_bounds_no_nan() {
+    // Bounds at exact powers of two (-2, -1, 1, 2) where `b ± |b| * 1e-16 == b`.
+    let mut m = Model::new(Sense::Minimize);
+    let x0 = m.add_var(1.0..=2.0, 1.0);
+    let x1 = m.add_var(-2.0..=-1.0, -1.0);
+    let x2 = m.add_var(1.0..=1.0 + 1e-12, 1.0);
+    m.add_constr(x0 + x1 + x2, ..=5.0);
+    m.add_constr(x0 - x1, 2.0..);
+
+    match m.solve(&Options::default().method(Method::Barrier).presolve(false).threads(1)).unwrap() {
+        Outcome::Optimal(sol) => {
+            assert!(sol.objective().is_finite());
+            // min x0 - x1 + x2 with x0=1, x1=-1, x2=1 => 3.0
+            assert!((sol.objective() - 3.0).abs() < 1e-6, "obj={}", sol.objective());
+        }
+        other => panic!("expected Optimal, got {other:?}"),
+    }
+}
+
+#[test]
+fn pdlp_primal_and_dual_infeasible_not_unbounded() {
+    // x0 >= 0 with cost -1 gives an immediate primal recession ray, while
+    // x1..x3 form an infeasible cycle. Status must be Infeasible, not Unbounded.
+    let mut m = Model::new(Sense::Minimize);
+    let _x0 = m.add_var(0.0.., -1.0);
+    let x1 = m.add_var(0.0.., 0.0);
+    let x2 = m.add_var(0.0.., 0.0);
+    let x3 = m.add_var(0.0.., 0.0);
+    m.add_constr(x1 - x2, 1.0..);
+    m.add_constr(x2 - x3, 0.0..);
+    m.add_constr(x3 - x1, 0.0..);
+
+    let out = m.solve(&Options::default().method(Method::Pdlp).presolve(false).threads(1)).unwrap();
+    assert!(matches!(out, Outcome::Infeasible), "expected Infeasible, got {out:?}");
+}
+
+#[test]
+fn mip_start_strips_lp_metadata_and_respects_cutoff() {
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_int_var(0.5..=2.5, 1.0); // valid integers: 1, 2
+    let y = m.add_var(0.0..=10.0, 0.5);
+    let c = m.add_constr(x + y, 2.0..);
+
+    // Passing a fractional/out-of-bounds start (0.0) clamps to integer 1.0 (which
+    // is optimal with y = 1.0, obj = 1.5), exercising the path where solve_from_start
+    // returns start_sol directly; it must not leak fixed-LP duals/basis/certified_bound.
+    let opts = Options::default().mip_start(vec![0.0, 1.0]).threads(1);
+    match m.solve(&opts).unwrap() {
+        Outcome::Optimal(sol) => {
+            assert!((sol.value(x) - 1.0).abs() < 1e-6, "x={}", sol.value(x));
+            assert!((sol.objective() - 1.5).abs() < 1e-6, "obj={}", sol.objective());
+            assert!(sol.dual(c).is_none());
+            assert!(sol.reduced_cost(x).is_none());
+            assert!(sol.basis().is_none());
+            assert!(sol.certified_bound().is_none());
+        }
+        other => panic!("expected Optimal, got {other:?}"),
+    }
+
+    // NaN start must not panic.
+    let out = m.solve(&Options::default().mip_start(vec![f64::NAN, 1.0]).threads(1)).unwrap();
+    assert!(matches!(out, Outcome::Optimal(_)));
+
+    // User objective_cutoff tighter than start (1.0 < 1.5) must not return start.
+    let out = m.solve(&Options::default().mip_start(vec![1.0, 1.0]).objective_cutoff(1.0).threads(1)).unwrap();
+    assert!(matches!(out, Outcome::Infeasible), "expected Infeasible under cutoff 1.0, got {out:?}");
+}
+
+#[test]
+fn lp_parser_binary_intersects_bounds_and_rejects_overflow() {
+    let src = "\
+Minimize
+ x + y
+Subject To
+ c1: x + y >= 1
+Bounds
+ x = 0
+Binary
+ x y
+End
+";
+    let m = io::lp::parse(src).unwrap();
+    assert_eq!(m.bounds(m.var_by_name("x").unwrap()), (0.0, 0.0));
+    assert_eq!(m.bounds(m.var_by_name("y").unwrap()), (0.0, 1.0));
+
+    // Overflowed float and invalid infinite constraint RHS must return Err, not panic.
+    assert!(io::lp::parse("Minimize\n 1e400\nEnd\n").is_err());
+    assert!(io::lp::parse("Minimize\n x\nSubject To\n c1: x = inf\nEnd\n").is_err());
+    assert!(io::lp::parse("Minimize\n x\nSubject To\n c1: x <= -inf\nEnd\n").is_err());
+}
+
+#[test]
+fn mps_parser_mi_and_objsense_col0() {
+    let src = "\
+NAME T
+OBJSENSE
+MAX
+ROWS
+ N OBJ
+ L R1
+COLUMNS
+ X1 OBJ 1
+ X1 R1 1
+ X2 OBJ 1
+ X2 R1 -1
+RHS
+ RHS R1 5
+BOUNDS
+ MI BND X1
+ FR BND X2
+ENDATA
+";
+    let m = io::mps::parse(src, io::MpsFormat::Free).unwrap();
+    assert_eq!(m.sense(), Sense::Maximize);
+    assert_eq!(m.bounds(m.var_by_name("X1").unwrap()), (f64::NEG_INFINITY, 0.0));
+    assert_eq!(m.bounds(m.var_by_name("X2").unwrap()), (f64::NEG_INFINITY, f64::INFINITY));
+}
+
+#[test]
+fn mip_prune_tol_with_large_obj_offset() {
+    // User optimum is -1.0 while internal obj_offset is -1000.0 (internal z_inc = 1000.0).
+    // With mip_gap = 1e-3, a suboptimal 0.0 incumbent must NOT prune the -1.0 optimum.
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_bin_var(-1.0);
+    let y = m.add_var(1000.0..=1000.0, 1.0);
+    m.set_obj_offset(-1000.0);
+    m.add_constr(x + y, ..=1001.0);
+
+    match m.solve(&Options::default().mip_gap(1e-3).presolve(false).threads(1)).unwrap() {
+        Outcome::Optimal(sol) => {
+            assert!((sol.objective() - (-1.0)).abs() < 1e-6, "pruned optimal node: obj={}", sol.objective());
+        }
+        other => panic!("expected Optimal(-1.0), got {other:?}"),
+    }
+}
+
+#[cfg(feature = "exact")]
+#[test]
+fn vipr_certificate_with_nonzero_obj_offset() {
+    use std::process::Command;
+    if !Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_bin_var(2.0);
+    let y = m.add_bin_var(3.0);
+    m.set_obj_offset(10.0);
+    m.add_constr(x + y, 1.0..);
+
+    let path = std::env::temp_dir().join(format!("feasible-vipr-offset-{}.vipr", std::process::id()));
+    let file = std::fs::File::create(&path).unwrap();
+    let (out, _) = m.write_certificate(&Options::default().threads(1), file).unwrap();
+    assert!(matches!(out, Outcome::Optimal(_)));
+
+    let check = Command::new("python3").arg("tools/vipr_check.py").arg(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(check.status.success(), "vipr_check failed: {}", String::from_utf8_lossy(&check.stdout));
+}
+
+#[cfg(feature = "exact")]
+#[test]
+fn vipr_certificate_multiple_big_m_rows() {
+    use feasible::LinExpr;
+    use std::process::Command;
+    if !Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let mut m = Model::new(Sense::Minimize);
+    let x1 = m.add_var(0.0..=5.0, 1.0);
+    let x2 = m.add_var(0.0..=5.0, 1.0);
+    let y1 = m.add_bin_var(2.0);
+    let y2 = m.add_bin_var(2.0);
+    // Two loose big-M rows tightened in tighten_rows
+    m.add_constr(LinExpr::from(x1) - 100.0 * y1, ..=0.0);
+    m.add_constr(LinExpr::from(x2) - 100.0 * y2, ..=0.0);
+    m.add_constr(x1 + x2, 3.0..);
+
+    let path = std::env::temp_dir().join(format!("feasible-vipr-bigm-{}.vipr", std::process::id()));
+    let file = std::fs::File::create(&path).unwrap();
+    let (out, _) = m.write_certificate(&Options::default().threads(1), file).unwrap();
+    assert!(matches!(out, Outcome::Optimal(_)));
+
+    let check = Command::new("python3").arg("tools/vipr_check.py").arg(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(check.status.success(), "vipr_check failed: {}", String::from_utf8_lossy(&check.stdout));
+}

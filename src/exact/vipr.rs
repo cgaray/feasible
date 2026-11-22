@@ -199,6 +199,10 @@ struct Certifier<'a> {
     rows: Vec<Vec<(usize, f64)>>,
     /// `rows` in the certificate's numbers (converted once).
     rows_q: Vec<Vec<(usize, Q)>>,
+    /// Internal objective `sign * c` in the certificate's numbers (converted once).
+    cost_q: Vec<Q>,
+    /// Number of original bound constraints at the start of `con`.
+    num_con_bounds: usize,
     /// Fast path of `derive`: the rows and objective scaled by a common
     /// denominator `scale` to 128-bit integers (`None` if they do not fit).
     ints: Option<IntRows>,
@@ -254,6 +258,8 @@ impl<'a> Certifier<'a> {
                 }
             }
         }
+        let sign = if model.sense() == Sense::Maximize { -1.0 } else { 1.0 };
+        let cost_q: Vec<Q> = model.cols.iter().map(|c| q(sign * c.obj)).collect();
         let mut c = Certifier {
             model,
             work: model.clone(),
@@ -261,6 +267,8 @@ impl<'a> Certifier<'a> {
             data: LpData::from_model(model),
             params: LpParams { threads: 1, ..LpParams::default() },
             rows_q: rows.iter().map(|r| r.iter().map(|&(j, a)| (j, q(a))).collect()).collect(),
+            cost_q,
+            num_con_bounds: 0,
             ints: None,
             rows,
             glo: vec![None; n],
@@ -270,7 +278,7 @@ impl<'a> Certifier<'a> {
             row_eq: vec![false; model.num_constrs()],
             con: Vec::new(),
             der: Vec::new(),
-            sign: if model.sense() == Sense::Maximize { -1.0 } else { 1.0 },
+            sign,
             stats: CertificateStats::default(),
             pc_sum: vec![[0.0; 2]; n],
             pc_cnt: vec![[0; 2]; n],
@@ -308,6 +316,7 @@ impl<'a> Certifier<'a> {
                 });
             }
         }
+        c.num_con_bounds = c.con.len();
         for i in 0..model.num_constrs() {
             let (l, u) = (model.rows[i].lb, model.rows[i].ub);
             let coefs: Vec<(usize, Q)> = c.rows[i].iter().map(|&(j, a)| (j, q(a))).collect();
@@ -455,7 +464,10 @@ impl<'a> Certifier<'a> {
         let lb: Vec<f64> = self.data.lb[self.data.m..].to_vec();
         let ub: Vec<f64> = self.data.ub[self.data.m..].to_vec();
         let mut done = vec![false; self.model.num_constrs()];
-        let mut changed = false;
+        // Defer row mutations until after all splits are certified so `ints`,
+        // `data`, `rows_q`, `row_le`/`row_ge`, and caches stay consistent
+        // throughout the loop.
+        let mut pending: Vec<(usize, usize, f64, f64, usize, Q)> = Vec::new();
         for (cut, y, i, sign) in self.big_m_rows(None, &lb, &ub) {
             let (rl, ru) = (self.work.rows[i].lb, self.work.rows[i].ub);
             if done[i] || (rl.is_finite() && ru.is_finite()) {
@@ -463,47 +475,49 @@ impl<'a> Certifier<'a> {
             }
             let Some((idx, beta)) = self.certify_split(&cut.coefs, &[(y, 1.0)], 0.0, &lb, &ub)? else { continue };
             done[i] = true;
-            changed = true;
             // the row becomes sign * (-alpha) x <= -beta: only y's
             // coefficient changes (the rest of alpha is the row's)
             let cy = -sign * cut.coefs.iter().find(|e| e.0 == y).expect("y in the cut").1;
-            let beta_f = num_traits::ToPrimitive::to_f64(&beta).unwrap_or(f64::NEG_INFINITY);
-            for e in &mut self.work.cols[y].coefs {
-                if e.0 == i {
-                    e.1 = cy;
-                }
-            }
-            for e in &mut self.rows[i] {
-                if e.0 == y {
-                    e.1 = cy;
-                }
-            }
-            for e in &mut self.rows_q[i] {
-                if e.0 == y {
-                    e.1 = q(cy);
-                }
-            }
-            // (the LP side a hair looser than the exact one)
-            let side = -beta_f + 1e-9 * (1.0 + beta_f.abs());
-            if sign > 0.0 {
-                // the "<=" form with the row's coefficients: -alpha x <= -beta
-                let le = self.next_index();
-                self.der.push(Line {
-                    name: format!("ct{le}"),
-                    sense: 'L',
-                    rhs: -beta,
-                    coefs: Some(self.rows_q[i].clone()),
-                    reason: format!("lin 1 {idx} -1"),
-                    refs: vec![idx],
-                });
-                self.work.rows[i].ub = side;
-                self.row_le[i] = Some(le);
-            } else {
-                self.work.rows[i].lb = -side;
-                self.row_ge[i] = Some(idx);
-            }
+            pending.push((i, y, sign, cy, idx, beta));
         }
-        if changed {
+        if !pending.is_empty() {
+            for (i, y, sign, cy, idx, beta) in pending {
+                let beta_f = num_traits::ToPrimitive::to_f64(&beta).unwrap_or(f64::NEG_INFINITY);
+                for e in &mut self.work.cols[y].coefs {
+                    if e.0 == i {
+                        e.1 = cy;
+                    }
+                }
+                for e in &mut self.rows[i] {
+                    if e.0 == y {
+                        e.1 = cy;
+                    }
+                }
+                for e in &mut self.rows_q[i] {
+                    if e.0 == y {
+                        e.1 = q(cy);
+                    }
+                }
+                // (the LP side a hair looser than the exact one)
+                let side = -beta_f + 1e-9 * (1.0 + beta_f.abs());
+                if sign > 0.0 {
+                    // the "<=" form with the row's coefficients: -alpha x <= -beta
+                    let le = self.next_index();
+                    self.der.push(Line {
+                        name: format!("ct{le}"),
+                        sense: 'L',
+                        rhs: -beta,
+                        coefs: Some(self.rows_q[i].clone()),
+                        reason: format!("lin 1 {idx} -1"),
+                        refs: vec![idx],
+                    });
+                    self.work.rows[i].ub = side;
+                    self.row_le[i] = Some(le);
+                } else {
+                    self.work.rows[i].lb = -side;
+                    self.row_ge[i] = Some(idx);
+                }
+            }
             self.ints = IntRows::new(&self.rows_q, self.model);
             self.data = LpData::from_model(&self.work);
             self.invalidate();
@@ -581,6 +595,9 @@ impl<'a> Certifier<'a> {
                             continue;
                         }
                         if let Some(b) = self.derive_bound(i, j, a, upper) {
+                            if (upper && b < lo[j]) || (!upper && b > up[j]) {
+                                continue;
+                            }
                             if upper {
                                 up[j] = b
                             } else {
@@ -602,7 +619,9 @@ impl<'a> Certifier<'a> {
         }
         if changed_any {
             for j in 0..n {
-                self.work.set_bounds(Var(j), (lo[j], up[j]));
+                if lo[j] <= up[j] {
+                    self.work.set_bounds(Var(j), (lo[j], up[j]));
+                }
             }
             self.data = LpData::from_model(&self.work);
             self.invalidate();
@@ -1156,10 +1175,12 @@ impl<'a> Certifier<'a> {
     fn certify_optimal(&mut self, x: &[f64], w: &mut impl Write) -> Result<(), Error> {
         let sol = self.exact_solution(x)?;
         let n = self.n();
-        let zq: Q = (0..n).map(|j| q(self.model.cols[j].obj) * &sol[j]).sum::<Q>() + q(self.model.obj_offset());
+        // VIPR 1.0 OBJ has no constant offset; all derivations and RTP range
+        // bounds are in terms of `c^T x` without `obj_offset`.
+        let zq: Q = (0..n).map(|j| q(self.model.cols[j].obj) * &sol[j]).sum();
         let z = num_traits::ToPrimitive::to_f64(&zq).unwrap_or(f64::NAN);
         // internal (minimization) objective value and the target bound
-        let zi = self.sign * (z - self.model.obj_offset());
+        let zi = self.sign * z;
         // on a lattice of step F the bound only has to pass the point below
         // the optimum (rounded up after the search), when that is no
         // stricter than the gap (or F >= 1)
@@ -1180,7 +1201,6 @@ impl<'a> Certifier<'a> {
         let root = self.bnb(lbs, ubs, &mut Vec::new(), &mut Vec::new(), Some(target), None, Some(0))?;
         // the final constraint: OBJ >= bound (min) / OBJ <= bound (max), in
         // the model's objective (without the constant offset)
-        let off = q(self.model.obj_offset());
         let mut proven_internal = q(target);
         let mut last = root;
         if let Some(l) = lattice {
@@ -1218,8 +1238,8 @@ impl<'a> Certifier<'a> {
             proven_internal = if self.sign > 0.0 { model_bound } else { -model_bound };
         }
         let _ = last;
-        // claim: model objective (with offset) in [lb, ub]
-        let bound = if self.sign > 0.0 { proven_internal.clone() + &off } else { -proven_internal.clone() + &off };
+        // claim: model objective (without offset) in [lb, ub]
+        let bound = if self.sign > 0.0 { proven_internal } else { -proven_internal };
         let (lb, ub) = if self.sign > 0.0 { (fmt(&bound), fmt(&zq)) } else { (fmt(&zq), fmt(&bound)) };
         Ok(self.render(&format!("range {lb} {ub}"), Some(&sol), w)?)
     }
@@ -1312,27 +1332,40 @@ impl<'a> Certifier<'a> {
             }
         };
         // row i: sum_j a_ij x_j - r_i = 0
-        let mut eqs: Vec<Vec<Q>> = vec![vec![Q::zero(); nr + 1]; nr];
+        let mut rows: Vec<Vec<(usize, Q)>> = vec![Vec::new(); nr];
+        let mut rhs: Vec<Q> = vec![Q::zero(); nr];
         for (j, col) in m.cols.iter().enumerate() {
             let v = nr + j;
-            for &(i, a) in &col.coefs {
-                if unk[v] != usize::MAX {
-                    eqs[i][unk[v]] += q(a);
-                } else {
-                    let xv = at(col.lb, col.ub, stat[v]);
-                    eqs[i][nr] -= q(a) * xv;
+            if unk[v] != usize::MAX {
+                let u = unk[v];
+                for &(i, a) in &col.coefs {
+                    if a != 0.0 {
+                        rows[i].push((u, q(a)));
+                    }
+                }
+            } else {
+                let xv = at(col.lb, col.ub, stat[v]);
+                if !xv.is_zero() {
+                    for &(i, a) in &col.coefs {
+                        if a != 0.0 {
+                            rhs[i] -= q(a) * &xv;
+                        }
+                    }
                 }
             }
         }
+        let neg_one = Q::from_integer((-1).into());
         for i in 0..nr {
             if unk[i] != usize::MAX {
-                eqs[i][unk[i]] -= Q::from_integer(1.into());
+                rows[i].push((unk[i], neg_one.clone()));
             } else {
                 let rv = at(m.rows[i].lb, m.rows[i].ub, stat[i]);
-                eqs[i][nr] += rv;
+                if !rv.is_zero() {
+                    rhs[i] += rv;
+                }
             }
         }
-        let sol = solve_dense(eqs, nr)?;
+        let sol = solve_sparse(rows, rhs, nr)?;
         Some(
             (0..n)
                 .map(|j| {
@@ -1398,7 +1431,8 @@ impl<'a> Certifier<'a> {
         let m = self.data.m;
         match r.status {
             LpStatus::Infeasible => {
-                return match self.leaf_infeasible(&lb, &ub, asm_lo, asm_up, target) {
+                let ray = self.eng.as_mut().and_then(|e| e.farkas.take());
+                return match self.leaf_infeasible(&lb, &ub, asm_lo, asm_up, ray.as_deref()) {
                     Ok(idx) => Ok(idx),
                     Err(e) => self.blind_split(lb, ub, asm_lo, asm_up, target, e),
                 };
@@ -1409,7 +1443,6 @@ impl<'a> Certifier<'a> {
         if let Some(t) = target
             && r.obj >= t - 1e-9 * (1.0 + t.abs())
         {
-            let cost: Vec<Q> = self.model.cols.iter().map(|c| q(self.sign * c.obj)).collect();
             // cheapest first: the float duals as the exact binary fractions
             // they are (valid by construction when every mismatch has a
             // bound to absorb it), then repaired, then exact basis duals
@@ -1421,18 +1454,18 @@ impl<'a> Certifier<'a> {
             if let Some(idx) = self.try_bound(&ys, &lb, &ub, asm_lo, asm_up, t) {
                 return Ok(idx);
             }
-            let repaired: Vec<Vec<Q>> = ys.into_iter().map(|y| self.repair(&cost, y, asm_lo, asm_up)).collect();
+            let repaired: Vec<Vec<Q>> = ys.into_iter().map(|y| self.repair(&self.cost_q, y, asm_lo, asm_up)).collect();
             if let Some(idx) = self.try_bound(&repaired, &lb, &ub, asm_lo, asm_up, t) {
                 return Ok(idx);
             }
             self.stats.exact_lps += 1;
             let cols = self.work_cols();
-            if let Some(y) = exact_duals(m, &r.stat, &cols, &cost) {
+            if let Some(y) = exact_duals(m, &r.stat, &cols, &self.cost_q) {
                 if let Some(idx) = self.try_bound(std::slice::from_ref(&y), &lb, &ub, asm_lo, asm_up, t) {
                     return Ok(idx);
                 }
                 // repair only when the plain duals fail (rational work)
-                let y = self.repair(&cost, y, asm_lo, asm_up);
+                let y = self.repair(&self.cost_q, y, asm_lo, asm_up);
                 if let Some(idx) = self.try_bound(&[y], &lb, &ub, asm_lo, asm_up, t) {
                     return Ok(idx);
                 }
@@ -1444,6 +1477,8 @@ impl<'a> Certifier<'a> {
         // proof, which records the branching itself)
         if let Some(&(j, k, down, up)) = tid.and_then(|id| self.tree.get(&id))
             && self.model.cols[j].integer
+            && k.is_finite()
+            && k.fract() == 0.0
             && lb[j] <= k
             && k + 1.0 <= ub[j]
         {
@@ -1473,8 +1508,15 @@ impl<'a> Certifier<'a> {
             }
             return Err(Error::Numerical("certificate: an integral node beats the incumbent".into()));
         };
-        // (an integral value at the upper bound is split below it)
-        let k = if x[j].floor() >= ub[j] { ub[j] - 1.0 } else { x[j].floor() };
+        // (an integral value at the upper bound is split below it; always an
+        // integer even if ub[j] is fractional)
+        let mut k = x[j].floor();
+        if k >= ub[j] {
+            k = (ub[j] - 1.0).ceil();
+        }
+        if !k.is_finite() || k.fract() != 0.0 {
+            return Err(Error::Numerical("certificate: non-integer split value".into()));
+        }
         self.split(j, k, lb, ub, asm_lo, asm_up, target, Some(r.stat), [None, None])
     }
 
@@ -1493,15 +1535,26 @@ impl<'a> Certifier<'a> {
     ) -> Result<usize, Error> {
         let Some(j) = (0..self.n())
             .filter(|&k| self.model.cols[k].integer && lb[k] < ub[k])
-            .max_by(|&a, &b| (ub[a] - lb[a]).total_cmp(&(ub[b] - lb[b])))
+            .max_by(|&a, &b| {
+                let fa = u8::from(lb[a].is_finite()) + u8::from(ub[a].is_finite());
+                let fb = u8::from(lb[b].is_finite()) + u8::from(ub[b].is_finite());
+                fa.cmp(&fb).then_with(|| (ub[a] - lb[a]).total_cmp(&(ub[b] - lb[b])))
+            })
         else {
             return Err(err);
         };
-        let k = match (lb[j].is_finite(), ub[j].is_finite()) {
-            (true, true) => ((lb[j] + ub[j]) / 2.0).floor(),
-            (true, false) => lb[j],
-            _ => ub[j] - 1.0,
+        let mut k = match (lb[j].is_finite(), ub[j].is_finite()) {
+            (true, true) => (lb[j] * 0.5 + ub[j] * 0.5).floor(),
+            (true, false) => lb[j].floor(),
+            (false, true) => (ub[j] - 1.0).ceil(),
+            (false, false) => 0.0,
         };
+        if k >= ub[j] {
+            k = (ub[j] - 1.0).ceil();
+        }
+        if !k.is_finite() || k.fract() != 0.0 {
+            return Err(err);
+        }
         self.split(j, k, lb, ub, asm_lo, asm_up, target, None, [None, None])
     }
 
@@ -1586,14 +1639,13 @@ impl<'a> Certifier<'a> {
         if r.status != LpStatus::Optimal {
             return Ok(None);
         }
-        let cost: Vec<Q> = self.model.cols.iter().map(|c| q(self.sign * c.obj)).collect();
         let cols: Vec<Vec<(usize, Q)>> =
             self.model.cols.iter().map(|c| c.coefs.iter().map(|&(i, a)| (i, q(a))).collect()).collect();
-        let Some(y) = exact_duals(orig.m, &r.stat, &cols, &cost) else { return Ok(None) };
+        let Some(y) = exact_duals(orig.m, &r.stat, &cols, &self.cost_q) else { return Ok(None) };
         if let Some(idx) = self.try_bound(std::slice::from_ref(&y), lb, ub, asm_lo, asm_up, t) {
             return Ok(Some(idx));
         }
-        let y = self.repair(&cost, y, asm_lo, asm_up);
+        let y = self.repair(&self.cost_q, y, asm_lo, asm_up);
         Ok(self.try_bound(&[y], lb, ub, asm_lo, asm_up, t))
     }
 
@@ -1687,8 +1739,9 @@ impl<'a> Certifier<'a> {
             let Some(idx) = idx else { continue }; // wrong-signed dual of a one-sided row: drop it
             used.push((i, idx));
         }
-        // beta over unreduced common denominators (the float duals share
-        // 2^32), reduced once
+        // beta over LCM common denominators (the float duals share 2^32),
+        // reduced once
+        use num_integer::Integer;
         let (mut bn, mut bd) = (num_bigint::BigInt::zero(), num_bigint::BigInt::one());
         for &(i, idx) in &used {
             let b = self.line_rhs(idx);
@@ -1697,8 +1750,18 @@ impl<'a> Certifier<'a> {
                 if td == bd {
                     bn += tn;
                 } else {
-                    bn = bn * &td + tn * &bd;
-                    bd *= td;
+                    let g = bd.gcd(&td);
+                    let t_mul = &td / &g;
+                    let b_mul = &bd / &g;
+                    if !t_mul.is_one() {
+                        bn *= &t_mul;
+                        bd *= t_mul;
+                    }
+                    if b_mul.is_one() {
+                        bn += tn;
+                    } else {
+                        bn += tn * b_mul;
+                    }
                 }
             }
             pairs.push((idx, y[i].clone()));
@@ -1709,7 +1772,6 @@ impl<'a> Certifier<'a> {
         // operation), with the bound terms summed over one common
         // denominator and the multipliers left unreduced
         if let Some((gi, den)) = self.ints.as_ref().and_then(|ir| ir.mismatch(t, y, &used, n)) {
-            use num_integer::Integer;
             let mut terms: Vec<(i128, &Q)> = Vec::new();
             let mut lcm = num_bigint::BigInt::from(1);
             let den_b = num_bigint::BigInt::from(den);
@@ -1819,11 +1881,10 @@ impl<'a> Certifier<'a> {
         asm_up: &[(usize, usize)],
         target: f64,
     ) -> Option<usize> {
-        let t: Vec<Q> = self.model.cols.iter().map(|c| q(self.sign * c.obj)).collect();
         let tq = q(target);
         let best = ys
             .iter()
-            .filter_map(|y| self.derive(&t, y, asm_lo, asm_up))
+            .filter_map(|y| self.derive(&self.cost_q, y, asm_lo, asm_up))
             .filter(|(_, b)| *b >= tq)
             .max_by(|a, b| a.1.cmp(&b.1))?;
         let (pairs, _) = best;
@@ -1857,8 +1918,50 @@ impl<'a> Certifier<'a> {
         ub: &[f64],
         asm_lo: &[(usize, usize)],
         asm_up: &[(usize, usize)],
-        _target: Option<f64>,
+        ray: Option<&[f64]>,
     ) -> Result<usize, Error> {
+        let (m, n) = (self.data.m, self.n());
+        let zero: Vec<Q> = vec![Q::zero(); n];
+        let farkas = |c: &Self, y: &[Q]| c.derive(&zero, y, asm_lo, asm_up).filter(|(_, b)| b.is_positive());
+        // the node LP's own dual ray first (either sign): no extra LP
+        let mut found = ray.filter(|r| r.len() >= m).and_then(|r| {
+            [1.0, -1.0].into_iter().find_map(|sg| {
+                let y: Vec<f64> = r[..m].iter().map(|v| sg * v).collect();
+                [12, 32].into_iter().flat_map(|bits| float_duals(&y, bits)).find_map(|y| farkas(self, &y))
+            })
+        });
+        if found.is_none() {
+            found = self.elastic_farkas(lb, ub, asm_lo, asm_up)?;
+        }
+        let Some((pairs, beta)) = found else {
+            return Err(Error::Numerical("certificate: no Farkas proof for an infeasible node".into()));
+        };
+        let idx = self.next_index();
+        let mut reason = format!("lin {}", pairs.len());
+        for (i, l) in &pairs {
+            let _ = write!(reason, " {i} {}", fmt(l));
+        }
+        self.der.push(Line {
+            name: format!("f{idx}"),
+            sense: 'G',
+            rhs: beta,
+            coefs: Some(vec![]),
+            reason,
+            refs: pairs.iter().map(|p| p.0).collect(),
+        });
+        Ok(idx)
+    }
+
+    /// A Farkas proof of an infeasible node from the elastic LP (row
+    /// violations at unit cost), solved from scratch.
+    #[allow(clippy::type_complexity)]
+    fn elastic_farkas(
+        &mut self,
+        lb: &[f64],
+        ub: &[f64],
+        asm_lo: &[(usize, usize)],
+        asm_up: &[(usize, usize)],
+    ) -> Result<Option<(Vec<(usize, Q)>, Q)>, Error> {
         self.stats.exact_lps += 1;
         let (m, n) = (self.data.m, self.n());
         if self.elastic.is_none() {
@@ -1911,23 +2014,7 @@ impl<'a> Certifier<'a> {
                 found = farkas(self, &y).or_else(|| farkas(self, &self.repair(&zero, y, asm_lo, asm_up)));
             }
         }
-        let Some((pairs, beta)) = found else {
-            return Err(Error::Numerical("certificate: no Farkas proof for an infeasible node".into()));
-        };
-        let idx = self.next_index();
-        let mut reason = format!("lin {}", pairs.len());
-        for (i, l) in &pairs {
-            let _ = write!(reason, " {i} {}", fmt(l));
-        }
-        self.der.push(Line {
-            name: format!("f{idx}"),
-            sense: 'G',
-            rhs: beta,
-            coefs: Some(vec![]),
-            reason,
-            refs: pairs.iter().map(|p| p.0).collect(),
-        });
-        Ok(idx)
+        Ok(found)
     }
 
     fn render(&mut self, rtp: &str, sol: Option<&[Q]>, s: &mut impl Write) -> std::io::Result<()> {
@@ -1948,8 +2035,7 @@ impl<'a> Certifier<'a> {
         writeln!(s, "{}", sparse(&obj))?;
         // (bound constraints of the CON section; derived implied bounds
         // are DER entries)
-        let nb = self.glo.iter().chain(&self.gup).filter(|b| b.is_some_and(|i| i < self.con.len())).count();
-        writeln!(s, "CON {} {nb}", self.con.len())?;
+        writeln!(s, "CON {} {}", self.con.len(), self.num_con_bounds)?;
         for l in &self.con {
             writeln!(s, "{} {} {} {}", l.name, l.sense, fmt(&l.rhs), sparse(l.coefs.as_ref().unwrap()))?;
         }
@@ -2037,18 +2123,6 @@ fn exact_duals(m: usize, stat: &[St], cols: &[Vec<(usize, Q)>], cost: &[Q]) -> O
         y[i] = sol[u].clone();
     }
     Some(y)
-}
-
-/// Solve the square system `[M | rhs]` (rows of length `m + 1`); `None`
-/// if singular.
-fn solve_dense(eqs: Vec<Vec<Q>>, m: usize) -> Option<Vec<Q>> {
-    let mut rows = Vec::with_capacity(m);
-    let mut rhs = Vec::with_capacity(m);
-    for mut row in eqs {
-        rhs.push(row.pop()?);
-        rows.push(row.into_iter().enumerate().filter(|(_, v)| !v.is_zero()).collect());
-    }
-    solve_sparse(rows, rhs, m)
 }
 
 /// Solve the square sparse system `rows[r] . x = rhs[r]` (`n` unknowns) by

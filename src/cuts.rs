@@ -22,6 +22,7 @@ pub(crate) struct Cut {
     /// For split cuts (MIR): the disjunction `pi x <= k | pi x >= k + 1`
     /// (integer `pi` on integer columns, integer `k`) the cut follows from;
     /// certificates prove the cut from it.
+    #[cfg_attr(not(feature = "exact"), allow(dead_code))]
     pub split: Option<(Vec<(usize, f64)>, f64)>,
 }
 
@@ -102,7 +103,7 @@ pub(crate) fn tmir_from_engine(
             agg[m + j] = sign;
             touched.push(m + j);
             for &(k, alpha) in &row {
-                if alpha.abs() > 1e-11 && k != m + j {
+                if alpha != 0.0 && k != m + j {
                     agg[k] += sign * alpha;
                     touched.push(k);
                 }
@@ -239,14 +240,14 @@ pub(crate) fn gmi_splits_from_engine(
                 (false, true, _) | (true, true, false) => (1.0, l),
                 (true, _, true) | (false, false, true) => (-1.0, u),
                 _ => {
-                    if alpha.abs() > 1e-12 {
+                    if alpha != 0.0 {
                         continue 'rows;
                     }
                     continue;
                 }
             };
             let a = dir * alpha;
-            if a.abs() < 1e-11 {
+            if a == 0.0 {
                 continue;
             }
             if a.abs() > 1e7 {
@@ -462,13 +463,25 @@ fn bound_distance(j: usize, x: &[f64], lb: &[f64], ub: &[f64], vlb: &[Option<VBo
 ///
 /// `lb`/`ub` are model-space column bounds (integer bounds rounded) and
 /// `x` the LP solution in model space.
+#[cfg(any(test, feature = "exact"))]
 pub(crate) fn mir_cuts(model: &crate::Model, x: &[f64], lb: &[f64], ub: &[f64], max_cuts: usize) -> Vec<Cut> {
-    let m = model.rows.len();
+    let rows = row_lists(model, model.rows.len());
+    mir_cuts_rows(model, &rows, x, lb, ub, max_cuts)
+}
+
+fn mir_cuts_rows(
+    model: &crate::Model,
+    rows: &[Vec<(usize, f64)>],
+    x: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    max_cuts: usize,
+) -> Vec<Cut> {
+    let m = rows.len();
     let n = model.cols.len();
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
-    let rows = row_lists(model, m);
     let act: Vec<f64> = rows.iter().map(|r| r.iter().map(|&(j, a)| a * x[j]).sum()).collect();
-    let (vlb, vub) = variable_bounds(model, &rows, x, lb, ub, &is_int);
+    let (vlb, vub) = variable_bounds(model, rows, x, lb, ub, &is_int);
     // tight side of each row as a "<=" multiplier: +1 (a x <= u), -1 (-a x <= -l),
     // 0 (both: equality), or None (not tight)
     let tight = |i: usize| -> Option<i8> {
@@ -1028,6 +1041,7 @@ const LIFT_VALUE_LIMIT: usize = 4000;
 /// cover inequality is lifted exactly (dynamic programming over values):
 /// first up-lifting the remaining fractional items, then down-lifting the
 /// items at one, then up-lifting the items at zero.
+#[cfg(test)]
 pub(crate) fn knapsack_cover_cuts(
     model: &crate::Model,
     nrows: usize,
@@ -1036,8 +1050,19 @@ pub(crate) fn knapsack_cover_cuts(
     ub: &[f64],
     max_cuts: usize,
 ) -> Vec<Cut> {
-    let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let rows = row_lists(model, nrows);
+    knapsack_cover_cuts_rows(model, &rows, x, lb, ub, max_cuts)
+}
+
+fn knapsack_cover_cuts_rows(
+    model: &crate::Model,
+    rows: &[Vec<(usize, f64)>],
+    x: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    max_cuts: usize,
+) -> Vec<Cut> {
+    let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let mut cuts = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         if row.len() < 2 {
@@ -1119,7 +1144,7 @@ fn lifted_cover(kn: &Knapsack, x: &[f64]) -> Option<Cut> {
             return;
         }
         // with z = 1 infeasible, any coefficient is valid; use d
-        let alpha = if it.1 > cap + eps { d } else { d - dp.max_value(cap - it.1 + eps) };
+        let alpha = if it.1 > cap + eps { d } else { d.saturating_sub(dp.max_value(cap - it.1 + eps)) };
         if alpha > 0 {
             dp.add(alpha, it.1);
             lifted.push((it, alpha));
@@ -1139,7 +1164,7 @@ fn lifted_cover(kn: &Knapsack, x: &[f64]) -> Option<Cut> {
     }
     // down-lift the items at one
     for &it in &ones {
-        let alpha = dp.max_value(cap + it.1 + eps) - d;
+        let alpha = dp.max_value(cap + it.1 + eps).saturating_sub(d);
         d += alpha;
         cap += it.1;
         if alpha > 0 {
@@ -1367,22 +1392,35 @@ pub(crate) fn clique_cuts(ct: &CliqueTable, x: &[f64], max_cuts: usize) -> Vec<C
 /// that all coefficients become even (odd ones are fixed with the closer
 /// bound) and the right-hand side odd; the cut is violated by
 /// `(1 - total slack) / 2`.
+#[cfg(test)]
 pub(crate) fn zerohalf_cuts(model: &crate::Model, nrows: usize, x: &[f64], lb: &[f64], ub: &[f64], max_cuts: usize) -> Vec<Cut> {
+    let rows = row_lists(model, nrows);
+    zerohalf_cuts_rows(model, &rows, x, lb, ub, max_cuts)
+}
+
+fn zerohalf_cuts_rows(
+    model: &crate::Model,
+    rows: &[Vec<(usize, f64)>],
+    x: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    max_cuts: usize,
+) -> Vec<Cut> {
     let n = model.cols.len();
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
-    let integral = |v: f64| (v - v.round()).abs() <= 1e-9 * (1.0 + v.abs());
+    let integral = |v: f64| v.is_finite() && v.abs() < 1e15 && (v - v.round()).abs() <= 1e-12 * (1.0 + v.abs());
+    let bound_ok = |v: f64| !v.is_finite() || integral(v);
     // bound distance (the cost of making a column even); integral bounds needed
     let dist: Vec<f64> = (0..n)
         .map(|j| {
             let d = (x[j] - lb[j]).min(ub[j] - x[j]);
-            if is_int[j] && d.is_finite() && integral(lb[j].max(-1e15)) && integral(ub[j].min(1e15)) {
+            if is_int[j] && d.is_finite() && bound_ok(lb[j]) && bound_ok(ub[j]) {
                 d.max(0.0)
             } else {
                 f64::INFINITY
             }
         })
         .collect();
-    let rows = row_lists(model, nrows);
     // candidate "<=" rows: (row, sign, slack)
     let mut cand: Vec<(usize, f64, f64)> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
@@ -1447,20 +1485,19 @@ pub(crate) fn zerohalf_cuts(model: &crate::Model, nrows: usize, x: &[f64], lb: &
         c
     };
     let mut found: Vec<Vec<usize>> = Vec::new();
-    let check = |zr: &[ZRow], found: &mut Vec<Vec<usize>>| {
-        for r in zr {
-            if r.rhs && r.slack < 1.0 - 1e-3 && cost(r) < 1.0 - 1e-3 && !found.contains(&r.rows) {
-                found.push(r.rows.clone());
-            }
+    let mut seen: std::collections::HashSet<Vec<usize>> = std::collections::HashSet::new();
+    for r in &zr {
+        if r.rhs && r.slack < 1.0 - 1e-3 && cost(r) < 1.0 - 1e-3 && seen.insert(r.rows.clone()) {
+            found.push(r.rows.clone());
         }
-    };
-    check(&zr, &mut found);
+    }
     // eliminate the most expensive columns first
     let mut order: Vec<usize> = (0..cols.len()).collect();
     order.sort_by(|&p, &q| dist[cols[q]].total_cmp(&dist[cols[p]]));
     let mut alive = vec![true; zr.len()];
+    let mut n_alive = zr.len();
     for (step, &c) in order.iter().enumerate() {
-        if found.len() >= 4 * max_cuts || step > 2000 {
+        if found.len() >= 4 * max_cuts || step > 2000 || n_alive == 0 {
             break;
         }
         let (w, bit) = (c / 64, 1u64 << (c % 64));
@@ -1468,6 +1505,7 @@ pub(crate) fn zerohalf_cuts(model: &crate::Model, nrows: usize, x: &[f64], lb: &
             (0..zr.len()).filter(|&k| alive[k] && zr[k].bits[w] & bit != 0).min_by(|&p, &q| zr[p].slack.total_cmp(&zr[q].slack));
         let Some(p) = piv else { continue };
         alive[p] = false;
+        n_alive -= 1;
         let (pbits, prhs, pslack, prows) = (zr[p].bits.clone(), zr[p].rhs, zr[p].slack, zr[p].rows.clone());
         for k in 0..zr.len() {
             if !alive[k] || zr[k].bits[w] & bit == 0 {
@@ -1510,16 +1548,8 @@ pub(crate) fn zerohalf_cuts(model: &crate::Model, nrows: usize, x: &[f64], lb: &
             r.rows = merged;
             if r.slack >= 1.0 {
                 alive[k] = false;
-            }
-        }
-        let live: Vec<usize> = (0..zr.len()).filter(|&k| alive[k]).collect();
-        if live.is_empty() {
-            break;
-        }
-        // cheap check of the rows touched in this step
-        for &k in &live {
-            let r = &zr[k];
-            if r.rhs && r.slack < 1.0 - 1e-3 && cost(r) < 1.0 - 1e-3 && !found.contains(&r.rows) {
+                n_alive -= 1;
+            } else if r.rhs && r.slack < 1.0 - 1e-3 && cost(r) < 1.0 - 1e-3 && seen.insert(r.rows.clone()) {
                 found.push(r.rows.clone());
             }
         }
@@ -1546,8 +1576,15 @@ pub(crate) fn zerohalf_cuts(model: &crate::Model, nrows: usize, x: &[f64], lb: &
             rhs += if sign > 0.0 { model.rows[i].ub.round() } else { -model.rows[i].lb.round() };
         }
         // make odd coefficients even with the closer bound
-        let mut ok = true;
+        let mut ok = rhs.is_finite() && rhs.abs() < 1e15;
         for &j in &touched {
+            if !ok {
+                break;
+            }
+            if !dense[j].is_finite() || dense[j].abs() >= 1e15 {
+                ok = false;
+                break;
+            }
             let c = dense[j].round() as i64;
             if c % 2 != 0 {
                 if ub[j] - x[j] <= x[j] - lb[j] {
@@ -1559,12 +1596,13 @@ pub(crate) fn zerohalf_cuts(model: &crate::Model, nrows: usize, x: &[f64], lb: &
                     dense[j] -= 1.0;
                     rhs -= lb[j];
                 }
-                if !rhs.is_finite() {
+                if !rhs.is_finite() || rhs.abs() >= 1e15 || dense[j].abs() >= 1e15 {
                     ok = false;
+                    break;
                 }
             }
         }
-        let odd_rhs = (rhs.round() as i64).rem_euclid(2) == 1;
+        let odd_rhs = ok && (rhs.round() as i64).rem_euclid(2) == 1;
         let coefs: Vec<(usize, f64)> = touched.iter().filter(|&&j| dense[j] != 0.0).map(|&j| (j, dense[j] / 2.0)).collect();
         for &j in &touched {
             dense[j] = 0.0;
@@ -2284,6 +2322,7 @@ pub(crate) fn cutset_mir_cuts(
 /// violated prefix is kept. The items outside the cover are then lifted
 /// (their exact single-item lifting coefficients; checked by brute force):
 /// on neos-911970 the root bound rises from 51.97 to 52.32.
+#[cfg(test)]
 pub(crate) fn mixed_cover_cuts(
     model: &crate::Model,
     nrows: usize,
@@ -2292,8 +2331,19 @@ pub(crate) fn mixed_cover_cuts(
     ub: &[f64],
     max_cuts: usize,
 ) -> Vec<Cut> {
-    let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let rows = row_lists(model, nrows);
+    mixed_cover_cuts_rows(model, &rows, x, lb, ub, max_cuts)
+}
+
+fn mixed_cover_cuts_rows(
+    model: &crate::Model,
+    rows: &[Vec<(usize, f64)>],
+    x: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    max_cuts: usize,
+) -> Vec<Cut> {
+    let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let mut cuts = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         for (sign, rhs) in [(1.0, model.rows[i].ub), (-1.0, -model.rows[i].lb)] {
@@ -2573,9 +2623,10 @@ pub(crate) fn separate_global(
             new.extend(c);
         }
     };
-    run("mir", &mut || mir_cuts(work, x, lbm, ubm, cap));
-    run("cover", &mut || knapsack_cover_cuts(work, m0, x, lbm, ubm, cap));
-    run("mixedcover", &mut || mixed_cover_cuts(work, m0, x, lbm, ubm, cap));
+    let rows = row_lists(work, work.rows.len());
+    run("mir", &mut || mir_cuts_rows(work, &rows, x, lbm, ubm, cap));
+    run("cover", &mut || knapsack_cover_cuts_rows(work, &rows[..m0], x, lbm, ubm, cap));
+    run("mixedcover", &mut || mixed_cover_cuts_rows(work, &rows[..m0], x, lbm, ubm, cap));
     run("clique", &mut || clique_cuts(&sep.cliques, x, cap));
     run("implbd", &mut || implied_bound_cuts(&sep.implications, x, lbm, ubm, cap));
     if let Some(net) = &sep.flow {
@@ -2584,7 +2635,7 @@ pub(crate) fn separate_global(
     if let Some(net) = &sep.multi {
         run("cutset", &mut || cutset_mir_cuts(net, x, lbm, ubm, is_int, cap));
     }
-    run("zerohalf", &mut || zerohalf_cuts(work, m0, x, lbm, ubm, cap));
+    run("zerohalf", &mut || zerohalf_cuts_rows(work, &rows[..m0], x, lbm, ubm, cap));
     new
 }
 
@@ -2633,15 +2684,14 @@ pub(crate) fn select(cuts: Vec<Cut>, n: usize, nnz: usize, max_cuts: usize) -> V
 /// Remove cuts that are nearly parallel to a better one (cuts sorted by
 /// decreasing efficacy).
 pub(crate) fn filter_parallel(cuts: Vec<Cut>, n: usize) -> Vec<Cut> {
-    let mut kept: Vec<Cut> = Vec::new();
+    let mut kept: Vec<(Cut, f64)> = Vec::new();
     let mut dense = vec![0.0; n];
     'outer: for c in cuts {
         let nc = c.coefs.iter().map(|&(_, v)| v * v).sum::<f64>().sqrt();
         for &(j, v) in &c.coefs {
             dense[j] = v;
         }
-        for k in &kept {
-            let nk = k.coefs.iter().map(|&(_, v)| v * v).sum::<f64>().sqrt();
+        for (k, nk) in &kept {
             let dot: f64 = k.coefs.iter().map(|&(j, v)| v * dense[j]).sum();
             if dot / (nc * nk) > 0.999 {
                 for &(j, _) in &c.coefs {
@@ -2653,9 +2703,9 @@ pub(crate) fn filter_parallel(cuts: Vec<Cut>, n: usize) -> Vec<Cut> {
         for &(j, _) in &c.coefs {
             dense[j] = 0.0;
         }
-        kept.push(c);
+        kept.push((c, nc));
     }
-    kept
+    kept.into_iter().map(|(c, _)| c).collect()
 }
 
 #[cfg(test)]

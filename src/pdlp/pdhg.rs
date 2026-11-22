@@ -463,7 +463,7 @@ impl<'a, 'p> Solver<'a, 'p> {
             })
             .sum::<f64>()
             .sqrt();
-        self.omega = if cn > 1e-10 && bn > 1e-10 { cn / bn } else { 1.0 };
+        self.omega = if cn > 1e-10 && bn > 1e-10 { (cn / bn).clamp(1e-6, 1e6) } else { 1.0 };
         // start: x = proj(0), y = 0
         for j in 0..n {
             self.x[j] = 0.0f64.clamp(p.l[j], p.u[j]);
@@ -560,7 +560,7 @@ impl<'a, 'p> Solver<'a, 'p> {
                 let dy = self.yh.iter().zip(&self.y0).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
                 if dx > 1e-10 && dy > 1e-10 {
                     let theta = set.theta;
-                    self.omega = (theta * (dy / dx).ln() + (1.0 - theta) * self.omega.ln()).exp();
+                    self.omega = (theta * (dy / dx).ln() + (1.0 - theta) * self.omega.ln()).exp().clamp(1e-6, 1e6);
                 }
                 // restart from T(z): x = x0 = xh, ...
                 self.x.copy_from_slice(&self.xh);
