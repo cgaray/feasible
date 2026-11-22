@@ -1114,6 +1114,8 @@ fn root_cuts(
     let mut final_res = None;
     let mut sep = None;
     let mut weak_run = 0usize;
+    let mut x_stab: Option<Vec<f64>> = None;
+    let mut tried_ipm_center = false;
     let t_root_cuts = Instant::now();
     let mut root_cut_budget = f64::INFINITY;
     for round in 0..60 {
@@ -1184,7 +1186,36 @@ fn root_cuts(
             root_cut_budget = b;
         }
         let t_sep = Instant::now();
-        let new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, sep);
+        let mut new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, sep);
+        // In-out separation (Ben-Ameur & Neto): on zero-objective models or
+        // degenerate root plateaus where simplex corners stall, compute an
+        // interior point of the optimal face (via IPM without crossover) and
+        // separate combinatorial cuts at a convex combination to cut deeper
+        // into the relative interior of the face.
+        if !tried_ipm_center && (zero_obj || (weak_run >= 2 && stalled_from_start)) {
+            tried_ipm_center = true;
+            let cap_secs = (0.2 * root_cut_budget).clamp(0.05, 0.5);
+            x_stab = crate::ipm::interior_point(&d, &lb, &ub, params, cap_secs);
+        }
+        if let Some(xs) = &mut x_stab {
+            let x_sep: Vec<f64> = (0..n).map(|j| 0.2 * xs[j] + 0.8 * x_model[j]).collect();
+            let io_cuts = crate::cuts::separate_global(sep, round, &is_int, &x_sep, &work, m0, &lbm, &ubm);
+            for mut c in io_cuts {
+                // Re-score violation against the actual LP optimum x_model.
+                let act: f64 = c.coefs.iter().map(|&(j, a)| a * x_model[j]).sum();
+                let norm = c.coefs.iter().map(|&(_, a)| a * a).sum::<f64>().sqrt();
+                if norm > 1e-12 {
+                    let eff = (c.rhs - act) / norm;
+                    if eff > 1e-4 {
+                        c.efficacy = eff;
+                        new.push(c);
+                    }
+                }
+            }
+            for j in 0..n {
+                xs[j] = 0.5 * xs[j] + 0.5 * x_model[j];
+            }
+        }
         let sep_time = t_sep.elapsed();
         let new = crate::cuts::select(new, n, model.num_nonzeros(), 300, &obj_vec, &is_int, None, 0.90);
         if new.is_empty() {
