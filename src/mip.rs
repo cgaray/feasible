@@ -3053,48 +3053,48 @@ impl<'a> Worker<'a> {
         Ok(self.try_incumbent(&x))
     }
 
-    /// RINS: fix the integer variables on which the LP solution and the
-    /// incumbent agree and solve the remaining sub-MIP with a node limit.
-    fn rins(&mut self, x_lp: &[f64]) -> Result<bool, Error> {
+    /// Build a restricted sub-MIP by applying per-integer bound overrides
+    /// (`Some((l, u))` to restrict; counted as fixed when `l == u`) and solve
+    /// it if at least `min_frac` of integer variables are fixed.
+    fn fix_and_sub_mip(
+        &mut self,
+        min_frac: f64,
+        require_unfixed: bool,
+        node_limit: u64,
+        mut bound_for: impl FnMut(usize) -> Option<(f64, f64)>,
+    ) -> Result<bool, Error> {
         if self.opts.internal.heuristic_depth > 0 {
             return Ok(false);
         }
-        let Some(inc) = self.sh.incumbent.lock().unwrap().clone() else { return Ok(false) };
         let mut sub = self.searched_model();
-        let mut fixed = 0;
+        let mut fixed = 0usize;
         for &j in &self.int_cols {
-            if (x_lp[j] - inc[j]).abs() < 1e-6 {
-                sub.set_bounds(crate::Var(j), inc[j]);
-                fixed += 1;
+            if let Some((l, u)) = bound_for(j) {
+                sub.set_bounds(crate::Var(j), (l, u));
+                if l == u {
+                    fixed += 1;
+                }
             }
         }
-        if fixed == self.int_cols.len() || (fixed as f64) < 0.3 * self.int_cols.len() as f64 {
+        if (require_unfixed && fixed == self.int_cols.len()) || (fixed as f64) < min_frac * self.int_cols.len() as f64 {
             return Ok(false);
         }
-        self.sub_mip(sub, 500, 0.02)
+        self.sub_mip(sub, node_limit, 0.02)
     }
 
-    /// DINS (Ghosh 2007): fix integer variables where the root LP, current
-    /// node LP, and incumbent all agree, and solve the remaining sub-MIP.
-    fn dins(&mut self, x_lp: &[f64]) -> Result<bool, Error> {
-        if self.opts.internal.heuristic_depth > 0 {
-            return Ok(false);
-        }
+    /// RINS: fix integer variables where the LP solution and incumbent agree.
+    fn rins(&mut self, x_lp: &[f64]) -> Result<bool, Error> {
         let Some(inc) = self.sh.incumbent.lock().unwrap().clone() else { return Ok(false) };
-        let root_x = self.sh.root.lock().unwrap().as_ref().map(|r| r.1.clone());
-        let Some(x_root) = root_x else { return Ok(false) };
-        let mut sub = self.searched_model();
-        let mut fixed = 0;
-        for &j in &self.int_cols {
-            if (x_lp[j] - inc[j]).abs() < 1e-6 && (x_root[j] - inc[j]).abs() < 0.1 {
-                sub.set_bounds(crate::Var(j), inc[j]);
-                fixed += 1;
-            }
-        }
-        if fixed == self.int_cols.len() || (fixed as f64) < 0.25 * self.int_cols.len() as f64 {
-            return Ok(false);
-        }
-        self.sub_mip(sub, 400, 0.02)
+        self.fix_and_sub_mip(0.3, true, 500, |j| ((x_lp[j] - inc[j]).abs() < 1e-6).then_some((inc[j], inc[j])))
+    }
+
+    /// DINS (Ghosh 2007): fix integer variables where root LP, node LP, and incumbent agree.
+    fn dins(&mut self, x_lp: &[f64]) -> Result<bool, Error> {
+        let Some(inc) = self.sh.incumbent.lock().unwrap().clone() else { return Ok(false) };
+        let Some(x_root) = self.sh.root.lock().unwrap().as_ref().map(|r| r.1.clone()) else { return Ok(false) };
+        self.fix_and_sub_mip(0.25, true, 400, |j| {
+            ((x_lp[j] - inc[j]).abs() < 1e-6 && (x_root[j] - inc[j]).abs() < 0.1).then_some((inc[j], inc[j]))
+        })
     }
 
     /// Local Branching (Fischetti & Lodi 2003): restrict search to a small
@@ -3145,47 +3145,38 @@ impl<'a> Worker<'a> {
         Ok(improved)
     }
 
-    /// RENS (Berthold 2014): fix the integer variables that are integral in
-    /// the LP solution, restrict the fractional ones to their rounding
-    /// interval, and solve the resulting sub-MIP.
+    /// RENS (Berthold 2014): fix integral variables and restrict fractional
+    /// ones to their rounding interval.
     fn rens(&mut self, x_lp: &[f64], lb: &[f64], ub: &[f64]) -> Result<bool, Error> {
-        if self.opts.internal.heuristic_depth > 0 {
-            return Ok(false);
-        }
-        let mut sub = self.searched_model();
-        let mut fixed = 0;
-        for &j in &self.int_cols {
+        self.fix_and_sub_mip(0.5, false, 1000, |j| {
             let v = x_lp[j];
             if (v - v.round()).abs() < 1e-6 {
-                sub.set_bounds(crate::Var(j), v.round());
-                fixed += 1;
+                Some((v.round(), v.round()))
             } else {
-                sub.set_bounds(crate::Var(j), (v.floor().max(lb[j]), v.ceil().min(ub[j])));
+                Some((v.floor().max(lb[j]), v.ceil().min(ub[j])))
             }
-        }
-        if (fixed as f64) < 0.5 * self.int_cols.len() as f64 {
-            return Ok(false);
-        }
-        self.sub_mip(sub, 1000, 0.02)
+        })
     }
 
     // ----- branching ----------------------------------------------------------------
 
-    /// A partitioning row `sum x_k = 1` over binaries that contains `j`,
-    /// split into two halves of its free columns, each holding part of the
-    /// LP solution's weight (about half): fixing either half to zero cuts
-    /// off the current LP point. `None` if `j` is in no such row.
-    fn gub_split(&self, j: usize, x: &[f64], lb: &[f64], ub: &[f64]) -> Option<(Vec<usize>, Vec<usize>)> {
+    /// Collect binary set-partitioning rows (`sum x_k = 1`, `>= 3` free vars)
+    /// containing column `j`.
+    fn partitioning_rows_of(&self, j: usize, lb: &[f64], ub: &[f64], max_rows: usize) -> Vec<Vec<usize>> {
         let d = &*self.cur;
         let binary = |k: usize| self.is_int[k] && d.lb[d.m + k] >= 0.0 && d.ub[d.m + k] <= 1.0;
-        let mut best: Option<(Vec<usize>, Vec<usize>)> = None;
+        let mut out = Vec::new();
         for p in d.col_start[j]..d.col_start[j + 1] {
             let i = d.row_idx[p];
-            let c = d.vals[p];
-            if d.lb[i] != d.ub[i] || (d.ub[i] - c).abs() > 1e-9 * c.abs() {
+            let row = d.row_start[i]..d.row_start[i + 1];
+            let len = row.len();
+            if !(3..=400).contains(&len) || d.lb[i] != d.ub[i] || !d.ub[i].is_finite() {
                 continue;
             }
-            let row = d.row_start[i]..d.row_start[i + 1];
+            let c = d.ub[i];
+            if c.abs() < 1e-9 {
+                continue;
+            }
             if !row.clone().all(|q| (d.row_vals[q] - c).abs() <= 1e-9 * c.abs() && binary(d.col_idx[q])) {
                 continue;
             }
@@ -3193,7 +3184,60 @@ impl<'a> Worker<'a> {
             if free.len() < 3 || free.iter().any(|&k| lb[k] > 0.5) {
                 continue;
             }
-            // split at half of the LP weight (in column order)
+            out.push(free);
+            if out.len() >= max_rows {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Plateau branching over binary set-partitioning rows containing `j`:
+    /// tries row-free Ryan-Foster on overlapping pairs first (`R1 △ R2` vs
+    /// `R1 ∩ R2`), then optionally falls back to a GUB half-weight split.
+    fn plateau_split(&self, j: usize, x: &[f64], lb: &[f64], ub: &[f64], allow_gub: bool) -> Option<(Vec<usize>, Vec<usize>)> {
+        let rows_j = self.partitioning_rows_of(j, lb, ub, 16);
+        if rows_j.len() >= 2 {
+            let mut best_rf: Option<(f64, Vec<usize>, Vec<usize>)> = None;
+            for a in 0..rows_j.len() {
+                for b in a + 1..rows_j.len() {
+                    let (r1, r2) = (&rows_j[a], &rows_j[b]);
+                    let mut inter = Vec::new();
+                    let mut symdiff = Vec::new();
+                    for &k in r1 {
+                        if r2.contains(&k) {
+                            inter.push(k);
+                        } else {
+                            symdiff.push(k);
+                        }
+                    }
+                    for &k in r2 {
+                        if !r1.contains(&k) {
+                            symdiff.push(k);
+                        }
+                    }
+                    if inter.len() < 2 || symdiff.len() < 2 {
+                        continue;
+                    }
+                    let w_inter: f64 = inter.iter().map(|&k| x[k]).sum();
+                    if !(0.05..=0.95).contains(&w_inter) {
+                        continue;
+                    }
+                    let balance = (0.5 - w_inter).abs();
+                    if best_rf.as_ref().is_none_or(|b| balance < b.0) {
+                        best_rf = Some((balance, symdiff, inter));
+                    }
+                }
+            }
+            if let Some((_, together_zeros, apart_zeros)) = best_rf {
+                return Some((together_zeros, apart_zeros));
+            }
+        }
+        if !allow_gub {
+            return None;
+        }
+        let mut best_gub: Option<(Vec<usize>, Vec<usize>)> = None;
+        for free in &rows_j {
             let total: f64 = free.iter().map(|&k| x[k]).sum();
             let mut acc = 0.0;
             let mut cut = 0;
@@ -3207,85 +3251,11 @@ impl<'a> Worker<'a> {
             if weight(l) <= 1e-6 || weight(r) <= 1e-6 {
                 continue;
             }
-            // prefer the row with the most free columns
-            if best.as_ref().is_none_or(|b| b.0.len() + b.1.len() < free.len()) {
-                best = Some((l.to_vec(), r.to_vec()));
+            if best_gub.as_ref().is_none_or(|b| b.0.len() + b.1.len() < free.len()) {
+                best_gub = Some((l.to_vec(), r.to_vec()));
             }
         }
-        best
-    }
-
-    /// Row-free Ryan-Foster branching on overlapping binary set-partitioning
-    /// rows `R1` (`sum_{k in R1} x_k = 1`) and `R2` (`sum_{k in R2} x_k = 1`):
-    /// either `R1` and `R2` are covered together (fix `R1 △ R2` to 0) or
-    /// apart (fix `R1 ∩ R2` to 0). Returns `(together_zeros, apart_zeros)`.
-    fn ryan_foster_split(&self, j: usize, x: &[f64], lb: &[f64], ub: &[f64]) -> Option<(Vec<usize>, Vec<usize>)> {
-        let d = &*self.cur;
-        let binary = |k: usize| self.is_int[k] && d.lb[d.m + k] >= 0.0 && d.ub[d.m + k] <= 1.0;
-        let part_row = |i: usize| -> Option<Vec<usize>> {
-            let row = d.row_start[i]..d.row_start[i + 1];
-            let len = row.len();
-            if !(3..=400).contains(&len) || d.lb[i] != d.ub[i] || !d.ub[i].is_finite() {
-                return None;
-            }
-            let c = d.ub[i];
-            if c.abs() < 1e-9 {
-                return None;
-            }
-            if !row.clone().all(|q| (d.row_vals[q] - c).abs() <= 1e-9 * c.abs() && binary(d.col_idx[q])) {
-                return None;
-            }
-            let free: Vec<usize> = row.map(|q| d.col_idx[q]).filter(|&k| lb[k] < ub[k]).collect();
-            if free.len() < 3 || free.iter().any(|&k| lb[k] > 0.5) {
-                return None;
-            }
-            Some(free)
-        };
-        // Collect partitioning rows containing `j` (cap at 16).
-        let mut rows_j: Vec<Vec<usize>> = Vec::new();
-        for p in d.col_start[j]..d.col_start[j + 1] {
-            if let Some(r) = part_row(d.row_idx[p]) {
-                rows_j.push(r);
-                if rows_j.len() >= 16 {
-                    break;
-                }
-            }
-        }
-        if rows_j.len() < 2 {
-            return None;
-        }
-        let mut best: Option<(f64, Vec<usize>, Vec<usize>)> = None;
-        for a in 0..rows_j.len() {
-            for b in a + 1..rows_j.len() {
-                let (r1, r2) = (&rows_j[a], &rows_j[b]);
-                let mut inter = Vec::new();
-                let mut symdiff = Vec::new();
-                for &k in r1 {
-                    if r2.contains(&k) {
-                        inter.push(k);
-                    } else {
-                        symdiff.push(k);
-                    }
-                }
-                for &k in r2 {
-                    if !r1.contains(&k) {
-                        symdiff.push(k);
-                    }
-                }
-                if inter.len() < 2 || symdiff.len() < 2 {
-                    continue;
-                }
-                let w_inter: f64 = inter.iter().map(|&k| x[k]).sum();
-                if !(0.05..=0.95).contains(&w_inter) {
-                    continue;
-                }
-                let balance = (0.5 - w_inter).abs();
-                if best.as_ref().is_none_or(|b| balance < b.0) {
-                    best = Some((balance, symdiff, inter));
-                }
-            }
-        }
-        best.map(|(_, together_zeros, apart_zeros)| (together_zeros, apart_zeros))
+        best_gub
     }
 
     /// The node's LP proved that its subtree is empty: count a cutoff for
@@ -4274,7 +4244,7 @@ impl<'a> Worker<'a> {
         let flat_parent = node.branch.is_some_and(|(_, _, _, parent)| r.obj - parent <= tiny);
         let plateau = flat_sb || flat_parent;
         let gub = if plateau && self.opts.internal.tree.is_none() {
-            self.ryan_foster_split(j, x, lb, ub).or_else(|| if *GUB_BRANCHING { self.gub_split(j, x, lb, ub) } else { None })
+            self.plateau_split(j, x, lb, ub, *GUB_BRANCHING)
         } else {
             None
         };
