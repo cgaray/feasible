@@ -1923,6 +1923,18 @@ impl<'a> Worker<'a> {
         ub: &mut [f64],
         all_rows: bool,
     ) -> Result<(), Option<Vec<u32>>> {
+        self.propagate_ev_from(ix, t, 0, lb, ub, all_rows)
+    }
+
+    fn propagate_ev_from(
+        &self,
+        ix: &mut PropIndex,
+        t: &mut Trail,
+        start_next: usize,
+        lb: &mut [f64],
+        ub: &mut [f64],
+        all_rows: bool,
+    ) -> Result<(), Option<Vec<u32>>> {
         let d = self.data;
         let m = self.m;
         let nl = ix.lin.len();
@@ -1934,7 +1946,7 @@ impl<'a> Worker<'a> {
         }
         let budget = 20 * (m + nl) + 10_000;
         let mut work = 0;
-        let mut next = 0;
+        let mut next = start_next;
         let mut sym_buf: Option<(Vec<f64>, Vec<f64>)> = None;
         loop {
             while next < t.ent.len() {
@@ -3174,6 +3186,8 @@ impl<'a> Worker<'a> {
         let mut evaluated = 0;
         let mut since_improve = 0;
         let mut sb_fixed = false;
+        let mut plb = vec![0.0; self.n];
+        let mut pub_ = vec![0.0; self.n];
         for &(j, _, reliable, ex) in &scored {
             if reliable || over_budget || evaluated >= SB_CANDIDATES || since_improve >= SB_LOOKAHEAD || self.timed_out() {
                 continue;
@@ -3184,36 +3198,49 @@ impl<'a> Worker<'a> {
             let mut gains = [0.0f64; 2];
             let mut lb_gains = [0.0f64; 2];
             for (k, up) in [false, true].into_iter().enumerate() {
-                let (ol, ou) = (lb[j], ub[j]);
+                plb.copy_from_slice(lb);
+                pub_.copy_from_slice(ub);
                 let child_b = if up {
                     let b = x[j].ceil();
-                    lb[j] = b;
+                    plb[j] = b;
                     b
                 } else {
                     let b = x[j].floor();
-                    ub[j] = b;
+                    pub_[j] = b;
                     b
                 };
-                let r = self.lp(lb, ub, Some(basis), Some(sb_iters));
+                // Fast incremental domain propagation on the tentative branch before
+                // spending simplex iterations.
+                let mut sb_t = Trail::default();
+                sb_t.reset(self.n);
+                sb_t.push(j, !up, child_b, Reason::Decision);
+                let mut ix = std::mem::take(&mut self.ix);
+                let prop_ok = self.propagate_ev_from(&mut ix, &mut sb_t, 0, &mut plb, &mut pub_, false).is_ok();
+                self.ix = ix;
+                if !prop_ok {
+                    gains[k] = f64::INFINITY;
+                    lb_gains[k] = f64::INFINITY;
+                    continue;
+                }
+                let r = self.lp(&plb, &pub_, Some(basis), Some(sb_iters));
                 if let Ok(r) = &r {
                     self.sh.sb_iters.fetch_add(r.iterations, AO::Relaxed);
                     // Learn globally valid Farkas conflicts from infeasible strong-branching
-                    // LPs while lb/ub still exactly match self.trail.
+                    // LPs when no extra bounds beyond the branch decision were tightened.
                     if !sb_fixed
                         && !self.trail.last.is_empty()
+                        && sb_t.ent.len() == 1
                         && r.status == LpStatus::Infeasible
                         && let Some(rho) = self.eng.farkas.take()
                     {
                         let prev_lvl = self.trail.cur_level;
                         self.trail.cur_level = self.trail.ent.len();
                         self.trail.push(j, !up, child_b, Reason::Decision);
-                        self.learn_infeasible(&rho, lb, ub);
+                        self.learn_infeasible(&rho, &plb, &pub_);
                         self.trail.pop();
                         self.trail.cur_level = prev_lvl;
                     }
                 }
-                lb[j] = ol;
-                ub[j] = ou;
                 // a failed strong-branching LP just provides no information
                 let Ok(r) = r else {
                     gains[k] = 0.0;
@@ -4164,13 +4191,14 @@ fn resolve<'r>(
             }
         }
     }
+    let mut emitted: Vec<usize> = Vec::new();
     let mut lits: Vec<(u32, bool, f64)> = Vec::new();
     let mut reason = Vec::new();
     for e in (0..t.ent.len()).rev() {
         if !mark[e] {
             continue;
         }
-        let (j, upper, v, ref r, _) = t.ent[e];
+        let (j, upper, _, ref r, _) = t.ent[e];
         // First UIP: when only one marked entry remains in the current decision
         // level, emit its negation directly instead of expanding all the way back
         // to the decisions (yields shorter, stronger clauses).
@@ -4180,9 +4208,8 @@ fn resolve<'r>(
         }
         reason.clear();
         if is_uip || matches!(r, Reason::Decision) {
-            // negation of the bound: x_j >= v + 1 or x_j <= v - 1
-            lits.push(if upper { (j, true, v + 1.0) } else { (j, false, v - 1.0) });
-            if lits.len() > max_len {
+            emitted.push(e);
+            if emitted.len() > max_len * 2 {
                 return None;
             }
             continue;
@@ -4220,10 +4247,51 @@ fn resolve<'r>(
             }
         }
     }
+    // Clause minimization (Sorensson & Biere): drop any emitted literal whose
+    // reason entries are all already implied by other emitted literals.
+    let mut in_clause = vec![false; t.ent.len()];
+    for &e in &emitted {
+        in_clause[e] = true;
+    }
+    let mut keep_lits = Vec::with_capacity(emitted.len());
+    for &e in &emitted {
+        let (j, upper, v, ref r, _) = t.ent[e];
+        let redundant = if matches!(r, Reason::Decision) {
+            false
+        } else {
+            reason.clear();
+            match r {
+                Reason::Decision => unreachable!(),
+                Reason::Row(i, side) => {
+                    let (idx, val) = row(*i as usize);
+                    row_reason(is_int, t, idx, val, *side, j as usize, e as u32, &mut reason);
+                }
+                Reason::Lin(c, side) => row_reason(is_int, t, &c.idx, &c.val, *side, j as usize, e as u32, &mut reason),
+                Reason::Clause(c) => {
+                    for &(k, ge, _) in &c.lits {
+                        if !(k == j && ge != upper) {
+                            let f = t.at(k as usize, ge, e as u32);
+                            if f != NONE {
+                                reason.push(f);
+                            }
+                        }
+                    }
+                }
+            }
+            !reason.is_empty() && reason.iter().all(|&f| in_clause[f as usize])
+        };
+        if !redundant {
+            keep_lits.push(if upper { (j, true, v + 1.0) } else { (j, false, v - 1.0) });
+        }
+    }
+    lits.extend(keep_lits);
     // one literal per column and direction: the weakest (the others imply it)
     lits.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(if a.1 { a.2.total_cmp(&b.2) } else { b.2.total_cmp(&a.2) }));
     lits.dedup_by(|b, a| a.0 == b.0 && a.1 == b.1);
-    (!lits.is_empty()).then_some(Clause { lits })
+    if lits.is_empty() || lits.len() > max_len {
+        return None;
+    }
+    Some(Clause { lits })
 }
 
 /// The LP relaxation is unbounded, so the MIP is either unbounded or
