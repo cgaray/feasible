@@ -3100,6 +3100,79 @@ impl<'a> Worker<'a> {
         best
     }
 
+    /// Row-free Ryan-Foster branching on overlapping binary set-partitioning
+    /// rows `R1` (`sum_{k in R1} x_k = 1`) and `R2` (`sum_{k in R2} x_k = 1`):
+    /// either `R1` and `R2` are covered together (fix `R1 △ R2` to 0) or
+    /// apart (fix `R1 ∩ R2` to 0). Returns `(together_zeros, apart_zeros)`.
+    fn ryan_foster_split(&self, j: usize, x: &[f64], lb: &[f64], ub: &[f64]) -> Option<(Vec<usize>, Vec<usize>)> {
+        let d = &*self.cur;
+        let binary = |k: usize| self.is_int[k] && d.lb[d.m + k] >= 0.0 && d.ub[d.m + k] <= 1.0;
+        let part_row = |i: usize| -> Option<Vec<usize>> {
+            let row = d.row_start[i]..d.row_start[i + 1];
+            let len = row.len();
+            if !(3..=400).contains(&len) || d.lb[i] != d.ub[i] || !d.ub[i].is_finite() {
+                return None;
+            }
+            let c = d.ub[i];
+            if c.abs() < 1e-9 {
+                return None;
+            }
+            if !row.clone().all(|q| (d.row_vals[q] - c).abs() <= 1e-9 * c.abs() && binary(d.col_idx[q])) {
+                return None;
+            }
+            let free: Vec<usize> = row.map(|q| d.col_idx[q]).filter(|&k| lb[k] < ub[k]).collect();
+            if free.len() < 3 || free.iter().any(|&k| lb[k] > 0.5) {
+                return None;
+            }
+            Some(free)
+        };
+        // Collect partitioning rows containing `j` (cap at 16).
+        let mut rows_j: Vec<Vec<usize>> = Vec::new();
+        for p in d.col_start[j]..d.col_start[j + 1] {
+            if let Some(r) = part_row(d.row_idx[p]) {
+                rows_j.push(r);
+                if rows_j.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        if rows_j.len() < 2 {
+            return None;
+        }
+        let mut best: Option<(f64, Vec<usize>, Vec<usize>)> = None;
+        for a in 0..rows_j.len() {
+            for b in a + 1..rows_j.len() {
+                let (r1, r2) = (&rows_j[a], &rows_j[b]);
+                let mut inter = Vec::new();
+                let mut symdiff = Vec::new();
+                for &k in r1 {
+                    if r2.contains(&k) {
+                        inter.push(k);
+                    } else {
+                        symdiff.push(k);
+                    }
+                }
+                for &k in r2 {
+                    if !r1.contains(&k) {
+                        symdiff.push(k);
+                    }
+                }
+                if inter.len() < 2 || symdiff.len() < 2 {
+                    continue;
+                }
+                let w_inter: f64 = inter.iter().map(|&k| x[k]).sum();
+                if !(0.05..=0.95).contains(&w_inter) {
+                    continue;
+                }
+                let balance = (0.5 - w_inter).abs();
+                if best.as_ref().is_none_or(|b| balance < b.0) {
+                    best = Some((balance, symdiff, inter));
+                }
+            }
+        }
+        best.map(|(_, together_zeros, apart_zeros)| (together_zeros, apart_zeros))
+    }
+
     /// The node's LP proved that its subtree is empty: count a cutoff for
     /// the branching that created it.
     fn record_cutoff(&self, node: &Node) {
@@ -4082,7 +4155,11 @@ impl<'a> Worker<'a> {
         // ... or the branching that created this node did not move it
         let flat_parent = node.branch.is_some_and(|(_, _, _, parent)| r.obj - parent <= tiny);
         let plateau = flat_sb || flat_parent;
-        let gub = if plateau && *GUB_BRANCHING { self.gub_split(j, x, lb, ub) } else { None };
+        let gub = if plateau && self.opts.internal.tree.is_none() {
+            self.ryan_foster_split(j, x, lb, ub).or_else(|| if *GUB_BRANCHING { self.gub_split(j, x, lb, ub) } else { None })
+        } else {
+            None
+        };
         let (first, second) = match gub {
             Some((left, right)) => {
                 self.ev(Ev::GubBranched);

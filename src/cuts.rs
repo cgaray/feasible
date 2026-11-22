@@ -1385,6 +1385,156 @@ pub(crate) fn clique_cuts(ct: &CliqueTable, x: &[f64], max_cuts: usize) -> Vec<C
     cuts
 }
 
+/// Shortest odd-hole inequalities `sum_{l in C} l <= (|C| - 1) / 2` over the
+/// binary conflict graph (`CliqueTable`), separated via Dijkstra on the
+/// bipartite double cover (Padberg 1973; Hoffman & Padberg 1993).
+pub(crate) fn odd_hole_cuts(ct: &CliqueTable, x: &[f64], max_cuts: usize) -> Vec<Cut> {
+    if ct.cliques.is_empty() || max_cuts == 0 {
+        return Vec::new();
+    }
+    let nl = ct.lit_cliques.len();
+    let val = |l: usize| if l.is_multiple_of(2) { x[l / 2] } else { 1.0 - x[l / 2] };
+    // Active fractional literals in the conflict graph (capped for speed).
+    let mut active: Vec<usize> =
+        (0..nl).filter(|&l| !ct.lit_cliques[l].is_empty() && (0.01..=0.99).contains(&val(l))).collect();
+    if active.len() < 5 {
+        return Vec::new();
+    }
+    active.sort_by(|&a, &b| val(b).total_cmp(&val(a)));
+    active.truncate(300);
+    let nv = active.len();
+    let mut lit_to_v = vec![usize::MAX; nl];
+    for (v, &l) in active.iter().enumerate() {
+        lit_to_v[l] = v;
+    }
+    // Build adjacency lists on the active subgraph.
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut stamp = vec![0u32; nv];
+    let mut cur = 0u32;
+    for (u, &lu) in active.iter().enumerate() {
+        cur += 1;
+        stamp[u] = cur;
+        for &cid in &ct.lit_cliques[lu] {
+            for &lk in &ct.cliques[cid] {
+                let w = lit_to_v[lk];
+                if w != usize::MAX && stamp[w] != cur && (lu / 2) != (lk / 2) {
+                    stamp[w] = cur;
+                    adj[u].push(w);
+                }
+            }
+        }
+    }
+    if adj.iter().filter(|a| a.len() >= 2).count() < 5 {
+        return Vec::new();
+    }
+    let has_edge = |u: usize, v: usize| -> bool { adj[u].contains(&v) };
+
+    let mut cuts = Vec::new();
+    let mut seen: std::collections::HashSet<Vec<usize>> = std::collections::HashSet::new();
+    let mut dist = vec![f64::INFINITY; 2 * nv];
+    let mut prev = vec![usize::MAX; 2 * nv];
+    let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, usize)>> = std::collections::BinaryHeap::new();
+
+    for s in 0..nv {
+        if adj[s].len() < 2 {
+            continue;
+        }
+        dist.fill(f64::INFINITY);
+        prev.fill(usize::MAX);
+        heap.clear();
+        let src = 2 * s;
+        let dst = 2 * s + 1;
+        dist[src] = 0.0;
+        heap.push(std::cmp::Reverse((0.0f64.to_bits(), src)));
+        let mut found = false;
+        while let Some(std::cmp::Reverse((db, state))) = heap.pop() {
+            let d = f64::from_bits(db);
+            if d > dist[state] || d >= 1.0 - 1e-4 {
+                continue;
+            }
+            if state == dst {
+                found = true;
+                break;
+            }
+            let u = state / 2;
+            let par = state & 1;
+            let vu = val(active[u]);
+            for &w in &adj[u] {
+                let nstate = 2 * w + (par ^ 1);
+                let edge_w = (1.0 - vu - val(active[w])).max(0.0) + 1e-6;
+                let nd = d + edge_w;
+                if nd < dist[nstate] && nd < 1.0 - 1e-4 {
+                    dist[nstate] = nd;
+                    prev[nstate] = state;
+                    heap.push(std::cmp::Reverse((nd.to_bits(), nstate)));
+                }
+            }
+        }
+        if !found {
+            continue;
+        }
+        let mut cyc = Vec::new();
+        let mut cur_s = dst;
+        while cur_s != src && cur_s != usize::MAX {
+            cur_s = prev[cur_s];
+            if cur_s != usize::MAX {
+                cyc.push(cur_s / 2);
+            }
+        }
+        if cyc.len() < 5 || cyc.len().is_multiple_of(2) {
+            continue;
+        }
+        let mut improved = true;
+        while improved && cyc.len() >= 5 {
+            improved = false;
+            let len = cyc.len();
+            'chord: for i in 0..len {
+                for j in i + 2..len {
+                    if i == 0 && j == len - 1 {
+                        continue;
+                    }
+                    if has_edge(cyc[i], cyc[j]) {
+                        let c1: Vec<usize> = cyc[i..=j].to_vec();
+                        let mut c2: Vec<usize> = cyc[j..].to_vec();
+                        c2.extend_from_slice(&cyc[..=i]);
+                        cyc = if c1.len() % 2 == 1 { c1 } else { c2 };
+                        improved = true;
+                        break 'chord;
+                    }
+                }
+            }
+        }
+        if cyc.len() < 5 || cyc.len().is_multiple_of(2) {
+            continue;
+        }
+        let mut lits: Vec<usize> = cyc.iter().map(|&v| active[v]).collect();
+        let mut vars: Vec<usize> = lits.iter().map(|&l| l / 2).collect();
+        vars.sort_unstable();
+        vars.dedup();
+        if vars.len() != lits.len() {
+            continue;
+        }
+        let k = (lits.len() - 1) / 2;
+        let total: f64 = lits.iter().map(|&l| val(l)).sum();
+        if total <= k as f64 + 1e-5 {
+            continue;
+        }
+        lits.sort_unstable();
+        if !seen.insert(lits.clone()) {
+            continue;
+        }
+        let neg = lits.iter().filter(|&&l| l % 2 == 1).count() as f64;
+        let coefs: Vec<(usize, f64)> = lits.iter().map(|&l| (l / 2, if l % 2 == 0 { -1.0 } else { 1.0 })).collect();
+        let efficacy = (total - k as f64) / (lits.len() as f64).sqrt();
+        if efficacy > 1e-4 {
+            cuts.push(Cut { coefs, rhs: neg - k as f64, efficacy, split: None });
+        }
+    }
+    cuts.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
+    cuts.truncate(max_cuts);
+    cuts
+}
+
 /// {0, 1/2}-Chvátal-Gomory cuts (Caprara & Fischetti 1996), separated
 /// heuristically by Gaussian elimination over GF(2) (Koster, Zymolka &
 /// Kutschka 2009). Rows with only integer columns, integral coefficients and
@@ -2637,6 +2787,7 @@ pub(crate) fn separate_global(
     run("cover", &mut || knapsack_cover_cuts_rows(work, &rows[..m0], x, lbm, ubm, cap));
     run("mixedcover", &mut || mixed_cover_cuts_rows(work, &rows[..m0], x, lbm, ubm, cap));
     run("clique", &mut || clique_cuts(&sep.cliques, x, cap));
+    run("oddhole", &mut || odd_hole_cuts(&sep.cliques, x, cap));
     run("implbd", &mut || implied_bound_cuts(&sep.implications, x, lbm, ubm, cap));
     if let Some(net) = &sep.flow {
         run("dicut", &mut || dicut_cuts(net, x, round, cap));
