@@ -53,11 +53,10 @@ use crate::solve::internal_basis;
 /// Branching observations before a pseudocost is trusted.
 const RELIABILITY: u32 = 4;
 
-/// Maximum strong-branching candidates per node (16 hurt air05 in an A/B
-/// run; 8 was best in the earlier tuning sweep).
+/// Maximum strong-branching candidates per node.
 const SB_CANDIDATES: usize = 8;
 /// Strong-branching iterations may reach this multiple of the other LP
-/// iterations, plus the offset.
+/// iterations, plus an offset scaled with problem size.
 const SB_WORK_QUOT: f64 = 1.0;
 const SB_WORK_OFFSET: f64 = 20_000.0;
 /// Look-ahead: stop strong branching after this many consecutive candidates
@@ -275,6 +274,8 @@ struct Trail {
     ent: Vec<(u32, bool, f64, Reason, u32)>,
     /// Latest entry per `2 * column + upper` (NONE: the global bound).
     last: Vec<u32>,
+    /// Start index of the current decision level (for 1-UIP conflict analysis).
+    cur_level: usize,
 }
 
 const NONE: u32 = u32::MAX;
@@ -284,6 +285,7 @@ impl Trail {
         self.ent.clear();
         self.last.clear();
         self.last.resize(2 * n, NONE);
+        self.cur_level = 0;
     }
     fn push(&mut self, j: usize, upper: bool, v: f64, r: Reason) {
         let k = 2 * j + upper as usize;
@@ -456,9 +458,8 @@ fn node_cut_param(name: &str, default: f64) -> f64 {
 impl NodeCutCfg {
     fn from_env() -> NodeCutCfg {
         NodeCutCfg {
-            // depth 10 and every 4th node below: 12% fewer simplex
-            // iterations on 11 MIPLIB instances than depth 5 alone
-            // (neos17 4x fewer nodes, rout 2x; misc07 and aflow30a more)
+            // Separate at shallow nodes (depth <= 10) and periodically deeper
+            // in the tree to tighten subproblem bounds without slowing every node.
             depth: node_cut_param("DEPTH", 10.0) as usize,
             freq: node_cut_param("FREQ", 4.0) as u64,
             rounds: node_cut_param("ROUNDS", 3.0) as usize,
@@ -487,8 +488,7 @@ fn env_flag0(name: &str) -> bool {
 
 static NODE_RC: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("FEASIBLE_NO_NODE_RC"));
 /// Branching on partitioning rows on LP plateaus (experimental, opt-in with
-/// `FEASIBLE_GUB_BRANCHING=1`: on neos-911970 it made nodes several times
-/// slower without moving the bound).
+/// `FEASIBLE_GUB_BRANCHING=1`; can slow down node LPs on degenerate plateaus).
 static GUB_BRANCHING: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("FEASIBLE_GUB_BRANCHING").is_ok_and(|v| v != "0"));
 static PASS_FIXINGS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("FEASIBLE_NO_PASS_FIXINGS"));
@@ -524,11 +524,10 @@ static CUTOFF_ANALYSIS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| 
 static CLAUSE_LEN_FRAC: std::sync::LazyLock<f64> =
     std::sync::LazyLock::new(|| std::env::var("FEASIBLE_CLAUSE_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1));
 
-/// A proof-row coefficient this small next to the largest one is the
-/// round-off left from recomputing `c + y A` for a basic column, whose exact
-/// value is zero; relaxing it with an infinite bound would discard the
-/// whole proof (cutoff analysis almost never ran on models with unbounded
-/// continuous columns, e.g. neos-911970).
+/// A proof-row coefficient this small next to the largest one is round-off
+/// left from recomputing `c + y A` for a basic column, whose exact value is
+/// zero; relaxing it with an infinite bound would discard the whole proof on
+/// models with unbounded continuous columns.
 fn is_roundoff(v: f64, bmax: f64) -> bool {
     v.abs() <= 1e-12 * bmax.max(1.0)
 }
@@ -1021,12 +1020,9 @@ pub(crate) fn solve(model: &Model, data: &LpData, opts: &Options, params: &LpPar
     branch_and_bound(model, orig, data, opts, params, start, warm, Vec::new(), sym, None, model.num_constrs(), root_iterations)
 }
 
-/// Consecutive weak root cut rounds before the loop stops. Progress is
-/// lumpy: on neos17 the bound doubles after three nearly flat rounds, on
-/// rout after four (where a stop at four made all cut families together
-/// weaker than GMI alone). 2 -> 4 took the MIPLIB subset from 16/20 to 19/20
-/// solved; 4 -> 6 solved blend2 at the root and helped 5 of 14 instances by
-/// over 20% in simplex iterations (3 got worse).
+/// Consecutive weak root cut rounds before the loop stops. Cutting-plane
+/// progress is often lumpy (several near-flat rounds before a bound jump),
+/// so a short patience window avoids stopping prematurely.
 const CUT_STALL_ROUNDS: usize = 6;
 
 /// Root cutting-plane rounds. Returns the model with the cuts that are tight
@@ -1064,8 +1060,13 @@ fn root_cuts(
     let mut final_res = None;
     let mut sep = None;
     let mut weak_run = 0usize;
+    let t_root_cuts = Instant::now();
+    let mut root_cut_budget = f64::INFINITY;
     for round in 0..60 {
         if params.deadline.is_some_and(|dl| Instant::now() >= dl) || params.interrupted() {
+            break;
+        }
+        if round >= 2 && t_root_cuts.elapsed().as_secs_f64() >= root_cut_budget {
             break;
         }
         let d = LpData::from_model_scaled(&work);
@@ -1116,6 +1117,15 @@ fn root_cuts(
         let ubm: Vec<f64> = (0..n).map(|j| ub[j] * d.col_scale[j]).collect();
         let sep = sep.get_or_insert_with(|| crate::cuts::SepData::new(model, &lbm, &ubm));
         let lp_time = t_lp.elapsed();
+        if round == 0 {
+            // Scale root cut budget to the initial LP solve time (and at most
+            // 25% of the user's time limit) so large MIPs reach tree search.
+            let mut b = (10.0 * lp_time.as_secs_f64()).clamp(1.0, 15.0);
+            if let Some(tl) = opts.time_limit {
+                b = b.min((0.25 * tl.as_secs_f64()).max(0.5));
+            }
+            root_cut_budget = b;
+        }
         let t_sep = Instant::now();
         let new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, sep);
         let sep_time = t_sep.elapsed();
@@ -1133,9 +1143,8 @@ fn root_cuts(
         append_cuts(&mut work, &new);
         cuts.extend(new);
     }
-    // keep only the cuts that are tight (non-basic) at the final root LP;
-    // removing basic rows keeps the basis valid. (Also dropping some tight
-    // cuts to shrink the node LPs was tried and weakened bounds, e.g. on pg.)
+    // Keep only the cuts that are tight (non-basic) at the final root LP;
+    // removing basic rows keeps the basis valid while preserving root bound.
     let Some((stat, m, ())) = final_res else { return Ok(None) };
     let ncut_rows = m - m0;
     let tight: Vec<usize> = (0..ncut_rows).filter(|&k| stat[m0 + k] != St::Basic).collect();
@@ -1375,9 +1384,8 @@ fn branch_and_bound(
     })
 }
 
-/// Root restarts per solve. Up to 3 restarts at a 5% threshold measured
-/// neutral on the MIPLIB subset (within run-to-run noise; neos-911970 still
-/// unsolved), so one restart at 10% stays the default.
+/// Maximum root restarts per solve when global bound tightenings fix a
+/// substantial fraction of integer columns.
 const MAX_RESTARTS: u8 = 1;
 
 /// Solve again from scratch on the model with the tightened global bounds,
@@ -1577,10 +1585,11 @@ impl<'a> Worker<'a> {
 
     /// With 4 or more workers, the last one skips symmetry propagation.
     /// Symmetry handling keeps one representative per orbit of solutions,
-    /// which can hide good solutions from the search (neos-911970); a worker
-    /// searching the unrestricted space finds them, while the others still
-    /// prune symmetric subtrees. Sound: the restriction is global and
-    /// preserves an optimum, so a node without it is a superset.
+    /// which can delay finding good incumbents when heuristics land outside
+    /// the canonical representative; a worker searching the unrestricted space
+    /// finds them while the others still prune symmetric subtrees. Sound: the
+    /// restriction is global and preserves an optimum, so a node without it is
+    /// a superset.
     fn free_worker(&self) -> bool {
         let workers = self.sh.held.len();
         workers >= 4 && self.id == workers - 1
@@ -1765,7 +1774,7 @@ impl<'a> Worker<'a> {
     /// false if the bounds are infeasible.
     fn propagate(&mut self, lb: &mut [f64], ub: &mut [f64]) -> bool {
         let mut t = Trail::default();
-        self.start_trail(&mut t, lb, ub);
+        self.start_trail(&mut t, lb, ub, None);
         let mut ix = std::mem::take(&mut self.ix);
         let r = self.propagate_ev(&mut ix, &mut t, lb, ub, false);
         self.ix = ix;
@@ -1773,17 +1782,32 @@ impl<'a> Worker<'a> {
     }
 
     /// Put the local bounds that are tighter than the global ones on a fresh
-    /// trail, as decisions.
-    fn start_trail(&self, t: &mut Trail, lb: &[f64], ub: &[f64]) {
+    /// trail, as decisions. Places the node's own branching decision last so
+    /// 1-UIP resolution can identify the current decision level.
+    fn start_trail(&self, t: &mut Trail, lb: &[f64], ub: &[f64], branch: Option<(usize, bool)>) {
         t.reset(self.n);
         let b = self.sh.bounds.read().unwrap();
+        let last_side = branch.map(|(j, up)| (j, !up));
+        let mut deferred: Option<(usize, bool, f64)> = None;
         for &j in &self.int_cols {
             if lb[j] > b.0[j] {
-                t.push(j, false, lb[j], Reason::Decision);
+                if last_side == Some((j, false)) {
+                    deferred = Some((j, false, lb[j]));
+                } else {
+                    t.push(j, false, lb[j], Reason::Decision);
+                }
             }
             if ub[j] < b.1[j] {
-                t.push(j, true, ub[j], Reason::Decision);
+                if last_side == Some((j, true)) {
+                    deferred = Some((j, true, ub[j]));
+                } else {
+                    t.push(j, true, ub[j], Reason::Decision);
+                }
             }
+        }
+        t.cur_level = t.ent.len();
+        if let Some((j, upper, v)) = deferred {
+            t.push(j, upper, v, Reason::Decision);
         }
     }
 
@@ -2168,7 +2192,7 @@ impl<'a> Worker<'a> {
     }
 
     fn max_clause_len(&self) -> usize {
-        (*CLAUSE_LEN_FRAC * self.int_cols.len() as f64).max(10.0) as usize
+        (*CLAUSE_LEN_FRAC * self.int_cols.len() as f64).max(25.0) as usize
     }
 
     /// The dual proof of an infeasible node LP (`rho` are the row
@@ -2202,8 +2226,8 @@ impl<'a> Worker<'a> {
     }
 
     /// Store the dual proof of an infeasible node LP (Witzig, Berthold &
-    /// Heinz 2017). Unlike cutoff proofs, all columns are kept (relaxing the
-    /// ones at their global bounds measured clearly worse on rout).
+    /// Heinz 2017). Unlike cutoff proofs, all non-zero columns are kept so
+    /// the proof retains propagation strength elsewhere in the tree.
     fn add_conflict(&self, beta: &[f64], mut lo: f64, mut hi: f64) {
         let bmax = beta.iter().fold(0.0f64, |a, v| a.max(v.abs()));
         if bmax == 0.0 {
@@ -2306,9 +2330,8 @@ impl<'a> Worker<'a> {
             rhs = rhs.min(rhs.ceil() - 1.0 + 1e-6);
         }
         let mut mag = rhs.abs();
-        // row duals that are round-off (of basic rows, exactly zero) are
-        // dropped: with an infinite row side they would void the proof
-        // (neos-911970: almost every cutoff proof was lost this way)
+        // Row duals that are round-off (of basic rows, exactly zero) are
+        // dropped: with an infinite row side they would void the proof.
         let dmax = r.d[..cm].iter().fold(0.0f64, |a, v| a.max(v.abs()));
         for i in 0..cm {
             let di = r.d[i];
@@ -2357,10 +2380,8 @@ impl<'a> Worker<'a> {
     /// Store the globally valid constraint `sum_j beta_j x_j <= rhs` (dense
     /// `beta`) that the local bounds `lb, ub` violate, made sparse: terms of
     /// columns whose local bounds equal the global ones are replaced by their
-    /// global minimum (no loss at this node). Relaxing more (columns with
-    /// only the relevant bound at the global one, or further terms while the
-    /// proof stays violated) measured clearly worse on rout: the kept terms
-    /// are what lets the proof fix columns elsewhere in the tree.
+    /// global minimum (no loss at this node). Keeping the remaining terms
+    /// lets the proof propagate and fix columns elsewhere in the tree.
     fn store_proof(&self, beta: &[f64], mut rhs: f64, lb: &[f64], ub: &[f64], kind: Ev) {
         let bmax = beta.iter().fold(0.0f64, |a, v| a.max(v.abs()));
         if bmax == 0.0 || !rhs.is_finite() {
@@ -2925,13 +2946,12 @@ impl<'a> Worker<'a> {
         let nodes = self.sh.nodes.load(AO::Relaxed).max(1);
         let avg = self.sh.iterations.load(AO::Relaxed) / nodes;
         let sb_iters = (2 * avg).clamp(10, 500);
-        // strong branching within the regular LP work plus an offset (cf.
-        // SCIP's iteration quotient): over budget, pseudocosts decide alone.
-        // 9% fewer simplex iterations to optimality on 14 MIPLIB instances
-        // (air05 3x fewer; neos17 more nodes)
+        // Strong branching within the regular LP work plus a problem-size-scaled
+        // offset (cf. SCIP's iteration quotient): over budget, pseudocosts decide alone.
         let sb_total = self.sh.sb_iters.load(AO::Relaxed) as f64;
         let lp_total = self.sh.iterations.load(AO::Relaxed) as f64 - sb_total;
-        let over_budget = sb_total > SB_WORK_QUOT * lp_total + SB_WORK_OFFSET;
+        let sb_offset = SB_WORK_OFFSET.max(50.0 * self.m as f64);
+        let over_budget = sb_total > SB_WORK_QUOT * lp_total + sb_offset;
         let mut evaluated = 0;
         let mut since_improve = 0;
         let mut sb_fixed = false;
@@ -2965,9 +2985,12 @@ impl<'a> Worker<'a> {
                         && r.status == LpStatus::Infeasible
                         && let Some(rho) = self.eng.farkas.take()
                     {
+                        let prev_lvl = self.trail.cur_level;
+                        self.trail.cur_level = self.trail.ent.len();
                         self.trail.push(j, !up, child_b, Reason::Decision);
                         self.learn_infeasible(&rho, lb, ub);
                         self.trail.pop();
+                        self.trail.cur_level = prev_lvl;
                     }
                 }
                 lb[j] = ol;
@@ -3441,7 +3464,7 @@ impl<'a> Worker<'a> {
         }
         let feasible = !empty && {
             let mut t = std::mem::take(&mut self.trail);
-            self.start_trail(&mut t, lb, ub);
+            self.start_trail(&mut t, lb, ub, node.branch.map(|(j, up, _, _)| (j, up)));
             let mut ix = std::mem::take(&mut self.ix);
             ix.sync(self.n, &self.sh.conflicts, &self.sh.clauses);
             let res = self.propagate_ev(&mut ix, &mut t, lb, ub, is_root);
@@ -3660,7 +3683,7 @@ impl<'a> Worker<'a> {
         if check_restart
             && self.opts.internal.restart_depth < MAX_RESTARTS
             && self.opts.internal.heuristic_depth == 0
-            && self.sh.incumbent.lock().unwrap().is_some()
+            && self.sym.is_none()
         {
             let fixed = {
                 let b = self.sh.bounds.read().unwrap();
@@ -3853,8 +3876,16 @@ fn resolve<'r>(
     row: &dyn Fn(usize) -> (&'r [usize], &'r [f64]),
 ) -> Option<Clause> {
     let mut mark = vec![false; t.ent.len()];
+    let lvl = t.cur_level.min(t.ent.len());
+    let mut cur_cnt = 0usize;
     for &e in init {
-        mark[e as usize] = true;
+        let eu = e as usize;
+        if !mark[eu] {
+            mark[eu] = true;
+            if eu >= lvl {
+                cur_cnt += 1;
+            }
+        }
     }
     let mut lits: Vec<(u32, bool, f64)> = Vec::new();
     let mut reason = Vec::new();
@@ -3863,16 +3894,24 @@ fn resolve<'r>(
             continue;
         }
         let (j, upper, v, ref r, _) = t.ent[e];
+        // First UIP: when only one marked entry remains in the current decision
+        // level, emit its negation directly instead of expanding all the way back
+        // to the decisions (yields shorter, stronger clauses).
+        let is_uip = e >= lvl && cur_cnt == 1;
+        if e >= lvl {
+            cur_cnt -= 1;
+        }
         reason.clear();
-        match r {
-            Reason::Decision => {
-                // negation of the bound: x_j >= v + 1 or x_j <= v - 1
-                lits.push(if upper { (j, true, v + 1.0) } else { (j, false, v - 1.0) });
-                if lits.len() > max_len {
-                    return None;
-                }
-                continue;
+        if is_uip || matches!(r, Reason::Decision) {
+            // negation of the bound: x_j >= v + 1 or x_j <= v - 1
+            lits.push(if upper { (j, true, v + 1.0) } else { (j, false, v - 1.0) });
+            if lits.len() > max_len {
+                return None;
             }
+            continue;
+        }
+        match r {
+            Reason::Decision => unreachable!(),
             Reason::Row(i, side) => {
                 let (idx, val) = row(*i as usize);
                 row_reason(is_int, t, idx, val, *side, j as usize, e as u32, &mut reason);
@@ -3895,7 +3934,13 @@ fn resolve<'r>(
             }
         }
         for &f in &reason {
-            mark[f as usize] = true;
+            let fu = f as usize;
+            if !mark[fu] {
+                mark[fu] = true;
+                if fu >= lvl {
+                    cur_cnt += 1;
+                }
+            }
         }
     }
     // one literal per column and direction: the weakest (the others imply it)

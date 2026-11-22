@@ -880,11 +880,9 @@ impl LuFactor {
         let r = &self.r;
         ws.upd_work += (r.idx.len() + r.len()) as u64;
         for e in 0..r.len() {
-            let mut dot = 0.0;
             let (s, t) = (r.start[e], r.start[e + 1]);
-            for (&i, &a) in r.idx[s..t].iter().zip(&r.val[s..t]) {
-                dot += a * x.val[i as usize];
-            }
+            // SAFETY: r.idx entries are valid row indices < x.val.len().
+            let dot = unsafe { crate::simd::sparse_dot_u32_unchecked(&r.val[s..t], &r.idx[s..t], &x.val) };
             if dot != 0.0 {
                 let p = r.piv[e];
                 let old = x.val[p];

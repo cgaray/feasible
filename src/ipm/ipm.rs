@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use super::Problem;
 use super::normal::Normal;
+use crate::simd;
 use crate::simplex::LpParams;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +81,7 @@ struct Ipm<'a> {
 }
 
 fn inf_norm(v: &[f64]) -> f64 {
-    v.iter().fold(0.0f64, |a, x| a.max(x.abs()))
+    simd::inf_norm(v)
 }
 
 /// `out = A v` (n -> m).
@@ -152,11 +153,8 @@ impl<'a> Ipm<'a> {
     #[inline]
     fn col_dot(&self, j: usize, v: &[f64]) -> f64 {
         let p = self.p;
-        let mut s = 0.0;
-        for q in p.cp[j]..p.cp[j + 1] {
-            s += p.cv[q] * v[p.ri[q]];
-        }
-        s
+        let (q0, q1) = (p.cp[j], p.cp[j + 1]);
+        simd::sparse_dot_usize(&p.cv[q0..q1], &p.ri[q0..q1], v)
     }
 
     /// Mehrotra-type starting point adapted to bounds.
@@ -388,10 +386,7 @@ impl<'a> Ipm<'a> {
             }
             let mut mu = 0.0;
             let mut pobj = 0.0;
-            let mut dobj = 0.0;
-            for i in 0..m {
-                dobj += p.b[i] * self.y[i];
-            }
+            let mut dobj = simd::dot(&p.b, &self.y);
             for j in 0..n {
                 rc[j] = p.c[j] - self.col_dot(j, &self.y) - self.zl[j] + self.zu[j];
                 pobj += p.c[j] * self.x[j];

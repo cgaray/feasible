@@ -42,10 +42,9 @@ const NNZ_PER_THREAD: usize = 50_000;
 /// Default thread cap: the kernels are memory bound, and every iteration
 /// has two fork–join barriers, which suffer badly from oversubscription.
 const MAX_THREADS: usize = 8;
-/// Relative KKT tolerance at which PDHG hands over to crossover. The
-/// crossover and simplex clean-up make the final answer exact anyway; on
-/// the Kennington / MIPLIB-relaxation set 1e-6 needed 15–80% fewer PDHG
-/// iterations than 1e-8 without making the crossover noticeably longer.
+/// Relative KKT tolerance at which PDHG hands over to crossover. Crossover
+/// and simplex clean-up make the final solution exact, so stopping PDHG at
+/// 1e-6 saves substantial first-order iterations without lengthening crossover.
 const EPS: f64 = 1e-6;
 
 fn env_f64(name: &str) -> Option<f64> {

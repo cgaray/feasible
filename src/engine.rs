@@ -294,11 +294,8 @@ fn dot_col(data: &LpData, rho: &[f64], k: usize) -> f64 {
         rho[k]
     } else {
         let j = k - m;
-        let mut s = 0.0;
-        for p in data.col_start[j]..data.col_start[j + 1] {
-            s -= rho[data.row_idx[p]] * data.vals[p];
-        }
-        s
+        let (s, e) = (data.col_start[j], data.col_start[j + 1]);
+        -crate::simd::sparse_dot_usize(&data.vals[s..e], &data.row_idx[s..e], rho)
     }
 }
 
@@ -1156,7 +1153,7 @@ impl<'a, F: Factor> Engine<'a, F> {
     }
 
     fn objective(&self) -> f64 {
-        (0..self.nt).map(|k| self.cost[k] * self.x[k]).sum()
+        crate::simd::dot(&self.cost[..self.nt], &self.x[..self.nt])
     }
 
     fn primal_infeasible(&self, k: usize) -> f64 {
@@ -1710,14 +1707,8 @@ impl<'a, F: Factor> Engine<'a, F> {
                 let (col, x, head) = (&self.col, &mut self.x, &self.head);
                 col.for_each(|i, v| x[head[i]] -= v * dq);
                 self.inf_ok = false;
-                let (col, tau, w) = (&self.col, &self.tau, &mut self.w);
-                col.for_each(|i, a| {
-                    if i != p {
-                        let ratio = a / alpha_c;
-                        let nw = w[i] - 2.0 * ratio * tau.val[i] + ratio * ratio * wp;
-                        w[i] = nw.max(1e-4);
-                    }
-                });
+                // w[p] is overwritten immediately below; branchless SIMD update over all m rows.
+                crate::simd::dse_update_dense(&mut self.w, &self.col.val, &self.tau.val, 1.0 / alpha_c, wp);
             }
             self.x[q] += dq;
 

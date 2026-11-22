@@ -49,6 +49,7 @@ mod mip_presolve;
 mod model;
 mod pdlp;
 mod presolve;
+mod simd;
 mod simplex;
 mod solution;
 mod solve;

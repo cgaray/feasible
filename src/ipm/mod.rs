@@ -202,9 +202,8 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
         eprintln!("ipm: {:?} after {} iterations, {:.3}s", res.status, res.iterations, start.elapsed().as_secs_f64());
     }
     if res.status == ipm::Status::Abandoned {
-        // Racing: step aside and leave the machine to the simplex. (Handing
-        // the slot to PDLP was measured ~50% slower on cuanza/neos-631710:
-        // both methods are memory bound and starve each other.)
+        // Racing: step aside and leave memory bandwidth to simplex rather than
+        // launching PDLP, which is also memory-bound and competes for bandwidth.
         return Err(crate::Error::Numerical("barrier abandoned: normal-equations factor too large".into()));
     }
     if res.status == ipm::Status::TimeLimit {

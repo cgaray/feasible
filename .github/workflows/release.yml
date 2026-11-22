@@ -72,6 +72,7 @@ jobs:
   release:
     needs: archives
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write   # create the GitHub release
     steps:
@@ -90,6 +91,7 @@ jobs:
   publish:
     needs: test
     runs-on: ubuntu-latest
+    environment: release
     env:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:

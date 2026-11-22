@@ -388,10 +388,10 @@ impl Work {
                         queue.push(r);
                     }
                 }
-                // the probing budget also bounds a single probe: on unbounded
-                // columns propagation can creep a bound by tiny steps for
-                // ever (neos-5107597-kakapo grew to 22 GB); stopping early
-                // only derives fewer bounds
+                // The probing budget also bounds a single probe: on unbounded
+                // columns propagation can creep a bound by tiny steps
+                // indefinitely, causing unbounded trail growth; stopping early
+                // simply derives fewer bounds.
                 results[v] = self.propagate(lb, ub, &mut queue, &mut in_queue, Some(ch), &mut work, work_limit);
             }
             let mut fixed_to = None;

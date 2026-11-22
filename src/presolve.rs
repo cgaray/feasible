@@ -1302,9 +1302,8 @@ pub(crate) fn presolve(model: &Model) -> Option<Presolved> {
     }
     let t0 = std::time::Instant::now();
     // Dependent equations only for LPs: on MIPs a dropped (dependent) flow
-    // conservation row breaks the network structure the cut separators
-    // look for and opens further aggregations (n5-3, fiber and misc07 got
-    // 2x-10x slower in the measurements).
+    // conservation row can break network structure needed by cut separators
+    // and trigger harmful fill-in aggregations.
     let mut dependent_done = w.integer.iter().any(|&b| b);
     let mut sparsify_done = false;
     for _ in 0..200 {

@@ -47,8 +47,8 @@ pub(crate) fn gomory_cuts(
     all_lb[m..].copy_from_slice(lb);
     all_ub[m..].copy_from_slice(ub);
     let mut cuts = gmi_from_engine(&mut eng, data, &all_lb, &all_ub, is_int, x_model, max_cuts);
-    // opt-in: stronger root bounds on rout (987.8 vs 982.2) and misc07, but
-    // no gain in total work on the MIPLIB subset, and aflow30a stalls
+    // Opt-in tableau c-MIR: can strengthen bounds on some models at the cost
+    // of denser cuts and slower LP re-solves.
     if family_enabled("tmir") && std::env::var("FEASIBLE_TABLEAU_MIR").is_ok_and(|v| v != "0") {
         cuts.extend(tmir_from_engine(&mut eng, data, &all_lb, &all_ub, is_int, x_model, max_cuts));
     }
@@ -2320,8 +2320,7 @@ pub(crate) fn cutset_mir_cuts(
 /// lambda - w(T)` for the uncovered items `T`. Other columns are relaxed by
 /// their bounds; the cover is grown by decreasing LP value and the most
 /// violated prefix is kept. The items outside the cover are then lifted
-/// (their exact single-item lifting coefficients; checked by brute force):
-/// on neos-911970 the root bound rises from 51.97 to 52.32.
+/// with exact single-item lifting coefficients.
 #[cfg(test)]
 pub(crate) fn mixed_cover_cuts(
     model: &crate::Model,

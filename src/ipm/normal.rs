@@ -10,6 +10,7 @@
 
 use super::Problem;
 use super::chol::{Factor, Symbolic};
+use crate::simd;
 
 pub(crate) struct Normal {
     m: usize,
@@ -33,21 +34,6 @@ pub(crate) struct Normal {
     iperm: Vec<usize>,
 }
 
-/// Infinity norm that propagates `NaN` instead of masking it via `0.0.max(NaN)`.
-fn inf_norm(v: &[f64]) -> f64 {
-    let mut m = 0.0f64;
-    for &x in v {
-        let a = x.abs();
-        if a.is_nan() {
-            return f64::NAN;
-        }
-        if a > m {
-            m = a;
-        }
-    }
-    m
-}
-
 /// Apply the preconditioner: `x = P^{-1} r` (original indexing).
 #[allow(clippy::too_many_arguments)]
 fn precond_apply(
@@ -68,7 +54,7 @@ fn precond_apply(
     fac.forward(tmp);
     if k > 0 {
         for c in 0..k {
-            t[c] = v[c * m..(c + 1) * m].iter().zip(tmp.iter()).map(|(a, b)| a * b).sum();
+            t[c] = simd::dot(&v[c * m..(c + 1) * m], tmp);
         }
         // solve S S^T s = t
         for j in 0..k {
@@ -79,18 +65,13 @@ fn precond_apply(
             t[j] = val / s[j + j * k];
         }
         for j in (0..k).rev() {
-            let mut val = t[j];
-            for i in j + 1..k {
-                val -= s[i + j * k] * t[i];
-            }
+            let val = t[j] - simd::dot(&s[j + 1 + j * k..k + j * k], &t[j + 1..k]);
             t[j] = val / s[j + j * k];
         }
         for c in 0..k {
             let tc = t[c];
             if tc != 0.0 {
-                for (zi, vi) in tmp.iter_mut().zip(&v[c * m..(c + 1) * m]) {
-                    *zi -= vi * tc;
-                }
+                simd::axpy_sub(tmp, tc, &v[c * m..(c + 1) * m]);
             }
         }
     }
@@ -103,14 +84,11 @@ fn precond_apply(
 /// `out = (A Theta A^T + delta I) v`.
 fn apply_normal(delta: f64, p: &Problem, theta: &[f64], v: &[f64], out: &mut [f64], w: &mut [f64]) {
     for j in 0..p.n {
-        let mut s = 0.0;
-        for q in p.cp[j]..p.cp[j + 1] {
-            s += p.cv[q] * v[p.ri[q]];
-        }
-        w[j] = s * theta[j];
+        let (q0, q1) = (p.cp[j], p.cp[j + 1]);
+        w[j] = simd::sparse_dot_usize(&p.cv[q0..q1], &p.ri[q0..q1], v) * theta[j];
     }
-    for i in 0..p.m {
-        out[i] = delta * v[i];
+    for (oi, &vi) in out.iter_mut().zip(v) {
+        *oi = delta * vi;
     }
     for j in 0..p.n {
         let s = w[j];
@@ -270,16 +248,17 @@ impl Normal {
             }
             // dense Cholesky (SPD: I + V^T V)
             for j in 0..k {
+                let (prev, cur) = s.split_at_mut(j * k);
+                let colj = &mut cur[..k];
                 for t in 0..j {
-                    let ljt = s[j + t * k];
-                    for i in j..k {
-                        s[i + j * k] -= s[i + t * k] * ljt;
+                    let colt = &prev[t * k..(t + 1) * k];
+                    let ljt = colt[j];
+                    if ljt != 0.0 {
+                        simd::axpy_sub(&mut colj[j..k], ljt, &colt[j..k]);
                     }
                 }
-                let d = s[j + j * k].max(1e-300).sqrt();
-                for i in j..k {
-                    s[i + j * k] /= d;
-                }
+                let d = colj[j].max(1e-300).sqrt();
+                simd::scale(&mut colj[j..k], 1.0 / d);
             }
         }
     }
@@ -289,7 +268,7 @@ impl Normal {
     pub fn solve(&mut self, p: &Problem, theta: &[f64], b: &[f64], x: &mut [f64]) -> f64 {
         let m = self.m;
         let k = self.dense.len();
-        let bnorm = inf_norm(b);
+        let bnorm = simd::inf_norm(b);
         if !bnorm.is_finite() {
             return f64::NAN;
         }
@@ -303,7 +282,7 @@ impl Normal {
             self.r[i] = b[i] - self.q[i];
         }
         let tol = 1e-12 * bnorm;
-        let mut rn = inf_norm(&self.r);
+        let mut rn = simd::inf_norm(&self.r);
         let maxit = 4 + k.min(50);
         if rn <= tol {
             return rn / bnorm;
@@ -312,19 +291,17 @@ impl Normal {
         let mut best_rn = rn;
         precond_apply(m, &self.perm, &self.fac, k, &self.v, &self.s, &mut self.tmp, &mut self.t, &self.r, &mut self.z);
         self.d.copy_from_slice(&self.z);
-        let mut rz: f64 = self.r.iter().zip(&self.z).map(|(a, b)| a * b).sum();
+        let mut rz = simd::dot(&self.r, &self.z);
         for _ in 0..maxit {
             apply_normal(self.delta, p, theta, &self.d, &mut self.q, &mut self.wn);
-            let dq: f64 = self.d.iter().zip(&self.q).map(|(a, b)| a * b).sum();
+            let dq = simd::dot(&self.d, &self.q);
             if !(dq > 0.0) || !(rz > 0.0) {
                 break;
             }
             let alpha = rz / dq;
-            for i in 0..m {
-                x[i] += alpha * self.d[i];
-                self.r[i] -= alpha * self.q[i];
-            }
-            rn = inf_norm(&self.r);
+            simd::axpy(x, alpha, &self.d);
+            simd::axpy_sub(&mut self.r, alpha, &self.q);
+            rn = simd::inf_norm(&self.r);
             if rn < best_rn {
                 best_rn = rn;
                 self.best.copy_from_slice(x);
@@ -333,12 +310,10 @@ impl Normal {
                 break;
             }
             precond_apply(m, &self.perm, &self.fac, k, &self.v, &self.s, &mut self.tmp, &mut self.t, &self.r, &mut self.z);
-            let rz2: f64 = self.r.iter().zip(&self.z).map(|(a, b)| a * b).sum();
+            let rz2 = simd::dot(&self.r, &self.z);
             let beta = rz2 / rz;
             rz = rz2;
-            for i in 0..m {
-                self.d[i] = self.z[i] + beta * self.d[i];
-            }
+            simd::xpay(&mut self.d, beta, &self.z);
         }
         if !(rn <= best_rn) {
             x.copy_from_slice(&self.best);

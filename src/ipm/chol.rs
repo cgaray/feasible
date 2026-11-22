@@ -465,9 +465,7 @@ impl Factor {
                 let v = y[f + c] / col[c];
                 y[f + c] = v;
                 if v != 0.0 {
-                    for r in c + 1..nc {
-                        y[f + r] -= col[r] * v;
-                    }
+                    crate::simd::axpy_sub(&mut y[f + c + 1..f + nc], v, &col[c + 1..nc]);
                     for r in nc..nr {
                         y[rows[r]] -= col[r] * v;
                     }
@@ -488,13 +486,8 @@ impl Factor {
             let block = &self.val[sym.val_ptr[s]..sym.val_ptr[s] + nr * nc];
             for c in (0..nc).rev() {
                 let col = &block[c * nr..(c + 1) * nr];
-                let mut v = y[f + c];
-                for r in c + 1..nc {
-                    v -= col[r] * y[f + r];
-                }
-                for r in nc..nr {
-                    v -= col[r] * y[rows[r]];
-                }
+                let mut v = y[f + c] - crate::simd::dot(&col[c + 1..nc], &y[f + c + 1..f + nc]);
+                v -= crate::simd::sparse_dot_usize(&col[nc..nr], &rows[nc..nr], y);
                 y[f + c] = v / col[c];
             }
         }
@@ -521,9 +514,7 @@ fn factor_block(block: &mut [f64], nr: usize, nc: usize, diag0: &[f64], tol: f64
                 let colk = &prev[k * nr..(k + 1) * nr];
                 let ljk = colk[j];
                 if ljk != 0.0 {
-                    for i in j..nr {
-                        colj[i] -= ljk * colk[i];
-                    }
+                    crate::simd::axpy_sub(&mut colj[j..nr], ljk, &colk[j..nr]);
                 }
             }
             let mut d = colj[j];
@@ -534,9 +525,7 @@ fn factor_block(block: &mut [f64], nr: usize, nc: usize, diag0: &[f64], tol: f64
             let d = d.sqrt();
             colj[j] = d;
             let inv = 1.0 / d;
-            for i in j + 1..nr {
-                colj[i] *= inv;
-            }
+            crate::simd::scale(&mut colj[j + 1..nr], inv);
         }
         c0 = c1;
     }

@@ -2,7 +2,7 @@
 # Fast checks on every commit (enable once per clone with
 # `git config core.hooksPath .githooks`). CI runs the same commands, so a
 # passing hook means those CI checks pass too. Skip once with --no-verify.
-set -e
+set -eu
 
 if ! cargo fmt --all --check >/dev/null 2>&1; then
     echo "pre-commit: code is not formatted; run: cargo fmt --all" >&2

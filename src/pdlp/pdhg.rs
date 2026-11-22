@@ -257,22 +257,8 @@ pub(crate) struct Output {
 #[inline(always)]
 fn sparse_dot(vals: &[f64], idx: &[u32], v: &[f64]) -> f64 {
     debug_assert_eq!(vals.len(), idx.len());
-    let n = vals.len().min(idx.len());
-    let (mut s0, mut s1) = (0.0, 0.0);
-    let mut q = 0;
-    while q + 1 < n {
-        // SAFETY: q + 1 < n <= len of both; indices are row/column numbers
-        // of the matrix, which is `v.len()` long in that dimension
-        unsafe {
-            s0 += vals.get_unchecked(q) * v.get_unchecked(*idx.get_unchecked(q) as usize);
-            s1 += vals.get_unchecked(q + 1) * v.get_unchecked(*idx.get_unchecked(q + 1) as usize);
-        }
-        q += 2;
-    }
-    if q < n {
-        s0 += vals[q] * v[idx[q] as usize];
-    }
-    s0 + s1
+    // SAFETY: indices are row/column numbers of the matrix, which is `v.len()` long.
+    unsafe { crate::simd::sparse_dot_u32_unchecked(vals, idx, v) }
 }
 
 const PAD: usize = 16; // f64 slots per thread for reductions (128 bytes)
@@ -428,15 +414,13 @@ impl<'a, 'p> Solver<'a, 'p> {
         let mut w = vec![0.0; m];
         let mut lam = 0.0f64;
         for it in 0..64 {
-            let nv = v.iter().map(|a| a * a).sum::<f64>().sqrt();
+            let nv = crate::simd::norm_sq(&v).sqrt();
             if nv == 0.0 {
                 return 1.0;
             }
-            for a in v.iter_mut() {
-                *a /= nv;
-            }
+            crate::simd::scale(&mut v, 1.0 / nv);
             self.mul_k(&v, &mut w);
-            let l = w.iter().map(|a| a * a).sum::<f64>();
+            let l = crate::simd::norm_sq(&w);
             self.mul_kt(&w, &mut v);
             if it > 8 && (l - lam).abs() <= 1e-6 * l {
                 lam = l;
@@ -556,8 +540,8 @@ impl<'a, 'p> Solver<'a, 'p> {
             }
             if restart {
                 // primal weight from the movement since the last restart
-                let dx = self.xh.iter().zip(&self.x0).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
-                let dy = self.yh.iter().zip(&self.y0).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
+                let dx = crate::simd::dist_sq(&self.xh, &self.x0).sqrt();
+                let dy = crate::simd::dist_sq(&self.yh, &self.y0).sqrt();
                 if dx > 1e-10 && dy > 1e-10 {
                     let theta = set.theta;
                     self.omega = (theta * (dy / dx).ln() + (1.0 - theta) * self.omega.ln()).exp().clamp(1e-6, 1e6);
@@ -631,27 +615,31 @@ impl<'a, 'p> Solver<'a, 'p> {
         let red = SyncPtr::new(&mut self.red);
         let (xh, y, ax, y0, ax0) = (&self.xh, &self.y, &self.ax, &self.y0, &self.ax0);
         let inv_sigma = 1.0 / sigma;
+        let c1 = wk * (1.0 + g);
+        let c2 = wk * g;
+        let c3 = 1.0 - wk;
         self.pool.run(&|t| {
             let (a, b) = (cuts[t], cuts[t + 1]);
             let (yh, axh, yn, axn) = unsafe { (yh.slice(a, b), axh.slice(a, b), yn.slice(a, b), axn.slice(a, b)) };
+            let (y_s, ax_s, y0_s, ax0_s, lc_s, uc_s) = (&y[a..b], &ax[a..b], &y0[a..b], &ax0[a..b], &p.lc[a..b], &p.uc[a..b]);
             let (mut dy2, mut cross) = (0.0, 0.0);
-            for i in a..b {
+            for (o, i) in (a..b).enumerate() {
                 let (q0, q1) = (p.rp[i], p.rp[i + 1]);
                 let s = sparse_dot(&p.rv[q0..q1], &p.ci[q0..q1], xh);
-                let yi = y[i];
-                let abar = 2.0 * s - ax[i];
+                let yi = y_s[o];
+                let axi = ax_s[o];
+                let abar = 2.0 * s - axi;
                 let w = abar - yi * inv_sigma;
-                let pr = w.clamp(p.lc[i], p.uc[i]);
+                let pr = w.clamp(lc_s[o], uc_s[o]);
                 // exact zero when the projection is inactive; sign-feasible always
                 let yhi = sigma * (pr - w);
                 let dy = yi - yhi;
-                dy2 += dy * dy;
-                cross += dy * (ax[i] - s);
-                let o = i - a;
+                dy2 = dy.mul_add(dy, dy2);
+                cross = dy.mul_add(axi - s, cross);
                 yh[o] = yhi;
                 axh[o] = s;
-                yn[o] = wk * ((1.0 + g) * yhi - g * yi) + (1.0 - wk) * y0[i];
-                axn[o] = wk * ((1.0 + g) * s - g * ax[i]) + (1.0 - wk) * ax0[i];
+                yn[o] = c1.mul_add(yhi, c3.mul_add(y0_s[o], -(c2 * yi)));
+                axn[o] = c1.mul_add(s, c3.mul_add(ax0_s[o], -(c2 * axi)));
             }
             let r = unsafe { red.slice(t * PAD, t * PAD + 3) };
             r[0] = dy2;
@@ -670,22 +658,27 @@ impl<'a, 'p> Solver<'a, 'p> {
             (SyncPtr::new(&mut self.xh), SyncPtr::new(&mut self.atyh), SyncPtr::new(&mut self.xn), SyncPtr::new(&mut self.atyn));
         let red = SyncPtr::new(&mut self.red);
         let (yh, x, aty, x0, aty0) = (&self.yh, &self.x, &self.aty, &self.x0, &self.aty0);
+        let c1 = wk * (1.0 + g);
+        let c2 = wk * g;
+        let c3 = 1.0 - wk;
         self.pool.run(&|t| {
             let (a, b) = (cuts[t], cuts[t + 1]);
             let (xh, atyh, xn, atyn) = unsafe { (xh.slice(a, b), atyh.slice(a, b), xn.slice(a, b), atyn.slice(a, b)) };
+            let (x_s, aty_s, x0_s, aty0_s, c_s, l_s, u_s) =
+                (&x[a..b], &aty[a..b], &x0[a..b], &aty0[a..b], &p.c[a..b], &p.l[a..b], &p.u[a..b]);
             let mut dx2 = 0.0;
-            for j in a..b {
+            for (o, j) in (a..b).enumerate() {
                 let (q0, q1) = (p.cp[j], p.cp[j + 1]);
                 let s = sparse_dot(&p.cv[q0..q1], &p.ri[q0..q1], yh);
-                let o = j - a;
                 atyh[o] = s;
-                let xnew = wk * ((1.0 + g) * xh[o] - g * x[j]) + (1.0 - wk) * x0[j];
-                let anew = wk * ((1.0 + g) * s - g * aty[j]) + (1.0 - wk) * aty0[j];
+                let xnew = c1.mul_add(xh[o], c3.mul_add(x0_s[o], -(c2 * x_s[o])));
+                let anew = c1.mul_add(s, c3.mul_add(aty0_s[o], -(c2 * aty_s[o])));
                 xn[o] = xnew;
                 atyn[o] = anew;
-                let v = (xnew - tau * (p.c[j] - anew)).clamp(p.l[j], p.u[j]);
+                let v = (xnew - tau * (c_s[o] - anew)).clamp(l_s[o], u_s[o]);
                 xh[o] = v;
-                dx2 += (xnew - v) * (xnew - v);
+                let d = xnew - v;
+                dx2 = d.mul_add(d, dx2);
             }
             let r = unsafe { red.slice(t * PAD, t * PAD + 1) };
             r[0] = dx2;
@@ -699,16 +692,19 @@ impl<'a, 'p> Solver<'a, 'p> {
         let cuts = &self.ccuts;
         let (atyh, xn, atyn) = (SyncPtr::new(&mut self.atyh), SyncPtr::new(&mut self.xn), SyncPtr::new(&mut self.atyn));
         let (yh, xh, x, aty, x0, aty0) = (&self.yh, &self.xh, &self.x, &self.aty, &self.x0, &self.aty0);
+        let c1 = wk * (1.0 + g);
+        let c2 = wk * g;
+        let c3 = 1.0 - wk;
         self.pool.run(&|t| {
             let (a, b) = (cuts[t], cuts[t + 1]);
             let (atyh, xn, atyn) = unsafe { (atyh.slice(a, b), xn.slice(a, b), atyn.slice(a, b)) };
-            for j in a..b {
+            let (xh_s, x_s, aty_s, x0_s, aty0_s) = (&xh[a..b], &x[a..b], &aty[a..b], &x0[a..b], &aty0[a..b]);
+            for (o, j) in (a..b).enumerate() {
                 let (q0, q1) = (p.cp[j], p.cp[j + 1]);
                 let s = sparse_dot(&p.cv[q0..q1], &p.ri[q0..q1], yh);
-                let o = j - a;
                 atyh[o] = s;
-                xn[o] = wk * ((1.0 + g) * xh[j] - g * x[j]) + (1.0 - wk) * x0[j];
-                atyn[o] = wk * ((1.0 + g) * s - g * aty[j]) + (1.0 - wk) * aty0[j];
+                xn[o] = c1.mul_add(xh_s[o], c3.mul_add(x0_s[o], -(c2 * x_s[o])));
+                atyn[o] = c1.mul_add(s, c3.mul_add(aty0_s[o], -(c2 * aty_s[o])));
             }
         });
     }
