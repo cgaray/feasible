@@ -41,6 +41,7 @@ mod fj;
 mod iis;
 pub mod io;
 mod ipm;
+mod lattice;
 mod lpdata;
 #[allow(dead_code)]
 mod lu;

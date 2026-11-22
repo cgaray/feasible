@@ -100,7 +100,7 @@ fn lattice_infeasible(model: &Model) -> bool {
             rows[i].push((j, a));
         }
     }
-    rows.iter().zip(&model.rows).any(|(row, r)| {
+    let single_row = rows.iter().zip(&model.rows).any(|(row, r)| {
         if r.lb != r.ub || !integral(r.lb) || row.is_empty() {
             return false;
         }
@@ -112,7 +112,8 @@ fn lattice_infeasible(model: &Model) -> bool {
             g = gcd(g, a.abs() as u64);
         }
         g > 1 && !(r.lb.abs() as u64).is_multiple_of(g)
-    })
+    });
+    single_row || crate::lattice::diophantine_infeasible(model)
 }
 
 /// Maximum number of stored conflict constraints.
