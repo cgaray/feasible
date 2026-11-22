@@ -1019,7 +1019,6 @@ pub(crate) fn solve(model: &Model, data: &LpData, opts: &Options, params: &LpPar
     let model = implied.as_ref().unwrap_or(model);
     let data = implied_data.as_ref().unwrap_or(data);
     if opts.cuts
-        && data.c.iter().any(|&c| c != 0.0)
         && let Some((work, basis, pool, sep)) = root_cuts(model, opts, params, &mut root_iterations)?
     {
         let wdata = LpData::from_model_scaled(&work);
@@ -1046,6 +1045,8 @@ fn root_cuts(
     iterations: &mut u64,
 ) -> Result<Option<(Model, Option<Vec<St>>, Vec<crate::cuts::Cut>, Option<crate::cuts::SepData>)>, Error> {
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
+    let obj_vec: Vec<f64> = model.cols.iter().map(|c| c.obj).collect();
+    let zero_obj = obj_vec.iter().all(|&c| c == 0.0);
     let m0 = model.num_constrs();
     let n = model.num_vars();
     let mut cuts: Vec<crate::cuts::Cut> = Vec::new();
@@ -1113,12 +1114,15 @@ fn root_cuts(
         }
         // stop when the last few rounds contributed little to the total progress
         let weak = gain <= 0.001 * total.max(1e-9 * (1.0 + obj.abs()));
-        // With no progress at all yet (degenerate root LPs), keep separating
-        // for a while: the bound often moves only after several rounds.
-        let patience = 10;
+        // With no progress at all yet (degenerate or zero-objective root LPs),
+        // keep separating for a short patience window.
+        let patience = if zero_obj { 4 } else { 10 };
         let stalled_from_start = total <= 1e-9 * (1.0 + obj.abs());
         weak_run = if weak { weak_run + 1 } else { 0 };
         if round >= 2 && weak_run >= CUT_STALL_ROUNDS && (!stalled_from_start || round >= patience) {
+            break;
+        }
+        if zero_obj && round >= patience {
             break;
         }
         last_obj = obj;
@@ -1139,7 +1143,7 @@ fn root_cuts(
         let t_sep = Instant::now();
         let new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, sep);
         let sep_time = t_sep.elapsed();
-        let new = crate::cuts::select(new, n, model.num_nonzeros(), 300);
+        let new = crate::cuts::select(new, n, model.num_nonzeros(), 300, &obj_vec, &is_int, None, 0.90);
         if new.is_empty() {
             break;
         }
@@ -1212,10 +1216,7 @@ fn branch_and_bound(
     let params = &node_params;
     // Separation at tree nodes (globally valid families, global bounds).
     let cut_cfg = NodeCutCfg::from_env();
-    let node_cuts = opts.cuts
-        && opts.internal.heuristic_depth == 0
-        && (cut_cfg.depth > 0 || cut_cfg.freq > 0)
-        && data.c.iter().any(|&c| c != 0.0);
+    let node_cuts = opts.cuts && opts.internal.heuristic_depth == 0 && (cut_cfg.depth > 0 || cut_cfg.freq > 0);
     let sep = node_cuts.then(|| {
         sep.unwrap_or_else(|| {
             let lbm: Vec<f64> = (0..n).map(|j| glb_root[j] * data.col_scale[j]).collect();
@@ -3401,7 +3402,20 @@ impl<'a> Worker<'a> {
                 }
                 new.extend(crate::cuts::gmi_from_engine(&mut self.eng, &cur, &clb, &cub, &self.c.is_int, &xm, 100));
             }
-            let new = crate::cuts::select(new, n, self.model.num_nonzeros(), cfg.max_add);
+            let obj_vec: Vec<f64> = self.model.cols.iter().map(|c| c.obj).collect();
+            let inc_dir: Option<Vec<f64>> = self.sh.incumbent.lock().unwrap().as_ref().map(|inc| {
+                (0..n).map(|j| inc[j] * self.data.col_scale[j] - xm[j]).collect()
+            });
+            let new = crate::cuts::select(
+                new,
+                n,
+                self.model.num_nonzeros(),
+                cfg.max_add,
+                &obj_vec,
+                &self.is_int,
+                inc_dir.as_deref(),
+                0.95,
+            );
             self.sh.sep_rounds.fetch_add(1, AO::Relaxed);
             // the best pool cuts and new cuts enter the LP (and new ones the pool)
             cands.sort_by(|a, b| b.0.total_cmp(&a.0));
