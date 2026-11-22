@@ -464,6 +464,8 @@ impl<'a, 'p> Solver<'a, 'p> {
         let mut k: u64 = 0; // inner iteration
         let mut r0 = f64::INFINITY;
         let mut r_prev = f64::INFINITY;
+        let mut pid_i = 0.0f64;
+        let mut pid_prev = 0.0f64;
         let mut dx2 = self.pdhg_primal_serial();
         let mut best: Option<(f64, Vec<f64>, Vec<f64>, Kkt)> = None;
         let mut infeas_streak = (0u32, 0u32);
@@ -539,12 +541,20 @@ impl<'a, 'p> Solver<'a, 'p> {
                 break;
             }
             if restart {
-                // primal weight from the movement since the last restart
+                // PID primal weight controller (Lu, Peng & Yang 2025) on log-ratio error
                 let dx = crate::simd::dist_sq(&self.xh, &self.x0).sqrt();
                 let dy = crate::simd::dist_sq(&self.yh, &self.y0).sqrt();
-                if dx > 1e-10 && dy > 1e-10 {
-                    let theta = set.theta;
-                    self.omega = (theta * (dy / dx).ln() + (1.0 - theta) * self.omega.ln()).exp().clamp(1e-6, 1e6);
+                if dx > 1e-10 && dy > 1e-10 && set.theta > 0.0 {
+                    let target = (dy / dx).ln();
+                    let cur = self.omega.ln();
+                    let err = target - cur;
+                    pid_i = (pid_i + err).clamp(-10.0, 10.0);
+                    let pid_d = err - pid_prev;
+                    pid_prev = err;
+                    let kp = set.theta.clamp(0.1, 0.5);
+                    let ki = 0.25 * kp;
+                    let kd = 0.25 * kp;
+                    self.omega = (cur + kp * err + ki * pid_i + kd * pid_d).exp().clamp(1e-6, 1e6);
                 }
                 // restart from T(z): x = x0 = xh, ...
                 self.x.copy_from_slice(&self.xh);

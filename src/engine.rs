@@ -1076,6 +1076,65 @@ impl<'a, F: Factor> Engine<'a, F> {
         for p in 0..self.m {
             self.x[self.head[p]] = rhs.val[p];
         }
+        // Lazy compensated iterative refinement (Ogita-Rump-Oishi TwoSum/TwoProd):
+        // on refactored or numerically stressed bases, compute exact residual
+        // r = [I -A] x in double-double precision and refine once if needed.
+        if self.diag.mismatch > 0 || self.diag.refactors > 0 {
+            let m = self.m;
+            let mut sum = vec![0.0f64; m];
+            let mut err = vec![0.0f64; m];
+            let mut mag = vec![0.0f64; m];
+            let add_comp = |s: &mut f64, e: &mut f64, x: f64| {
+                let t = *s + x;
+                let z = t - *s;
+                *e += (*s - (t - z)) + (x - z);
+                *s = t;
+            };
+            for i in 0..m {
+                let xi = self.x[i];
+                sum[i] = xi;
+                mag[i] = xi.abs();
+            }
+            for j in 0..self.data.n {
+                let xj = self.x[m + j];
+                if xj == 0.0 {
+                    continue;
+                }
+                for p in self.data.col_start[j]..self.data.col_start[j + 1] {
+                    let i = self.data.row_idx[p];
+                    let a = -self.data.vals[p];
+                    let prod = a * xj;
+                    let pe = a.mul_add(xj, -prod);
+                    add_comp(&mut sum[i], &mut err[i], prod);
+                    err[i] += pe;
+                    mag[i] += prod.abs();
+                }
+            }
+            let mut need_refine = false;
+            for i in 0..m {
+                let r = sum[i] + err[i];
+                if r.abs() > 1e-10 * (1.0 + mag[i]) {
+                    need_refine = true;
+                    break;
+                }
+            }
+            if need_refine {
+                rhs.clear();
+                for i in 0..m {
+                    let r = sum[i] + err[i];
+                    if r != 0.0 {
+                        rhs.add(i, -r);
+                    }
+                }
+                self.factor.ftran(&mut rhs, false);
+                for p in 0..m {
+                    let dx = rhs.val[p];
+                    if dx.is_finite() {
+                        self.x[self.head[p]] += dx;
+                    }
+                }
+            }
+        }
         self.aux = rhs;
     }
 

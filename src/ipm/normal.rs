@@ -112,7 +112,7 @@ impl Normal {
         if m > 200 {
             let mut cand: Vec<(usize, usize)> = (0..n).map(|j| (p.cp[j + 1] - p.cp[j], j)).filter(|&(c, _)| c > thr).collect();
             cand.sort_unstable_by(|a, b| b.cmp(a));
-            cand.truncate(300);
+            cand.truncate(600);
             for &(_, j) in &cand {
                 is_dense[j] = true;
                 dense.push(j);
