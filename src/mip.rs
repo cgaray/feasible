@@ -618,6 +618,9 @@ struct Ctx<'a> {
     /// The columns that must be integral (`int_cols` without the implied
     /// integers): branching candidates.
     branch_cols: Vec<usize>,
+    /// Number of constraints that may become violated when `x_j` decreases / increases.
+    down_locks: Vec<u32>,
+    up_locks: Vec<u32>,
     obj_integral: bool,
     /// Symmetry handling propagated at every node (see `symmetry.rs`).
     sym: Option<&'a crate::symmetry::Symmetry>,
@@ -800,6 +803,13 @@ impl Pc {
             self.tot_cnt[k] += 1;
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum DiveMode {
+    Fractional,
+    CoefficientLock,
+    Pseudocost,
 }
 
 /// Mutable state shared by all workers.
@@ -1213,6 +1223,19 @@ fn branch_and_bound(
             crate::cuts::SepData::new(model, &lbm, &ubm)
         })
     });
+    let mut down_locks = vec![0u32; n];
+    let mut up_locks = vec![0u32; n];
+    for j in 0..n {
+        for p in data.col_start[j]..data.col_start[j + 1] {
+            let (i, a) = (data.row_idx[p], data.vals[p]);
+            if (a > 0.0 && data.lb[i].is_finite()) || (a < 0.0 && data.ub[i].is_finite()) {
+                down_locks[j] += 1;
+            }
+            if (a > 0.0 && data.ub[i].is_finite()) || (a < 0.0 && data.lb[i].is_finite()) {
+                up_locks[j] += 1;
+            }
+        }
+    }
     let ctx = Ctx {
         model,
         orig,
@@ -1224,6 +1247,8 @@ fn branch_and_bound(
         n,
         int_cols: (0..n).filter(|&j| is_int[j]).collect(),
         branch_cols: (0..n).filter(|&j| orig.cols[j].integer).collect(),
+        down_locks,
+        up_locks,
         is_int,
         obj_integral,
         sym,
@@ -2566,24 +2591,9 @@ impl<'a> Worker<'a> {
     /// Simple rounding: round each fractional integer in the direction in
     /// which it cannot violate any row (if such a direction exists).
     fn simple_rounding(&mut self, x: &[f64], frac: &[usize]) {
-        let d = self.data;
         let mut moves: Vec<(usize, f64)> = Vec::with_capacity(frac.len());
         for &j in frac {
-            // down-locks: rows that may become violated when x_j decreases
-            let (mut down_lock, mut up_lock) = (false, false);
-            for p in d.col_start[j]..d.col_start[j + 1] {
-                let (i, a) = (d.row_idx[p], d.vals[p]);
-                if (a > 0.0 && d.lb[i].is_finite()) || (a < 0.0 && d.ub[i].is_finite()) {
-                    down_lock = true;
-                }
-                if (a > 0.0 && d.ub[i].is_finite()) || (a < 0.0 && d.lb[i].is_finite()) {
-                    up_lock = true;
-                }
-                if down_lock && up_lock {
-                    return;
-                }
-            }
-            let v = match (down_lock, up_lock) {
+            let v = match (self.down_locks[j] > 0, self.up_locks[j] > 0) {
                 (false, _) => x[j].floor(),
                 (true, false) => x[j].ceil(),
                 (true, true) => return,
@@ -2597,65 +2607,215 @@ impl<'a> Worker<'a> {
         self.try_incumbent(&y);
     }
 
-    /// Fractional diving: repeatedly round the least fractional variable and
-    /// re-solve, until the LP solution is integral or the dive fails.
-    fn dive(&mut self, lb: &[f64], ub: &[f64], basis: &[St], x: &[f64]) -> Result<(), Error> {
+    /// Diving heuristic with variable-selection modes, batch fixing on large
+    /// fractional sets, and single-step backtracking.
+    fn dive(&mut self, lb: &[f64], ub: &[f64], basis: &[St], x: &[f64], mode: DiveMode) -> Result<(), Error> {
         let budget = 5000 + self.sh.iterations.load(AO::Relaxed) / 10;
         if self.dive_iterations > budget {
             return Ok(());
         }
+        let dive_start = Instant::now();
         let (mut lb, mut ub) = (lb.to_vec(), ub.to_vec());
         let mut basis = basis.to_vec();
         let mut x = x.to_vec();
-        for _ in 0..self.int_cols.len() {
-            if self.timed_out() {
+        let mut backtracks = 0u32;
+        const MAX_BACKTRACKS: u32 = 5;
+        let max_steps = self.int_cols.len().min(200);
+        for _ in 0..max_steps {
+            if self.timed_out() || dive_start.elapsed().as_secs_f64() > 1.5 {
                 return Ok(());
             }
             let frac = self.fractional(&x);
-            let Some(&j) = frac.iter().min_by(|&&a, &&b| {
-                let fa = (x[a] - x[a].round()).abs();
-                let fb = (x[b] - x[b].round()).abs();
-                fa.total_cmp(&fb)
-            }) else {
+            if frac.is_empty() {
                 self.try_incumbent(&x);
                 return Ok(());
-            };
-            if x[j] - x[j].floor() < 0.5 {
-                ub[j] = x[j].floor();
+            }
+            // Score each fractional variable and choose its preferred rounding direction.
+            let mut scored: Vec<(usize, bool, f64)> = Vec::with_capacity(frac.len());
+            match mode {
+                DiveMode::Fractional => {
+                    for &j in &frac {
+                        let f = x[j] - x[j].floor();
+                        let up = f >= 0.5;
+                        let dist = if up { 1.0 - f } else { f };
+                        scored.push((j, up, dist));
+                    }
+                }
+                DiveMode::CoefficientLock => {
+                    for &j in &frac {
+                        let f = x[j] - x[j].floor();
+                        let dl = self.down_locks[j];
+                        let ul = self.up_locks[j];
+                        let (up, locks) = if ul < dl {
+                            (true, ul)
+                        } else if dl < ul {
+                            (false, dl)
+                        } else {
+                            (f >= 0.5, dl)
+                        };
+                        let dist = if up { 1.0 - f } else { f };
+                        scored.push((j, up, locks as f64 + dist));
+                    }
+                }
+                DiveMode::Pseudocost => {
+                    let pc = self.sh.pc.lock().unwrap();
+                    for &j in &frac {
+                        let f = x[j] - x[j].floor();
+                        let gd = pc.value(j, false) * f;
+                        let gu = pc.value(j, true) * (1.0 - f);
+                        let (up, score) = if gu < gd { (true, gu) } else { (false, gd) };
+                        scored.push((j, up, score));
+                    }
+                }
+            }
+            scored.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+            // On large fractional sets, fix a small batch at once to reduce LP solves.
+            let batch_size = if frac.len() >= 40 && backtracks == 0 { (frac.len() / 20).clamp(1, 16) } else { 1 };
+            let (mut nlb, mut nub) = (lb.clone(), ub.clone());
+            let mut applied = 0usize;
+            let mut first_choice = None;
+            for &(j, up, _) in scored.iter().take(batch_size) {
+                if self.timed_out() {
+                    return Ok(());
+                }
+                let (fl, ce) = (x[j].floor(), x[j].ceil());
+                if up {
+                    if ce > nub[j] {
+                        continue;
+                    }
+                    nlb[j] = nlb[j].max(ce);
+                } else {
+                    if fl < nlb[j] {
+                        continue;
+                    }
+                    nub[j] = nub[j].min(fl);
+                }
+                if first_choice.is_none() {
+                    first_choice = Some((j, up, fl, ce));
+                }
+                applied += 1;
+                if !self.propagate(&mut nlb, &mut nub) {
+                    applied = 0;
+                    break;
+                }
+            }
+            let mut lp_res = if applied > 0 {
+                let r = self.lp(&nlb, &nub, Some(&basis), Some(1000))?;
+                self.dive_iterations += r.iterations;
+                if r.status == LpStatus::Optimal { Some(r) } else { None }
             } else {
-                lb[j] = x[j].ceil();
+                None
+            };
+
+            if lp_res.is_none() {
+                // Single-step backtrack: flip the first variable's direction.
+                if backtracks >= MAX_BACKTRACKS {
+                    return Ok(());
+                }
+                let Some((j, up, fl, ce)) = first_choice else {
+                    return Ok(());
+                };
+                backtracks += 1;
+                nlb.copy_from_slice(&lb);
+                nub.copy_from_slice(&ub);
+                if up {
+                    nub[j] = nub[j].min(fl);
+                } else {
+                    nlb[j] = nlb[j].max(ce);
+                }
+                if nlb[j] > nub[j] || !self.propagate(&mut nlb, &mut nub) {
+                    return Ok(());
+                }
+                let r = self.lp(&nlb, &nub, Some(&basis), Some(1000))?;
+                self.dive_iterations += r.iterations;
+                if r.status != LpStatus::Optimal {
+                    return Ok(());
+                }
+                lp_res = Some(r);
             }
-            if !self.propagate(&mut lb, &mut ub) {
-                return Ok(());
-            }
-            let r = self.lp(&lb, &ub, Some(&basis), Some(1000))?;
-            self.dive_iterations += r.iterations;
-            if r.status != LpStatus::Optimal {
-                return Ok(());
-            }
+
+            let r = lp_res.unwrap();
+            lb = nlb;
+            ub = nub;
             x = r.x[self.cur.m..].to_vec();
             basis = r.stat;
         }
         Ok(())
     }
 
-    /// Feasibility pump: alternate between rounding the LP point and solving
-    /// an LP that minimizes the L1 distance to the rounded point (integer
-    /// variables count when the rounded value is at one of their bounds).
+    /// Constraint-propagated rounding for Feasibility Pump 2.0: round integer
+    /// variables one at a time (least fractional first) and propagate bounds
+    /// after each fixing so the rounded target respects implied bounds.
+    fn propagated_round(&mut self, x: &[f64], lb: &[f64], ub: &[f64], target: &mut [f64], deadline: Instant) {
+        let mut rlb = lb.to_vec();
+        let mut rub = ub.to_vec();
+        let mut order: Vec<(usize, f64)> = self
+            .int_cols
+            .iter()
+            .filter_map(|&j| {
+                let v = x[j].clamp(rlb[j], rub[j]);
+                let f = (v - v.round()).abs();
+                if f > self.opts.int_tol {
+                    Some((j, f))
+                } else {
+                    let r = v.round().clamp(rlb[j], rub[j]);
+                    target[j] = r;
+                    rlb[j] = r;
+                    rub[j] = r;
+                    None
+                }
+            })
+            .collect();
+        order.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut prop_ok = self.propagate(&mut rlb, &mut rub);
+        for (step, &(j, _)) in order.iter().enumerate() {
+            if !prop_ok || rlb[j] > rub[j] {
+                target[j] = x[j].round().clamp(lb[j], ub[j]);
+                continue;
+            }
+            let r = x[j].round().clamp(rlb[j], rub[j]);
+            target[j] = r;
+            rlb[j] = r;
+            rub[j] = r;
+            if step < 500
+                && ((step.is_multiple_of(32) && (self.timed_out() || Instant::now() >= deadline))
+                    || !self.propagate(&mut rlb, &mut rub))
+            {
+                prop_ok = false;
+            }
+        }
+    }
+
+    /// Objective Feasibility Pump 2.0 (Achterberg & Berthold 2007; Fischetti &
+    /// Salvagnin 2009): alternates propagated rounding with solving an LP that
+    /// minimizes a decaying blend of the original objective and the L1 distance
+    /// to the rounded point, with hash-based cycle detection and perturbation.
     fn feasibility_pump(&mut self, lb: &[f64], ub: &[f64], basis: &[St], x: &[f64]) -> Result<(), Error> {
         let m = self.cur.m;
+        let fp_start = Instant::now();
+        let mut fp_limit = 2.0f64;
+        if let Some(d) = self.params.deadline {
+            fp_limit = fp_limit.min(0.2 * d.saturating_duration_since(Instant::now()).as_secs_f64());
+        }
+        if fp_limit < 0.05 {
+            return Ok(());
+        }
         let mut fp = (*self.cur).clone();
+        let orig_c: Vec<f64> = fp.c[m..].to_vec();
+        let c_norm = crate::simd::norm_sq(&orig_c).sqrt();
         let mut basis = basis.to_vec();
         let mut x = x.to_vec();
         let mut target: Vec<f64> = x.iter().map(|v| v.round()).collect();
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut seed: u64 = 0x9E3779B97F4A7C15;
-        for it in 0..100 {
-            if self.timed_out() {
+        let mut alpha = if c_norm > 0.0 { 0.5 } else { 0.0 };
+        let fp_deadline = fp_start + Duration::from_secs_f64(fp_limit);
+        for it in 0..80 {
+            if self.timed_out() || Instant::now() >= fp_deadline {
                 return Ok(());
             }
-            for &j in &self.int_cols {
-                target[j] = x[j].round().clamp(lb[j], ub[j]);
-            }
+            self.propagated_round(&x, lb, ub, &mut target, fp_deadline);
             // the rounded point itself may already be feasible
             let mut cand = x.clone();
             for &j in &self.int_cols {
@@ -2664,20 +2824,53 @@ impl<'a> Worker<'a> {
             if self.try_incumbent(&cand) {
                 return Ok(());
             }
+            // Hash the rounded target for cycle detection (including multi-step cycles).
+            let mut h = 0xcbf29ce484222325u64;
+            for &j in &self.int_cols {
+                h ^= (target[j] as i64) as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            if !seen.insert(h) {
+                // Cycle detected: flip the variables farthest from their target.
+                let mut far: Vec<(usize, f64)> = self.int_cols.iter().map(|&j| (j, (x[j] - target[j]).abs())).collect();
+                far.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let flips = (10 + (it % 4) * 5).min(far.len());
+                for &(j, d) in far.iter().take(flips) {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    if d > 0.0 || seed.is_multiple_of(3) {
+                        target[j] = if target[j] > x[j] { target[j] - 1.0 } else { target[j] + 1.0 };
+                        target[j] = target[j].clamp(lb[j], ub[j]);
+                    }
+                }
+            }
             fp.c.fill(0.0);
+            let mut d_sq = 0.0f64;
             let mut any = false;
             for &j in &self.int_cols {
                 if target[j] <= lb[j] {
                     fp.c[m + j] = 1.0;
+                    d_sq += 1.0;
                     any = true;
                 } else if target[j] >= ub[j] {
                     fp.c[m + j] = -1.0;
+                    d_sq += 1.0;
                     any = true;
                 }
             }
             if !any {
                 return Ok(());
             }
+            if alpha > 1e-3 && c_norm > 0.0 {
+                let d_norm = d_sq.sqrt();
+                let wc = alpha / c_norm;
+                let wd = (1.0 - alpha) / d_norm;
+                for j in 0..self.n {
+                    fp.c[m + j] = wd * fp.c[m + j] + wc * orig_c[j];
+                }
+            }
+            alpha *= 0.85;
             let mut p = self.params.clone();
             p.iteration_limit = 2000;
             let r = solve_lp(&fp, &p, Some((lb, ub)), Some(&basis), f64::MAX)?;
@@ -2691,25 +2884,7 @@ impl<'a> Worker<'a> {
                 self.try_incumbent(&new_x);
                 return Ok(());
             }
-            // cycle: the rounding did not change, so perturb it by flipping
-            // the variables that are farthest from their target
-            let same = self.int_cols.iter().all(|&j| new_x[j].round().clamp(lb[j], ub[j]) == target[j]);
             x = new_x;
-            if same {
-                let mut far: Vec<(usize, f64)> = self.int_cols.iter().map(|&j| (j, (x[j] - target[j]).abs())).collect();
-                far.sort_by(|a, b| b.1.total_cmp(&a.1));
-                let flips = 10 + (it % 3) * 5;
-                for &(j, d) in far.iter().take(flips) {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    if d > 0.0 || seed.is_multiple_of(3) {
-                        // push the LP value across the rounding threshold
-                        x[j] = if target[j] > x[j] { target[j] - 1.0 } else { target[j] + 1.0 };
-                        x[j] = x[j].clamp(lb[j], ub[j]);
-                    }
-                }
-            }
         }
         Ok(())
     }
@@ -3657,8 +3832,20 @@ impl<'a> Worker<'a> {
         let periodic = self.id == 0 && self.local_nodes.is_multiple_of(100);
         if is_root || periodic {
             // heuristics are best effort: numerical failures just end them
-            let _ = self.dive(lb, ub, &r.stat, x);
+            let mode = if is_root {
+                DiveMode::Fractional
+            } else {
+                match (self.local_nodes / 100) % 3 {
+                    0 => DiveMode::Fractional,
+                    1 => DiveMode::CoefficientLock,
+                    _ => DiveMode::Pseudocost,
+                }
+            };
+            let _ = self.dive(lb, ub, &r.stat, x, mode);
             if is_root {
+                if !self.has_incumbent() {
+                    let _ = self.dive(lb, ub, &r.stat, x, DiveMode::CoefficientLock);
+                }
                 let _ = self.rens(x, lb, ub);
                 if !self.has_incumbent() {
                     let _ = self.feasibility_pump(lb, ub, &r.stat, x);
