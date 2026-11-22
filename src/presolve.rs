@@ -1172,21 +1172,50 @@ impl Work {
                 changed = true;
             }
         }
-        // doubleton equations
+        // doubleton equations (continuous, mixed, and exact integer substitutions)
         for i in 0..m {
             if !self.row_alive[i] || self.rows[i].len() != 2 || self.rl[i] != self.ru[i] {
                 continue;
             }
             let (e0, e1) = (self.rows[i][0], self.rows[i][1]);
-            if self.integer[e0.0] || self.integer[e1.0] {
-                continue;
-            }
-            // eliminate the column with fewer entries (less fill), if stable
-            let ((j, a), (k, b)) = if self.cols[e0.0].len() <= self.cols[e1.0].len() { (e1, e0) } else { (e0, e1) };
+            let (i0, i1) = (self.integer[e0.0], self.integer[e1.0]);
+            let c = self.rl[i];
+            let is_exact_int = |v: f64| v.is_finite() && (v - v.round()).abs() <= 1e-9 * v.abs().max(1.0);
+            // Choose (j, a) to keep and (k, b) to eliminate:
+            // - if mixed, always eliminate the continuous column;
+            // - if both integer, eliminate k only when a/b and c/b are exact integers
+            //   so x_k = (c - a x_j) / b is automatically integral for every integer x_j;
+            // - otherwise prefer fewer entries (less fill).
+            let ((j, a), (k, b)) = match (i0, i1) {
+                (true, false) => (e0, e1),
+                (false, true) => (e1, e0),
+                (false, false) => {
+                    if self.cols[e0.0].len() <= self.cols[e1.0].len() {
+                        (e1, e0)
+                    } else {
+                        (e0, e1)
+                    }
+                }
+                (true, true) => {
+                    let ok0 = is_exact_int(e1.1 / e0.1) && is_exact_int(c / e0.1);
+                    let ok1 = is_exact_int(e0.1 / e1.1) && is_exact_int(c / e1.1);
+                    match (ok0, ok1) {
+                        (true, true) => {
+                            if self.cols[e0.0].len() <= self.cols[e1.0].len() {
+                                (e1, e0)
+                            } else {
+                                (e0, e1)
+                            }
+                        }
+                        (true, false) => (e1, e0),
+                        (false, true) => (e0, e1),
+                        (false, false) => continue,
+                    }
+                }
+            };
             if b.abs() < 1e-3 * a.abs().max(b.abs()) || self.cols[k].len() > 20 {
                 continue;
             }
-            let c = self.rl[i];
             // bounds on x_j implied by x_k = (c - a x_j) / b in [lk, uk]
             let (lk, uk) = (self.cl[k], self.cu[k]);
             let v1 = (c - b * lk) / a;
@@ -1195,10 +1224,16 @@ impl Work {
             let (il, iu) = (if il.is_nan() { f64::NEG_INFINITY } else { il }, if iu.is_nan() { f64::INFINITY } else { iu });
             let before = (self.cl[j], self.cu[j]);
             let mut after = (before.0.max(il), before.1.min(iu));
+            if self.integer[j] {
+                after = ((after.0 - 1e-6).ceil(), (after.1 + 1e-6).floor());
+            }
             if after.0 > after.1 + FEAS_TOL * (1.0 + after.0.abs()) {
                 return Err(Abandon);
             }
             if after.0 > after.1 {
+                if self.integer[j] {
+                    return Err(Abandon);
+                }
                 after = (after.0, after.0);
             }
             let colj = Snapshot { entries: self.cols[j].clone(), cost: self.c[j] };

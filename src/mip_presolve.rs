@@ -534,6 +534,113 @@ pub(crate) struct MipPresolveStats {
     pub probed: usize,
 }
 
+/// Iterative Tarjan SCC on the binary implication graph built from probing
+/// conflicts `(p, q)` (meaning `p -> q^1` and `q -> p^1`, where `2j` is
+/// `x_j = 1` and `2j + 1` is `x_j = 0`).
+/// Returns `Err(())` if any binary conflicts with its own negation, else a list
+/// of proved binary equivalences `(rep_col, other_col, complemented)`.
+fn scc_equivalences(n: usize, conflicts: &[(usize, usize)], lb: &[f64], ub: &[f64], is_int: &[bool]) -> Result<Vec<(usize, usize, bool)>, ()> {
+    if conflicts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let nv = 2 * n;
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for &(p, q) in conflicts {
+        if p < nv && q < nv && p != q {
+            adj[p].push(q ^ 1);
+            adj[q].push(p ^ 1);
+        }
+    }
+    let mut index = vec![u32::MAX; nv];
+    let mut low = vec![0u32; nv];
+    let mut on_stack = vec![false; nv];
+    let mut stack = Vec::new();
+    let mut scc = vec![u32::MAX; nv];
+    let mut cur_idx = 0u32;
+    let mut cur_scc = 0u32;
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+
+    for start in 0..nv {
+        if index[start] != u32::MAX || adj[start].is_empty() {
+            continue;
+        }
+        index[start] = cur_idx;
+        low[start] = cur_idx;
+        cur_idx += 1;
+        stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+        while let Some((v, ei)) = call_stack.last_mut() {
+            let v = *v;
+            if *ei < adj[v].len() {
+                let w = adj[v][*ei];
+                *ei += 1;
+                if index[w] == u32::MAX {
+                    index[w] = cur_idx;
+                    low[w] = cur_idx;
+                    cur_idx += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    while let Some(w) = stack.pop() {
+                        on_stack[w] = false;
+                        scc[w] = cur_scc;
+                        if w == v {
+                            break;
+                        }
+                    }
+                    cur_scc += 1;
+                }
+            }
+        }
+    }
+
+    for j in 0..n {
+        if scc[2 * j] != u32::MAX && scc[2 * j] == scc[2 * j + 1] {
+            return Err(());
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); cur_scc as usize];
+    for l in 0..nv {
+        if scc[l] != u32::MAX {
+            let j = l / 2;
+            if is_int[j] && lb[j] == 0.0 && ub[j] == 1.0 {
+                groups[scc[l] as usize].push(l);
+            }
+        }
+    }
+    let mut equivs = Vec::new();
+    let mut seen_col = vec![false; n];
+    for g in groups {
+        if g.len() < 2 {
+            continue;
+        }
+        let rep = g[0];
+        let rj = rep / 2;
+        if seen_col[rj] {
+            continue;
+        }
+        seen_col[rj] = true;
+        for &l in &g[1..] {
+            let k = l / 2;
+            if k != rj && !seen_col[k] {
+                seen_col[k] = true;
+                equivs.push((rj, k, (rep & 1) != (l & 1)));
+            }
+        }
+    }
+    Ok(equivs)
+}
+
 /// Apply the MIP reductions; `None` if nothing changed or the model was
 /// found infeasible (left to the solver to establish).
 pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Model, MipPresolveStats)> {
@@ -548,6 +655,7 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
     let mut stats = MipPresolveStats::default();
     let probe_deadline = Instant::now() + PROBE_TIME;
     let probe_deadline = deadline.map_or(probe_deadline, |d| d.min(probe_deadline));
+    let mut probe_conflicts: Vec<(usize, usize)> = Vec::new();
     for round in 0..4 {
         if w.tighten_all() == Prop::Infeasible {
             return None;
@@ -564,7 +672,7 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
         };
         stats.dual_fixed += f;
         if round == 0 && on("probe") {
-            match w.probe(probe_deadline, PROBE_WORK, None, None) {
+            match w.probe(probe_deadline, PROBE_WORK, Some(&mut probe_conflicts), None) {
                 Ok(p) => stats.probed += p,
                 Err(()) => return None,
             }
@@ -575,8 +683,9 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
     if w.tighten_all() == Prop::Infeasible {
         return None;
     }
+    let equivs = scc_equivalences(w.cols.len(), &probe_conflicts, &w.lb, &w.ub, &w.is_int).ok()?;
     let mut out = model.clone();
-    let mut changed = stats.coefs > 0;
+    let mut changed = stats.coefs > 0 || !equivs.is_empty();
     for (j, col) in out.cols.iter_mut().enumerate() {
         if w.lb[j] > col.lb || w.ub[j] < col.ub {
             if w.lb[j] > w.ub[j] {
@@ -600,6 +709,19 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
     for (i, r) in out.rows.iter_mut().enumerate() {
         r.lb = w.rl[i];
         r.ub = w.ru[i];
+    }
+    // Emit proved binary equivalences/complements as 2-variable equality rows
+    // so LP presolve's integer doubleton substitution eliminates them cleanly.
+    for (rj, k, comp) in equivs {
+        let mut e = crate::LinExpr::new();
+        e.add_term(crate::Var(rj), 1.0);
+        if comp {
+            e.add_term(crate::Var(k), 1.0);
+            out.add_constr(e, 1.0);
+        } else {
+            e.add_term(crate::Var(k), -1.0);
+            out.add_constr(e, 0.0);
+        }
     }
     changed.then_some((out, stats))
 }
