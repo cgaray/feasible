@@ -2337,6 +2337,55 @@ pub(crate) fn cutset_mir_cuts(
             sets.push((0..np).map(|p| mask & (1 << p) != 0).collect());
         }
     } else {
+        // Gusfield (1990) Gomory-Hu cut tree over the physical LP-capacity graph:
+        // discovers minimum-capacity cuts of arbitrary subset size in (np - 1)
+        // small max-flow solves.
+        if np <= 120 {
+            let mut edge_w: std::collections::HashMap<(usize, usize), f64> = std::collections::HashMap::new();
+            let mut arc_seen = vec![false; net.caps.len()];
+            for &(_, t, h, c) in &net.flows {
+                let Some(aid) = c else { continue };
+                if t == OUTSIDE || h == OUTSIDE || arc_seen[aid] {
+                    continue;
+                }
+                let (u, v) = (net.rows[t].2, net.rows[h].2);
+                if u == v {
+                    continue;
+                }
+                arc_seen[aid] = true;
+                let (b, ref ys) = net.caps[aid];
+                let cap_lp = (b + ys.iter().map(|&(y, cy)| cy * x[y]).sum::<f64>()).max(0.0) + 1e-6;
+                let key = (u.min(v), u.max(v));
+                *edge_w.entry(key).or_insert(0.0) += cap_lp;
+            }
+            if !edge_w.is_empty() {
+                let edges: Vec<(usize, usize, f64)> = edge_w.into_iter().map(|((u, v), w)| (u, v, w)).collect();
+                let mut parent = vec![0usize; np];
+                let mut gh_seen: std::collections::HashSet<Vec<bool>> = std::collections::HashSet::new();
+                for s in 1..np {
+                    let t = parent[s];
+                    let mut mf = MaxFlow::new(np);
+                    for &(u, v, w) in &edges {
+                        mf.edge(u, v, w);
+                        mf.edge(v, u, w);
+                    }
+                    mf.run(s, t, f64::INFINITY);
+                    let mask: Vec<bool> = (0..np).map(|v| mf.level[v] >= 0).collect();
+                    let cnt = mask.iter().filter(|&&b| b).count();
+                    if cnt > 0 && cnt < np && gh_seen.insert(mask.clone()) {
+                        let comp: Vec<bool> = mask.iter().map(|&b| !b).collect();
+                        gh_seen.insert(comp.clone());
+                        sets.push(mask);
+                        sets.push(comp);
+                    }
+                    for v in (s + 1)..np {
+                        if parent[v] == t && mf.level[v] >= 0 {
+                            parent[v] = s;
+                        }
+                    }
+                }
+            }
+        }
         // connected sets of up to SET_SIZE physical nodes and their complements
         const SET_SIZE: usize = 3;
         const MAX_SETS: usize = 600;
@@ -2392,6 +2441,27 @@ pub(crate) fn cutset_mir_cuts(
     let mut dk = vec![0.0f64; net.ncom];
     let mut arc_in = vec![false; net.caps.len()];
     let mut cuts = Vec::new();
+    // Lazy disaggregated strong-linking cuts: when an arc capacity row has
+    // `b == 0` and a single binary `y`, `x_j <= min(c_y, ub[j]) * y` is valid
+    // for every feasible solution; separate whenever `ub[j] < c_y` and violated.
+    for &(j, _, _, c) in &net.flows {
+        let Some(aid) = c else { continue };
+        let (b, ref ys) = net.caps[aid];
+        if b.abs() > 1e-9 || ys.len() != 1 || !ub[j].is_finite() || ub[j] <= 1e-9 {
+            continue;
+        }
+        let (y, cy) = ys[0];
+        if !is_int[y] || lb[y] != 0.0 || ub[y] != 1.0 || ub[j] >= cy - 1e-6 {
+            continue;
+        }
+        // ub[j] * y - x_j >= 0
+        let viol = x[j] - ub[j] * x[y];
+        let norm = (1.0 + ub[j] * ub[j]).sqrt();
+        if viol > 1e-6 && viol / norm > 1e-4 {
+            let coefs = if j < y { vec![(j, -1.0), (y, ub[j])] } else { vec![(y, ub[j]), (j, -1.0)] };
+            cuts.push(Cut { coefs, rhs: 0.0, efficacy: viol / norm, split: None });
+        }
+    }
     for set in &sets {
         for reversed in [false, true] {
             dk.fill(0.0);
