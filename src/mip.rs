@@ -812,6 +812,48 @@ enum DiveMode {
     Pseudocost,
 }
 
+/// Multi-armed bandit (UCB1 with exponential discounting) coordinating
+/// sub-MIP primal neighborhoods (RINS, DINS, Local Branching; Hendel 2022).
+struct AlnsBandit {
+    reward: [f64; 3],
+    calls: [f64; 3],
+    total: f64,
+}
+
+impl Default for AlnsBandit {
+    fn default() -> Self {
+        Self { reward: [0.0; 3], calls: [0.0; 3], total: 0.0 }
+    }
+}
+
+impl AlnsBandit {
+    fn select(&self) -> usize {
+        for a in 0..3 {
+            if self.calls[a] < 0.5 {
+                return a;
+            }
+        }
+        let ln_t = (self.total + 1.0).ln().max(0.0);
+        let mut best = 0;
+        let mut best_sc = f64::NEG_INFINITY;
+        for a in 0..3 {
+            let mean = self.reward[a] / self.calls[a];
+            let sc = mean + (2.0 * ln_t / self.calls[a]).sqrt();
+            if sc > best_sc {
+                best_sc = sc;
+                best = a;
+            }
+        }
+        best
+    }
+    fn record(&mut self, arm: usize, improved: bool, secs: f64) {
+        const GAMMA: f64 = 0.85;
+        self.reward[arm] = GAMMA * self.reward[arm] + if improved { 1.0 / (0.1 + secs) } else { 0.0 };
+        self.calls[arm] = GAMMA * self.calls[arm] + 1.0;
+        self.total = self.calls.iter().sum();
+    }
+}
+
 /// Mutable state shared by all workers.
 struct Shared {
     pool: Mutex<Pool>,
@@ -843,6 +885,7 @@ struct Shared {
     sep_iters: AtomicU64,
     /// Node cut passes so far and the running average of their bound gain.
     cut_gain: Mutex<(u64, f64)>,
+    alns: Mutex<AlnsBandit>,
     sb_iters: AtomicU64,
     /// Search statistics (see `Ev`), printed with `verbose`.
     ev: [AtomicU64; EV_COUNT],
@@ -1312,6 +1355,7 @@ fn branch_and_bound(
         sep_added: AtomicU64::new(0),
         sep_iters: AtomicU64::new(0),
         cut_gain: Mutex::new((0, 0.0)),
+        alns: Mutex::new(AlnsBandit::default()),
         sb_iters: AtomicU64::new(0),
         ev: Default::default(),
         conflicts: RwLock::new(Log::new(
@@ -3030,6 +3074,77 @@ impl<'a> Worker<'a> {
         self.sub_mip(sub, 500, 0.02)
     }
 
+    /// DINS (Ghosh 2007): fix integer variables where the root LP, current
+    /// node LP, and incumbent all agree, and solve the remaining sub-MIP.
+    fn dins(&mut self, x_lp: &[f64]) -> Result<bool, Error> {
+        if self.opts.internal.heuristic_depth > 0 {
+            return Ok(false);
+        }
+        let Some(inc) = self.sh.incumbent.lock().unwrap().clone() else { return Ok(false) };
+        let root_x = self.sh.root.lock().unwrap().as_ref().map(|r| r.1.clone());
+        let Some(x_root) = root_x else { return Ok(false) };
+        let mut sub = self.searched_model();
+        let mut fixed = 0;
+        for &j in &self.int_cols {
+            if (x_lp[j] - inc[j]).abs() < 1e-6 && (x_root[j] - inc[j]).abs() < 0.1 {
+                sub.set_bounds(crate::Var(j), inc[j]);
+                fixed += 1;
+            }
+        }
+        if fixed == self.int_cols.len() || (fixed as f64) < 0.25 * self.int_cols.len() as f64 {
+            return Ok(false);
+        }
+        self.sub_mip(sub, 400, 0.02)
+    }
+
+    /// Local Branching (Fischetti & Lodi 2003): restrict search to a small
+    /// Hamming ball around the current incumbent's binary assignments.
+    fn local_branching(&mut self) -> Result<bool, Error> {
+        if self.opts.internal.heuristic_depth > 0 {
+            return Ok(false);
+        }
+        let Some(inc) = self.sh.incumbent.lock().unwrap().clone() else { return Ok(false) };
+        let bins: Vec<usize> = self
+            .int_cols
+            .iter()
+            .copied()
+            .filter(|&j| self.data.lb[self.m + j] == 0.0 && self.data.ub[self.m + j] == 1.0)
+            .collect();
+        if bins.len() < 10 {
+            return Ok(false);
+        }
+        let radius = (bins.len() / 10).clamp(10, 25) as f64;
+        let mut sub = self.searched_model();
+        let mut expr = crate::LinExpr::new();
+        let mut ones = 0.0f64;
+        for &j in &bins {
+            if inc[j] >= 0.5 {
+                expr.add_term(crate::Var(j), -1.0);
+                ones += 1.0;
+            } else {
+                expr.add_term(crate::Var(j), 1.0);
+            }
+        }
+        // sum_{inc=0} x_j + sum_{inc=1} (1 - x_j) <= radius  <=>  expr <= radius - ones
+        sub.add_constr(expr, (f64::NEG_INFINITY, radius - ones));
+        self.sub_mip(sub, 250, 0.02)
+    }
+
+    /// Adaptive Large Neighborhood Search (ALNS): pick a sub-MIP neighborhood
+    /// via UCB1 bandit, run it, and update its discounted reward.
+    fn run_alns(&mut self, x_lp: &[f64]) -> Result<bool, Error> {
+        let arm = self.sh.alns.lock().unwrap().select();
+        let t0 = Instant::now();
+        let improved = match arm {
+            0 => self.rins(x_lp)?,
+            1 => self.dins(x_lp)?,
+            _ => self.local_branching()?,
+        };
+        let dt = t0.elapsed().as_secs_f64();
+        self.sh.alns.lock().unwrap().record(arm, improved, dt);
+        Ok(improved)
+    }
+
     /// RENS (Berthold 2014): fix the integer variables that are integral in
     /// the LP solution, restrict the fractional ones to their rounding
     /// interval, and solve the resulting sub-MIP.
@@ -4057,10 +4172,13 @@ impl<'a> Worker<'a> {
             }
         }
         if self.has_incumbent() && (is_root || (self.id <= 1 && self.local_nodes.is_multiple_of(self.rins_interval))) {
-            if !self.rins(x).unwrap_or(false) {
+            if !self.run_alns(x).unwrap_or(false) {
                 self.rins_interval = (self.rins_interval * 2).min(10_000);
-            } else if self.opts.verbose {
-                eprintln!("RINS improved the incumbent");
+            } else {
+                self.rins_interval = 200;
+                if self.opts.verbose {
+                    eprintln!("ALNS improved the incumbent");
+                }
             }
         }
         // heuristics may have found an incumbent that prunes this node
