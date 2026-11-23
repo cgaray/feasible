@@ -666,6 +666,8 @@ impl FactorWork {
     }
 
     /// Dense LU with partial pivoting on the remaining active submatrix.
+    /// Uses right-looking panel blocking (`NB = 64`) with `gemm::gemm` for
+    /// trailing Schur-complement updates when the dense core is large enough.
     fn dense_phase(&mut self, prm: &LuParams, l: &mut LStore) {
         let drop = prm.drop_tol;
         let m = self.col_alive.len();
@@ -693,61 +695,213 @@ impl FactorWork {
             self.unlink_row(r);
         }
         let mut np = 0;
-        for jj in 0..nc {
-            let c = cols[jj];
-            self.unlink_col(c);
-            let (left, right) = d.split_at_mut((jj + 1) * nr);
-            let col = &mut left[jj * nr..];
-            let mut bi = NONE;
-            let mut bv = 0.0;
-            for (ii, &v) in col.iter().enumerate().skip(np) {
-                if v.abs() > bv {
-                    bv = v.abs();
-                    bi = ii;
+        const NB: usize = 64;
+        if nr.min(nc) < NB {
+            for jj in 0..nc {
+                let c = cols[jj];
+                self.unlink_col(c);
+                let (left, right) = d.split_at_mut((jj + 1) * nr);
+                let col = &mut left[jj * nr..];
+                let mut bi = NONE;
+                let mut bv = 0.0;
+                for (ii, &v) in col.iter().enumerate().skip(np) {
+                    if v.abs() > bv {
+                        bv = v.abs();
+                        bi = ii;
+                    }
                 }
-            }
-            if bi == NONE || bv <= self.ctol[c] {
-                self.col_alive[c] = false;
-                self.ncols_alive -= 1;
-                self.bad.push(c);
-                continue;
-            }
-            if bi != np {
-                col.swap(np, bi);
-                for ck in right.chunks_exact_mut(nr) {
-                    ck.swap(np, bi);
-                }
-                rows.swap(np, bi);
-            }
-            let piv = col[np];
-            let r = rows[np];
-            self.record_pivot(r, c, piv);
-            let inv = 1.0 / piv;
-            for ii in np + 1..nr {
-                let v = col[ii] * inv;
-                if v.abs() > drop {
-                    col[ii] = v;
-                    l.idx.push(rows[ii] as u32);
-                    l.val.push(v);
-                } else {
-                    col[ii] = 0.0;
-                }
-            }
-            l.close(r);
-            self.dense_ops += (nc - jj) * (nr - np);
-            let lcol = &col[np + 1..];
-            for (k, ck) in right.chunks_exact_mut(nr).enumerate() {
-                let f = ck[np];
-                if f.abs() <= drop {
+                if bi == NONE || bv <= self.ctol[c] {
+                    self.col_alive[c] = false;
+                    self.ncols_alive -= 1;
+                    self.bad.push(c);
                     continue;
                 }
-                self.ut_col.push(cols[jj + 1 + k] as u32);
-                self.ut_val.push(f);
-                for (x, &lv) in ck[np + 1..].iter_mut().zip(lcol) {
-                    *x -= lv * f;
+                if bi != np {
+                    col.swap(np, bi);
+                    for ck in right.chunks_exact_mut(nr) {
+                        ck.swap(np, bi);
+                    }
+                    rows.swap(np, bi);
                 }
+                let piv = col[np];
+                let r = rows[np];
+                self.record_pivot(r, c, piv);
+                let inv = 1.0 / piv;
+                for ii in np + 1..nr {
+                    let v = col[ii] * inv;
+                    if v.abs() > drop {
+                        col[ii] = v;
+                        l.idx.push(rows[ii] as u32);
+                        l.val.push(v);
+                    } else {
+                        col[ii] = 0.0;
+                    }
+                }
+                l.close(r);
+                self.dense_ops += (nc - jj) * (nr - np);
+                let lcol = &col[np + 1..];
+                for (k, ck) in right.chunks_exact_mut(nr).enumerate() {
+                    let f = ck[np];
+                    if f.abs() <= drop {
+                        continue;
+                    }
+                    self.ut_col.push(cols[jj + 1 + k] as u32);
+                    self.ut_val.push(f);
+                    for (x, &lv) in ck[np + 1..].iter_mut().zip(lcol) {
+                        *x -= lv * f;
+                    }
+                }
+                np += 1;
             }
-            np += 1;
+        } else {
+            // Right-looking panel-blocked LU with `gemm::gemm`.
+            let mut panel_pivs: Vec<(usize, usize, f64, usize)> = Vec::with_capacity(NB);
+            let mut l_pack: Vec<f64> = Vec::new();
+            let mut jj_start = 0;
+            while jj_start < nc {
+                let jj_end = (jj_start + NB).min(nc);
+                let np_start = np;
+                panel_pivs.clear();
+                for jj in jj_start..jj_end {
+                    let c = cols[jj];
+                    self.unlink_col(c);
+                    let mut bi = NONE;
+                    let mut bv = 0.0;
+                    let col_off = jj * nr;
+                    for ii in np..nr {
+                        let a = d[col_off + ii].abs();
+                        if a > bv {
+                            bv = a;
+                            bi = ii;
+                        }
+                    }
+                    if bi == NONE || bv <= self.ctol[c] {
+                        self.col_alive[c] = false;
+                        self.ncols_alive -= 1;
+                        self.bad.push(c);
+                        continue;
+                    }
+                    if bi != np {
+                        // Swap rows `np` and `bi` in already-factored panel L
+                        // columns and in all remaining columns `jj..nc`.
+                        for &(_, _, _, p_jj) in &panel_pivs {
+                            d.swap(p_jj * nr + np, p_jj * nr + bi);
+                        }
+                        for kk in jj..nc {
+                            d.swap(kk * nr + np, kk * nr + bi);
+                        }
+                        rows.swap(np, bi);
+                    }
+                    let piv = d[col_off + np];
+                    let r = rows[np];
+                    let inv = 1.0 / piv;
+                    for ii in np + 1..nr {
+                        let v = d[col_off + ii] * inv;
+                        if v.abs() > drop {
+                            d[col_off + ii] = v;
+                            l.idx.push(rows[ii] as u32);
+                            l.val.push(v);
+                        } else {
+                            d[col_off + ii] = 0.0;
+                        }
+                    }
+                    l.close(r);
+                    self.dense_ops += (nc - jj) * (nr - np);
+                    // Update remaining columns within the panel.
+                    if jj + 1 < jj_end {
+                        let (left, right) = d.split_at_mut((jj + 1) * nr);
+                        let lcol = &left[col_off + np + 1..col_off + nr];
+                        let panel_rem = jj_end - (jj + 1);
+                        for ck in right[..panel_rem * nr].chunks_exact_mut(nr) {
+                            let f = ck[np];
+                            if f.abs() <= drop {
+                                continue;
+                            }
+                            for (x, &lv) in ck[np + 1..].iter_mut().zip(lcol) {
+                                *x -= lv * f;
+                            }
+                        }
+                    }
+                    panel_pivs.push((r, c, piv, jj));
+                    np += 1;
+                }
+                let kb = panel_pivs.len();
+                let n_trail = nc - jj_end;
+                if kb > 0 && n_trail > 0 {
+                    // Triangular solve U_12 <- L_11^{-1} A_12 on rows `np_start..np`.
+                    for kk in jj_end..nc {
+                        let koff = kk * nr;
+                        for (p_idx, &(_, _, _, p_jj)) in panel_pivs.iter().enumerate() {
+                            let f = d[koff + np_start + p_idx];
+                            if f.abs() <= drop {
+                                d[koff + np_start + p_idx] = 0.0;
+                                continue;
+                            }
+                            let loff = p_jj * nr + np_start;
+                            for q in (p_idx + 1)..kb {
+                                d[koff + np_start + q] -= d[loff + q] * f;
+                            }
+                        }
+                    }
+                    // Trailing Schur complement update: A_22 -= L_21 * U_12.
+                    let m_rem = nr - np;
+                    if m_rem > 0 {
+                        let contiguous = kb == jj_end - jj_start;
+                        let (l_ptr, l_cs) = if contiguous {
+                            (unsafe { d.as_ptr().add(jj_start * nr + np) }, nr as isize)
+                        } else {
+                            l_pack.clear();
+                            l_pack.reserve(m_rem * kb);
+                            for &(_, _, _, p_jj) in &panel_pivs {
+                                l_pack.extend_from_slice(&d[p_jj * nr + np..p_jj * nr + nr]);
+                            }
+                            (l_pack.as_ptr(), m_rem as isize)
+                        };
+                        let u_ptr = unsafe { d.as_ptr().add(jj_end * nr + np_start) };
+                        let a_ptr = unsafe { d.as_mut_ptr().add(jj_end * nr + np) };
+                        // SAFETY:
+                        // - `a_ptr` covers rows `np..nr`, cols `jj_end..nc` (stride `nr`).
+                        // - `u_ptr` covers rows `np_start..np`, cols `jj_end..nc` (disjoint rows).
+                        // - `l_ptr` covers either cols `jj_start..jj_end` (disjoint cols) or `l_pack`.
+                        unsafe {
+                            gemm::gemm(
+                                m_rem,
+                                n_trail,
+                                kb,
+                                a_ptr,
+                                nr as isize,
+                                1,
+                                true,
+                                l_ptr,
+                                l_cs,
+                                1,
+                                u_ptr,
+                                nr as isize,
+                                1,
+                                1.0f64,
+                                -1.0f64,
+                                false,
+                                false,
+                                false,
+                                gemm::Parallelism::None,
+                            );
+                        }
+                    }
+                }
+                // Record pivots and U rows for the panel in pivot order.
+                for (p_idx, &(r, c, piv, p_jj)) in panel_pivs.iter().enumerate() {
+                    let rp = np_start + p_idx;
+                    self.record_pivot(r, c, piv);
+                    for kk in (p_jj + 1)..nc {
+                        let f = d[kk * nr + rp];
+                        if f.abs() > drop {
+                            self.ut_col.push(cols[kk] as u32);
+                            self.ut_val.push(f);
+                        }
+                    }
+                }
+                jj_start = jj_end;
+            }
         }
         for &r in &rows[np..] {
             self.row_alive[r] = false;

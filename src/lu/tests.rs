@@ -609,3 +609,33 @@ fn pool_compact_resets_empty_line_starts() {
     assert_eq!(p.range(51).len(), 0);
     assert!(p.range(51).end <= p.idx.len());
 }
+
+#[test]
+fn blocked_dense_phase_full_and_singular() {
+    // Exercise the `gemm`-blocked panel LU (`NB = 64`) with both full-rank and
+    // singular columns inside panels.
+    let mut rng = Rng(20261123);
+    let m = 150;
+    let mut cols: Cols = Vec::with_capacity(m);
+    for j in 0..m {
+        let mut c = Vec::with_capacity(m);
+        for i in 0..m {
+            let v = if i == j { 4.0 + rng.val().abs() } else { 0.2 * rng.val() };
+            c.push((i, v));
+        }
+        cols.push(c);
+    }
+    let mut lu = LuFactor::new();
+    lu.params.dense_ratio = 0.0; // force dense_phase immediately
+    factor(&mut lu, &cols).expect("full-rank dense matrix must factorize");
+    check_solves(&mut lu, &cols, &mut rng, 1e-10);
+
+    // Make columns 10 and 75 linear combinations of earlier columns (singular
+    // inside both the first and second 64-column panels).
+    let mut scols = cols.clone();
+    scols[10] = cols[3].iter().map(|&(i, v)| (i, 2.0 * v)).collect();
+    scols[75] = cols[1].iter().zip(&cols[2]).map(|(&(i, a), &(_, b))| (i, a - 0.5 * b)).collect();
+    let err = factor(&mut lu, &scols).expect_err("singular dense matrix must report bad columns");
+    assert_eq!(err.bad_positions.len(), 2);
+    assert_eq!(err.free_rows.len(), 2);
+}
