@@ -4,3 +4,8 @@
 Highs.log
 /.claude/worktrees/
 /target-dev/
+/python/target
+/python/.venv
+/python/python/feasible/*.so
+__pycache__/
+.pytest_cache/

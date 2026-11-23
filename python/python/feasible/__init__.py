@@ -1,0 +1,477 @@
+"""Python bindings for `feasible`, a fast pure-Rust LP and MIP solver."""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Iterable, Optional, Sequence, Tuple, Union
+
+from ._core import Basis, Iis, SolveResult, _Model
+
+__all__ = [
+    "Basis",
+    "Constr",
+    "Iis",
+    "LinExpr",
+    "Model",
+    "SolveResult",
+    "Var",
+    "solve_lp",
+]
+
+INF = math.inf
+Number = Union[int, float]
+
+
+class Var:
+    """Handle to a decision variable in a :class:`Model`."""
+
+    __slots__ = ("index", "name")
+
+    def __init__(self, index: int, name: Optional[str] = None) -> None:
+        self.index = index
+        self.name = name
+
+    def __pos__(self) -> LinExpr:
+        return LinExpr([(self.index, 1.0)])
+
+    def __neg__(self) -> LinExpr:
+        return LinExpr([(self.index, -1.0)])
+
+    def __mul__(self, coef: Number) -> LinExpr:
+        return LinExpr([(self.index, float(coef))])
+
+    def __rmul__(self, coef: Number) -> LinExpr:
+        return LinExpr([(self.index, float(coef))])
+
+    def __truediv__(self, denom: Number) -> LinExpr:
+        return LinExpr([(self.index, 1.0 / float(denom))])
+
+    def __add__(self, other: Union[Var, LinExpr, Number]) -> LinExpr:
+        return LinExpr([(self.index, 1.0)]) + other
+
+    def __radd__(self, other: Number) -> LinExpr:
+        return LinExpr([(self.index, 1.0)], float(other))
+
+    def __sub__(self, other: Union[Var, LinExpr, Number]) -> LinExpr:
+        return LinExpr([(self.index, 1.0)]) - other
+
+    def __rsub__(self, other: Number) -> LinExpr:
+        return LinExpr([(self.index, -1.0)], float(other))
+
+    def __le__(self, rhs: Union[Var, LinExpr, Number]) -> _ConstrSpec:
+        return (self - rhs) <= 0.0
+
+    def __ge__(self, rhs: Union[Var, LinExpr, Number]) -> _ConstrSpec:
+        return (self - rhs) >= 0.0
+
+    def __eq__(self, rhs: Any) -> Any:
+        if isinstance(rhs, (int, float, Var, LinExpr)):
+            return (self - rhs) == 0.0
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        if self.name:
+            return f"Var({self.index}, {self.name!r})"
+        return f"Var({self.index})"
+
+
+class Constr:
+    """Handle to a constraint (row) in a :class:`Model`."""
+
+    __slots__ = ("index", "name")
+
+    def __init__(self, index: int, name: Optional[str] = None) -> None:
+        self.index = index
+        self.name = name
+
+    def __repr__(self) -> str:
+        if self.name:
+            return f"Constr({self.index}, {self.name!r})"
+        return f"Constr({self.index})"
+
+
+class _ConstrSpec:
+    """Internal linear constraint specification `lb <= terms <= ub`."""
+
+    __slots__ = ("terms", "lb", "ub")
+
+    def __init__(self, terms: list[tuple[int, float]], lb: float, ub: float) -> None:
+        self.terms = terms
+        self.lb = lb
+        self.ub = ub
+
+
+class LinExpr:
+    """A linear expression `sum(a_k * x_k) + constant`."""
+
+    __slots__ = ("terms", "constant")
+
+    def __init__(
+        self,
+        terms: Optional[Iterable[tuple[int, float]]] = None,
+        constant: float = 0.0,
+    ) -> None:
+        self.terms: list[tuple[int, float]] = list(terms) if terms is not None else []
+        self.constant: float = float(constant)
+
+    def __pos__(self) -> LinExpr:
+        return LinExpr(self.terms, self.constant)
+
+    def __neg__(self) -> LinExpr:
+        return LinExpr([(j, -a) for j, a in self.terms], -self.constant)
+
+    def __mul__(self, coef: Number) -> LinExpr:
+        c = float(coef)
+        return LinExpr([(j, a * c) for j, a in self.terms], self.constant * c)
+
+    def __rmul__(self, coef: Number) -> LinExpr:
+        return self.__mul__(coef)
+
+    def __truediv__(self, denom: Number) -> LinExpr:
+        return self.__mul__(1.0 / float(denom))
+
+    def __add__(self, other: Union[Var, LinExpr, Number]) -> LinExpr:
+        if isinstance(other, Var):
+            return LinExpr(self.terms + [(other.index, 1.0)], self.constant)
+        if isinstance(other, LinExpr):
+            return LinExpr(self.terms + other.terms, self.constant + other.constant)
+        if isinstance(other, (int, float)):
+            return LinExpr(self.terms, self.constant + float(other))
+        return NotImplemented
+
+    def __radd__(self, other: Number) -> LinExpr:
+        if isinstance(other, (int, float)):
+            return LinExpr(self.terms, self.constant + float(other))
+        return NotImplemented
+
+    def __sub__(self, other: Union[Var, LinExpr, Number]) -> LinExpr:
+        if isinstance(other, Var):
+            return LinExpr(self.terms + [(other.index, -1.0)], self.constant)
+        if isinstance(other, LinExpr):
+            return LinExpr(
+                self.terms + [(j, -a) for j, a in other.terms],
+                self.constant - other.constant,
+            )
+        if isinstance(other, (int, float)):
+            return LinExpr(self.terms, self.constant - float(other))
+        return NotImplemented
+
+    def __rsub__(self, other: Number) -> LinExpr:
+        if isinstance(other, (int, float)):
+            return LinExpr([(j, -a) for j, a in self.terms], float(other) - self.constant)
+        return NotImplemented
+
+    def __le__(self, rhs: Union[Var, LinExpr, Number]) -> _ConstrSpec:
+        diff = self - rhs
+        return _ConstrSpec(diff.terms, -INF, -diff.constant)
+
+    def __ge__(self, rhs: Union[Var, LinExpr, Number]) -> _ConstrSpec:
+        diff = self - rhs
+        return _ConstrSpec(diff.terms, -diff.constant, INF)
+
+    def __eq__(self, rhs: Any) -> Any:
+        if isinstance(rhs, (int, float, Var, LinExpr)):
+            diff = self - rhs
+            return _ConstrSpec(diff.terms, -diff.constant, -diff.constant)
+        return NotImplemented
+
+
+def _to_float_list(seq: Any, default_len: int, default_val: float) -> list[float]:
+    if seq is None:
+        return [default_val] * default_len
+    if hasattr(seq, "tolist"):
+        return [float(v) for v in seq.tolist()]
+    return [float(v) for v in seq]
+
+
+class Model:
+    """Linear and mixed-integer linear optimization model."""
+
+    def __init__(self, sense: str = "minimize", *, _raw: Optional[_Model] = None) -> None:
+        self._m: _Model = _raw if _raw is not None else _Model(sense)
+
+    # ----- constructors & I/O -------------------------------------------------------
+
+    @classmethod
+    def from_csc(
+        cls,
+        sense: str,
+        c: Sequence[float],
+        lb: Sequence[float],
+        ub: Sequence[float],
+        col_start: Sequence[int],
+        row_idx: Sequence[int],
+        vals: Sequence[float],
+        row_lb: Sequence[float],
+        row_ub: Sequence[float],
+        integer: Optional[Sequence[bool]] = None,
+    ) -> Model:
+        """Build a model directly from a compressed-sparse-column (CSC) matrix."""
+        c_list = [float(v) for v in (c.tolist() if hasattr(c, "tolist") else c)]
+        n = len(c_list)
+        lb_list = _to_float_list(lb, n, 0.0)
+        ub_list = _to_float_list(ub, n, INF)
+        cs_list = [int(v) for v in (col_start.tolist() if hasattr(col_start, "tolist") else col_start)]
+        ri_list = [int(v) for v in (row_idx.tolist() if hasattr(row_idx, "tolist") else row_idx)]
+        vl_list = [float(v) for v in (vals.tolist() if hasattr(vals, "tolist") else vals)]
+        rl_list = [float(v) for v in (row_lb.tolist() if hasattr(row_lb, "tolist") else row_lb)]
+        ru_list = [float(v) for v in (row_ub.tolist() if hasattr(row_ub, "tolist") else row_ub)]
+        int_list = (
+            [bool(v) for v in (integer.tolist() if hasattr(integer, "tolist") else integer)]
+            if integer is not None
+            else None
+        )
+        raw = _Model.from_csc(
+            sense, c_list, lb_list, ub_list, cs_list, ri_list, vl_list, rl_list, ru_list, int_list
+        )
+        return cls(_raw=raw)
+
+    @classmethod
+    def from_scipy(
+        cls,
+        sense: str,
+        c: Sequence[float],
+        A: Any,
+        row_lb: Sequence[float],
+        row_ub: Sequence[float],
+        lb: Optional[Sequence[float]] = None,
+        ub: Optional[Sequence[float]] = None,
+        integer: Optional[Sequence[bool]] = None,
+    ) -> Model:
+        """Build a model from a SciPy sparse matrix (`csc`, `csr`, `coo`, etc.) or dense array."""
+        c_list = [float(v) for v in (c.tolist() if hasattr(c, "tolist") else c)]
+        n = len(c_list)
+        lb_list = _to_float_list(lb, n, 0.0)
+        ub_list = _to_float_list(ub, n, INF)
+        if hasattr(A, "tocsc"):
+            csc = A.tocsc()
+            return cls.from_csc(
+                sense,
+                c_list,
+                lb_list,
+                ub_list,
+                csc.indptr,
+                csc.indices,
+                csc.data,
+                row_lb,
+                row_ub,
+                integer=integer,
+            )
+        return cls.from_dense(sense, c_list, A, row_lb, row_ub, lb=lb_list, ub=ub_list, integer=integer)
+
+    @classmethod
+    def from_dense(
+        cls,
+        sense: str,
+        c: Sequence[float],
+        A: Sequence[Sequence[float]],
+        row_lb: Sequence[float],
+        row_ub: Sequence[float],
+        lb: Optional[Sequence[float]] = None,
+        ub: Optional[Sequence[float]] = None,
+        integer: Optional[Sequence[bool]] = None,
+    ) -> Model:
+        """Build a model from a dense 2D list or NumPy array `A`."""
+        c_list = [float(v) for v in (c.tolist() if hasattr(c, "tolist") else c)]
+        n = len(c_list)
+        lb_list = _to_float_list(lb, n, 0.0)
+        ub_list = _to_float_list(ub, n, INF)
+        rows = A.tolist() if hasattr(A, "tolist") else [list(r) for r in A]
+        m = len(rows)
+        col_start = [0]
+        row_idx: list[int] = []
+        vals: list[float] = []
+        for j in range(n):
+            for i in range(m):
+                v = float(rows[i][j])
+                if v != 0.0:
+                    row_idx.append(i)
+                    vals.append(v)
+            col_start.append(len(row_idx))
+        return cls.from_csc(
+            sense, c_list, lb_list, ub_list, col_start, row_idx, vals, row_lb, row_ub, integer=integer
+        )
+
+    @classmethod
+    def from_lp(cls, text: str) -> Model:
+        """Parse a model from CPLEX LP format text."""
+        return cls(_raw=_Model.from_lp(text))
+
+    @classmethod
+    def from_mps(cls, text: str, *, fixed: bool = False) -> Model:
+        """Parse a model from MPS format text (free-format by default)."""
+        return cls(_raw=_Model.from_mps(text, fixed=fixed))
+
+    @classmethod
+    def read(cls, path: str) -> Model:
+        """Read a model from an `.lp`, `.mps`, `.lp.gz`, or `.mps.gz` file."""
+        return cls(_raw=_Model.read(str(path)))
+
+    def to_lp(self) -> str:
+        """Serialize the model to CPLEX LP format."""
+        return self._m.to_lp()
+
+    def to_mps(self, *, fixed: bool = False) -> str:
+        """Serialize the model to MPS format."""
+        return self._m.to_mps(fixed=fixed)
+
+    # ----- variables & constraints --------------------------------------------------
+
+    def add_var(
+        self,
+        *,
+        lb: float = 0.0,
+        ub: float = INF,
+        obj: float = 0.0,
+        integer: bool = False,
+        name: Optional[str] = None,
+    ) -> Var:
+        idx = self._m.add_var(lb=lb, ub=ub, obj=obj, integer=integer, name=name)
+        return Var(idx, name)
+
+    def add_int_var(
+        self,
+        *,
+        lb: float = 0.0,
+        ub: float = INF,
+        obj: float = 0.0,
+        name: Optional[str] = None,
+    ) -> Var:
+        return self.add_var(lb=lb, ub=ub, obj=obj, integer=True, name=name)
+
+    def add_bin_var(self, *, obj: float = 0.0, name: Optional[str] = None) -> Var:
+        return self.add_var(lb=0.0, ub=1.0, obj=obj, integer=True, name=name)
+
+    def add_constr(
+        self,
+        expr: Union[_ConstrSpec, LinExpr, Var],
+        *,
+        lb: Optional[float] = None,
+        ub: Optional[float] = None,
+        name: Optional[str] = None,
+    ) -> Constr:
+        if isinstance(expr, _ConstrSpec):
+            if lb is not None or ub is not None:
+                raise ValueError("cannot pass lb/ub together with a relational constraint (<=, >=, ==)")
+            idx = self._m.add_constr(expr.terms, lb=expr.lb, ub=expr.ub, name=name)
+            return Constr(idx, name)
+        if isinstance(expr, Var):
+            expr = LinExpr([(expr.index, 1.0)])
+        if not isinstance(expr, LinExpr):
+            raise TypeError(f"expected LinExpr, Var, or constraint comparison, got {type(expr).__name__}")
+        lo = -INF if lb is None else float(lb) - expr.constant
+        hi = INF if ub is None else float(ub) - expr.constant
+        idx = self._m.add_constr(expr.terms, lb=lo, ub=hi, name=name)
+        return Constr(idx, name)
+
+    def set_bounds(self, var: Union[Var, int], lb: float, ub: float) -> None:
+        self._m.set_bounds(var.index if isinstance(var, Var) else int(var), lb, ub)
+
+    def set_obj(self, var: Union[Var, int], coef: float) -> None:
+        self._m.set_obj(var.index if isinstance(var, Var) else int(var), coef)
+
+    def set_obj_offset(self, offset: float) -> None:
+        self._m.set_obj_offset(offset)
+
+    def set_constr_bounds(self, constr: Union[Constr, int], lb: float, ub: float) -> None:
+        self._m.set_constr_bounds(constr.index if isinstance(constr, Constr) else int(constr), lb, ub)
+
+    @property
+    def num_vars(self) -> int:
+        return self._m.num_vars
+
+    @property
+    def num_constrs(self) -> int:
+        return self._m.num_constrs
+
+    @property
+    def num_nonzeros(self) -> int:
+        return self._m.num_nonzeros
+
+    # ----- solving & diagnostics ----------------------------------------------------
+
+    def solve(self, **options: Any) -> SolveResult:
+        """Solve the model (releases the Python GIL during Rust execution)."""
+        return self._m.solve(**options)
+
+    def compute_iis(
+        self,
+        *,
+        time_limit: Optional[float] = None,
+        threads: Optional[int] = None,
+    ) -> Optional[Iis]:
+        """Compute an irreducible infeasible subsystem (returns `None` if feasible)."""
+        return self._m.compute_iis(time_limit=time_limit, threads=threads)
+
+
+def solve_lp(
+    c: Sequence[float],
+    A_ub: Any = None,
+    b_ub: Optional[Sequence[float]] = None,
+    A_eq: Any = None,
+    b_eq: Optional[Sequence[float]] = None,
+    bounds: Optional[Union[Tuple[Optional[float], Optional[float]], Sequence[Tuple[Optional[float], Optional[float]]]]] = None,
+    *,
+    sense: str = "minimize",
+    integrality: Optional[Sequence[bool]] = None,
+    **options: Any,
+) -> SolveResult:
+    """One-call LP/MIP solver with a `scipy.optimize.linprog`-like signature."""
+    c_list = [float(v) for v in (c.tolist() if hasattr(c, "tolist") else c)]
+    n = len(c_list)
+    if bounds is None:
+        lb = [0.0] * n
+        ub = [INF] * n
+    elif len(bounds) == 2 and not isinstance(bounds[0], (tuple, list)):
+        lo, hi = bounds  # type: ignore[misc]
+        lb = [-INF if lo is None else float(lo)] * n
+        ub = [INF if hi is None else float(hi)] * n
+    else:
+        lb = [-INF if b[0] is None else float(b[0]) for b in bounds]  # type: ignore[index]
+        ub = [INF if b[1] is None else float(b[1]) for b in bounds]  # type: ignore[index]
+
+    col_entries: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+    row_lb: list[float] = []
+    row_ub: list[float] = []
+
+    def _append_block(A: Any, rhs: Sequence[float], is_eq: bool) -> None:
+        rhs_list = [float(v) for v in (rhs.tolist() if hasattr(rhs, "tolist") else rhs)]
+        base = len(row_lb)
+        if hasattr(A, "tocsc"):
+            csc = A.tocsc()
+            for j in range(n):
+                for p in range(csc.indptr[j], csc.indptr[j + 1]):
+                    v = float(csc.data[p])
+                    if v != 0.0:
+                        col_entries[j].append((base + int(csc.indices[p]), v))
+        else:
+            rows = A.tolist() if hasattr(A, "tolist") else [list(r) for r in A]
+            for i, row in enumerate(rows):
+                for j, val in enumerate(row):
+                    v = float(val)
+                    if v != 0.0:
+                        col_entries[j].append((base + i, v))
+        for b in rhs_list:
+            row_lb.append(b if is_eq else -INF)
+            row_ub.append(b)
+
+    if A_ub is not None:
+        if b_ub is None:
+            raise ValueError("b_ub is required when A_ub is provided")
+        _append_block(A_ub, b_ub, is_eq=False)
+    if A_eq is not None:
+        if b_eq is None:
+            raise ValueError("b_eq is required when A_eq is provided")
+        _append_block(A_eq, b_eq, is_eq=True)
+
+    col_start = [0]
+    row_idx: list[int] = []
+    vals: list[float] = []
+    for entries in col_entries:
+        for i, v in entries:
+            row_idx.append(i)
+            vals.append(v)
+        col_start.append(len(row_idx))
+
+    model = Model.from_csc(sense, c_list, lb, ub, col_start, row_idx, vals, row_lb, row_ub, integer=integrality)
+    return model.solve(**options)

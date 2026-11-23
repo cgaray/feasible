@@ -1,0 +1,19 @@
+[package]
+name = "feasible-py"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Python bindings for the feasible LP/MIP solver"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+feasible = { path = ".." }
+pyo3 = { version = "0.24", features = ["extension-module"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

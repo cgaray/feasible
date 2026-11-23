@@ -1,0 +1,30 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "feasible"
+version = "0.1.0"
+description = "Fast pure-Rust LP and MIP solver for Python"
+readme = "README.md"
+license = { text = "MIT OR Apache-2.0" }
+requires-python = ">=3.9"
+keywords = ["linear-programming", "simplex", "optimization", "mip", "lp", "interior-point"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+
+[project.optional-dependencies]
+scipy = ["numpy>=1.22", "scipy>=1.9"]
+dev = ["pytest>=7.0", "numpy>=1.22", "scipy>=1.9"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "feasible._core"
+features = ["pyo3/extension-module"]

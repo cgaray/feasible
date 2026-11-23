@@ -8,7 +8,7 @@ description = "A fast pure-Rust linear and mixed-integer programming solver (cle
 authors = ["Christopher Garay"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-exclude = ["/bench", "/.github", "/.githooks", "/docs", "/target-dev", "Highs.log", "/integrations"]
+exclude = ["/bench", "/.github", "/.githooks", "/docs", "/target-dev", "Highs.log", "/integrations", "/python"]
 keywords = ["linear-programming", "simplex", "optimization", "mip", "lp"]
 categories = ["mathematics", "science"]
 
