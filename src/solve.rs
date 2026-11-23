@@ -48,6 +48,39 @@ impl Model {
             t => t,
         };
         let is_lp = !self.has_integers() || opts.relax_integrality;
+        if !is_lp && opts.mip_start.is_none() && opts.internal.tree.is_none() && is_network_tu(self) {
+            if opts.verbose {
+                eprintln!("mip: totally unimodular (network) matrix detected; solving via LP relaxation");
+            }
+            let lp_opts = Options { relax_integrality: true, ..opts.clone() };
+            match self.solve(&lp_opts)? {
+                Outcome::Optimal(mut sol) => {
+                    let integral = self
+                        .cols
+                        .iter()
+                        .enumerate()
+                        .all(|(j, c)| !c.integer || (sol.x[j] - sol.x[j].round()).abs() <= opts.int_tol);
+                    if integral {
+                        for (j, c) in self.cols.iter().enumerate() {
+                            if c.integer {
+                                sol.x[j] = sol.x[j].round();
+                            }
+                        }
+                        sol.objective = self.eval_objective(&sol.x);
+                        sol.activities = self.eval_activities(&sol.x);
+                        sol.duals = None;
+                        sol.reduced_costs = None;
+                        sol.basis = None;
+                        sol.certified = None;
+                        sol.stats.best_bound = sol.objective;
+                        return Ok(Outcome::Optimal(sol));
+                    }
+                }
+                Outcome::Infeasible => return Ok(Outcome::Infeasible),
+                Outcome::Unbounded => return Ok(Outcome::Unbounded),
+                Outcome::Stopped { limit, best: _ } => return Ok(Outcome::Stopped { limit, best: None }),
+            }
+        }
         if !is_lp && let Some(start) = opts.mip_start.as_ref() {
             return self.solve_from_start(start, opts);
         }
@@ -362,5 +395,215 @@ pub(crate) fn lp_solution(model: &Model, data: &LpData, res: &LpResult, stats: S
         reduced_costs: Some(reduced_costs),
         basis: Some(Basis { constrs: res.stat[..m].to_vec(), vars: res.stat[m..].to_vec() }),
         stats,
+    }
+}
+
+/// Whether `model` has a totally unimodular (TU) network or transpose-network
+/// constraint matrix with integral finite bounds and right-hand sides
+/// (Hoffman-Kruskal + Heller-Tompkins): every extreme point of its LP
+/// relaxation is guaranteed integral, so the MIP is solvable in polynomial
+/// time by a single LP solve without branch-and-bound.
+fn is_network_tu(model: &Model) -> bool {
+    let m = model.rows.len();
+    let n = model.cols.len();
+    if m == 0 || n == 0 {
+        return false;
+    }
+    let is_int_bound = |v: f64| !v.is_finite() || (v.abs() < 1e15 && v.fract() == 0.0);
+    for r in &model.rows {
+        if !is_int_bound(r.lb) || !is_int_bound(r.ub) {
+            return false;
+        }
+    }
+    let mut col_le2 = true;
+    let mut row_deg = vec![0usize; m];
+    for c in &model.cols {
+        if !is_int_bound(c.lb) || !is_int_bound(c.ub) {
+            return false;
+        }
+        let mut nz = 0usize;
+        for &(i, a) in &c.coefs {
+            if a == 0.0 {
+                continue;
+            }
+            if a != 1.0 && a != -1.0 {
+                return false;
+            }
+            nz += 1;
+            row_deg[i] += 1;
+        }
+        if nz > 2 {
+            col_le2 = false;
+        }
+    }
+    let row_le2 = row_deg.iter().all(|&d| d <= 2);
+    if !col_le2 && !row_le2 {
+        return false;
+    }
+    // Check signed 2-colorability: `s[u] * s[v] == -sign(a_u * a_v)` for every
+    // 2-nonzero column (or row for A^T), i.e., equal signs require opposite
+    // colors and opposite signs require the same color.
+    let two_colorable = |nv: usize, edges: &[(usize, usize, bool)]| -> bool {
+        let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); nv];
+        for &(u, v, diff) in edges {
+            if u == v {
+                if diff {
+                    return false;
+                }
+                continue;
+            }
+            adj[u].push((v, diff));
+            adj[v].push((u, diff));
+        }
+        let mut color = vec![0i8; nv];
+        let mut stack = Vec::new();
+        for start in 0..nv {
+            if color[start] != 0 || adj[start].is_empty() {
+                continue;
+            }
+            color[start] = 1;
+            stack.push(start);
+            while let Some(u) = stack.pop() {
+                let cu = color[u];
+                for &(v, diff) in &adj[u] {
+                    let want = if diff { -cu } else { cu };
+                    if color[v] == 0 {
+                        color[v] = want;
+                        stack.push(v);
+                    } else if color[v] != want {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+    if col_le2 {
+        let mut edges = Vec::new();
+        for c in &model.cols {
+            let mut pair = [(0usize, 0.0f64); 2];
+            let mut k = 0;
+            for &(i, a) in &c.coefs {
+                if a != 0.0 {
+                    pair[k] = (i, a);
+                    k += 1;
+                }
+            }
+            if k == 2 {
+                edges.push((pair[0].0, pair[1].0, pair[0].1 == pair[1].1));
+            }
+        }
+        if two_colorable(m, &edges) {
+            return true;
+        }
+    }
+    if row_le2 {
+        let mut rpair: Vec<[(usize, f64); 2]> = vec![[(0, 0.0); 2]; m];
+        let mut rlen = vec![0usize; m];
+        for (j, c) in model.cols.iter().enumerate() {
+            for &(i, a) in &c.coefs {
+                if a != 0.0 {
+                    rpair[i][rlen[i]] = (j, a);
+                    rlen[i] += 1;
+                }
+            }
+        }
+        let mut edges = Vec::new();
+        for i in 0..m {
+            if rlen[i] == 2 {
+                edges.push((rpair[i][0].0, rpair[i][1].0, rpair[i][0].1 == rpair[i][1].1));
+            }
+        }
+        if two_colorable(n, &edges) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LinExpr, Sense};
+
+    #[test]
+    fn tu_assignment_solves_in_zero_nodes() {
+        // 5x5 bipartite assignment MIP (+1, +1 per column, bipartitionable rows).
+        let mut m = Model::new(Sense::Minimize);
+        let n = 5;
+        let mut x = vec![Vec::new(); n];
+        for i in 0..n {
+            for j in 0..n {
+                let cost = ((i * 7 + j * 13) % 11 + 1) as f64;
+                x[i].push(m.add_bin_var(cost));
+            }
+        }
+        for i in 0..n {
+            let mut e = LinExpr::new();
+            for j in 0..n {
+                e.add_term(x[i][j], 1.0);
+            }
+            m.add_constr(e, 1.0);
+        }
+        for j in 0..n {
+            let mut e = LinExpr::new();
+            for i in 0..n {
+                e.add_term(x[i][j], 1.0);
+            }
+            m.add_constr(e, 1.0);
+        }
+        assert!(is_network_tu(&m));
+        let Outcome::Optimal(sol) = m.solve(&Options::default()).unwrap() else { panic!("expected optimal") };
+        assert_eq!(sol.stats().nodes, 0);
+        for row in &x {
+            for &v in row {
+                let val = sol.value(v);
+                assert!((val - val.round()).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn tu_difference_constraints_transpose_network() {
+        // Dual network / job precedence: x_i - x_j <= d_ij (<= 2 nonzeros per row).
+        let mut m = Model::new(Sense::Minimize);
+        let x: Vec<_> = (0..6).map(|i| m.add_int_var(0.0..=100.0, (i + 1) as f64)).collect();
+        m.add_constr(x[0] - x[1], ..=-3.0);
+        m.add_constr(x[1] - x[2], ..=-2.0);
+        m.add_constr(x[2] - x[3], ..=-4.0);
+        m.add_constr(x[0] - x[4], ..=-5.0);
+        m.add_constr(x[4] - x[5], ..=-1.0);
+        assert!(is_network_tu(&m));
+        let Outcome::Optimal(sol) = m.solve(&Options::default()).unwrap() else { panic!("expected optimal") };
+        assert_eq!(sol.stats().nodes, 0);
+        assert!((sol.value(x[0]) - 0.0).abs() < 1e-9);
+        assert!((sol.value(x[1]) - 3.0).abs() < 1e-9);
+        assert!((sol.value(x[2]) - 5.0).abs() < 1e-9);
+        assert!((sol.value(x[3]) - 9.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn odd_cycle_is_rejected_by_tu_check() {
+        // Triangle packing: x0+x1 <= 1, x1+x2 <= 1, x2+x0 <= 1 (LP = 1.5, MIP = 1.0).
+        let mut m = Model::new(Sense::Maximize);
+        let x0 = m.add_bin_var(1.0);
+        let x1 = m.add_bin_var(1.0);
+        let x2 = m.add_bin_var(1.0);
+        m.add_constr(x0 + x1, ..=1.0);
+        m.add_constr(x1 + x2, ..=1.0);
+        m.add_constr(x2 + x0, ..=1.0);
+        assert!(!is_network_tu(&m));
+        let Outcome::Optimal(sol) = m.solve(&Options::default()).unwrap() else { panic!("expected optimal") };
+        assert!((sol.objective() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fractional_rhs_is_rejected_by_tu_check() {
+        let mut m = Model::new(Sense::Maximize);
+        let x = m.add_int_var(0.0..=10.0, 1.0);
+        let y = m.add_int_var(0.0..=10.0, 1.0);
+        m.add_constr(x - y, ..=1.5);
+        m.add_constr(x + y, ..=3.5);
+        assert!(!is_network_tu(&m));
     }
 }
