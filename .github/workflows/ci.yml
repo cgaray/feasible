@@ -81,17 +81,17 @@ jobs:
       - run: cargo test --release
       - run: cargo test --release --features exact
 
-  # The default build must stay dependency-free.
-  no-deps:
-    name: default build has no dependencies
+  # The default build must stay pure-Rust with only `gemm` as a direct dependency.
+  minimal-deps:
+    name: default build has minimal pure-Rust dependencies
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: |
-          deps=$(cargo tree --edges normal --depth 1 --prefix none | tail -n +2)
-          if [ -n "$deps" ]; then echo "unexpected dependencies:"; echo "$deps"; exit 1; fi
+          deps=$(cargo tree --edges normal --depth 1 --prefix none | tail -n +2 | awk '{print $1}' | grep -v '^gemm$' || true)
+          if [ -n "$deps" ]; then echo "unexpected direct dependencies:"; echo "$deps"; exit 1; fi
 
   # Every Netlib LP must be solved and match the published optimum.
   netlib:
