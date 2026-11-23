@@ -1910,7 +1910,7 @@ impl<'a> Worker<'a> {
             } else {
                 hi_inf += 1
             }
-            if self.is_int[j] && lb[j] < ub[j] {
+            if lb[j] < ub[j] {
                 span = span.max(cmax - cmin);
             }
         }
@@ -1935,9 +1935,10 @@ impl<'a> Worker<'a> {
         let err = 1e-12 * mag;
         let mut changed = false;
         for (&j, &a) in idx.iter().zip(val) {
-            if !self.is_int[j] || lb[j] == ub[j] || a.abs() < 1e-6 || err / a.abs() > 1e-3 {
+            if lb[j] == ub[j] || a.abs() < 1e-6 || err / a.abs() > 1e-3 {
                 continue;
             }
+            let is_int = self.is_int[j];
             let (cmin, cmax) = if a > 0.0 { (a * lb[j], a * ub[j]) } else { (a * ub[j], a * lb[j]) };
             // a x_j <= ru - (min activity of the rest)
             if ru.is_finite() {
@@ -1949,15 +1950,37 @@ impl<'a> Worker<'a> {
                 if let Some(rest) = rest {
                     let lim = (ru + err - rest) / a;
                     if a > 0.0 {
-                        let nu = (lim + 1e-6).floor();
-                        if nu < ub[j] && nu.abs() <= BOUND_MAX {
-                            ub[j] = nu;
-                            changed = true;
-                            rec(j, true, nu, true);
+                        if is_int {
+                            let nu = (lim + 1e-6).floor();
+                            if nu < ub[j] && nu.abs() <= BOUND_MAX {
+                                ub[j] = nu;
+                                changed = true;
+                                rec(j, true, nu, true);
+                            }
+                        } else {
+                            let nu = lim + 1e-9 * (1.0 + lim.abs());
+                            let sig = !ub[j].is_finite()
+                                || nu < ub[j] - 1e-4 * (1.0 + ub[j].abs())
+                                || (lb[j].is_finite() && nu <= lb[j] + 1e-6 && nu < ub[j] - 1e-9);
+                            if sig && nu < ub[j] && nu.abs() <= BOUND_MAX {
+                                ub[j] = nu;
+                                changed = true;
+                                rec(j, true, nu, true);
+                            }
                         }
-                    } else {
+                    } else if is_int {
                         let nl = (lim - 1e-6).ceil();
                         if nl > lb[j] && nl.abs() <= BOUND_MAX {
+                            lb[j] = nl;
+                            changed = true;
+                            rec(j, false, nl, true);
+                        }
+                    } else {
+                        let nl = lim - 1e-9 * (1.0 + lim.abs());
+                        let sig = !lb[j].is_finite()
+                            || nl > lb[j] + 1e-4 * (1.0 + lb[j].abs())
+                            || (ub[j].is_finite() && nl >= ub[j] - 1e-6 && nl > lb[j] + 1e-9);
+                        if sig && nl > lb[j] && nl.abs() <= BOUND_MAX {
                             lb[j] = nl;
                             changed = true;
                             rec(j, false, nl, true);
@@ -1975,15 +1998,37 @@ impl<'a> Worker<'a> {
                 if let Some(rest) = rest {
                     let lim = (rl - err - rest) / a;
                     if a > 0.0 {
-                        let nl = (lim - 1e-6).ceil();
-                        if nl > lb[j] && nl.abs() <= BOUND_MAX {
-                            lb[j] = nl;
-                            changed = true;
-                            rec(j, false, nl, false);
+                        if is_int {
+                            let nl = (lim - 1e-6).ceil();
+                            if nl > lb[j] && nl.abs() <= BOUND_MAX {
+                                lb[j] = nl;
+                                changed = true;
+                                rec(j, false, nl, false);
+                            }
+                        } else {
+                            let nl = lim - 1e-9 * (1.0 + lim.abs());
+                            let sig = !lb[j].is_finite()
+                                || nl > lb[j] + 1e-4 * (1.0 + lb[j].abs())
+                                || (ub[j].is_finite() && nl >= ub[j] - 1e-6 && nl > lb[j] + 1e-9);
+                            if sig && nl > lb[j] && nl.abs() <= BOUND_MAX {
+                                lb[j] = nl;
+                                changed = true;
+                                rec(j, false, nl, false);
+                            }
                         }
-                    } else {
+                    } else if is_int {
                         let nu = (lim + 1e-6).floor();
                         if nu < ub[j] && nu.abs() <= BOUND_MAX {
+                            ub[j] = nu;
+                            changed = true;
+                            rec(j, true, nu, false);
+                        }
+                    } else {
+                        let nu = lim + 1e-9 * (1.0 + lim.abs());
+                        let sig = !ub[j].is_finite()
+                            || nu < ub[j] - 1e-4 * (1.0 + ub[j].abs())
+                            || (lb[j].is_finite() && nu <= lb[j] + 1e-6 && nu < ub[j] - 1e-9);
+                        if sig && nu < ub[j] && nu.abs() <= BOUND_MAX {
                             ub[j] = nu;
                             changed = true;
                             rec(j, true, nu, false);
@@ -1991,8 +2036,18 @@ impl<'a> Worker<'a> {
                     }
                 }
             }
-            if lb[j] > ub[j] {
-                return Err(Fail::Col(j));
+            if is_int {
+                if lb[j] > ub[j] {
+                    return Err(Fail::Col(j));
+                }
+            } else if lb[j] > ub[j] {
+                let ctol = 1e-6 * (1.0 + lb[j].abs().max(ub[j].abs()));
+                if lb[j] > ub[j] + ctol {
+                    return Err(Fail::Col(j));
+                }
+                let mid = 0.5 * (lb[j] + ub[j]);
+                lb[j] = mid;
+                ub[j] = mid;
             }
         }
         Ok(changed)
@@ -4326,7 +4381,7 @@ impl<'a> Worker<'a> {
         }
         let mut changes = node.changes.clone();
         if *PASS_FIXINGS {
-            for k in 0..self.n {
+            for &k in &self.int_cols {
                 if lb[k] > lb0[k] || ub[k] < ub0[k] {
                     let bound = (
                         k,
@@ -4462,9 +4517,18 @@ impl<'a> Worker<'a> {
 /// activity for the upper side), except column `skip`: the bounds that are
 /// tighter than the global ones.
 #[allow(clippy::too_many_arguments)]
-fn row_reason(is_int: &[bool], t: &Trail, idx: &[usize], val: &[f64], upper: bool, skip: usize, before: u32, out: &mut Vec<u32>) {
+fn row_reason(
+    _is_int: &[bool],
+    t: &Trail,
+    idx: &[usize],
+    val: &[f64],
+    upper: bool,
+    skip: usize,
+    before: u32,
+    out: &mut Vec<u32>,
+) {
     for (&k, &a) in idx.iter().zip(val) {
-        if k == skip || !is_int[k] {
+        if k == skip {
             continue;
         }
         // minimum activity uses lb for a > 0; maximum activity flips it
@@ -4510,14 +4574,19 @@ fn resolve<'r>(
         }
         let (j, upper, _, ref r, _) = t.ent[e];
         // First UIP: when only one marked entry remains in the current decision
-        // level, emit its negation directly instead of expanding all the way back
-        // to the decisions (yields shorter, stronger clauses).
-        let is_uip = e >= lvl && cur_cnt == 1;
+        // level and it is an integer variable, emit its negation directly instead
+        // of expanding all the way back to the decisions (yields shorter, stronger
+        // clauses). Continuous trail entries are always expanded through their
+        // reasons back to integer bounds.
+        let is_uip = e >= lvl && cur_cnt == 1 && is_int[j as usize];
         if e >= lvl {
             cur_cnt -= 1;
         }
         reason.clear();
         if is_uip || matches!(r, Reason::Decision) {
+            if !is_int[j as usize] {
+                return None;
+            }
             emitted.push(e);
             if emitted.len() > max_len * 2 {
                 return None;

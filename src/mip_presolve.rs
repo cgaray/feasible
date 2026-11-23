@@ -647,31 +647,42 @@ fn scc_equivalences(
     Ok(equivs)
 }
 
-/// Apply the MIP reductions; `None` if nothing changed or the model was
-/// found infeasible (left to the solver to establish).
-pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Model, MipPresolveStats)> {
+/// Outcome of MIP presolve.
+pub(crate) enum MipPresolve {
+    /// No reductions were made (or presolve was skipped).
+    Unchanged,
+    /// The model was tightened in-place (same variable space).
+    Reduced(Box<Model>, MipPresolveStats),
+    /// Presolve proved the model has no integer-feasible solution.
+    Infeasible,
+}
+
+/// Apply the MIP reductions; returns `Unchanged`, `Reduced`, or `Infeasible`.
+pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> MipPresolve {
     // experiment switch: FEASIBLE_MIP_PRESOLVE lists the enabled reductions
     // (bounds, coefs, dual, probe); unset enables all
     let env = std::env::var("FEASIBLE_MIP_PRESOLVE").ok();
     let on = |f: &str| env.as_deref().is_none_or(|s| s.split(',').any(|x| x == f));
     if !model.has_integers() || !on("bounds") {
-        return None;
+        return MipPresolve::Unchanged;
     }
-    let mut w = Work::new(model)?;
+    let Some(mut w) = Work::new(model) else {
+        return MipPresolve::Unchanged;
+    };
     let mut stats = MipPresolveStats::default();
     let probe_deadline = Instant::now() + PROBE_TIME;
     let probe_deadline = deadline.map_or(probe_deadline, |d| d.min(probe_deadline));
     let mut probe_conflicts: Vec<(usize, usize)> = Vec::new();
     for round in 0..4 {
         if w.tighten_all() == Prop::Infeasible {
-            return None;
+            return MipPresolve::Infeasible;
         }
         let c = if on("coefs") { w.tighten_coefficients() } else { 0 };
         stats.coefs += c;
         let f = if on("dual") {
             match w.dual_fixing() {
                 Ok(f) => f,
-                Err(()) => return None,
+                Err(()) => return MipPresolve::Infeasible,
             }
         } else {
             0
@@ -680,29 +691,31 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
         if round == 0 && on("probe") {
             match w.probe(probe_deadline, PROBE_WORK, Some(&mut probe_conflicts), None) {
                 Ok(p) => stats.probed += p,
-                Err(()) => return None,
+                Err(()) => return MipPresolve::Infeasible,
             }
         } else if c + f == 0 {
             break;
         }
     }
     if w.tighten_all() == Prop::Infeasible {
-        return None;
+        return MipPresolve::Infeasible;
     }
-    let equivs = scc_equivalences(w.cols.len(), &probe_conflicts, &w.lb, &w.ub, &w.is_int).ok()?;
+    let Ok(equivs) = scc_equivalences(w.cols.len(), &probe_conflicts, &w.lb, &w.ub, &w.is_int) else {
+        return MipPresolve::Infeasible;
+    };
     let mut out = model.clone();
     let mut changed = stats.coefs > 0 || !equivs.is_empty();
     for (j, col) in out.cols.iter_mut().enumerate() {
         if w.lb[j] > col.lb || w.ub[j] < col.ub {
             if w.lb[j] > w.ub[j] {
-                return None;
+                return MipPresolve::Infeasible;
             }
             stats.bounds += 1;
             changed = true;
             col.lb = col.lb.max(w.lb[j]);
             col.ub = col.ub.min(w.ub[j]);
             if col.lb > col.ub {
-                return None;
+                return MipPresolve::Infeasible;
             }
         }
         for &(i, p) in &w.cols[j] {
@@ -729,7 +742,7 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
             out.add_constr(e, 0.0);
         }
     }
-    changed.then_some((out, stats))
+    if changed { MipPresolve::Reduced(Box::new(out), stats) } else { MipPresolve::Unchanged }
 }
 
 /// Mark continuous columns that take integral values in some optimal
@@ -825,7 +838,19 @@ mod tests {
         let mut changed = 0;
         for trial in 0..1500 {
             let model = structured_mip(&mut rng, trial % 4);
-            let Some((reduced, _)) = super::presolve(&model, None) else { continue };
+            let reduced = match super::presolve(&model, None) {
+                super::MipPresolve::Reduced(m, _) => *m,
+                super::MipPresolve::Infeasible => {
+                    let orig =
+                        model.solve(&crate::Options { presolve: false, mip_gap: 0.0, ..crate::Options::default() }).unwrap();
+                    assert!(
+                        matches!(orig, crate::Outcome::Infeasible),
+                        "trial {trial}: presolve said infeasible but orig was {orig:?}"
+                    );
+                    continue;
+                }
+                super::MipPresolve::Unchanged => continue,
+            };
             changed += 1;
             let what = format!("trial {trial}");
             let orig = brute_force(&model);

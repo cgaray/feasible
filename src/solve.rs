@@ -61,7 +61,16 @@ impl Model {
             // MIP reductions keep the variable space: solutions of the
             // tightened model are solutions of this one
             let tightened = if self.has_integers() && !opts.relax_integrality {
-                mip_presolve::presolve(self, opts.time_limit.map(|t| start + t / 10))
+                match mip_presolve::presolve(self, opts.time_limit.map(|t| start + t / 10)) {
+                    mip_presolve::MipPresolve::Reduced(m, st) => Some((*m, st)),
+                    mip_presolve::MipPresolve::Infeasible if opts.internal.tree.is_none() => {
+                        if opts.verbose {
+                            eprintln!("mip presolve: infeasible");
+                        }
+                        return Ok(Outcome::Infeasible);
+                    }
+                    _ => None,
+                }
             } else {
                 None
             };
