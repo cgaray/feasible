@@ -68,6 +68,10 @@ const SB_LOOKAHEAD: usize = 8;
 /// bounds; propagation re-derives the implied bounds.
 struct Path {
     bound: (usize, f64, f64),
+    /// Branching kind for dynamic orbital fixing:
+    /// 0 = non-binary / GUB branch, 1 = binary down (`<= 0`), 2 = binary up (`>= 1`),
+    /// 3 = non-branching propagated fixing (ignored by orbital fixing).
+    kind: u8,
     parent: Option<std::sync::Arc<Path>>,
 }
 
@@ -1063,7 +1067,7 @@ pub(crate) fn solve(model: &Model, data: &LpData, opts: &Options, params: &LpPar
     let model = implied.as_ref().unwrap_or(model);
     let data = implied_data.as_ref().unwrap_or(data);
     if opts.cuts
-        && let Some((work, basis, pool, sep)) = root_cuts(model, opts, params, &mut root_iterations)?
+        && let Some((work, basis, pool, sep)) = root_cuts(model, opts, params, sym, &mut root_iterations)?
     {
         let wdata = LpData::from_model_scaled(&work);
         let m0 = model.num_constrs();
@@ -1086,6 +1090,7 @@ fn root_cuts(
     model: &Model,
     opts: &Options,
     params: &LpParams,
+    sym: Option<&crate::symmetry::Symmetry>,
     iterations: &mut u64,
 ) -> Result<Option<(Model, Option<Vec<St>>, Vec<crate::cuts::Cut>, Option<crate::cuts::SepData>)>, Error> {
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
@@ -1188,6 +1193,9 @@ fn root_cuts(
         }
         let t_sep = Instant::now();
         let mut new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, sep);
+        if let Some(s) = sym {
+            new.extend(s.separate_cuts(&x_model));
+        }
         // In-out separation (Ben-Ameur & Neto): on zero-objective models or
         // degenerate root plateaus where simplex corners stall, compute an
         // interior point of the optimal face (via IPM without crossover) and
@@ -1921,7 +1929,7 @@ impl<'a> Worker<'a> {
         let mut t = Trail::default();
         self.start_trail(&mut t, lb, ub, None);
         let mut ix = std::mem::take(&mut self.ix);
-        let r = self.propagate_ev(&mut ix, &mut t, lb, ub, false);
+        let r = self.propagate_ev(&mut ix, &mut t, &[], lb, ub, false);
         self.ix = ix;
         r.is_ok()
     }
@@ -1968,7 +1976,7 @@ impl<'a> Worker<'a> {
         t.reset(self.n);
         let mut ix = std::mem::take(&mut self.ix);
         ix.sync(self.n, &self.sh.conflicts, &self.sh.clauses);
-        let r = self.propagate_ev(&mut ix, &mut t, &mut lb, &mut ub, true);
+        let r = self.propagate_ev(&mut ix, &mut t, &[], &mut lb, &mut ub, true);
         self.ix = ix;
         if r.is_err() || t.ent.is_empty() {
             return;
@@ -1995,18 +2003,21 @@ impl<'a> Worker<'a> {
         &self,
         ix: &mut PropIndex,
         t: &mut Trail,
+        branch_path: &[(usize, u8)],
         lb: &mut [f64],
         ub: &mut [f64],
         all_rows: bool,
     ) -> Result<(), Option<Vec<u32>>> {
-        self.propagate_ev_from(ix, t, 0, lb, ub, all_rows)
+        self.propagate_ev_from(ix, t, 0, branch_path, lb, ub, all_rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn propagate_ev_from(
         &self,
         ix: &mut PropIndex,
         t: &mut Trail,
         start_next: usize,
+        branch_path: &[(usize, u8)],
         lb: &mut [f64],
         ub: &mut [f64],
         all_rows: bool,
@@ -2077,7 +2088,7 @@ impl<'a> Worker<'a> {
             let (bl, bu) = sym_buf.get_or_insert_with(|| (lb.to_vec(), ub.to_vec()));
             bl.copy_from_slice(lb);
             bu.copy_from_slice(ub);
-            if s.propagate(lb, ub).is_none() {
+            if s.propagate_with_path(branch_path, lb, ub).is_none() {
                 return Err(None);
             }
             let before = t.ent.len();
@@ -2664,8 +2675,8 @@ impl<'a> Worker<'a> {
         self.sh.last_report.store(self.start.elapsed().as_millis() as u64, AO::Relaxed);
         let z = self.z_inc();
         let mut bound = self.global_bound();
-        if !bound.is_finite() {
-            // nothing open or held: the search is over (or not yet started)
+        if bound == f64::INFINITY {
+            // nothing open or held: the search is over
             bound = if z.is_finite() { z } else { f64::NEG_INFINITY };
         }
         let p = crate::Progress {
@@ -3317,6 +3328,7 @@ impl<'a> Worker<'a> {
     }
 
     /// Choose the branching variable among the fractional ones.
+    #[allow(clippy::too_many_arguments)]
     fn select_branch(
         &mut self,
         frac: &[usize],
@@ -3325,6 +3337,7 @@ impl<'a> Worker<'a> {
         ub: &mut [f64],
         basis: &[St],
         z: f64,
+        branch_path: &[(usize, u8)],
     ) -> Result<(usize, [f64; 2]), Error> {
         // gains not measured (no strong branching on the chosen column)
         let none = [f64::NAN; 2];
@@ -3390,6 +3403,8 @@ impl<'a> Worker<'a> {
         let mut sb_fixed = false;
         let mut plb = vec![0.0; self.n];
         let mut pub_ = vec![0.0; self.n];
+        let has_dyn_sym = self.sym.is_some_and(|s| s.has_dynamic());
+        let mut sb_path: Vec<(usize, u8)> = if has_dyn_sym { branch_path.to_vec() } else { Vec::new() };
         for &(j, _, reliable, ex) in &scored {
             if reliable || over_budget || evaluated >= SB_CANDIDATES || since_improve >= SB_LOOKAHEAD || self.timed_out() {
                 continue;
@@ -3399,6 +3414,8 @@ impl<'a> Worker<'a> {
             let f = x[j] - x[j].floor();
             let mut gains = [0.0f64; 2];
             let mut lb_gains = [0.0f64; 2];
+            let is_bin_j =
+                self.data.lb[self.m + j] == 0.0 && self.data.ub[self.m + j] == 1.0 && x[j].floor() == 0.0 && x[j].ceil() == 1.0;
             for (k, up) in [false, true].into_iter().enumerate() {
                 plb.copy_from_slice(lb);
                 pub_.copy_from_slice(ub);
@@ -3416,9 +3433,16 @@ impl<'a> Worker<'a> {
                 let mut sb_t = Trail::default();
                 sb_t.reset(self.n);
                 sb_t.push(j, !up, child_b, Reason::Decision);
+                if has_dyn_sym {
+                    let bkind = if is_bin_j { if up { 2 } else { 1 } } else { 0 };
+                    sb_path.push((j, bkind));
+                }
                 let mut ix = std::mem::take(&mut self.ix);
-                let prop_ok = self.propagate_ev_from(&mut ix, &mut sb_t, 0, &mut plb, &mut pub_, false).is_ok();
+                let prop_ok = self.propagate_ev_from(&mut ix, &mut sb_t, 0, &sb_path, &mut plb, &mut pub_, false).is_ok();
                 self.ix = ix;
+                if has_dyn_sym {
+                    sb_path.pop();
+                }
                 if !prop_ok {
                     gains[k] = f64::INFINITY;
                     lb_gains[k] = f64::INFINITY;
@@ -3617,6 +3641,9 @@ impl<'a> Worker<'a> {
             };
             let xm: Vec<f64> = (0..n).map(|j| x[j] * self.data.col_scale[j]).collect();
             let mut new = crate::cuts::separate_global(sep, self.sep_round, &self.is_int, &xm, self.model, self.m0, &lbm, &ubm);
+            if let Some(s) = self.sym {
+                new.extend(s.separate_cuts(&xm));
+            }
             self.sep_round += 1;
             // GMI from the node tableau, complemented with global bounds
             let nt = cm + n;
@@ -3632,9 +3659,13 @@ impl<'a> Worker<'a> {
                 new.extend(crate::cuts::gmi_from_engine(&mut self.eng, &cur, &clb, &cub, &self.c.is_int, &xm, 100));
             }
             let obj_vec: Vec<f64> = self.model.cols.iter().map(|c| c.obj).collect();
-            let inc_dir: Option<Vec<f64>> = self.sh.incumbent.lock().unwrap().as_ref().map(|inc| {
-                (0..n).map(|j| inc[j] * self.data.col_scale[j] - xm[j]).collect()
-            });
+            let inc_dir: Option<Vec<f64>> = self
+                .sh
+                .incumbent
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|inc| (0..n).map(|j| inc[j] * self.data.col_scale[j] - xm[j]).collect());
             let new = crate::cuts::select(
                 new,
                 n,
@@ -3903,11 +3934,7 @@ impl<'a> Worker<'a> {
                     plunge_len += 1;
                     // In parallel hybrid search, worker 0 periodically returns to the
                     // best-bound pool to drive the global dual bound while siblings plunge.
-                    if workers >= 2
-                        && self.id == 0
-                        && self.opts.node_selection == NodeSelection::Hybrid
-                        && plunge_len >= 8
-                    {
+                    if workers >= 2 && self.id == 0 && self.opts.node_selection == NodeSelection::Hybrid && plunge_len >= 8 {
                         self.sh.held[self.id].store(f64::INFINITY.to_bits(), AO::Relaxed);
                         self.release(Some(child));
                     } else {
@@ -3949,20 +3976,28 @@ impl<'a> Worker<'a> {
             ub.copy_from_slice(&b.1);
         }
         let mut empty = false;
+        let has_dyn_sym = self.sym.is_some_and(|s| s.has_dynamic());
+        let mut branch_path: Vec<(usize, u8)> = Vec::new();
         let mut path = node.changes.as_deref();
         while let Some(p) = path {
             let (j, l, u) = p.bound;
             lb[j] = lb[j].max(l);
             ub[j] = ub[j].min(u);
             empty |= lb[j] > ub[j];
+            if has_dyn_sym && p.kind != 3 {
+                branch_path.push((j, p.kind));
+            }
             path = p.parent.as_deref();
+        }
+        if !branch_path.is_empty() {
+            branch_path.reverse();
         }
         let feasible = !empty && {
             let mut t = std::mem::take(&mut self.trail);
             self.start_trail(&mut t, lb, ub, node.branch.map(|(j, up, _, _)| (j, up)));
             let mut ix = std::mem::take(&mut self.ix);
             ix.sync(self.n, &self.sh.conflicts, &self.sh.clauses);
-            let res = self.propagate_ev(&mut ix, &mut t, lb, ub, is_root);
+            let res = self.propagate_ev(&mut ix, &mut t, &branch_path, lb, ub, is_root);
             self.ix = ix;
             let ok = match res {
                 Ok(()) => true,
@@ -4047,7 +4082,7 @@ impl<'a> Worker<'a> {
                 for (bound, id) in [(j, f64::NEG_INFINITY, mid), (j, mid + 1.0, f64::INFINITY)].into_iter().zip(ids) {
                     self.push(Node {
                         id,
-                        changes: Some(std::sync::Arc::new(Path { bound, parent: node.changes.clone() })),
+                        changes: Some(std::sync::Arc::new(Path { bound, kind: 0, parent: node.changes.clone() })),
                         basis: None,
                         cuts: node.cuts.clone(),
                         bound: node.bound,
@@ -4149,8 +4184,7 @@ impl<'a> Worker<'a> {
             return Ok(None);
         }
         self.simple_rounding(x, &frac);
-        let periodic = (self.id == 0 && self.local_nodes.is_multiple_of(100))
-            || (self.id == 1 && self.local_nodes % 150 == 75);
+        let periodic = (self.id == 0 && self.local_nodes.is_multiple_of(100)) || (self.id == 1 && self.local_nodes % 150 == 75);
         if is_root || periodic {
             // heuristics are best effort: numerical failures just end them
             let mode = if is_root {
@@ -4220,7 +4254,7 @@ impl<'a> Worker<'a> {
             self.ev(Ev::PruneBound);
             return Ok(None);
         }
-        let (j, sb_gains) = self.select_branch(&frac, x, lb, ub, &r.stat, z)?;
+        let (j, sb_gains) = self.select_branch(&frac, x, lb, ub, &r.stat, z, &branch_path)?;
         if z >= self.z_inc() - self.prune_tol() {
             return Ok(None);
         }
@@ -4233,7 +4267,7 @@ impl<'a> Worker<'a> {
                         if lb[k] > lb0[k] { lb[k] } else { f64::NEG_INFINITY },
                         if ub[k] < ub0[k] { ub[k] } else { f64::INFINITY },
                     );
-                    changes = Some(std::sync::Arc::new(Path { bound, parent: changes }));
+                    changes = Some(std::sync::Arc::new(Path { bound, kind: 3, parent: changes }));
                     self.ev(Ev::NodeFixings);
                 }
             }
@@ -4241,6 +4275,7 @@ impl<'a> Worker<'a> {
         self.ev(Ev::Branched);
         let v = x[j];
         let f = v - v.floor();
+        let is_bin_j = self.data.lb[self.m + j] == 0.0 && self.data.ub[self.m + j] == 1.0 && v.floor() == 0.0 && v.ceil() == 1.0;
         let stat = match self.age_cuts(&r.stat) {
             Some(b) => b,
             None => r.stat.clone(),
@@ -4249,7 +4284,8 @@ impl<'a> Worker<'a> {
         let basis = (!large).then(|| std::sync::Arc::new(stat));
         let cuts = self.active.clone();
         let child = |bound: (usize, f64, f64), up: bool, id: u64| {
-            let changes = Some(std::sync::Arc::new(Path { bound, parent: changes.clone() }));
+            let kind = if is_bin_j { if up { 2 } else { 1 } } else { 0 };
+            let changes = Some(std::sync::Arc::new(Path { bound, kind, parent: changes.clone() }));
             let g = sb_gains[up as usize];
             Node {
                 id,
@@ -4275,11 +4311,8 @@ impl<'a> Worker<'a> {
         // ... or the branching that created this node did not move it
         let flat_parent = node.branch.is_some_and(|(_, _, _, parent)| r.obj - parent <= tiny);
         let plateau = flat_sb || flat_parent;
-        let gub = if plateau && self.opts.internal.tree.is_none() {
-            self.plateau_split(j, x, lb, ub, *GUB_BRANCHING)
-        } else {
-            None
-        };
+        let gub =
+            if plateau && self.opts.internal.tree.is_none() { self.plateau_split(j, x, lb, ub, *GUB_BRANCHING) } else { None };
         let (first, second) = match gub {
             Some((left, right)) => {
                 self.ev(Ev::GubBranched);
@@ -4287,7 +4320,7 @@ impl<'a> Worker<'a> {
                 let side = |fix: &[usize]| {
                     let mut ch = changes.clone();
                     for &k in fix {
-                        ch = Some(std::sync::Arc::new(Path { bound: (k, f64::NEG_INFINITY, 0.0), parent: ch }));
+                        ch = Some(std::sync::Arc::new(Path { bound: (k, f64::NEG_INFINITY, 0.0), kind: 0, parent: ch }));
                     }
                     Node {
                         id: self.new_id(),

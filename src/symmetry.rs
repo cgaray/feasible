@@ -599,32 +599,38 @@ fn automorphisms(g: &Graph, budget: Budget) -> (Vec<Vec<u32>>, bool) {
     (gens, s.aborted)
 }
 
-/// Lexicographic propagation of `a >=_lex b` over binary pairs `(a_k, b_k)`.
-/// Returns `None` if infeasible, else whether a bound changed.
+/// Lexicographic propagation of `a >=_lex b` over integer pairs `(a_k, b_k)`
+/// (binary or general integer). Returns `None` if infeasible, else whether a
+/// bound changed.
 fn propagate_lex(pairs: &[(usize, usize)], lb: &mut [f64], ub: &mut [f64]) -> Option<bool> {
     let mut changed = false;
     for (k, &(a, b)) in pairs.iter().enumerate() {
-        if ub[a] < 0.5 && ub[b] > 0.5 {
-            // a = 0 forces b = 0
-            if lb[b] > 0.5 {
+        if ub[a] < lb[b] - 0.5 {
+            return None;
+        }
+        if lb[a] > ub[b] + 0.5 {
+            return Some(changed);
+        }
+        if lb[b].is_finite() && lb[b] > lb[a] + 0.5 {
+            if lb[b] > ub[a] + 0.5 {
                 return None;
             }
-            ub[b] = 0.0;
+            lb[a] = lb[b];
             changed = true;
-        } else if lb[b] > 0.5 && lb[a] < 0.5 {
-            // b = 1 forces a = 1
-            if ub[a] < 0.5 {
+        }
+        if ub[a].is_finite() && ub[a] < ub[b] - 0.5 {
+            if ub[a] < lb[b] - 0.5 {
                 return None;
             }
-            lb[a] = 1.0;
+            ub[b] = ub[a];
             changed = true;
         }
         let (fa, fb) = (lb[a] == ub[a], lb[b] == ub[b]);
         if fa && fb {
-            if lb[a] > lb[b] {
+            if lb[a] > lb[b] + 0.5 {
                 return Some(changed);
             }
-            if lb[a] < lb[b] {
+            if lb[a] < lb[b] - 0.5 {
                 return None;
             }
             continue;
@@ -633,26 +639,261 @@ fn propagate_lex(pairs: &[(usize, usize)], lb: &mut [f64], ub: &mut [f64]) -> Op
         // lexicographically >= (relaxation: rest of a at max, of b at min)
         let mut rest_ok = true;
         for &(c, d) in &pairs[k + 1..] {
-            let (hi, lo) = (ub[c] > 0.5, lb[d] > 0.5);
-            if hi && !lo {
+            if ub[c] > lb[d] + 0.5 {
                 break;
             }
-            if !hi && lo {
+            if ub[c] < lb[d] - 0.5 {
                 rest_ok = false;
                 break;
             }
         }
         if !rest_ok {
-            if ub[a] < 0.5 || lb[b] > 0.5 {
+            // Strict inequality `a_k >= b_k + 1` is required.
+            if lb[b].is_finite() && lb[b] + 1.0 > lb[a] + 0.5 {
+                lb[a] = lb[b] + 1.0;
+                changed = true;
+            }
+            if ub[a].is_finite() && ub[a] - 1.0 < ub[b] - 0.5 {
+                ub[b] = ub[a] - 1.0;
+                changed = true;
+            }
+            if lb[a] > ub[a] + 0.5 || lb[b] > ub[b] + 0.5 {
                 return None;
             }
-            lb[a] = 1.0;
-            ub[b] = 0.0;
-            changed = true;
         }
         return Some(changed);
     }
     Some(changed)
+}
+
+/// A non-orbitope symmetry component handled dynamically via orbital fixing
+/// along the branch-and-bound path (Ostrowski et al. 2011; van Doornmalen &
+/// Hojny 2025). Its variable support is disjoint from all static orbitope and
+/// lex components.
+struct DynamicComp {
+    /// Sorted global column indices moved by this component.
+    support: Vec<usize>,
+    /// For each generator, sparse `(local_col, local_img)` pairs for moved
+    /// columns, indexed into `support`.
+    gens: Vec<Vec<(u32, u32)>>,
+}
+
+/// Dynamic orbital fixing along the chronological branching path from the root.
+/// `branch_path` entries are `(col, kind)`:
+/// - `1`: binary down-branch (`col <= 0`, sibling is `col >= 1`)
+/// - `2`: binary up-branch (`col >= 1`, sibling is `col <= 0`)
+/// - `0`: non-binary / GUB branch on `col` (pointwise stabilization)
+fn propagate_dynamic(comp: &DynamicComp, branch_path: &[(usize, u8)], lb: &mut [f64], ub: &mut [f64]) -> Option<bool> {
+    if branch_path.is_empty() || comp.gens.is_empty() {
+        return Some(false);
+    }
+    if !branch_path.iter().any(|&(col, _)| comp.support.binary_search(&col).is_ok()) {
+        return Some(false);
+    }
+    let m = comp.support.len();
+    // 0 = free, 1 = branched to 1 (B1), 2 = branched/orbit-fixed to 0 (B0)
+    let mut state = vec![0u8; m];
+    let mut active: Vec<usize> = (0..comp.gens.len()).collect();
+    let mut queue: Vec<usize> = Vec::new();
+    let mut changed = false;
+    for &(col, kind) in branch_path {
+        let Ok(pos) = comp.support.binary_search(&col) else { continue };
+        if active.is_empty() {
+            break;
+        }
+        match kind {
+            1 => {
+                // Binary down-branch (`col = 0`, sibling `col = 1`): every
+                // variable in the orbit of `pos` under `<active>` can be fixed
+                // to 0, and adding the whole orbit to B0 preserves `<active>`.
+                if state[pos] == 1 {
+                    return None;
+                }
+                if state[pos] == 0 {
+                    state[pos] = 2;
+                    queue.clear();
+                    queue.push(pos);
+                    let mut head = 0;
+                    while head < queue.len() {
+                        let u = queue[head] as u32;
+                        head += 1;
+                        for &gi in &active {
+                            let g = &comp.gens[gi];
+                            if let Ok(k) = g.binary_search_by_key(&u, |&(a, _)| a) {
+                                let v = g[k].1 as usize;
+                                if state[v] == 0 {
+                                    state[v] = 2;
+                                    queue.push(v);
+                                }
+                            }
+                        }
+                    }
+                    for &u_pos in &queue {
+                        let j = comp.support[u_pos];
+                        if ub[j] > 0.5 {
+                            if lb[j] > 0.5 {
+                                return None;
+                            }
+                            ub[j] = 0.0;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            2 => {
+                // Binary up-branch (`col = 1`): add `pos` to B1 and retain
+                // generators that stabilize `(B1, B0)` setwise.
+                if state[pos] == 2 {
+                    return None;
+                }
+                state[pos] = 1;
+                active.retain(|&gi| comp.gens[gi].iter().all(|&(a, b)| state[a as usize] == state[b as usize]));
+            }
+            _ => {
+                // General / GUB branch on `col`: stabilize `pos` pointwise.
+                let p32 = pos as u32;
+                active.retain(|&gi| comp.gens[gi].binary_search_by_key(&p32, |&(a, _)| a).is_err());
+            }
+        }
+    }
+    Some(changed)
+}
+
+/// Exact O(p * q) separation of Shifted Column Inequalities (Kaibel & Pfetsch
+/// 2008) for a packing orbitope matrix `mat` (`p` rows x `q` columns).
+fn separate_sci(mat: &[Vec<usize>], x: &[f64], out: &mut Vec<crate::cuts::Cut>) {
+    let p = mat.len();
+    let q = mat[0].len();
+    if p < 2 || q < 2 {
+        return;
+    }
+    let cols = q - 1;
+    let mut dp = vec![f64::INFINITY; p * cols];
+    let mut take = vec![false; p * cols];
+    // d = 0 diagonal: cells (j, j)
+    for j in 0..cols {
+        let here = if j < p { x[mat[j][j]] } else { f64::INFINITY };
+        let left = if j > 0 { dp[j - 1] } else { f64::INFINITY };
+        if here < left {
+            dp[j] = here;
+            take[j] = true;
+        } else {
+            dp[j] = left;
+        }
+    }
+    // d >= 1 diagonals: cells (j + d, j)
+    for d in 1..p {
+        let row_off = d * cols;
+        let prev_off = (d - 1) * cols;
+        for j in 0..cols {
+            let left = if j > 0 { dp[row_off + j - 1] } else { f64::INFINITY };
+            let here = if j + d < p { dp[prev_off + j] + x[mat[j + d][j]] } else { f64::INFINITY };
+            if here < left {
+                dp[row_off + j] = here;
+                take[row_off + j] = true;
+            } else {
+                dp[row_off + j] = left;
+            }
+        }
+    }
+    let mut cands: Vec<(f64, usize, usize)> = Vec::new();
+    for c in 1..q {
+        for (i, row) in mat.iter().enumerate().skip(c) {
+            let bar_end = (i + 1).min(q);
+            let bar: f64 = row[c..bar_end].iter().map(|&v| x[v]).sum();
+            let sc = dp[(i - c) * cols + (c - 1)];
+            let viol = bar - sc;
+            if viol > 1e-4 {
+                cands.push((viol, i, c));
+            }
+        }
+    }
+    if cands.is_empty() {
+        return;
+    }
+    cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+    cands.truncate(64);
+    for (_, i, c) in cands {
+        let mut coefs: Vec<(usize, f64)> = Vec::new();
+        let (mut d, mut j) = (i - c, c - 1);
+        loop {
+            if take[d * cols + j] {
+                coefs.push((mat[j + d][j], 1.0));
+                if d == 0 {
+                    break;
+                }
+                d -= 1;
+            } else {
+                j -= 1;
+            }
+        }
+        let bar_end = (i + 1).min(q);
+        for &v in &mat[i][c..bar_end] {
+            coefs.push((v, -1.0));
+        }
+        coefs.sort_unstable_by_key(|&(col, _)| col);
+        let act: f64 = coefs.iter().map(|&(col, a)| a * x[col]).sum();
+        let norm = (coefs.len() as f64).sqrt();
+        let eff = -act / norm;
+        if eff > 1e-4 {
+            out.push(crate::cuts::Cut { coefs, rhs: 0.0, efficacy: eff, split: None });
+        }
+    }
+}
+
+/// Exact linear-time separation of binary symresack inequalities (Hojny &
+/// Pfetsch 2019): `sum_{r < k} s_r + x_{a_k} - x_{b_k} >= 0` with
+/// `s_r in {x_{a_r}, 1 - x_{b_r}}`.
+fn separate_symresack(pairs: &[(usize, usize)], x: &[f64], out: &mut Vec<crate::cuts::Cut>) {
+    let mut prefix_min = 0.0;
+    let mut best: Option<(f64, usize)> = None;
+    for (k, &(ak, bk)) in pairs.iter().enumerate().take(64) {
+        let viol = x[bk] - x[ak] - prefix_min;
+        if viol > 1e-4 && best.is_none_or(|(bv, _)| viol > bv) {
+            best = Some((viol, k));
+        }
+        prefix_min += x[ak].min(1.0 - x[bk]);
+        if prefix_min >= 1.0 - 1e-4 {
+            break;
+        }
+    }
+    let Some((_, k)) = best else { return };
+    let mut raw: Vec<(usize, f64)> = Vec::with_capacity(k + 2);
+    let mut rhs = 0.0;
+    for &(ar, br) in &pairs[..k] {
+        if x[ar] <= 1.0 - x[br] {
+            raw.push((ar, 1.0));
+        } else {
+            raw.push((br, -1.0));
+            rhs -= 1.0;
+        }
+    }
+    let (ak, bk) = pairs[k];
+    raw.push((ak, 1.0));
+    raw.push((bk, -1.0));
+    raw.sort_unstable_by_key(|&(col, _)| col);
+    let mut coefs: Vec<(usize, f64)> = Vec::with_capacity(raw.len());
+    for (col, a) in raw {
+        if let Some(last) = coefs.last_mut()
+            && last.0 == col
+        {
+            last.1 += a;
+        } else {
+            coefs.push((col, a));
+        }
+    }
+    coefs.retain(|&(_, a)| a.abs() > 1e-12);
+    if coefs.is_empty() {
+        return;
+    }
+    let act: f64 = coefs.iter().map(|&(col, a)| a * x[col]).sum();
+    let norm = coefs.iter().map(|&(_, a)| a * a).sum::<f64>().sqrt();
+    if norm > 1e-12 {
+        let eff = (rhs - act) / norm;
+        if eff > 1e-4 {
+            out.push(crate::cuts::Cut { coefs, rhs, efficacy: eff, split: None });
+        }
+    }
 }
 
 /// Orbitopal fixing for a packing orbitope: binary matrix `x[i][j]` with at
@@ -737,8 +978,11 @@ pub(crate) struct Symmetry {
     /// Full matrices (all variable orbits) of the orbitopes (for tests).
     #[cfg_attr(not(test), allow(dead_code))]
     orbitope_matrices: Vec<Vec<Vec<usize>>>,
-    /// Lexicographic constraints `a >=_lex b` as pairs.
-    lex: Vec<Vec<(usize, usize)>>,
+    /// Lexicographic constraints `a >=_lex b` as pairs (binary prefix first,
+    /// then general integers), paired with the length of the binary prefix.
+    lex: Vec<(Vec<(usize, usize)>, usize)>,
+    /// Non-orbitope binary components handled via dynamic orbital fixing.
+    dynamic: Vec<DynamicComp>,
     pub(crate) stats: SymStats,
 }
 
@@ -753,6 +997,7 @@ pub(crate) struct SymStats {
     /// `(binary rows, columns, packing)` of the detected orbitopes.
     pub orbitopes: Vec<(usize, usize, bool)>,
     pub lex_constraints: usize,
+    pub dynamic_components: usize,
     pub aborted: bool,
     pub time: Duration,
 }
@@ -767,7 +1012,7 @@ impl Symmetry {
     pub(crate) fn detect(model: &Model, deadline: Instant, work: u64) -> Option<Symmetry> {
         let t0 = Instant::now();
         let n = model.cols.len();
-        if (0..n).filter(|&j| is_binary(model, j)).count() < 2 {
+        if (0..n).filter(|&j| model.cols[j].integer).count() < 2 {
             return None;
         }
         let g = Graph::new(model);
@@ -783,11 +1028,12 @@ impl Symmetry {
             packing: Vec::new(),
             orbitope_matrices: Vec::new(),
             lex: Vec::new(),
+            dynamic: Vec::new(),
             stats: SymStats { aborted, ..SymStats::default() },
         };
         sym.analyze(model, deadline);
         sym.stats.time = t0.elapsed();
-        (!sym.packing.is_empty() || !sym.lex.is_empty()).then_some(sym)
+        (!sym.packing.is_empty() || !sym.lex.is_empty() || !sym.dynamic.is_empty()).then_some(sym)
     }
 
     /// Orbits, components, orbitopes and lexicographic constraints.
@@ -841,17 +1087,20 @@ impl Symmetry {
         for (gk, _) in comps.values() {
             // One lexicographic order per component: the binary rows of its
             // orbitope clusters row by row (packing rows first), then its
-            // other binary columns. Every handling constraint below is a
-            // necessary condition for the lexicographic leader of the
-            // component's group under this order, so they are compatible.
+            // other binary columns, then general integer columns. Every
+            // handling constraint below is a necessary condition for the
+            // lexicographic leader of the component's group under this order,
+            // so they are compatible.
             let mut order: Vec<usize> = Vec::new();
             let mut handled = vec![false; gens.len()];
+            let mut has_orbitope = false;
             for (cg, x) in orbitope_clusters(gens, gk, deadline) {
                 self.orbitope_matrices.push(x.clone());
                 let bin: Vec<Vec<usize>> = x.into_iter().filter(|r| is_binary(model, r[0])).collect();
                 if bin.is_empty() {
                     continue;
                 }
+                has_orbitope = true;
                 for &k in &cg {
                     handled[k] = true;
                 }
@@ -864,23 +1113,60 @@ impl Symmetry {
                 } else {
                     self.stats.orbitopes.push((other.len(), q, false));
                     for j in 1..q {
-                        self.lex.push(other.iter().map(|r| (r[j - 1], r[j])).collect());
+                        let pairs: Vec<(usize, usize)> = other.iter().map(|r| (r[j - 1], r[j])).collect();
+                        let bin_len = pairs.len();
+                        self.lex.push((pairs, bin_len));
                     }
                 }
                 order.extend(packing.iter().chain(&other).flatten().copied());
+            }
+            // Non-orbitope components with moved binary columns are handled
+            // dynamically via orbital fixing along the branching path, which
+            // adapts to the search's actual branching order.
+            if !has_orbitope {
+                let mut support: Vec<usize> = gk.iter().flat_map(|&k| (0..n).filter(move |&j| gens[k][j] != j)).collect();
+                support.sort_unstable();
+                support.dedup();
+                if support.iter().filter(|&&j| is_binary(model, j)).count() >= 2 {
+                    let dgens: Vec<Vec<(u32, u32)>> = gk
+                        .iter()
+                        .map(|&k| {
+                            let g = &gens[k];
+                            support
+                                .iter()
+                                .enumerate()
+                                .filter(|&(_, &j)| g[j] != j)
+                                .map(|(pos, &j)| (pos as u32, support.binary_search(&g[j]).unwrap() as u32))
+                                .collect()
+                        })
+                        .collect();
+                    self.dynamic.push(DynamicComp { support, gens: dgens });
+                    continue;
+                }
             }
             let mut placed = vec![false; n];
             for &j in &order {
                 placed[j] = true;
             }
-            let mut rest: Vec<usize> = gk
+            let mut rest_bin: Vec<usize> = gk
                 .iter()
                 .flat_map(|&k| (0..n).filter(move |&j| gens[k][j] != j))
                 .filter(|&j| !placed[j] && is_binary(model, j))
                 .collect();
-            rest.sort_unstable();
-            rest.dedup();
-            order.extend(rest);
+            rest_bin.sort_unstable();
+            rest_bin.dedup();
+            for &j in &rest_bin {
+                placed[j] = true;
+            }
+            order.extend(rest_bin);
+            let mut rest_int: Vec<usize> = gk
+                .iter()
+                .flat_map(|&k| (0..n).filter(move |&j| gens[k][j] != j))
+                .filter(|&j| !placed[j] && model.cols[j].integer)
+                .collect();
+            rest_int.sort_unstable();
+            rest_int.dedup();
+            order.extend(rest_int);
             // lexicographic leader constraints for the other generators
             for &k in gk {
                 if handled[k] {
@@ -889,24 +1175,58 @@ impl Symmetry {
                 let g = &gens[k];
                 let pairs: Vec<(usize, usize)> = order.iter().filter(|&&j| g[j] != j).map(|&j| (j, g[j])).collect();
                 if !pairs.is_empty() {
-                    self.lex.push(pairs);
+                    let bin_prefix = pairs.iter().take_while(|&&(a, b)| is_binary(model, a) && is_binary(model, b)).count();
+                    self.lex.push((pairs, bin_prefix));
                 }
             }
         }
         self.stats.lex_constraints = self.lex.len();
+        self.stats.dynamic_components = self.dynamic.len();
     }
 
-    /// Propagate the symmetry handling constraints on binary bounds.
+    pub(crate) fn has_dynamic(&self) -> bool {
+        !self.dynamic.is_empty()
+    }
+
+    /// Propagate static symmetry handling constraints on integer bounds.
     /// Returns `None` if infeasible, else whether a bound changed.
     pub(crate) fn propagate(&self, lb: &mut [f64], ub: &mut [f64]) -> Option<bool> {
+        self.propagate_with_path(&[], lb, ub)
+    }
+
+    /// Propagate static symmetry constraints and dynamic orbital fixing along
+    /// the chronological branching path. Returns `None` if infeasible, else
+    /// whether a bound changed.
+    pub(crate) fn propagate_with_path(&self, branch_path: &[(usize, u8)], lb: &mut [f64], ub: &mut [f64]) -> Option<bool> {
         let mut changed = false;
         for x in &self.packing {
             changed |= propagate_packing(x, lb, ub)?;
         }
-        for pairs in &self.lex {
+        for (pairs, _) in &self.lex {
             changed |= propagate_lex(pairs, lb, ub)?;
         }
+        if !branch_path.is_empty() {
+            for comp in &self.dynamic {
+                changed |= propagate_dynamic(comp, branch_path, lb, ub)?;
+            }
+        }
         Some(changed)
+    }
+
+    /// Separate globally valid symmetry-breaking cutting planes (packing
+    /// orbitope Shifted Column Inequalities and binary symresack cuts) for
+    /// the canonical representative at LP point `x` (model space).
+    pub(crate) fn separate_cuts(&self, x: &[f64]) -> Vec<crate::cuts::Cut> {
+        let mut out = Vec::new();
+        for mat in &self.packing {
+            separate_sci(mat, x, &mut out);
+        }
+        for (pairs, bin_prefix) in &self.lex {
+            if *bin_prefix > 0 {
+                separate_symresack(&pairs[..*bin_prefix], x, &mut out);
+            }
+        }
+        out
     }
 
     /// Bound changes implied at the root (from the model bounds alone).
@@ -1178,13 +1498,14 @@ pub(crate) fn detect_for_mip(model: &Model, opts: &crate::Options, deadline: Opt
     if opts.verbose {
         let s = &sym.stats;
         eprintln!(
-            "symmetry: {} generators, {} binary orbits ({} columns), {} components, orbitopes {:?}, {} lex constraints{} ({:.2?})",
+            "symmetry: {} generators, {} binary orbits ({} columns), {} components, orbitopes {:?}, {} lex, {} dynamic{} ({:.2?})",
             s.generators,
             s.binary_orbits,
             s.binary_moved,
             s.components,
             s.orbitopes,
             s.lex_constraints,
+            s.dynamic_components,
             if s.aborted { ", search aborted" } else { "" },
             s.time
         );
@@ -1539,5 +1860,187 @@ mod tests {
                 Some(_) => assert_eq!(before, feasible(&l2, &u2)),
             }
         }
+    }
+
+    #[test]
+    fn sci_cuts_are_valid_and_separate_fractional_orbitope() {
+        // 4 x 3 packing orbitope: every separated SCI must be satisfied by all
+        // valid canonical matrices, and must separate uniform fractional points.
+        let p = 4;
+        let q = 3;
+        let mat: Vec<Vec<usize>> = (0..p).map(|i| (0..q).map(|j| q * i + j).collect()).collect();
+        let mut valid_pts: Vec<Vec<f64>> = Vec::new();
+        for bits in 0..(1u32 << (p * q)) {
+            let z: Vec<f64> = (0..p * q).map(|v| ((bits >> v) & 1) as f64).collect();
+            if (0..p).any(|i| (0..q).map(|j| z[mat[i][j]]).sum::<f64>() > 1.0) {
+                continue;
+            }
+            let first: Vec<usize> = (0..q).map(|j| (0..p).find(|&i| z[mat[i][j]] > 0.5).unwrap_or(p)).collect();
+            if (1..q).all(|j| first[j] == p || first[j - 1] < first[j]) {
+                valid_pts.push(z);
+            }
+        }
+        // Fractional point satisfying all packing rows and upper-triangle zeros
+        // (`x[i][j] = 0` for `j > i`), e.g. `x[0][0] = 0.2`, `x[1][1] = 0.5`,
+        // `x[2][2] = 0.6`, which violates `x[0][0] >= x[1][1]` and SCIs.
+        let mut x = vec![0.0; p * q];
+        x[mat[0][0]] = 0.2;
+        x[mat[1][0]] = 0.2;
+        x[mat[1][1]] = 0.5;
+        x[mat[2][1]] = 0.2;
+        x[mat[2][2]] = 0.6;
+        x[mat[3][2]] = 0.8;
+        let mut cuts = Vec::new();
+        separate_sci(&mat, &x, &mut cuts);
+        assert!(!cuts.is_empty(), "expected violated SCI cuts on fractional packing point");
+        // Also test random fractional points in [0, 1]
+        let mut rng = Rng(12345);
+        for _ in 0..100 {
+            let xr: Vec<f64> = (0..p * q).map(|_| (rng.int(0, 100) as f64) / 100.0).collect();
+            separate_sci(&mat, &xr, &mut cuts);
+        }
+        for cut in &cuts {
+            for z in &valid_pts {
+                let lhs: f64 = cut.coefs.iter().map(|&(col, a)| a * z[col]).sum();
+                assert!(lhs >= cut.rhs - 1e-9, "SCI cut {:?} >= {} violated by valid point {:?}", cut.coefs, cut.rhs, z);
+            }
+        }
+    }
+
+    #[test]
+    fn symresack_cuts_are_valid_and_separate() {
+        // Cyclic generator with shared variables: (0, 1), (1, 2), (2, 0)
+        let pairs = [(0, 1), (1, 2), (2, 0)];
+        let lex_ok = |z: &[f64]| {
+            for &(a, b) in &pairs {
+                if z[a] > z[b] {
+                    return true;
+                }
+                if z[a] < z[b] {
+                    return false;
+                }
+            }
+            true
+        };
+        let valid_pts: Vec<Vec<f64>> =
+            (0..8u32).map(|b| (0..3).map(|v| ((b >> v) & 1) as f64).collect::<Vec<_>>()).filter(|z| lex_ok(z)).collect();
+        let mut cuts = Vec::new();
+        let mut rng = Rng(777);
+        for _ in 0..200 {
+            let x: Vec<f64> = (0..3).map(|_| (rng.int(0, 100) as f64) / 100.0).collect();
+            separate_symresack(&pairs, &x, &mut cuts);
+        }
+        assert!(!cuts.is_empty(), "expected violated symresack cuts");
+        for cut in &cuts {
+            for z in &valid_pts {
+                let lhs: f64 = cut.coefs.iter().map(|&(col, a)| a * z[col]).sum();
+                assert!(lhs >= cut.rhs - 1e-9, "symresack cut {:?} >= {} violated by {:?}", cut.coefs, cut.rhs, z);
+            }
+        }
+    }
+
+    #[test]
+    fn general_integer_lex_propagation_is_sound() {
+        // Exhaustive check on 2 pairs over 4 general integers in {-1, 0, 1}
+        let pairs = [(0, 1), (2, 3)];
+        let mut rng = Rng(42);
+        for _ in 0..2000 {
+            let mut lb = vec![-1.0; 4];
+            let mut ub = vec![1.0; 4];
+            for v in 0..4 {
+                let a = rng.int(-1, 1) as f64;
+                let b = rng.int(-1, 1) as f64;
+                lb[v] = a.min(b);
+                ub[v] = a.max(b);
+            }
+            let lex_ok = |x: &[f64]| {
+                for &(a, b) in &pairs {
+                    if x[a] > x[b] {
+                        return true;
+                    }
+                    if x[a] < x[b] {
+                        return false;
+                    }
+                }
+                true
+            };
+            let feasible = |lb: &[f64], ub: &[f64]| {
+                let mut pts = Vec::new();
+                for a in -1..=1 {
+                    for b in -1..=1 {
+                        for c in -1..=1 {
+                            for d in -1..=1 {
+                                let x = [a as f64, b as f64, c as f64, d as f64];
+                                if (0..4).all(|v| x[v] >= lb[v] && x[v] <= ub[v]) && lex_ok(&x) {
+                                    pts.push(x);
+                                }
+                            }
+                        }
+                    }
+                }
+                pts
+            };
+            let before = feasible(&lb, &ub);
+            let (mut l2, mut u2) = (lb.clone(), ub.clone());
+            match propagate_lex(&pairs, &mut l2, &mut u2) {
+                None => assert!(before.is_empty()),
+                Some(_) => assert_eq!(before, feasible(&l2, &u2)),
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_orbital_fixing_is_sound_on_cyclic_models() {
+        // Directed cycle C_k symmetry (pure cyclic rotations, no transpositions ->
+        // no orbitope -> handled by DynamicComp orbital fixing).
+        let mut rng = Rng(31415);
+        let mut dyn_seen = 0;
+        for trial in 0..30 {
+            let k = rng.int(4, 6) as usize;
+            let mut m = Model::new(Sense::Minimize);
+            let x: Vec<Var> = (0..k).map(|_| m.add_bin_var(rng.int(-2, 3) as f64)).collect();
+            // Same cost on all variables in the cycle
+            let c0 = m.cols[0].obj;
+            for j in 1..k {
+                m.cols[j].obj = c0;
+            }
+            // Asymmetric directed edge weights around the cycle break reflections,
+            // leaving only cyclic rotations C_k.
+            let w0 = rng.int(1, 3) as f64;
+            let w1 = w0 + 1.0;
+            let rhs = rng.int(1, 3) as f64;
+            for i in 0..k {
+                let mut e = LinExpr::new();
+                e.add_term(x[i], w0);
+                e.add_term(x[(i + 1) % k], w1);
+                m.add_constr(e, rhs..);
+            }
+            // Add a symmetric cardinality constraint
+            let mut e = LinExpr::new();
+            for &v in &x {
+                e.add_term(v, 1.0);
+            }
+            m.add_constr(e, ..=(k as f64 - 1.0));
+            if let Some(s) = detect(&m)
+                && s.stats.dynamic_components > 0
+            {
+                dyn_seen += 1;
+            }
+            let on = m.solve(&Options { mip_gap: 0.0, ..Options::default() }).unwrap();
+            let off = m.solve(&Options { mip_gap: 0.0, symmetry: false, ..Options::default() }).unwrap();
+            match (on, off) {
+                (Outcome::Optimal(a), Outcome::Optimal(b)) => {
+                    assert!(
+                        (a.objective() - b.objective()).abs() < 1e-6,
+                        "trial {trial}: {} vs {}",
+                        a.objective(),
+                        b.objective()
+                    );
+                }
+                (Outcome::Infeasible, Outcome::Infeasible) => {}
+                (a, b) => panic!("trial {trial}: {a:?} vs {b:?}"),
+            }
+        }
+        assert!(dyn_seen >= 20, "expected dynamic orbital fixing on cyclic models, got {dyn_seen}");
     }
 }
