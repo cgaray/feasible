@@ -177,49 +177,6 @@ impl Problem {
 }
 
 /// Solve an LP with the barrier method followed by crossover.
-/// Compute an interior point of the optimal face (without crossover) in
-/// model-column space, capped by a tight time/fill-in budget. Returns `None`
-/// if the normal-equations factor is too large or IPM does not converge cleanly.
-pub(crate) fn interior_point(
-    data: &LpData,
-    col_lb: &[f64],
-    col_ub: &[f64],
-    params: &LpParams,
-    max_secs: f64,
-) -> Option<Vec<f64>> {
-    let (m0, n0) = (data.m, data.n);
-    let mut lb = data.lb.clone();
-    let mut ub = data.ub.clone();
-    lb[m0..].copy_from_slice(col_lb);
-    ub[m0..].copy_from_slice(col_ub);
-    let prob = Problem::new(data, &lb, &ub)?;
-    if prob.m == 0 || prob.n == 0 || !(0..prob.n).any(|j| prob.l[j].is_finite() || prob.u[j].is_finite()) {
-        return None;
-    }
-    let dl = Instant::now() + std::time::Duration::from_secs_f64(max_secs);
-    let dl = params.deadline.map_or(dl, |d| d.min(dl));
-    let mut p = params.clone();
-    p.deadline = Some(dl);
-    // Set an interrupt flag so ipm::run aborts immediately if normal-equations fill is huge.
-    let dummy_int = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if p.interrupt.is_none() {
-        p.interrupt = Some(dummy_int);
-    }
-    let res = ipm::run(&prob, &p, false);
-    if !matches!(res.status, ipm::Status::Optimal | ipm::Status::Imprecise) {
-        return None;
-    }
-    let mut x_model = vec![0.0; n0];
-    for j in 0..n0 {
-        let xv = if prob.col_var[j] != NONE { res.x[prob.col_var[j]] } else { lb[m0 + j] };
-        if !xv.is_finite() {
-            return None;
-        }
-        x_model[j] = xv * data.col_scale[j];
-    }
-    Some(x_model)
-}
-
 pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64], &[f64])>) -> Result<LpResult, Error> {
     let start = Instant::now();
     let (m0, n0) = (data.m, data.n);

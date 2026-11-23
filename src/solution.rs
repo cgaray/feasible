@@ -224,6 +224,9 @@ pub(crate) struct Internal {
     pub started: Option<std::time::Instant>,
     /// Records the branchings of the search (certificates follow them).
     pub tree: Option<std::sync::Arc<std::sync::Mutex<Vec<crate::mip::TreeSplit>>>>,
+    /// Optional out-slot for the proven user-space dual bound when a MIP stops
+    /// without an incumbent (used by `solve_from_start` to preserve bounds).
+    pub best_bound_out: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl Options {

@@ -104,7 +104,7 @@ fn lattice_infeasible(model: &Model) -> bool {
             rows[i].push((j, a));
         }
     }
-    let single_row = rows.iter().zip(&model.rows).any(|(row, r)| {
+    rows.iter().zip(&model.rows).any(|(row, r)| {
         if r.lb != r.ub || !integral(r.lb) || row.is_empty() {
             return false;
         }
@@ -116,8 +116,7 @@ fn lattice_infeasible(model: &Model) -> bool {
             g = gcd(g, a.abs() as u64);
         }
         g > 1 && !(r.lb.abs() as u64).is_multiple_of(g)
-    });
-    single_row || crate::lattice::diophantine_infeasible(model)
+    })
 }
 
 /// Maximum number of stored conflict constraints.
@@ -817,48 +816,6 @@ enum DiveMode {
     Pseudocost,
 }
 
-/// Multi-armed bandit (UCB1 with exponential discounting) coordinating
-/// sub-MIP primal neighborhoods (RINS, DINS, Local Branching; Hendel 2022).
-struct AlnsBandit {
-    reward: [f64; 3],
-    calls: [f64; 3],
-    total: f64,
-}
-
-impl Default for AlnsBandit {
-    fn default() -> Self {
-        Self { reward: [0.0; 3], calls: [0.0; 3], total: 0.0 }
-    }
-}
-
-impl AlnsBandit {
-    fn select(&self) -> usize {
-        for a in 0..3 {
-            if self.calls[a] < 0.5 {
-                return a;
-            }
-        }
-        let ln_t = (self.total + 1.0).ln().max(0.0);
-        let mut best = 0;
-        let mut best_sc = f64::NEG_INFINITY;
-        for a in 0..3 {
-            let mean = self.reward[a] / self.calls[a];
-            let sc = mean + (2.0 * ln_t / self.calls[a]).sqrt();
-            if sc > best_sc {
-                best_sc = sc;
-                best = a;
-            }
-        }
-        best
-    }
-    fn record(&mut self, arm: usize, improved: bool, secs: f64) {
-        const GAMMA: f64 = 0.85;
-        self.reward[arm] = GAMMA * self.reward[arm] + if improved { 1.0 / (0.1 + secs) } else { 0.0 };
-        self.calls[arm] = GAMMA * self.calls[arm] + 1.0;
-        self.total = self.calls.iter().sum();
-    }
-}
-
 /// Mutable state shared by all workers.
 struct Shared {
     pool: Mutex<Pool>,
@@ -890,7 +847,7 @@ struct Shared {
     sep_iters: AtomicU64,
     /// Node cut passes so far and the running average of their bound gain.
     cut_gain: Mutex<(u64, f64)>,
-    alns: Mutex<AlnsBandit>,
+    alns_turn: std::sync::atomic::AtomicUsize,
     sb_iters: AtomicU64,
     /// Search statistics (see `Ev`), printed with `verbose`.
     ev: [AtomicU64; EV_COUNT],
@@ -1139,7 +1096,6 @@ fn root_cuts(
     let mut sep = None;
     let mut weak_run = 0usize;
     let mut x_stab: Option<Vec<f64>> = None;
-    let mut tried_ipm_center = false;
     let t_root_cuts = Instant::now();
     let mut root_cut_budget = f64::INFINITY;
     let use_engine = matches!(params.method, crate::Method::Auto | crate::Method::Barrier | crate::Method::Pdlp);
@@ -1250,32 +1206,31 @@ fn root_cuts(
             new.extend(s.separate_cuts(&x_model));
         }
         // In-out separation (Ben-Ameur & Neto): on zero-objective models or
-        // degenerate root plateaus where simplex corners stall, compute an
-        // interior point of the optimal face (via IPM without crossover) and
-        // separate combinatorial cuts at a convex combination to cut deeper
-        // into the relative interior of the face.
-        if !tried_ipm_center && (zero_obj || (weak_run >= 2 && stalled_from_start)) {
-            tried_ipm_center = true;
-            let cap_secs = (0.2 * root_cut_budget).clamp(0.05, 0.5);
-            x_stab = crate::ipm::interior_point(&d, &lb, &ub, params, cap_secs);
-        }
-        if let Some(xs) = &mut x_stab {
-            let x_sep: Vec<f64> = (0..n).map(|j| 0.2 * xs[j] + 0.8 * x_model[j]).collect();
-            let io_cuts = crate::cuts::separate_global(sep, round, &is_int, &x_sep, &work, m0, &lbm, &ubm);
-            for mut c in io_cuts {
-                // Re-score violation against the actual LP optimum x_model.
-                let act: f64 = c.coefs.iter().map(|&(j, a)| a * x_model[j]).sum();
-                let norm = c.coefs.iter().map(|&(_, a)| a * a).sum::<f64>().sqrt();
-                if norm > 1e-12 {
-                    let eff = (c.rhs - act) / norm;
-                    if eff > 1e-4 {
-                        c.efficacy = eff;
-                        new.push(c);
+        // degenerate root plateaus where simplex corners stall, separate
+        // combinatorial cuts at a convex combination with the running simplex
+        // iterate average to cut deeper into the relative interior of the face.
+        match &mut x_stab {
+            None => x_stab = Some(x_model.clone()),
+            Some(xs) => {
+                if zero_obj || (weak_run >= 2 && stalled_from_start) {
+                    let x_sep: Vec<f64> = (0..n).map(|j| 0.2 * xs[j] + 0.8 * x_model[j]).collect();
+                    let io_cuts = crate::cuts::separate_global(sep, round, &is_int, &x_sep, &work, m0, &lbm, &ubm);
+                    for mut c in io_cuts {
+                        // Re-score violation against the actual LP optimum x_model.
+                        let act: f64 = c.coefs.iter().map(|&(j, a)| a * x_model[j]).sum();
+                        let norm = c.coefs.iter().map(|&(_, a)| a * a).sum::<f64>().sqrt();
+                        if norm > 1e-12 {
+                            let eff = (c.rhs - act) / norm;
+                            if eff > 1e-4 {
+                                c.efficacy = eff;
+                                new.push(c);
+                            }
+                        }
                     }
                 }
-            }
-            for j in 0..n {
-                xs[j] = 0.5 * xs[j] + 0.5 * x_model[j];
+                for j in 0..n {
+                    xs[j] = 0.5 * xs[j] + 0.5 * x_model[j];
+                }
             }
         }
         let sep_time = t_sep.elapsed();
@@ -1471,7 +1426,7 @@ fn branch_and_bound(
         sep_added: AtomicU64::new(0),
         sep_iters: AtomicU64::new(0),
         cut_gain: Mutex::new((0, 0.0)),
-        alns: Mutex::new(AlnsBandit::default()),
+        alns_turn: std::sync::atomic::AtomicUsize::new(0),
         sb_iters: AtomicU64::new(0),
         ev: Default::default(),
         conflicts: RwLock::new(Log::new(
@@ -1605,6 +1560,10 @@ fn branch_and_bound(
     let make = |x: &[f64], bound: f64| make_solution(&ctx, x, bound, &stats);
     if let Some(limit) = *sh.stop.lock().unwrap() {
         let bound = sh.pool.lock().unwrap().min_bound().min(z_inc);
+        if let Some(slot) = &opts.internal.best_bound_out {
+            let user_b = ctx.data.sign * bound + ctx.model.obj_offset;
+            slot.store(user_b.to_bits(), AO::SeqCst);
+        }
         return Ok(Outcome::Stopped { limit, best: incumbent.as_deref().map(|x| make(x, bound)) });
     }
     Ok(match incumbent {
@@ -2105,15 +2064,26 @@ impl<'a> Worker<'a> {
         };
         let mut t = Trail::default();
         t.reset(self.n);
+        // Seed tightened global integer bounds onto the trail so watched
+        // conflict clauses fire during global propagation as well.
+        for &j in &self.int_cols {
+            if lb[j] > self.data.lb[self.m + j] {
+                t.push(j, false, lb[j], Reason::Decision);
+            }
+            if ub[j] < self.data.ub[self.m + j] {
+                t.push(j, true, ub[j], Reason::Decision);
+            }
+        }
+        let n_init = t.ent.len();
         let mut ix = std::mem::take(&mut self.ix);
         ix.sync(self.n, &self.sh.conflicts, &self.sh.clauses);
         let r = self.propagate_ev(&mut ix, &mut t, &[], &mut lb, &mut ub, true);
         self.ix = ix;
-        if r.is_err() || t.ent.is_empty() {
+        if r.is_err() || t.ent.len() == n_init {
             return;
         }
         let mut b = self.sh.bounds.write().unwrap();
-        for &(j, upper, v, _, _) in &t.ent {
+        for &(j, upper, v, _, _) in &t.ent[n_init..] {
             let j = j as usize;
             if upper {
                 b.1[j] = b.1[j].min(v).max(b.0[j]);
@@ -3299,19 +3269,14 @@ impl<'a> Worker<'a> {
         self.sub_mip(sub, 250, 0.02)
     }
 
-    /// Adaptive Large Neighborhood Search (ALNS): pick a sub-MIP neighborhood
-    /// via UCB1 bandit, run it, and update its discounted reward.
+    /// Cycle through sub-MIP primal neighborhoods (RINS, DINS, Local Branching).
     fn run_alns(&mut self, x_lp: &[f64]) -> Result<bool, Error> {
-        let arm = self.sh.alns.lock().unwrap().select();
-        let t0 = Instant::now();
-        let improved = match arm {
-            0 => self.rins(x_lp)?,
-            1 => self.dins(x_lp)?,
-            _ => self.local_branching()?,
-        };
-        let dt = t0.elapsed().as_secs_f64();
-        self.sh.alns.lock().unwrap().record(arm, improved, dt);
-        Ok(improved)
+        let arm = self.sh.alns_turn.fetch_add(1, AO::Relaxed) % 3;
+        match arm {
+            0 => self.rins(x_lp),
+            1 => self.dins(x_lp),
+            _ => self.local_branching(),
+        }
     }
 
     /// RENS (Berthold 2014): fix integral variables and restrict fractional

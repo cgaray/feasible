@@ -8,8 +8,8 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::io::{MpsFormat, lp, mps};
-use crate::{IisMember, Limit, Method, Model, Options, Outcome};
+use feasible::io::{MpsFormat, lp, mps};
+use feasible::{IisMember, Limit, Method, Model, Options, Outcome};
 
 /// Run the MCP server on stdin/stdout until EOF.
 pub fn serve_stdio() -> io::Result<()> {
@@ -256,8 +256,8 @@ fn parse_inline(text: &str, fmt: &str) -> Result<Model, String> {
 
 fn read_model_file(file: &str, fixed: bool) -> Result<Model, String> {
     let path = Path::new(file);
-    let text = crate::io::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
-    let parsed = if crate::io::is_lp_path(path) {
+    let text = feasible::io::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
+    let parsed = if feasible::io::is_lp_path(path) {
         lp::parse(&text)
     } else {
         mps::parse(&text, if fixed { MpsFormat::Fixed } else { MpsFormat::Free })
@@ -331,6 +331,7 @@ fn solve_model(model: &Model, args: JsonObj<'_>) -> Result<Json, String> {
         Outcome::Stopped { limit: Limit::Nodes, .. } => "node_limit",
         Outcome::Stopped { limit: Limit::Iterations, .. } => "iteration_limit",
         Outcome::Stopped { limit: Limit::Interrupted, .. } => "interrupted",
+        Outcome::Stopped { .. } => "stopped",
     };
 
     let mut fields = vec![("status", Json::str(status)), ("time_sec", Json::Num(elapsed))];

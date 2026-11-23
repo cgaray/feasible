@@ -15,6 +15,7 @@ __all__ = [
     "Model",
     "SolveResult",
     "Var",
+    "quicksum",
     "solve_lp",
 ]
 
@@ -409,6 +410,23 @@ class Model:
     ) -> Optional[Iis]:
         """Compute an irreducible infeasible subsystem (returns `None` if feasible)."""
         return self._m.compute_iis(time_limit=time_limit, threads=threads)
+
+
+def quicksum(items: Iterable[Union[Var, LinExpr, Number]]) -> LinExpr:
+    """Build a :class:`LinExpr` in O(n) time without quadratic intermediate copies."""
+    terms: list[tuple[int, float]] = []
+    constant = 0.0
+    for item in items:
+        if isinstance(item, Var):
+            terms.append((item.index, 1.0))
+        elif isinstance(item, LinExpr):
+            terms.extend(item.terms)
+            constant += item.constant
+        elif isinstance(item, (int, float)):
+            constant += float(item)
+        else:
+            raise TypeError(f"unsupported term in quicksum: {type(item).__name__}")
+    return LinExpr(terms, constant)
 
 
 def solve_lp(

@@ -1,6 +1,8 @@
 //! The `feasible` command: solve, inspect and convert LP/MIP model files.
 //! Run `feasible --help` for the options (see `HELP` below).
 
+mod mcp;
+
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -104,7 +106,7 @@ fn run() -> Result<ExitCode, CliError> {
         Some("convert") => return convert(&args[1..]),
         Some("iis") => return iis(&args[1..]),
         Some("mcp") => {
-            feasible::mcp::serve_stdio().map_err(|e| CliError::Runtime(e.to_string()))?;
+            mcp::serve_stdio().map_err(|e| CliError::Runtime(e.to_string()))?;
             return Ok(ExitCode::SUCCESS);
         }
         Some("solve") => {

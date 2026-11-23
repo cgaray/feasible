@@ -236,16 +236,27 @@ impl Model {
             (Some(uc), crate::model::Sense::Maximize) => obj.max(uc),
             (None, _) => obj,
         };
-        let search = Options { objective_cutoff: Some(cutoff), time_limit: remaining(), ..base };
+        let init_bound = match self.sense() {
+            crate::model::Sense::Minimize => f64::NEG_INFINITY,
+            crate::model::Sense::Maximize => f64::INFINITY,
+        };
+        let bound_slot = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(init_bound.to_bits()));
+        let search = Options {
+            objective_cutoff: Some(cutoff),
+            time_limit: remaining(),
+            internal: crate::solution::Internal { best_bound_out: Some(bound_slot.clone()), ..base.internal.clone() },
+            ..base
+        };
         Ok(match self.solve(&search)? {
             Outcome::Infeasible => {
                 start_sol.stats.solve_time = t0.elapsed();
                 Outcome::Optimal(start_sol)
             }
             Outcome::Stopped { limit, best: None } => {
+                let b = f64::from_bits(bound_slot.load(std::sync::atomic::Ordering::SeqCst));
                 start_sol.stats.best_bound = match self.sense() {
-                    crate::model::Sense::Minimize => f64::NEG_INFINITY,
-                    crate::model::Sense::Maximize => f64::INFINITY,
+                    crate::model::Sense::Minimize => b.min(obj),
+                    crate::model::Sense::Maximize => b.max(obj),
                 };
                 start_sol.stats.solve_time = t0.elapsed();
                 Outcome::Stopped { limit, best: Some(start_sol) }
