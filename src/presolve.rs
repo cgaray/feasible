@@ -1180,7 +1180,7 @@ impl Work {
             let (e0, e1) = (self.rows[i][0], self.rows[i][1]);
             let (i0, i1) = (self.integer[e0.0], self.integer[e1.0]);
             let c = self.rl[i];
-            let is_exact_int = |v: f64| v.is_finite() && (v - v.round()).abs() <= 1e-9 * v.abs().max(1.0);
+            let is_exact_int = |v: f64| v.is_finite() && v.abs() <= 1e9 && (v - v.round()).abs() <= 1e-12;
             // Choose (j, a) to keep and (k, b) to eliminate:
             // - if mixed, always eliminate the continuous column;
             // - if both integer, eliminate k only when a/b and c/b are exact integers

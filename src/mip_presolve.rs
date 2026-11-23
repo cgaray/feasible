@@ -747,7 +747,7 @@ pub(crate) fn presolve(model: &Model, deadline: Option<Instant>) -> Option<(Mode
 /// Integral columns strengthen the cuts (they can be rounded) and, when
 /// they carry the objective, make objective values integral.
 pub(crate) fn mark_implied_integers(m: &mut Model) -> usize {
-    let integral = |v: f64| !v.is_finite() || (v - v.round()).abs() <= 1e-9 * v.abs().max(1.0);
+    let integral = |v: f64| !v.is_finite() || (v.abs() <= 1e9 && (v - v.round()).abs() <= 1e-12);
     let nrows = m.rows.len();
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nrows];
     for (j, c) in m.cols.iter().enumerate() {

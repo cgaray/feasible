@@ -2704,11 +2704,15 @@ pub(crate) struct SepData {
 }
 
 impl SepData {
-    pub fn new(model: &crate::Model, lb: &[f64], ub: &[f64]) -> SepData {
+    pub fn new(model: &crate::Model, lb: &[f64], ub: &[f64], solve_deadline: Option<std::time::Instant>) -> SepData {
         let flow = FlowNetwork::from_model(model, lb, ub);
         let multi = MultiNetwork::from_model(model, lb);
-        // probing within a work budget (the time cap is a safety net)
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Probing within a work budget, capped to at most 5s and 10% of any
+        // remaining solve time limit so tight time limits are never overrun.
+        let now = std::time::Instant::now();
+        let cap = std::time::Duration::from_secs(5);
+        let budget = solve_deadline.map_or(cap, |d| d.saturating_duration_since(now).mul_f64(0.10).min(cap));
+        let deadline = now + budget;
         let (conflicts, implications) = crate::mip_presolve::probing_info(model, deadline);
         let mut probing_conflicts: Vec<(usize, usize)> =
             conflicts.iter().filter(|&&(p, q)| p / 2 != q / 2).map(|&(p, q)| (p.min(q), p.max(q))).collect();

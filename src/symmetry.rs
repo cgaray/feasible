@@ -1667,7 +1667,7 @@ mod tests {
                 check_automorphism(&m, p);
             }
             // propagation never cuts off all optima
-            let on = m.solve(&Options { mip_gap: 0.0, ..Options::default() }).unwrap();
+            let on = m.solve(&Options { mip_gap: 0.0, cuts: trial % 2 == 0, ..Options::default() }).unwrap();
             let off = m.solve(&Options { mip_gap: 0.0, symmetry: false, ..Options::default() }).unwrap();
             match (on, off) {
                 (Outcome::Optimal(a), Outcome::Optimal(b)) => {
@@ -2026,7 +2026,7 @@ mod tests {
             {
                 dyn_seen += 1;
             }
-            let on = m.solve(&Options { mip_gap: 0.0, ..Options::default() }).unwrap();
+            let on = m.solve(&Options { mip_gap: 0.0, cuts: trial % 2 == 0, ..Options::default() }).unwrap();
             let off = m.solve(&Options { mip_gap: 0.0, symmetry: false, ..Options::default() }).unwrap();
             match (on, off) {
                 (Outcome::Optimal(a), Outcome::Optimal(b)) => {

@@ -127,3 +127,18 @@ def test_scipy_sparse_if_installed():
     res = m.solve()
     assert res.is_optimal
     assert res.objective == pytest.approx(2200.0 / 3.0, rel=1e-9)
+
+    # 2x2 ndarray bounds in solve_lp and bool guard on constraints
+    res2 = feasible.solve_lp(
+        c=[-3.0, -2.0],
+        A_ub=np.array([[1.0, 1.0], [2.0, 1.0]]),
+        b_ub=np.array([4.0, 5.0]),
+        bounds=np.array([[0.0, 10.0], [0.0, 10.0]]),
+    )
+    assert res2.is_optimal
+    assert res2.objective == pytest.approx(-9.0, abs=1e-9)
+
+    m2 = feasible.Model("minimize")
+    x = m2.add_var(lb=0.0, obj=1.0)
+    with pytest.raises(TypeError):
+        bool(x <= 1.0)

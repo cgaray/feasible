@@ -847,18 +847,23 @@ impl FactorWork {
                     let m_rem = nr - np;
                     if m_rem > 0 {
                         let contiguous = kb == jj_end - jj_start;
-                        let (l_ptr, l_cs) = if contiguous {
-                            (unsafe { d.as_ptr().add(jj_start * nr + np) }, nr as isize)
-                        } else {
+                        if !contiguous {
                             l_pack.clear();
                             l_pack.reserve(m_rem * kb);
                             for &(_, _, _, p_jj) in &panel_pivs {
                                 l_pack.extend_from_slice(&d[p_jj * nr + np..p_jj * nr + nr]);
                             }
+                        }
+                        // Derive all pointers into `d` from a single mutable root
+                        // so disjoint sub-blocks do not violate Stacked Borrows.
+                        let base = d.as_mut_ptr();
+                        let (l_ptr, l_cs) = if contiguous {
+                            (unsafe { base.add(jj_start * nr + np) as *const f64 }, nr as isize)
+                        } else {
                             (l_pack.as_ptr(), m_rem as isize)
                         };
-                        let u_ptr = unsafe { d.as_ptr().add(jj_end * nr + np_start) };
-                        let a_ptr = unsafe { d.as_mut_ptr().add(jj_end * nr + np) };
+                        let u_ptr = unsafe { base.add(jj_end * nr + np_start) as *const f64 };
+                        let a_ptr = unsafe { base.add(jj_end * nr + np) };
                         // SAFETY:
                         // - `a_ptr` covers rows `np..nr`, cols `jj_end..nc` (stride `nr`).
                         // - `u_ptr` covers rows `np_start..np`, cols `jj_end..nc` (disjoint rows).

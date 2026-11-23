@@ -1077,9 +1077,10 @@ impl<'a, F: Factor> Engine<'a, F> {
             self.x[self.head[p]] = rhs.val[p];
         }
         // Lazy compensated iterative refinement (Ogita-Rump-Oishi TwoSum/TwoProd):
-        // on refactored or numerically stressed bases, compute exact residual
-        // r = [I -A] x in double-double precision and refine once if needed.
-        if self.diag.mismatch > 0 || self.diag.refactors > 0 {
+        // only on numerically stressed bases (mismatch, singularity, or tiny pivot),
+        // compute exact residual r = [I -A] x in double-double precision and commit
+        // one refinement step only if it strictly reduces the relative residual.
+        if self.diag.mismatch > 0 || self.diag.singular > 0 || self.diag.tiny_pivot > 0 {
             let m = self.m;
             let mut sum = vec![0.0f64; m];
             let mut err = vec![0.0f64; m];
@@ -1110,15 +1111,14 @@ impl<'a, F: Factor> Engine<'a, F> {
                     mag[i] += prod.abs();
                 }
             }
-            let mut need_refine = false;
+            let mut max_rel = 0.0f64;
             for i in 0..m {
-                let r = sum[i] + err[i];
-                if r.abs() > 1e-10 * (1.0 + mag[i]) {
-                    need_refine = true;
-                    break;
+                let rel = (sum[i] + err[i]).abs() / (1.0 + mag[i]);
+                if rel > max_rel {
+                    max_rel = rel;
                 }
             }
-            if need_refine {
+            if max_rel > 1e-10 {
                 rhs.clear();
                 for i in 0..m {
                     let r = sum[i] + err[i];
@@ -1127,10 +1127,55 @@ impl<'a, F: Factor> Engine<'a, F> {
                     }
                 }
                 self.factor.ftran(&mut rhs, false);
+                let mut ok = true;
                 for p in 0..m {
-                    let dx = rhs.val[p];
-                    if dx.is_finite() {
-                        self.x[self.head[p]] += dx;
+                    if !rhs.val[p].is_finite() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    // Verify residual actually decreases before committing dx.
+                    let mut x_old = vec![0.0f64; m];
+                    for p in 0..m {
+                        let k = self.head[p];
+                        x_old[p] = self.x[k];
+                        self.x[k] += rhs.val[p];
+                    }
+                    sum.fill(0.0);
+                    err.fill(0.0);
+                    mag.fill(0.0);
+                    for i in 0..m {
+                        let xi = self.x[i];
+                        sum[i] = xi;
+                        mag[i] = xi.abs();
+                    }
+                    for j in 0..self.data.n {
+                        let xj = self.x[m + j];
+                        if xj == 0.0 {
+                            continue;
+                        }
+                        for p in self.data.col_start[j]..self.data.col_start[j + 1] {
+                            let i = self.data.row_idx[p];
+                            let a = -self.data.vals[p];
+                            let prod = a * xj;
+                            let pe = a.mul_add(xj, -prod);
+                            add_comp(&mut sum[i], &mut err[i], prod);
+                            err[i] += pe;
+                            mag[i] += prod.abs();
+                        }
+                    }
+                    let mut new_rel = 0.0f64;
+                    for i in 0..m {
+                        let rel = (sum[i] + err[i]).abs() / (1.0 + mag[i]);
+                        if rel > new_rel {
+                            new_rel = rel;
+                        }
+                    }
+                    if !(new_rel < max_rel) {
+                        for p in 0..m {
+                            self.x[self.head[p]] = x_old[p];
+                        }
                     }
                 }
             }

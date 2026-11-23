@@ -100,6 +100,13 @@ class _ConstrSpec:
         self.lb = lb
         self.ub = ub
 
+    def __bool__(self) -> bool:
+        raise TypeError(
+            "Constraint expressions cannot be evaluated as booleans. "
+            "Pass constraints directly to model.add_constr(...); for ranged bounds use "
+            "model.add_constr(expr, lb=..., ub=...) instead of chained comparisons."
+        )
+
 
 class LinExpr:
     """A linear expression `sum(a_k * x_k) + constant`."""
@@ -422,7 +429,7 @@ def solve_lp(
     if bounds is None:
         lb = [0.0] * n
         ub = [INF] * n
-    elif len(bounds) == 2 and not isinstance(bounds[0], (tuple, list)):
+    elif len(bounds) == 2 and not hasattr(bounds[0], "__len__"):
         lo, hi = bounds  # type: ignore[misc]
         lb = [-INF if lo is None else float(lo)] * n
         ub = [INF if hi is None else float(hi)] * n

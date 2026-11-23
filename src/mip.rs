@@ -1066,15 +1066,29 @@ pub(crate) fn solve(model: &Model, data: &LpData, opts: &Options, params: &LpPar
     let implied_data = implied.as_ref().map(LpData::from_model_scaled);
     let model = implied.as_ref().unwrap_or(model);
     let data = implied_data.as_ref().unwrap_or(data);
+    let mut sep_saved: Option<crate::cuts::SepData> = None;
     if opts.cuts
-        && let Some((work, basis, pool, sep)) = root_cuts(model, opts, params, sym, &mut root_iterations)?
+        && let Some((work, basis, pool, sep)) = root_cuts(model, opts, params, sym, &mut root_iterations, &mut sep_saved)?
     {
         let wdata = LpData::from_model_scaled(&work);
         let m0 = model.num_constrs();
         return branch_and_bound(&work, orig, &wdata, opts, params, start, basis, pool, sym, sep, m0, root_iterations);
     }
     let warm = opts.warm_start.as_ref().and_then(|b| internal_basis(model, b));
-    branch_and_bound(model, orig, data, opts, params, start, warm, Vec::new(), sym, None, model.num_constrs(), root_iterations)
+    branch_and_bound(
+        model,
+        orig,
+        data,
+        opts,
+        params,
+        start,
+        warm,
+        Vec::new(),
+        sym,
+        sep_saved,
+        model.num_constrs(),
+        root_iterations,
+    )
 }
 
 /// Consecutive weak root cut rounds before the loop stops. Cutting-plane
@@ -1092,6 +1106,7 @@ fn root_cuts(
     params: &LpParams,
     sym: Option<&crate::symmetry::Symmetry>,
     iterations: &mut u64,
+    sep_out: &mut Option<crate::cuts::SepData>,
 ) -> Result<Option<(Model, Option<Vec<St>>, Vec<crate::cuts::Cut>, Option<crate::cuts::SepData>)>, Error> {
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let obj_vec: Vec<f64> = model.cols.iter().map(|c| c.obj).collect();
@@ -1180,7 +1195,7 @@ fn root_cuts(
         let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * d.col_scale[j]).collect();
         let lbm: Vec<f64> = (0..n).map(|j| lb[j] * d.col_scale[j]).collect();
         let ubm: Vec<f64> = (0..n).map(|j| ub[j] * d.col_scale[j]).collect();
-        let sep = sep.get_or_insert_with(|| crate::cuts::SepData::new(model, &lbm, &ubm));
+        let sep = sep.get_or_insert_with(|| crate::cuts::SepData::new(model, &lbm, &ubm, params.deadline));
         let lp_time = t_lp.elapsed();
         if round == 0 {
             // Scale root cut budget to the initial LP solve time (and at most
@@ -1242,10 +1257,14 @@ fn root_cuts(
     }
     // Keep only the cuts that are tight (non-basic) at the final root LP;
     // removing basic rows keeps the basis valid while preserving root bound.
-    let Some((stat, m, ())) = final_res else { return Ok(None) };
+    let Some((stat, m, ())) = final_res else {
+        *sep_out = sep;
+        return Ok(None);
+    };
     let ncut_rows = m - m0;
     let tight: Vec<usize> = (0..ncut_rows).filter(|&k| stat[m0 + k] != St::Basic).collect();
     if tight.is_empty() {
+        *sep_out = sep;
         return Ok(None);
     }
     let kept: Vec<crate::cuts::Cut> = tight.iter().map(|&k| cuts[k].clone()).collect();
@@ -1304,7 +1323,7 @@ fn branch_and_bound(
         sep.unwrap_or_else(|| {
             let lbm: Vec<f64> = (0..n).map(|j| glb_root[j] * data.col_scale[j]).collect();
             let ubm: Vec<f64> = (0..n).map(|j| gub_root[j] * data.col_scale[j]).collect();
-            crate::cuts::SepData::new(model, &lbm, &ubm)
+            crate::cuts::SepData::new(model, &lbm, &ubm, params.deadline)
         })
     });
     let mut down_locks = vec![0u32; n];
@@ -3046,7 +3065,7 @@ impl<'a> Worker<'a> {
 
     /// Solve a sub-MIP (a restricted copy of the model) with node and time
     /// limits; an improving solution becomes the incumbent.
-    fn sub_mip(&mut self, mut sub: Model, node_limit: u64, min_budget: f64) -> Result<bool, Error> {
+    fn sub_mip(&mut self, sub: Model, node_limit: u64, min_budget: f64) -> Result<bool, Error> {
         let elapsed = self.start.elapsed().as_secs_f64();
         // proportional to the effort so far: tiny problems must not spend
         // most of their time in sub-MIPs
@@ -3067,18 +3086,13 @@ impl<'a> Worker<'a> {
                 (Some(uc), crate::Sense::Maximize) => user.max(uc),
                 (None, _) => user,
             });
-            let e: crate::LinExpr = (0..self.n).map(|j| crate::Var(j) * self.model.cols[j].obj).sum();
-            let off = self.model.obj_offset;
-            match self.model.sense {
-                crate::Sense::Minimize => sub.add_constr(e, (f64::NEG_INFINITY, user - off)),
-                crate::Sense::Maximize => sub.add_constr(e, (user - off, f64::INFINITY)),
-            };
         }
         let opts = Options {
             node_limit: Some(node_limit),
             time_limit: Some(std::time::Duration::from_secs_f64(budget)),
             iteration_limit: None,
             objective_cutoff,
+            cuts: false,
             threads: 1,
             internal: Internal {
                 heuristic_depth: self.opts.internal.heuristic_depth + 1,
@@ -3403,8 +3417,6 @@ impl<'a> Worker<'a> {
         let mut sb_fixed = false;
         let mut plb = vec![0.0; self.n];
         let mut pub_ = vec![0.0; self.n];
-        let has_dyn_sym = self.sym.is_some_and(|s| s.has_dynamic());
-        let mut sb_path: Vec<(usize, u8)> = if has_dyn_sym { branch_path.to_vec() } else { Vec::new() };
         for &(j, _, reliable, ex) in &scored {
             if reliable || over_budget || evaluated >= SB_CANDIDATES || since_improve >= SB_LOOKAHEAD || self.timed_out() {
                 continue;
@@ -3414,8 +3426,6 @@ impl<'a> Worker<'a> {
             let f = x[j] - x[j].floor();
             let mut gains = [0.0f64; 2];
             let mut lb_gains = [0.0f64; 2];
-            let is_bin_j =
-                self.data.lb[self.m + j] == 0.0 && self.data.ub[self.m + j] == 1.0 && x[j].floor() == 0.0 && x[j].ceil() == 1.0;
             for (k, up) in [false, true].into_iter().enumerate() {
                 plb.copy_from_slice(lb);
                 pub_.copy_from_slice(ub);
@@ -3429,20 +3439,15 @@ impl<'a> Worker<'a> {
                     b
                 };
                 // Fast incremental domain propagation on the tentative branch before
-                // spending simplex iterations.
+                // spending simplex iterations. Pass the node's committed `branch_path`
+                // (without the uncommitted probe `j`) so any fixing derived here stays
+                // valid for sibling probes and descendants without breaking orbital stabilizers.
                 let mut sb_t = Trail::default();
                 sb_t.reset(self.n);
                 sb_t.push(j, !up, child_b, Reason::Decision);
-                if has_dyn_sym {
-                    let bkind = if is_bin_j { if up { 2 } else { 1 } } else { 0 };
-                    sb_path.push((j, bkind));
-                }
                 let mut ix = std::mem::take(&mut self.ix);
-                let prop_ok = self.propagate_ev_from(&mut ix, &mut sb_t, 0, &sb_path, &mut plb, &mut pub_, false).is_ok();
+                let prop_ok = self.propagate_ev_from(&mut ix, &mut sb_t, 0, branch_path, &mut plb, &mut pub_, false).is_ok();
                 self.ix = ix;
-                if has_dyn_sym {
-                    sb_path.pop();
-                }
                 if !prop_ok {
                     gains[k] = f64::INFINITY;
                     lb_gains[k] = f64::INFINITY;
@@ -4242,6 +4247,9 @@ impl<'a> Worker<'a> {
                 if self.opts.verbose {
                     eprintln!("root restart: {newly} of {} integer columns fixed", self.int_cols.len());
                 }
+                // Re-push this node with its proven LP bound `z` so `pool.min_bound()`
+                // stays valid if the restarted solve hits a limit without a better incumbent.
+                self.push(Node { bound: z, ..node });
                 self.sh.restart.store(true, AO::SeqCst);
                 self.sh.set_stop(Limit::Nodes);
                 return Ok(None);
