@@ -539,7 +539,13 @@ pub(crate) struct MipPresolveStats {
 /// `x_j = 1` and `2j + 1` is `x_j = 0`).
 /// Returns `Err(())` if any binary conflicts with its own negation, else a list
 /// of proved binary equivalences `(rep_col, other_col, complemented)`.
-fn scc_equivalences(n: usize, conflicts: &[(usize, usize)], lb: &[f64], ub: &[f64], is_int: &[bool]) -> Result<Vec<(usize, usize, bool)>, ()> {
+fn scc_equivalences(
+    n: usize,
+    conflicts: &[(usize, usize)],
+    lb: &[f64],
+    ub: &[f64],
+    is_int: &[bool],
+) -> Result<Vec<(usize, usize, bool)>, ()> {
     if conflicts.is_empty() {
         return Ok(Vec::new());
     }

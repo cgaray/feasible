@@ -99,7 +99,9 @@ pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
             continue;
         }
         if !line.starts_with(|c: char| c.is_whitespace()) {
-            if section == Section::ObjSense && let Ok(s) = parse_sense(line.trim(), ln) {
+            if section == Section::ObjSense
+                && let Ok(s) = parse_sense(line.trim(), ln)
+            {
                 dir = s;
                 section = Section::None;
                 continue;

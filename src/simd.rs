@@ -560,10 +560,7 @@ unsafe fn axpy_avx2(y: &mut [f64], alpha: f64, x: &[f64]) {
         let mut i = 0;
         while i + 8 <= n {
             _mm256_storeu_pd(yp.add(i), _mm256_fmadd_pd(va, _mm256_loadu_pd(xp.add(i)), _mm256_loadu_pd(yp.add(i))));
-            _mm256_storeu_pd(
-                yp.add(i + 4),
-                _mm256_fmadd_pd(va, _mm256_loadu_pd(xp.add(i + 4)), _mm256_loadu_pd(yp.add(i + 4))),
-            );
+            _mm256_storeu_pd(yp.add(i + 4), _mm256_fmadd_pd(va, _mm256_loadu_pd(xp.add(i + 4)), _mm256_loadu_pd(yp.add(i + 4))));
             i += 8;
         }
         while i + 4 <= n {
@@ -588,10 +585,7 @@ unsafe fn xpay_avx2(y: &mut [f64], beta: f64, x: &[f64]) {
         let mut i = 0;
         while i + 8 <= n {
             _mm256_storeu_pd(yp.add(i), _mm256_fmadd_pd(vb, _mm256_loadu_pd(yp.add(i)), _mm256_loadu_pd(xp.add(i))));
-            _mm256_storeu_pd(
-                yp.add(i + 4),
-                _mm256_fmadd_pd(vb, _mm256_loadu_pd(yp.add(i + 4)), _mm256_loadu_pd(xp.add(i + 4))),
-            );
+            _mm256_storeu_pd(yp.add(i + 4), _mm256_fmadd_pd(vb, _mm256_loadu_pd(yp.add(i + 4)), _mm256_loadu_pd(xp.add(i + 4))));
             i += 8;
         }
         while i + 4 <= n {

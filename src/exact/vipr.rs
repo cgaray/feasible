@@ -1533,14 +1533,11 @@ impl<'a> Certifier<'a> {
         target: Option<f64>,
         err: Error,
     ) -> Result<usize, Error> {
-        let Some(j) = (0..self.n())
-            .filter(|&k| self.model.cols[k].integer && lb[k] < ub[k])
-            .max_by(|&a, &b| {
-                let fa = u8::from(lb[a].is_finite()) + u8::from(ub[a].is_finite());
-                let fb = u8::from(lb[b].is_finite()) + u8::from(ub[b].is_finite());
-                fa.cmp(&fb).then_with(|| (ub[a] - lb[a]).total_cmp(&(ub[b] - lb[b])))
-            })
-        else {
+        let Some(j) = (0..self.n()).filter(|&k| self.model.cols[k].integer && lb[k] < ub[k]).max_by(|&a, &b| {
+            let fa = u8::from(lb[a].is_finite()) + u8::from(ub[a].is_finite());
+            let fb = u8::from(lb[b].is_finite()) + u8::from(ub[b].is_finite());
+            fa.cmp(&fb).then_with(|| (ub[a] - lb[a]).total_cmp(&(ub[b] - lb[b])))
+        }) else {
             return Err(err);
         };
         let mut k = match (lb[j].is_finite(), ub[j].is_finite()) {

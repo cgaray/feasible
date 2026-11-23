@@ -60,13 +60,7 @@ pub fn handle_message(line: &str) -> Option<String> {
             let result = Json::obj([
                 ("protocolVersion", Json::str(client_ver)),
                 ("capabilities", Json::obj([("tools", Json::obj([]))])),
-                (
-                    "serverInfo",
-                    Json::obj([
-                        ("name", Json::str("feasible")),
-                        ("version", Json::str(env!("CARGO_PKG_VERSION"))),
-                    ]),
-                ),
+                ("serverInfo", Json::obj([("name", Json::str("feasible")), ("version", Json::str(env!("CARGO_PKG_VERSION")))])),
             ]);
             Some(rpc_result(&id, result))
         }
@@ -196,18 +190,12 @@ fn tool_schemas() -> Json {
         Json::obj([
             ("name", Json::str("model_info")),
             ("description", Json::str("Inspect an LP/MIP model's size, sense, integrality, and row structure.")),
-            (
-                "inputSchema",
-                Json::obj([("type", Json::str("object")), ("properties", Json::obj(model_ref_props))]),
-            ),
+            ("inputSchema", Json::obj([("type", Json::str("object")), ("properties", Json::obj(model_ref_props))])),
         ]),
         Json::obj([
             ("name", Json::str("explain_infeasible")),
             ("description", Json::str("Compute an Irreducible Infeasible Subset (IIS) explaining why a model is infeasible.")),
-            (
-                "inputSchema",
-                Json::obj([("type", Json::str("object")), ("properties", Json::obj(iis_props))]),
-            ),
+            ("inputSchema", Json::obj([("type", Json::str("object")), ("properties", Json::obj(iis_props))])),
         ]),
         Json::obj([
             ("name", Json::str("convert_model")),
@@ -848,13 +836,7 @@ mod tests {
             ("jsonrpc", Json::str("2.0")),
             ("id", Json::Num(2.0)),
             ("method", Json::str("tools/call")),
-            (
-                "params",
-                Json::obj([
-                    ("name", Json::str("solve_lp_text")),
-                    ("arguments", Json::obj([("model", Json::str(lp))])),
-                ]),
-            ),
+            ("params", Json::obj([("name", Json::str("solve_lp_text")), ("arguments", Json::obj([("model", Json::str(lp))]))])),
         ]);
         let resp = handle_message(&req.to_string()).unwrap();
         assert!(resp.contains("optimal"), "unexpected response: {resp}");

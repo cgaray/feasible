@@ -211,11 +211,7 @@ impl Normal {
             // S = I + V^T V via SIMD/parallel GEMM (V is m x k col-major, S is k x k col-major).
             let flops = (k as u64).saturating_mul(k as u64).saturating_mul(m as u64);
             let nt = super::chol::threads();
-            let par = if nt > 1 && flops >= 250_000 {
-                gemm::Parallelism::Rayon(nt)
-            } else {
-                gemm::Parallelism::None
-            };
+            let par = if nt > 1 && flops >= 250_000 { gemm::Parallelism::Rayon(nt) } else { gemm::Parallelism::None };
             // SAFETY: v has length m * k, s has length k * k, and they are disjoint.
             // lhs(b, i) = V(i, b) = v[i + b * m] -> rs = m, cs = 1
             // rhs(i, a) = V(i, a) = v[i + a * m] -> rs = 1, cs = m

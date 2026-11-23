@@ -1415,10 +1415,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                         self.repair_dual();
                         obj = self.objective();
                     }
-                    if !self.perturbed
-                        && obj > cutoff + cutoff_tol
-                        && !(0..self.nt).any(|k| self.dual_infeasible(k))
-                    {
+                    if !self.perturbed && obj > cutoff + cutoff_tol && !(0..self.nt).any(|k| self.dual_infeasible(k)) {
                         return Ok(End::Cutoff);
                     }
                 }

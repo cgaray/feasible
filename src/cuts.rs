@@ -1395,8 +1395,7 @@ pub(crate) fn odd_hole_cuts(ct: &CliqueTable, x: &[f64], max_cuts: usize) -> Vec
     let nl = ct.lit_cliques.len();
     let val = |l: usize| if l.is_multiple_of(2) { x[l / 2] } else { 1.0 - x[l / 2] };
     // Active fractional literals in the conflict graph (capped for speed).
-    let mut active: Vec<usize> =
-        (0..nl).filter(|&l| !ct.lit_cliques[l].is_empty() && (0.01..=0.99).contains(&val(l))).collect();
+    let mut active: Vec<usize> = (0..nl).filter(|&l| !ct.lit_cliques[l].is_empty() && (0.01..=0.99).contains(&val(l))).collect();
     if active.len() < 5 {
         return Vec::new();
     }
@@ -1564,11 +1563,7 @@ fn zerohalf_cuts_rows(
     let dist: Vec<f64> = (0..n)
         .map(|j| {
             let d = (x[j] - lb[j]).min(ub[j] - x[j]);
-            if is_int[j] && d.is_finite() && bound_ok(lb[j]) && bound_ok(ub[j]) {
-                d.max(0.0)
-            } else {
-                f64::INFINITY
-            }
+            if is_int[j] && d.is_finite() && bound_ok(lb[j]) && bound_ok(ub[j]) { d.max(0.0) } else { f64::INFINITY }
         })
         .collect();
     // candidate "<=" rows: (row, sign, slack)
@@ -2715,11 +2710,8 @@ impl SepData {
         // probing within a work budget (the time cap is a safety net)
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let (conflicts, implications) = crate::mip_presolve::probing_info(model, deadline);
-        let mut probing_conflicts: Vec<(usize, usize)> = conflicts
-            .iter()
-            .filter(|&&(p, q)| p / 2 != q / 2)
-            .map(|&(p, q)| (p.min(q), p.max(q)))
-            .collect();
+        let mut probing_conflicts: Vec<(usize, usize)> =
+            conflicts.iter().filter(|&&(p, q)| p / 2 != q / 2).map(|&(p, q)| (p.min(q), p.max(q))).collect();
         probing_conflicts.sort_unstable();
         probing_conflicts.dedup();
         let cliques = CliqueTable::with_conflicts(model, lb, ub, conflicts);

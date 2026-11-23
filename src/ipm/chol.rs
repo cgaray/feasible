@@ -553,11 +553,7 @@ fn gemm_nt_sub<const LOWER: bool>(
     assert!(c.len() >= ldc * (q - 1) + mr);
     let flops = (mr as u64).saturating_mul(q as u64).saturating_mul(kd as u64);
     let nt = threads();
-    let par = if nt > 1 && flops >= 250_000 {
-        gemm::Parallelism::Rayon(nt)
-    } else {
-        gemm::Parallelism::None
-    };
+    let par = if nt > 1 && flops >= 250_000 { gemm::Parallelism::Rayon(nt) } else { gemm::Parallelism::None };
     // SAFETY: bounds asserted above; `a` and `c` are disjoint slices.
     // lhs(i, k) = a[ar + i + k * lda] -> rs = 1, cs = lda
     // rhs(k, j) = a[br + j + k * lda] -> rs = lda, cs = 1

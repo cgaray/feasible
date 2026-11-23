@@ -553,9 +553,8 @@ fn valid_name(s: &str) -> bool {
 pub fn to_string(p: &Model) -> String {
     let m = p.num_constrs();
     let n = p.num_vars();
-    let mut used_constrs: HashSet<String> = (0..m)
-        .filter_map(|i| p.constr_name(Constr(i)).filter(|s| valid_name(s)).map(str::to_string))
-        .collect();
+    let mut used_constrs: HashSet<String> =
+        (0..m).filter_map(|i| p.constr_name(Constr(i)).filter(|s| valid_name(s)).map(str::to_string)).collect();
     let mut rn: Vec<String> = Vec::with_capacity(m);
     let mut next_row = 1usize;
     for i in 0..m {
@@ -570,9 +569,8 @@ pub fn to_string(p: &Model) -> String {
             rn.push(cand);
         }
     }
-    let mut used_vars: HashSet<String> = (0..n)
-        .filter_map(|j| p.var_name(Var(j)).filter(|s| valid_name(s)).map(str::to_string))
-        .collect();
+    let mut used_vars: HashSet<String> =
+        (0..n).filter_map(|j| p.var_name(Var(j)).filter(|s| valid_name(s)).map(str::to_string)).collect();
     let mut cn: Vec<String> = Vec::with_capacity(n);
     let mut next_var = 1usize;
     for j in 0..n {
