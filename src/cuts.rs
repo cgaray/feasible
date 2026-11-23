@@ -2697,6 +2697,9 @@ pub(crate) struct SepData {
     /// Deduplicated binary literal conflicts `(p, q)` discovered by probing,
     /// where `2j` is `x_j = 1` and `2j + 1` is `x_j = 0`.
     pub probing_conflicts: Vec<(usize, usize)>,
+    /// Cached row-wise view of the original `m0` model rows so `separate_global`
+    /// avoids transposing and heap-allocating `m0` row Vecs on every call.
+    base_rows: Vec<Vec<(usize, f64)>>,
     implications: Vec<crate::mip_presolve::Implication>,
     flow: Option<FlowNetwork>,
     multi: Option<MultiNetwork>,
@@ -2705,6 +2708,7 @@ pub(crate) struct SepData {
 
 impl SepData {
     pub fn new(model: &crate::Model, lb: &[f64], ub: &[f64], solve_deadline: Option<std::time::Instant>) -> SepData {
+        let base_rows = row_lists(model, model.rows.len());
         let flow = FlowNetwork::from_model(model, lb, ub);
         let multi = MultiNetwork::from_model(model, lb);
         // Probing within a work budget, capped to at most 5s and 10% of any
@@ -2719,7 +2723,7 @@ impl SepData {
         probing_conflicts.sort_unstable();
         probing_conflicts.dedup();
         let cliques = CliqueTable::with_conflicts(model, lb, ub, conflicts);
-        SepData { cliques, probing_conflicts, implications, flow, multi, round: 0 }
+        SepData { cliques, probing_conflicts, base_rows, implications, flow, multi, round: 0 }
     }
 }
 
@@ -2821,6 +2825,40 @@ pub(crate) fn separate(
     new
 }
 
+/// One round of separation reusing an already-factored simplex `Engine`
+/// (avoids a second LU factorization for GMI/tableau cuts in `root_cuts`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn separate_with_engine(
+    eng: &mut Engine<'_, LuFactor>,
+    data: &LpData,
+    lb: &[f64],
+    ub: &[f64],
+    is_int: &[bool],
+    x: &[f64],
+    work: &crate::Model,
+    m0: usize,
+    lbm: &[f64],
+    ubm: &[f64],
+    sep: &mut SepData,
+) -> Vec<Cut> {
+    let round = sep.round;
+    sep.round += 1;
+    let mut new = Vec::new();
+    if family_enabled("gmi") {
+        let m = data.m;
+        let mut all_lb = data.lb.clone();
+        let mut all_ub = data.ub.clone();
+        all_lb[m..].copy_from_slice(lb);
+        all_ub[m..].copy_from_slice(ub);
+        new.extend(gmi_from_engine(eng, data, &all_lb, &all_ub, is_int, x, 100));
+        if family_enabled("tmir") && std::env::var("FEASIBLE_TABLEAU_MIR").is_ok_and(|v| v != "0") {
+            new.extend(tmir_from_engine(eng, data, &all_lb, &all_ub, is_int, x, 100));
+        }
+    }
+    new.extend(separate_global(sep, round, is_int, x, work, m0, lbm, ubm));
+    new
+}
+
 /// The families that depend only on the rows and on `lbm`/`ubm` (not on a
 /// simplex tableau): with global bounds their cuts are globally valid, so
 /// they can be separated at tree nodes and shared between subtrees.
@@ -2848,10 +2886,18 @@ pub(crate) fn separate_global(
             new.extend(c);
         }
     };
-    let rows = row_lists(work, work.rows.len());
-    run("mir", &mut || mir_cuts_rows(work, &rows, x, lbm, ubm, cap));
-    run("cover", &mut || knapsack_cover_cuts_rows(work, &rows[..m0], x, lbm, ubm, cap));
-    run("mixedcover", &mut || mixed_cover_cuts_rows(work, &rows[..m0], x, lbm, ubm, cap));
+    let use_cached = work.rows.len() == sep.base_rows.len();
+    let owned_rows;
+    let all_rows: &[Vec<(usize, f64)>] = if use_cached {
+        &sep.base_rows
+    } else {
+        owned_rows = row_lists(work, work.rows.len());
+        &owned_rows
+    };
+    let orig_rows: &[Vec<(usize, f64)>] = if sep.base_rows.len() == m0 { &sep.base_rows } else { &all_rows[..m0] };
+    run("mir", &mut || mir_cuts_rows(work, all_rows, x, lbm, ubm, cap));
+    run("cover", &mut || knapsack_cover_cuts_rows(work, orig_rows, x, lbm, ubm, cap));
+    run("mixedcover", &mut || mixed_cover_cuts_rows(work, orig_rows, x, lbm, ubm, cap));
     run("clique", &mut || clique_cuts(&sep.cliques, x, cap));
     run("oddhole", &mut || odd_hole_cuts(&sep.cliques, x, cap));
     run("implbd", &mut || implied_bound_cuts(&sep.implications, x, lbm, ubm, cap));
@@ -2861,7 +2907,7 @@ pub(crate) fn separate_global(
     if let Some(net) = &sep.multi {
         run("cutset", &mut || cutset_mir_cuts(net, x, lbm, ubm, is_int, cap));
     }
-    run("zerohalf", &mut || zerohalf_cuts_rows(work, &rows[..m0], x, lbm, ubm, cap));
+    run("zerohalf", &mut || zerohalf_cuts_rows(work, orig_rows, x, lbm, ubm, cap));
     new
 }
 

@@ -2416,6 +2416,8 @@ impl<'a, F: Factor> Engine<'a, F> {
         self.farkas = None;
         self.iter_cap = self.iterations.saturating_add(iteration_limit);
         // reset per-solve state
+        let had_cost_change = self.perturbed || (0..self.nt).any(|k| self.cost[k] != self.data.c[k]);
+        let had_shifts = !self.shifts.is_empty();
         self.cost.copy_from_slice(&self.data.c);
         self.perturbed = false;
         self.perturb_scale = 1.0;
@@ -2470,8 +2472,51 @@ impl<'a, F: Factor> Engine<'a, F> {
         if need_refactor {
             self.refactor();
         } else {
-            self.compute_primal();
-            self.compute_dual();
+            // Incremental warm-start update: when the basis is reused and only a
+            // few nonbasic bounds changed, update x_B via a single sparse FTRAN on
+            // delta(x_N) and skip compute_dual() when costs are unchanged.
+            let full_refresh =
+                had_shifts || self.diag.mismatch > 0 || self.diag.singular > 0 || self.recomputes.is_multiple_of(32);
+            if full_refresh {
+                self.compute_primal();
+            } else {
+                let limit = (m / 8).max(16);
+                let mut changed: Vec<(usize, f64, f64)> = Vec::new();
+                let mut too_many = false;
+                for k in 0..self.nt {
+                    if self.stat[k] == St::Basic {
+                        continue;
+                    }
+                    let v = self.nonbasic_value(k);
+                    let dv = v - self.x[k];
+                    if dv != 0.0 {
+                        if changed.len() >= limit {
+                            too_many = true;
+                            break;
+                        }
+                        changed.push((k, v, dv));
+                    }
+                }
+                if too_many {
+                    self.compute_primal();
+                } else {
+                    self.inf_ok = false;
+                    if !changed.is_empty() {
+                        let mut rhs = std::mem::replace(&mut self.aux, WorkVec::new(0));
+                        rhs.clear();
+                        for &(k, v, dv) in &changed {
+                            self.x[k] = v;
+                            self.for_col(k, |i, a| rhs.add(i, -a * dv));
+                        }
+                        self.factor.ftran(&mut rhs, false);
+                        rhs.for_each(|p, dx| self.x[self.head[p]] += dx);
+                        self.aux = rhs;
+                    }
+                }
+            }
+            if had_cost_change || self.recomputes.is_multiple_of(32) {
+                self.compute_dual();
+            }
             self.fresh = false;
             self.recomputes += 1;
         }
@@ -2915,6 +2960,16 @@ impl<'a, F: Factor> Engine<'a, F> {
     /// basis, e.g. after rebuilding the engine on a modified LP.
     pub fn seed_weights(&mut self, w: Vec<f64>) {
         self.seed_w = Some(w);
+    }
+
+    /// Initialize the current basis's DSE weights from a per-variable weight
+    /// vector (from an earlier solve before appending rows).
+    pub fn set_weights_from_vars(&mut self, sw: &[f64]) {
+        if sw.len() == self.nt {
+            for (p, &k) in self.head.iter().enumerate() {
+                self.w[p] = sw[k];
+            }
+        }
     }
 
     pub fn status(&self, k: usize) -> St {

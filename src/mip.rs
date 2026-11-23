@@ -1129,7 +1129,10 @@ fn root_cuts(
         w
     };
     let mut work = model.clone();
+    let base_data = LpData::from_model_scaled(model);
+    let mut scaled_cuts: Vec<(Vec<usize>, Vec<f64>, f64)> = Vec::new();
     let mut basis: Option<Vec<St>> = opts.warm_start.as_ref().and_then(|b| internal_basis(model, b));
+    let mut prev_weights: Option<Vec<f64>> = None;
     let mut first_obj = f64::NAN;
     let mut last_obj = f64::NEG_INFINITY;
     let mut final_res = None;
@@ -1139,6 +1142,7 @@ fn root_cuts(
     let mut tried_ipm_center = false;
     let t_root_cuts = Instant::now();
     let mut root_cut_budget = f64::INFINITY;
+    let use_engine = matches!(params.method, crate::Method::Auto | crate::Method::Barrier | crate::Method::Pdlp);
     for round in 0..60 {
         if params.deadline.is_some_and(|dl| Instant::now() >= dl) || params.interrupted() {
             break;
@@ -1146,7 +1150,14 @@ fn root_cuts(
         if round >= 2 && t_root_cuts.elapsed().as_secs_f64() >= root_cut_budget {
             break;
         }
-        let d = LpData::from_model_scaled(&work);
+        let d = if scaled_cuts.is_empty() {
+            base_data.clone()
+        } else {
+            LpData::with_rows(
+                &base_data,
+                scaled_cuts.iter().map(|(idx, val, rhs)| (idx.as_slice(), val.as_slice(), *rhs, f64::INFINITY)),
+            )
+        };
         let m = d.m;
         let mut lb = d.lb[m..].to_vec();
         let mut ub = d.ub[m..].to_vec();
@@ -1160,8 +1171,30 @@ fn root_cuts(
             }
         }
         let t_lp = Instant::now();
-        let Ok(res) = solve_lp(&d, params, Some((&lb, &ub)), basis.as_deref(), f64::INFINITY) else {
-            return Ok(None); // numerical trouble: skip cuts
+        let (res, mut eng_opt) = if use_engine {
+            let mut eng = Engine::new(&d, params, LuFactor::new(), Some((&lb, &ub)), basis.as_deref());
+            if let Some(w) = prev_weights.take() {
+                eng.set_weights_from_vars(&w);
+            }
+            let status = match eng.run(f64::INFINITY) {
+                Ok(s) => s,
+                Err(_) => return Ok(None),
+            };
+            if status != LpStatus::Optimal {
+                *iterations += eng.iterations();
+                return Ok(None);
+            }
+            prev_weights = Some(eng.weights_by_var());
+            let x_vals: Vec<f64> = (0..m + n).map(|k| eng.value(k)).collect();
+            let stat: Vec<St> = (0..m + n).map(|k| eng.status(k)).collect();
+            let obj = (0..m + n).map(|k| d.c[k] * x_vals[k]).sum::<f64>();
+            let iters = eng.iterations();
+            (crate::simplex::LpResult { status, obj, x: x_vals, d: Vec::new(), stat, iterations: iters }, Some(eng))
+        } else {
+            let Ok(res) = solve_lp(&d, params, Some((&lb, &ub)), basis.as_deref(), f64::INFINITY) else {
+                return Ok(None); // numerical trouble: skip cuts
+            };
+            (res, None)
         };
         *iterations += res.iterations;
         if res.status != LpStatus::Optimal {
@@ -1207,7 +1240,12 @@ fn root_cuts(
             root_cut_budget = b;
         }
         let t_sep = Instant::now();
-        let mut new = crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, sep);
+        let mut new = if let Some(eng) = eng_opt.as_mut() {
+            crate::cuts::separate_with_engine(eng, &d, &lb, &ub, &is_int, &x_model, &work, m0, &lbm, &ubm, sep)
+        } else {
+            crate::cuts::separate(&d, params, &lb, &ub, &res.stat, &is_int, &x_model, &work, m0, &lbm, &ubm, sep)
+        };
+        drop(eng_opt);
         if let Some(s) = sym {
             new.extend(s.separate_cuts(&x_model));
         }
@@ -1252,6 +1290,25 @@ fn root_cuts(
         nb.extend(std::iter::repeat_n(St::Basic, new.len()));
         nb.extend_from_slice(&res.stat[m..]);
         basis = Some(nb);
+        if let Some(w) = prev_weights.as_mut() {
+            w.splice(m..m, std::iter::repeat_n(1.0, new.len()));
+        }
+        for cut in &new {
+            let mut idx = Vec::with_capacity(cut.coefs.len());
+            let mut val = Vec::with_capacity(cut.coefs.len());
+            let mut amax = 0.0f64;
+            for &(j, c) in &cut.coefs {
+                let s = c * base_data.col_scale[j];
+                idx.push(j);
+                val.push(s);
+                amax = amax.max(s.abs());
+            }
+            let scale = if amax > 0.0 { 1.0 / amax } else { 1.0 };
+            for v in &mut val {
+                *v *= scale;
+            }
+            scaled_cuts.push((idx, val, cut.rhs * scale));
+        }
         append_cuts(&mut work, &new);
         cuts.extend(new);
     }
