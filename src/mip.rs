@@ -3844,7 +3844,8 @@ impl<'a> Worker<'a> {
             }
             let seed = 0x9E37_79B9 ^ (self.id as u64) ^ (round << 32);
             let abort = || self.sh.finished.load(AO::Relaxed) || self.sh.stopping.load(AO::Relaxed);
-            let Some(x) = crate::fj::feasibility_jump(&model, deadline, 20_000_000, seed, &abort) else { return };
+            let effort = (200_000u64.saturating_mul(self.n.max(1) as u64)).min(20_000_000);
+            let Some(x) = crate::fj::feasibility_jump(&model, deadline, effort, seed, &abort) else { return };
             if x.iter().any(|v| !v.is_finite()) {
                 return;
             }
@@ -3898,7 +3899,7 @@ impl<'a> Worker<'a> {
         if self.opts.internal.heuristic_depth == 0 && !self.has_incumbent() {
             if self.id == 1 || (workers >= 4 && self.id == 2) {
                 self.run_fj(2.0);
-            } else if workers == 1 {
+            } else if workers == 1 && (self.n >= 30 || self.m >= 30) {
                 self.run_fj(0.15);
             }
         }

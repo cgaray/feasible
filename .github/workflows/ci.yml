@@ -8,9 +8,9 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**"]
+    paths-ignore: ["**.md", "docs/**", "python/**"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**"]
+    paths-ignore: ["**.md", "docs/**", "python/**"]
   workflow_dispatch:
 
 # One run per pull request (or per branch for pushes to main): a new commit
@@ -77,8 +77,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # release mode: the randomized correctness tests solve thousands of
-      # models and are slow in debug builds
-      - run: cargo test --release
+      # models and are slow in debug builds. Check default features compile,
+      # then run the full suite once with --features exact (a strict superset).
+      - run: cargo check --all-targets
       - run: cargo test --release --features exact
 
   # The default build must stay pure-Rust with only `gemm` as a direct dependency.
