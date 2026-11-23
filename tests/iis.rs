@@ -46,7 +46,7 @@ fn int_feasible(m: &Model) -> Option<bool> {
         let (l, u) = m.bounds(v);
         !l.is_finite() || !u.is_finite()
     }) {
-        return match m.solve(&Options::default().time_limit(std::time::Duration::from_secs(2))).unwrap() {
+        return match m.solve(&Options::default().time_limit(std::time::Duration::from_millis(300))).unwrap() {
             Outcome::Infeasible => Some(false),
             Outcome::Stopped { best: None, .. } => None,
             _ => Some(true),

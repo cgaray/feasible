@@ -27,11 +27,13 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  lint:
-    name: fmt + clippy
+  check:
+    name: check (typos + lint + test)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: crate-ci/typos@v1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -42,18 +44,17 @@ jobs:
         run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
-
-  typos:
-    name: spelling
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: crate-ci/typos@v1
+      # release mode: the randomized correctness tests solve thousands of
+      # models and are slow in debug builds. Check default features compile,
+      # then run the full suite once with --features exact (a strict superset).
+      - run: cargo check --all-targets
+      - run: cargo test --release --features exact
 
   deny:
     name: licenses + advisories
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
@@ -63,30 +64,19 @@ jobs:
     name: MSRV
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-features --lib --tests --examples
 
-  test:
-    name: test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # release mode: the randomized correctness tests solve thousands of
-      # models and are slow in debug builds. Check default features compile,
-      # then run the full suite once with --features exact (a strict superset).
-      - run: cargo check --all-targets
-      - run: cargo test --release --features exact
-
   # The default build must stay pure-Rust with only `gemm` as a direct dependency.
   minimal-deps:
     name: default build has minimal pure-Rust dependencies
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -99,6 +89,7 @@ jobs:
     name: Netlib LP correctness
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
