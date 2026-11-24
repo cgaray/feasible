@@ -2702,6 +2702,458 @@ fn mixed_cover(row: &[(usize, f64)], sign: f64, rhs: f64, x: &[f64], lb: &[f64],
     (efficacy > 1e-4).then_some(Cut { coefs, rhs: rhs_c, efficacy, split: None })
 }
 
+/// Lifted generalized flow cover cuts (Padberg, Van Roy & Wolsey 1985;
+/// Gu, Nemhauser & Savelsbergh 1999) for single-node fixed-charge rows
+/// `sum_{j in N+} w_j - sum_{j in N-} w_j <= d` with `0 <= w_j <= u_j z_j`.
+#[cfg(test)]
+pub(crate) fn flow_cover_cuts(
+    model: &crate::Model,
+    nrows: usize,
+    x: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    max_cuts: usize,
+) -> Vec<Cut> {
+    let rows = row_lists(model, nrows);
+    flow_cover_cuts_rows(model, &rows, &[], x, lb, ub, max_cuts)
+}
+
+struct FlowItem {
+    col: usize,
+    scale: f64,
+    shift: f64,
+    w_val: f64,
+    u: f64,
+    bin: Option<(usize, bool, f64)>, // (y_col, complemented, z_val)
+}
+
+fn flow_cover_cuts_rows(
+    model: &crate::Model,
+    rows: &[Vec<(usize, f64)>],
+    imps: &[crate::mip_presolve::Implication],
+    x: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    max_cuts: usize,
+) -> Vec<Cut> {
+    let n = x.len();
+    let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
+    let (mut vlb, mut vub) = variable_bounds(model, rows, x, lb, ub, &is_int);
+    // Supplement 2-term variable bounds with probing-discovered binary implications
+    // (`y = 0 => x <= lb` or `y = 1 => x <= lb`, and symmetrically for `ub`).
+    for im in imps {
+        let (y, k, b) = (im.bin, im.col, im.bound);
+        if is_int[k] || !is_int[y] || lb[y] != 0.0 || ub[y] != 1.0 {
+            continue;
+        }
+        if im.upper && ub[k].is_finite() && b < ub[k] {
+            let vb = if !im.val { VBound { y, d: b, e: ub[k] - b } } else { VBound { y, d: ub[k], e: -(ub[k] - b) } };
+            let val = vb.d + vb.e * x[y];
+            if vub[k].is_none_or(|o| val < o.d + o.e * x[o.y]) {
+                vub[k] = Some(vb);
+            }
+        } else if !im.upper && lb[k].is_finite() && b > lb[k] {
+            let vb = if !im.val { VBound { y, d: b, e: -(b - lb[k]) } } else { VBound { y, d: lb[k], e: b - lb[k] } };
+            let val = vb.d + vb.e * x[y];
+            if vlb[k].is_none_or(|o| val > o.d + o.e * x[o.y]) {
+                vlb[k] = Some(vb);
+            }
+        }
+    }
+    let has_bin_vbound = (0..n).any(|j| {
+        vub[j].is_some_and(|v| is_int[v.y] && lb[v.y] == 0.0 && ub[v.y] == 1.0)
+            || vlb[j].is_some_and(|v| is_int[v.y] && lb[v.y] == 0.0 && ub[v.y] == 1.0)
+    });
+    if !has_bin_vbound {
+        return Vec::new();
+    }
+    let mut cuts = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if row.len() < 2 || row.len() > 200 {
+            continue;
+        }
+        if !row.iter().any(|&(j, _)| vub[j].is_some() || vlb[j].is_some()) {
+            continue;
+        }
+        for (sign, rhs) in [(1.0, model.rows[i].ub), (-1.0, -model.rows[i].lb)] {
+            if !rhs.is_finite() {
+                continue;
+            }
+            if let Some(c) = flow_cover_row(row, sign, rhs, x, lb, ub, &is_int, &vlb, &vub) {
+                cuts.push(c);
+            }
+        }
+    }
+    cuts.sort_by(|a, b| b.efficacy.total_cmp(&a.efficacy));
+    cuts.truncate(max_cuts);
+    cuts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flow_cover_row(
+    row: &[(usize, f64)],
+    sign: f64,
+    rhs: f64,
+    x: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    is_int: &[bool],
+    vlb: &[Option<VBound>],
+    vub: &[Option<VBound>],
+) -> Option<Cut> {
+    let mut d = rhs;
+    let mut nplus: Vec<FlowItem> = Vec::new();
+    let mut nminus: Vec<FlowItem> = Vec::new();
+    let mut has_cont_link = false;
+
+    for &(j, a0) in row {
+        let a = sign * a0;
+        if a == 0.0 {
+            continue;
+        }
+        if lb[j] == ub[j] {
+            d -= a * lb[j];
+            continue;
+        }
+        if is_int[j] && lb[j] == 0.0 && ub[j] == 1.0 {
+            let u = a.abs();
+            if u > 1e9 {
+                return None;
+            }
+            let item = FlowItem { col: j, scale: u, shift: 0.0, w_val: u * x[j], u, bin: Some((j, false, x[j])) };
+            if a > 0.0 {
+                nplus.push(item);
+            } else {
+                nminus.push(item);
+            }
+            continue;
+        }
+        // Try binary VUB: x_j <= vd + ve * y with x_j >= lb[j]
+        let mut linked = false;
+        if lb[j].is_finite()
+            && let Some(vb) = vub[j]
+            && is_int[vb.y]
+            && lb[vb.y] == 0.0
+            && ub[vb.y] == 1.0
+        {
+            let cap_comp = if vb.e > 1e-9 && vb.d <= lb[j] + 1e-9 * (1.0 + lb[j].abs()) {
+                Some(((vb.d + vb.e - lb[j]).min(ub[j] - lb[j]), false))
+            } else if vb.e < -1e-9 && vb.d + vb.e <= lb[j] + 1e-9 * (1.0 + lb[j].abs()) {
+                Some(((vb.d - lb[j]).min(ub[j] - lb[j]), true))
+            } else {
+                None
+            };
+            if let Some((u_raw, comp)) = cap_comp
+                && u_raw > 1e-7
+                && u_raw * a.abs() < 1e9
+            {
+                let u = a.abs() * u_raw;
+                let s_val = (x[j] - lb[j]).max(0.0);
+                let z_val = if comp { 1.0 - x[vb.y] } else { x[vb.y] };
+                d -= a * lb[j];
+                let item = FlowItem {
+                    col: j,
+                    scale: a.abs(),
+                    shift: -a.abs() * lb[j],
+                    w_val: a.abs() * s_val,
+                    u,
+                    bin: Some((vb.y, comp, z_val)),
+                };
+                if a > 0.0 {
+                    nplus.push(item);
+                } else {
+                    nminus.push(item);
+                }
+                has_cont_link = true;
+                linked = true;
+            }
+        }
+        // Try binary VLB: x_j >= vd + ve * y with x_j <= ub[j] (s_j = ub[j] - x_j)
+        if !linked
+            && ub[j].is_finite()
+            && let Some(vb) = vlb[j]
+            && is_int[vb.y]
+            && lb[vb.y] == 0.0
+            && ub[vb.y] == 1.0
+        {
+            let cap_comp = if vb.e < -1e-9 && ub[j] - vb.d <= 1e-9 * (1.0 + ub[j].abs()) {
+                Some(((-vb.e).min(ub[j] - lb[j]), false))
+            } else if vb.e > 1e-9 && ub[j] - (vb.d + vb.e) <= 1e-9 * (1.0 + ub[j].abs()) {
+                Some(((ub[j] - vb.d).min(ub[j] - lb[j]), true))
+            } else {
+                None
+            };
+            if let Some((u_raw, comp)) = cap_comp
+                && u_raw > 1e-7
+                && u_raw * a.abs() < 1e9
+            {
+                let u = a.abs() * u_raw;
+                let s_val = (ub[j] - x[j]).max(0.0);
+                let z_val = if comp { 1.0 - x[vb.y] } else { x[vb.y] };
+                d -= a * ub[j];
+                // a x_j = a ub_j - a s_j, so -a is the sign of s_j
+                let item = FlowItem {
+                    col: j,
+                    scale: -a.abs(),
+                    shift: a.abs() * ub[j],
+                    w_val: a.abs() * s_val,
+                    u,
+                    bin: Some((vb.y, comp, z_val)),
+                };
+                if a < 0.0 {
+                    nplus.push(item);
+                } else {
+                    nminus.push(item);
+                }
+                has_cont_link = true;
+                linked = true;
+            }
+        }
+        if linked {
+            continue;
+        }
+        // Unlinked variable: relax positive side or keep as unlinked outflow in N-.
+        if a > 0.0 {
+            if !lb[j].is_finite() {
+                return None;
+            }
+            d -= a * lb[j];
+        } else if lb[j].is_finite() {
+            d -= a * lb[j];
+            let s_val = (x[j] - lb[j]).max(0.0);
+            let u = if ub[j].is_finite() { (-a) * (ub[j] - lb[j]) } else { f64::INFINITY };
+            nminus.push(FlowItem { col: j, scale: -a, shift: a * lb[j], w_val: (-a) * s_val, u, bin: None });
+        } else if ub[j].is_finite() {
+            d -= a * ub[j];
+        } else {
+            return None;
+        }
+    }
+
+    if !has_cont_link || nplus.is_empty() || !d.is_finite() {
+        return None;
+    }
+
+    // Order N+ by decreasing z_j, then decreasing w_j / u_j, then decreasing u_j.
+    let mut order_p: Vec<usize> = (0..nplus.len()).collect();
+    order_p.sort_by(|&i, &k| {
+        let zi = nplus[i].bin.map_or(1.0, |b| b.2);
+        let zk = nplus[k].bin.map_or(1.0, |b| b.2);
+        zk.total_cmp(&zi)
+            .then((nplus[k].w_val / nplus[k].u).total_cmp(&(nplus[i].w_val / nplus[i].u)))
+            .then(nplus[k].u.total_cmp(&nplus[i].u))
+    });
+
+    // Two candidate C- sets: empty, and linked N- items with high flow utilization.
+    let cminus_high: Vec<usize> =
+        (0..nminus.len()).filter(|&k| nminus[k].bin.is_some_and(|b| b.2 > 0.5) && nminus[k].w_val > 0.5 * nminus[k].u).collect();
+    let cminus_opts: [&[usize]; 2] = [&[], &cminus_high];
+
+    let mut best: Option<Cut> = None;
+    let mut in_cm = vec![false; nminus.len()];
+    let mut in_cp = vec![false; nplus.len()];
+
+    for (cm_idx, &cm_list) in cminus_opts.iter().enumerate() {
+        if cm_idx == 1 && cm_list.is_empty() {
+            continue;
+        }
+        in_cm.fill(false);
+        let mut cm_usum = 0.0;
+        for &k in cm_list {
+            in_cm[k] = true;
+            cm_usum += nminus[k].u;
+        }
+        let target = d + cm_usum;
+        let mut cp_usum = 0.0;
+        in_cp.fill(false);
+        for (pos, &idx) in order_p.iter().enumerate() {
+            in_cp[idx] = true;
+            cp_usum += nplus[idx].u;
+            let lambda = cp_usum - target;
+            if lambda <= 1e-7 * (1.0 + target.abs()) {
+                continue;
+            }
+            let cp_slice = &order_p[..=pos];
+            // Need at least one fractional binary in C+ U C- so the cut is not
+            // already implied by the base row and variable bounds.
+            let has_frac_bin = cp_slice.iter().any(|&k| nplus[k].bin.is_some_and(|b| b.2 > 1e-4 && b.2 < 1.0 - 1e-4))
+                || cm_list.iter().any(|&k| nminus[k].bin.is_some_and(|b| b.2 > 1e-4 && b.2 < 1.0 - 1e-4));
+            if !has_frac_bin {
+                continue;
+            }
+            // Need at least one item in C+ with u_j > lambda.
+            let mut big: Vec<f64> = cp_slice.iter().map(|&k| nplus[k].u).filter(|&u| u > lambda + 1e-9).collect();
+            if big.is_empty() {
+                continue;
+            }
+            big.sort_by(|a, b| b.total_cmp(a));
+            // Partial sums M_h of the h largest u_j > lambda in C+
+            let mut msum = Vec::with_capacity(big.len() + 1);
+            msum.push(0.0);
+            for &u in &big {
+                msum.push(msum.last().unwrap() + u);
+            }
+            // Subadditive lifting function Phi(v) = max_{0 <= h <= r} min(M_h - h*lambda, v - (h-1)*lambda)
+            let phi = |v: f64| -> f64 {
+                let mut best_v = 0.0f64;
+                for (h, &mh) in msum.iter().enumerate().skip(1) {
+                    let val = (mh - (h as f64) * lambda).min(v - ((h - 1) as f64) * lambda);
+                    if val > best_v {
+                        best_v = val;
+                    }
+                }
+                best_v
+            };
+
+            // Form 1: Lifted generalized flow cover (with L+ and C- lifting)
+            if let Some(c) = build_flow_cover_cut(&nplus, &nminus, cp_slice, &in_cp, cm_list, &in_cm, d, lambda, Some(&phi), x)
+                && best.as_ref().is_none_or(|b| c.efficacy > b.efficacy)
+            {
+                best = Some(c);
+            }
+            // Form 2: SGFC with L- (when there are remaining linked items in N- \ C-)
+            if nminus.iter().enumerate().any(|(k, it)| !in_cm[k] && it.bin.is_some())
+                && let Some(c) = build_flow_cover_cut(&nplus, &nminus, cp_slice, &in_cp, cm_list, &in_cm, d, lambda, None, x)
+                && best.as_ref().is_none_or(|b| c.efficacy > b.efficacy)
+            {
+                best = Some(c);
+            }
+            if nplus[idx].bin.is_some_and(|b| b.2 < 1e-9) {
+                break;
+            }
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_flow_cover_cut(
+    nplus: &[FlowItem],
+    nminus: &[FlowItem],
+    cp: &[usize],
+    in_cp: &[bool],
+    cm: &[usize],
+    in_cm: &[bool],
+    d: f64,
+    lambda: f64,
+    phi: Option<&dyn Fn(f64) -> f64>,
+    x: &[f64],
+) -> Option<Cut> {
+    // Build cut in `>=` form: sum_j coef[j] * x[j] >= rhs_ge
+    // Base inequality in `<=` form: LHS <= RHS  <=>  RHS - LHS >= 0.
+    let mut acc: Vec<(usize, f64)> = Vec::new();
+    let cm_usum: f64 = cm.iter().map(|&k| nminus[k].u).sum();
+    let mut rhs_ge = -(d + cm_usum);
+
+    let add_lhs_w = |acc: &mut Vec<(usize, f64)>, rhs_ge: &mut f64, it: &FlowItem| {
+        acc.push((it.col, -it.scale));
+        *rhs_ge += it.shift;
+    };
+    let add_rhs_w = |acc: &mut Vec<(usize, f64)>, rhs_ge: &mut f64, it: &FlowItem| {
+        acc.push((it.col, it.scale));
+        *rhs_ge -= it.shift;
+    };
+    let add_lhs_one_minus_z = |acc: &mut Vec<(usize, f64)>, rhs_ge: &mut f64, y: usize, comp: bool, coef: f64| {
+        if comp {
+            acc.push((y, -coef));
+        } else {
+            acc.push((y, coef));
+            *rhs_ge += coef;
+        }
+    };
+    let add_rhs_z = |acc: &mut Vec<(usize, f64)>, rhs_ge: &mut f64, y: usize, comp: bool, coef: f64| {
+        if comp {
+            acc.push((y, -coef));
+            *rhs_ge -= coef;
+        } else {
+            acc.push((y, coef));
+        }
+    };
+
+    // C+ terms: w_j + (u_j - lambda)^+ (1 - z_j) on LHS
+    for &k in cp {
+        let it = &nplus[k];
+        add_lhs_w(&mut acc, &mut rhs_ge, it);
+        let coeff = (it.u - lambda).max(0.0);
+        if coeff > 1e-12
+            && let Some((y, comp, _)) = it.bin
+        {
+            add_lhs_one_minus_z(&mut acc, &mut rhs_ge, y, comp, coeff);
+        }
+    }
+
+    if let Some(phi) = phi {
+        // Form 1: L+ lifting (w_j - Phi(u_j) z_j on LHS) + C- lifting ((u_j - Phi(u_j))(1 - z_j) on LHS)
+        for (k, it) in nplus.iter().enumerate() {
+            if in_cp[k] {
+                continue;
+            }
+            let Some((y, comp, z_val)) = it.bin else { continue };
+            let p = phi(it.u);
+            if it.w_val - p * z_val > 1e-7 {
+                add_lhs_w(&mut acc, &mut rhs_ge, it);
+                if p > 1e-12 {
+                    add_rhs_z(&mut acc, &mut rhs_ge, y, comp, p);
+                }
+            }
+        }
+        for &k in cm {
+            let it = &nminus[k];
+            let Some((y, comp, _)) = it.bin else { continue };
+            let gamma = (it.u - phi(it.u)).max(0.0);
+            if gamma > 1e-12 {
+                add_lhs_one_minus_z(&mut acc, &mut rhs_ge, y, comp, gamma);
+            }
+        }
+        // Remaining N- \ C- stay as +w_j on RHS
+        for (k, it) in nminus.iter().enumerate() {
+            if !in_cm[k] {
+                add_rhs_w(&mut acc, &mut rhs_ge, it);
+            }
+        }
+    } else {
+        // Form 2: SGFC with L- (for j in N- \ C- linked, pick min(lambda * z_j, w_j) on RHS)
+        for (k, it) in nminus.iter().enumerate() {
+            if in_cm[k] {
+                continue;
+            }
+            if let Some((y, comp, z_val)) = it.bin
+                && lambda * z_val < it.w_val - 1e-7
+            {
+                add_rhs_z(&mut acc, &mut rhs_ge, y, comp, lambda);
+            } else {
+                add_rhs_w(&mut acc, &mut rhs_ge, it);
+            }
+        }
+    }
+
+    // Merge duplicate column indices
+    acc.sort_unstable_by_key(|&(j, _)| j);
+    let mut coefs: Vec<(usize, f64)> = Vec::with_capacity(acc.len());
+    for (j, c) in acc {
+        if let Some(last) = coefs.last_mut()
+            && last.0 == j
+        {
+            last.1 += c;
+        } else {
+            coefs.push((j, c));
+        }
+    }
+    let cmax = coefs.iter().fold(0.0f64, |m, &(_, c)| m.max(c.abs()));
+    if !(cmax > 1e-12 && cmax.is_finite() && rhs_ge.is_finite()) {
+        return None;
+    }
+    coefs.retain(|&(_, c)| c.abs() > 1e-12 * cmax);
+    if coefs.is_empty() {
+        return None;
+    }
+    let norm = coefs.iter().map(|&(_, c)| c * c).sum::<f64>().sqrt();
+    let act: f64 = coefs.iter().map(|&(j, c)| c * x[j]).sum();
+    let viol = rhs_ge - act;
+    let efficacy = viol / norm;
+    (viol > 1e-5 * (1.0 + rhs_ge.abs()) && efficacy > 1e-2).then_some(Cut { coefs, rhs: rhs_ge, efficacy, split: None })
+}
+
 /// Structures built once at the root and reused by every separation round.
 pub(crate) struct SepData {
     pub cliques: CliqueTable,
@@ -2800,7 +3252,7 @@ pub(crate) fn implied_bound_cuts_with_split(
 }
 
 /// Whether a cut family is enabled: all are, unless the environment variable
-/// `FEASIBLE_CUTS` lists the enabled ones (`gmi,tmir,mir,cover,mixedcover,clique,implbd,zerohalf,dicut,cutset`;
+/// `FEASIBLE_CUTS` lists the enabled ones (`gmi,tmir,mir,cover,mixedcover,flowcover,clique,oddhole,implbd,zerohalf,dicut,cutset`;
 /// for experiments).
 fn family_enabled(name: &str) -> bool {
     static SET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -2909,6 +3361,7 @@ pub(crate) fn separate_global(
     run("mir", &mut || mir_cuts_rows(work, all_rows, x, lbm, ubm, cap));
     run("cover", &mut || knapsack_cover_cuts_rows(work, orig_rows, x, lbm, ubm, cap));
     run("mixedcover", &mut || mixed_cover_cuts_rows(work, orig_rows, x, lbm, ubm, cap));
+    run("flowcover", &mut || flow_cover_cuts_rows(work, orig_rows, &sep.implications, x, lbm, ubm, cap.min(20)));
     run("clique", &mut || clique_cuts(&sep.cliques, x, cap));
     run("oddhole", &mut || odd_hole_cuts(&sep.cliques, x, cap));
     run("implbd", &mut || implied_bound_cuts(&sep.implications, x, lbm, ubm, cap));
@@ -3441,7 +3894,7 @@ pub(crate) mod tests {
     #[test]
     fn separated_cuts_are_valid() {
         let mut rng = Rng(0x9e3779b97f4a7c15);
-        let mut counts = [0usize; 7];
+        let mut counts = [0usize; 8];
         for trial in 0..2100 {
             let model = structured_mip(&mut rng, trial % 7);
             let lb: Vec<f64> = model.cols.iter().map(|c| c.lb).collect();
@@ -3472,6 +3925,10 @@ pub(crate) mod tests {
                     assert_valid(&model, &cut, &format!("mixed cover trial {trial}"));
                     counts[6] += 1;
                 }
+                for cut in flow_cover_cuts(&model, model.num_constrs(), &x, &lb, &ub, 50) {
+                    assert_valid(&model, &cut, &format!("flow cover trial {trial}"));
+                    counts[7] += 1;
+                }
                 if let Some(mn) = &multi {
                     for cut in cutset_mir_cuts(mn, &x, &lb, &ub, &is_int, 8) {
                         assert_valid(&model, &cut, &format!("cutset trial {trial}"));
@@ -3488,7 +3945,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        eprintln!("cuts checked per family (cover, mir, clique, zerohalf, dicut, cutset, mixed cover): {counts:?}");
+        eprintln!("cuts checked per family (cover, mir, clique, zerohalf, dicut, cutset, mixed cover, flow cover): {counts:?}");
         // the generators must actually exercise every family
         assert!(counts.iter().all(|&c| c >= 20), "cuts per family {counts:?}");
     }
