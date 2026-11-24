@@ -48,7 +48,12 @@ impl Model {
             t => t,
         };
         let is_lp = !self.has_integers() || opts.relax_integrality;
-        if !is_lp && opts.mip_start.is_none() && opts.internal.tree.is_none() && is_network_tu(self) {
+        if !is_lp
+            && opts.mip_start.is_none()
+            && opts.objective_cutoff.is_none()
+            && opts.internal.tree.is_none()
+            && is_network_tu(self)
+        {
             if opts.verbose {
                 eprintln!("mip: totally unimodular (network) matrix detected; solving via LP relaxation");
             }

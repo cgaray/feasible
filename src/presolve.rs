@@ -378,13 +378,21 @@ impl Work {
         let n = self.cols.len();
         let markowitz = |w: &Work, i: usize, j: usize| (w.rows[i].len() - 1) * (w.cols[j].len() - 1);
         let mut heap = std::collections::BinaryHeap::new();
+        let is_exact_int = |v: f64| v.is_finite() && v.abs() <= 1e9 && (v - v.round()).abs() <= 1e-12;
+        let can_int_agg = |w: &Work, i: usize, j: usize| -> bool {
+            let Some(&(_, a)) = w.rows[i].iter().find(|e| e.0 == j) else { return false };
+            if a.abs() < 1e-9 || !is_exact_int(w.rl[i] / a) {
+                return false;
+            }
+            w.rows[i].iter().all(|&(k, ak)| k == j || (w.integer[k] && is_exact_int(ak / a)))
+        };
         let push_row = |w: &Work, heap: &mut std::collections::BinaryHeap<Reverse<(usize, usize, usize)>>, i: usize| {
             if !w.row_alive[i] || w.rl[i] != w.ru[i] || w.rows[i].len() < 2 || w.rows[i].len() > max_row {
                 return;
             }
             for &(j, _) in &w.rows[i] {
                 let len = w.cols[j].len();
-                if !w.integer[j] && len >= 2 && len <= max_col {
+                if len >= 2 && len <= max_col && (!w.integer[j] || can_int_agg(w, i, j)) {
                     heap.push(Reverse((markowitz(w, i, j), i, j)));
                 }
             }
@@ -420,17 +428,21 @@ impl Work {
                 continue;
             }
             let Some(&(_, a)) = self.rows[i].iter().find(|e| e.0 == j) else { continue };
+            if self.integer[j] && !can_int_agg(self, i, j) {
+                continue;
+            }
             // threshold pivoting: large relative to its row or its column
             let rmax = self.rows[i].iter().fold(0.0f64, |m, e| m.max(e.1.abs()));
             let cmax = self.cols[j].iter().fold(0.0f64, |m, e| m.max(e.1.abs()));
             if a.abs() < min_piv * rmax && a.abs() < min_piv * cmax {
                 continue;
             }
+            let fill_lim = if self.integer[j] { max_fill.min(4) } else { max_fill };
             // net change in non-zeros: the bound without overlaps first, the
             // exact count (overlaps and cancellations) only when needed
             let removed = (rlen + clen - 1) as i64;
             let mut fill = (clen as i64 - 1) * (rlen as i64 - 1) - removed;
-            if fill > max_fill {
+            if fill > fill_lim {
                 let work: usize = self.cols[j].iter().map(|&(r, _)| self.rows[r].len()).sum();
                 budget -= (work + rlen) as i64;
                 if work > 4096 {
@@ -464,7 +476,7 @@ impl Work {
                     val[k] = 0.0;
                 }
             }
-            if fill > max_fill {
+            if fill > fill_lim {
                 continue;
             }
             let is_free = *free[j].get_or_insert_with(|| self.implied_free_by(j, i, a));
@@ -566,8 +578,9 @@ impl Work {
                     }
                     let tol = 1e-9 * (1.0 + self.c[k].abs() + (lambda * self.c[j]).abs());
                     // sign of d_j (+1: d_j >= 0, -1: d_j <= 0, 0: unknown)
-                    let dsign = |w: &Work, j: usize| -> f64 {
-                        if w.integer[j] {
+                    let is_int_ratio = |r: f64| r.is_finite() && r.abs() <= 1e9 && (r - r.round()).abs() <= 1e-12;
+                    let dsign = |w: &Work, j: usize, k: usize, mu: f64| -> f64 {
+                        if w.integer[j] && (!w.integer[k] || !is_int_ratio(mu)) {
                             0.0
                         } else if w.cl[j] == -inf && w.cu[j] == inf {
                             2.0
@@ -581,7 +594,7 @@ impl Work {
                     };
                     // fix `k` given d_k = delta + mu d_j
                     let try_fix = |w: &mut Work, k: usize, j: usize, delta: f64, mu: f64| -> Result<bool, Abandon> {
-                        let sj = dsign(w, j);
+                        let sj = dsign(w, j, k, mu);
                         let nonneg = sj == 2.0 || sj * mu > 0.0; // mu d_j >= 0
                         let nonpos = sj == 2.0 || sj * mu < 0.0;
                         let (l, u) = w.round_int(k, w.cl[k], w.cu[k]);
@@ -606,7 +619,7 @@ impl Work {
                     }
                     continue;
                 }
-                if self.integer[j] || self.integer[k] {
+                if self.integer[j] != self.integer[k] || (self.integer[j] && (lambda.abs() - 1.0).abs() > 1e-12) {
                     continue;
                 }
                 let bj = (self.cl[j], self.cu[j]);

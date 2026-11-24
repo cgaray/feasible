@@ -260,3 +260,38 @@ fn vipr_certificate_multiple_big_m_rows() {
     let _ = std::fs::remove_file(&path);
     assert!(check.status.success(), "vipr_check failed: {}", String::from_utf8_lossy(&check.stdout));
 }
+
+#[test]
+fn integer_presolve_aggregate_and_duplicate_cols() {
+    use feasible::LinExpr;
+    // Exact integer aggregation: z = x + 2*y (z implied free integer),
+    // plus duplicate integer columns u, v with lambda = 1 and dominated integer column w.
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_int_var(0.0..=5.0, 2.0);
+    let y = m.add_int_var(0.0..=5.0, 3.0);
+    let z = m.add_int_var(0.0..=20.0, 1.0);
+    let u = m.add_bin_var(4.0);
+    let v = m.add_bin_var(4.0);
+    let w = m.add_int_var(0.0..=5.0, 10.0); // dominated by u2 (cost 3, unbounded above)
+    let u2 = m.add_int_var(0.0.., 3.0);
+
+    // z - x - 2*y = 0 (exact integer aggregation eliminates z)
+    m.add_constr(LinExpr::from(z) - x - 2.0 * y, 0.0..=0.0);
+    // z + u + v + w + u2 >= 4
+    m.add_constr(z + u + v + w + u2, 4.0..);
+    // 2*z + u + v + w + u2 >= 7
+    m.add_constr(2.0 * z + u + v + w + u2, 7.0..);
+
+    let with_pre = m.solve(&Options::default().presolve(true).threads(1)).unwrap();
+    let no_pre = m.solve(&Options::default().presolve(false).threads(1)).unwrap();
+    match (with_pre, no_pre) {
+        (Outcome::Optimal(s1), Outcome::Optimal(s2)) => {
+            assert!((s1.objective() - s2.objective()).abs() < 1e-6, "obj mismatch: {} vs {}", s1.objective(), s2.objective());
+            for j in 0..m.num_vars() {
+                let v = s1.value(feasible::Var::from_index(j));
+                assert!((v - v.round()).abs() < 1e-6, "var {j} not integral: {v}");
+            }
+        }
+        other => panic!("expected Optimal/Optimal, got {other:?}"),
+    }
+}

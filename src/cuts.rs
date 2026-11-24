@@ -225,13 +225,24 @@ pub(crate) fn gmi_splits_from_engine(
         terms.clear();
         let mut beta = xb;
         for &(k, alpha) in &row {
+            let st = eng.status(k);
+            if st == St::Basic {
+                continue;
+            }
             let (l, u) = (clb[k], cub[k]);
+            let v = eng.value(k);
             if l == u {
+                if !l.is_finite() || alpha.abs() > 1e7 {
+                    continue 'rows;
+                }
+                let dv = v - l;
+                if dv.abs() > 1e-9 * (1.0 + l.abs()) {
+                    beta += alpha * dv;
+                }
                 continue; // s_k = 0 whatever the multiplier
             }
-            let v = eng.value(k);
-            let at_upper = match eng.status(k) {
-                St::Basic => continue,
+            let at_upper = match st {
+                St::Basic => unreachable!(),
                 St::AtLower => false,
                 St::AtUpper => true,
                 St::Fixed | St::Free => (u - v).abs() < (v - l).abs(),
@@ -3608,5 +3619,44 @@ pub(crate) mod tests {
             }
         }
         eprintln!("cuts checked over rounds: {checked}");
+    }
+
+    #[test]
+    fn gmi_from_engine_respects_concurrent_global_fixing() {
+        // Basic integer x0 is fractional when non-basic x1 = 1, x2 = 0.
+        // If another thread globally fixes x1 = 0 (clb == cub == 0) after
+        // the node LP was solved, gmi_from_engine must shift beta by
+        // alpha_1 * (v_1 - 0) so every cut remains valid for the fixed model.
+        let mut model = Model::new(Sense::Minimize);
+        let x0 = model.add_int_var(0.0..=10.0, 1.0);
+        let x1 = model.add_bin_var(-10.0);
+        let x2 = model.add_bin_var(1.0);
+        // 2*x0 + x1 + 3*x2 >= 2  => LP opt has x1 = 1, x2 = 0, x0 = 0.5
+        model.add_constr(2.0 * x0 + x1 + 3.0 * x2, 2.0..);
+
+        let data = LpData::from_model_scaled(&model);
+        let (m, n) = (data.m, data.n);
+        let is_int = vec![true; n];
+        let (lb, ub) = (data.lb[m..].to_vec(), data.ub[m..].to_vec());
+        let params = LpParams::default();
+        let res = crate::simplex::solve_lp(&data, &params, Some((&lb, &ub)), None, f64::INFINITY).unwrap();
+        assert_eq!(res.status, crate::simplex::LpStatus::Optimal);
+        let mut eng = Engine::new(&data, &params, LuFactor::new(), Some((&lb, &ub)), Some(&res.stat));
+        eng.init_tableau();
+
+        // Simulate concurrent global fixing of x1 = 0 (while eng still has x1 = 1).
+        let mut clb = data.lb.clone();
+        let mut cub = data.ub.clone();
+        clb[m + x1.index()] = 0.0;
+        cub[m + x1.index()] = 0.0;
+
+        let mut fixed_model = model.clone();
+        fixed_model.cols[x1.index()].lb = 0.0;
+        fixed_model.cols[x1.index()].ub = 0.0;
+
+        let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * data.col_scale[j]).collect();
+        for cut in gmi_from_engine(&mut eng, &data, &clb, &cub, &is_int, &x_model, 10) {
+            assert_valid(&fixed_model, &cut, "concurrent global fixing GMI");
+        }
     }
 }
