@@ -75,23 +75,33 @@ impl Model {
 
     /// Read a problem from an MPS file (optionally gzip-compressed).
     pub fn read_mps(path: impl AsRef<Path>, format: MpsFormat) -> Result<Model, Error> {
-        mps::parse(&read_to_string(path)?, format)
+        let (prob, names) = mps::parse_problem(&read_to_string(path)?, format)?;
+        Ok(Model::from_parts(prob, names))
+    }
+
+    pub(crate) fn to_mps_string(&self, format: MpsFormat) -> String {
+        mps::write_problem(&self.prob, &self.names, format)
     }
 
     /// Write the problem to an MPS file.
     pub fn write_mps(&self, path: impl AsRef<Path>, format: MpsFormat) -> Result<(), Error> {
-        std::fs::write(path, mps::to_string(self, format))?;
+        std::fs::write(path, self.to_mps_string(format))?;
         Ok(())
     }
 
     /// Read a problem from a CPLEX LP file (optionally gzip-compressed).
     pub fn read_lp(path: impl AsRef<Path>) -> Result<Model, Error> {
-        lp::parse(&read_to_string(path)?)
+        let (prob, names) = lp::parse_problem(&read_to_string(path)?)?;
+        Ok(Model::from_parts(prob, names))
+    }
+
+    pub(crate) fn to_lp_string(&self) -> String {
+        lp::write_problem(&self.prob, &self.names)
     }
 
     /// Write the problem to a CPLEX LP file.
     pub fn write_lp(&self, path: impl AsRef<Path>) -> Result<(), Error> {
-        std::fs::write(path, lp::to_string(self))?;
+        std::fs::write(path, self.to_lp_string())?;
         Ok(())
     }
 }

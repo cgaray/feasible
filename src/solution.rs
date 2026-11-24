@@ -3,7 +3,7 @@
 use std::ops::Index;
 use std::time::Duration;
 
-use crate::model::{Constr, Var};
+use crate::problem::{Constr, Var};
 
 /// Simplex variant used for LPs (and for MIP node relaxations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -208,6 +208,18 @@ impl std::fmt::Debug for ProgressCallback {
     }
 }
 
+/// One branching step of the MIP search tree (recorded when requested, so
+/// certificate verification can follow the same tree).
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)] // fields are read under the `exact` feature
+pub(crate) struct TreeSplit {
+    pub node: u64,
+    pub col: usize,
+    pub k: f64,
+    pub down: u64,
+    pub up: u64,
+}
+
 /// Settings used by the solver itself (race variants, sub-MIP heuristics,
 /// restarts); not part of the public API.
 #[derive(Debug, Clone, Default)]
@@ -223,10 +235,12 @@ pub(crate) struct Internal {
     /// Start of the user's solve call (progress reports time from here).
     pub started: Option<std::time::Instant>,
     /// Records the branchings of the search (certificates follow them).
-    pub tree: Option<std::sync::Arc<std::sync::Mutex<Vec<crate::mip::TreeSplit>>>>,
+    pub tree: Option<std::sync::Arc<std::sync::Mutex<Vec<TreeSplit>>>>,
     /// Optional out-slot for the proven user-space dual bound when a MIP stops
     /// without an incumbent (used by `solve_from_start` to preserve bounds).
     pub best_bound_out: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// Debug solution loaded from `FEASIBLE_DEBUG_SOLUTION` (model space).
+    pub debug_x: Option<Vec<f64>>,
 }
 
 impl Options {
@@ -459,6 +473,14 @@ impl Basis {
 
     pub fn constr_status(&self, c: Constr) -> BasisStatus {
         self.constrs[c.0]
+    }
+
+    /// Convert a public basis to internal order, if it fits the dimensions.
+    pub(crate) fn to_internal(&self, num_constrs: usize, num_vars: usize) -> Option<Vec<BasisStatus>> {
+        if self.constrs.len() != num_constrs || self.vars.len() != num_vars {
+            return None;
+        }
+        Some(self.constrs.iter().chain(&self.vars).copied().collect())
     }
 }
 

@@ -6,7 +6,7 @@
 use num_bigint::BigInt;
 
 use super::dy::Dy;
-use crate::lpdata::LpData;
+use crate::lp::LpData;
 
 /// `A x_S` for numerators `x` (rows from columns), normalized.
 fn row_activities(lp: &LpData, x: &[Dy]) -> Vec<Dy> {

@@ -12,7 +12,8 @@ use std::fmt::Write as _;
 
 use super::{Bnd, classify};
 use super::{Error, fmt_num, parse_err};
-use crate::model::{Constr, LinExpr, Model, Sense, Var};
+use crate::model::Model;
+use crate::problem::{LinExpr, Names, Problem, Sense};
 
 /// MPS dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +71,11 @@ fn fixed_fields(line: &str) -> Vec<String> {
 
 /// Parse an MPS document.
 pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
+    let (prob, names) = parse_problem(text, format)?;
+    Ok(Model::from_parts(prob, names))
+}
+
+pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, Names), Error> {
     let mut name = String::new();
     let mut dir = Sense::Minimize;
     let mut obj_row: Option<String> = None;
@@ -363,12 +369,13 @@ pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
     }
 
     // build the model
-    let mut p = Model::new(dir);
+    let mut p = Problem::new(dir);
+    let mut nm = Names::default();
     if !name.is_empty() {
-        p.set_name(name);
+        nm.name = Some(name);
     }
     if let Some(o) = &obj_row {
-        p.set_obj_name(o.clone());
+        nm.obj_name = Some(o.clone());
     }
     p.set_obj_offset(obj_const);
     for (rname, info) in &rows {
@@ -385,7 +392,7 @@ pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
             _ => unreachable!(),
         };
         let c = p.add_constr(LinExpr::new(), (l, u));
-        p.set_constr_name(c, rname.clone());
+        nm.constr_names.insert(c.0, rname.clone());
     }
     for mut c in cols {
         if c.int && !c.lb_set && !c.ub_set {
@@ -402,9 +409,9 @@ pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
         coefs.retain(|&(_, a)| a != 0.0);
         let v = if c.int { p.add_int_var((c.lb, c.ub), c.obj) } else { p.add_var((c.lb, c.ub), c.obj) };
         p.cols[v.0].coefs = coefs;
-        p.set_var_name(v, c.name);
+        nm.var_names.insert(v.0, c.name);
     }
-    Ok(p)
+    Ok((p, nm))
 }
 
 fn parse_sense(s: &str, ln: usize) -> Result<Sense, Error> {
@@ -481,11 +488,15 @@ impl Writer {
 
 /// Serialize a problem in MPS format.
 pub fn to_string(p: &Model, format: MpsFormat) -> String {
+    p.to_mps_string(format)
+}
+
+pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> String {
     let fixed = format == MpsFormat::Fixed;
-    let rnames = names((0..p.num_constrs()).map(|i| p.constr_name(Constr(i)).map(str::to_string)), 'R', fixed);
-    let cnames = names((0..p.num_vars()).map(|j| p.var_name(Var(j)).map(str::to_string)), 'C', fixed);
+    let rnames = names((0..p.num_constrs()).map(|i| nm.constr_names.get(&i).cloned()), 'R', fixed);
+    let cnames = names((0..p.num_vars()).map(|j| nm.var_names.get(&j).cloned()), 'C', fixed);
     let rname_set: HashSet<&str> = rnames.iter().map(String::as_str).collect();
-    let mut obj = p.obj_name().filter(|s| !s.is_empty()).unwrap_or("OBJ").to_string();
+    let mut obj = nm.obj_name.as_deref().filter(|s| !s.is_empty()).unwrap_or("OBJ").to_string();
     if (fixed && obj.len() > 8) || obj.contains(char::is_whitespace) || rname_set.contains(obj.as_str()) {
         obj = "OBJ".to_string();
         let mut k = 0usize;
@@ -497,7 +508,7 @@ pub fn to_string(p: &Model, format: MpsFormat) -> String {
 
     let mut w = Writer { out: String::new(), fixed };
     let _ = writeln!(w.out, "* Problem written by feasible");
-    let _ = writeln!(w.out, "NAME          {}", p.name().unwrap_or(""));
+    let _ = writeln!(w.out, "NAME          {}", nm.name.as_deref().unwrap_or(""));
     if p.sense() == Sense::Maximize {
         w.out.push_str("OBJSENSE\n    MAX\n");
     }
@@ -626,6 +637,7 @@ pub fn to_string(p: &Model, format: MpsFormat) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::problem::{Constr, Var};
 
     const SAMPLE: &str = "\
 NAME          TESTLP

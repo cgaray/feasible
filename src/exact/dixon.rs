@@ -92,6 +92,53 @@ impl IntMat {
         let by_row: f64 = (0..self.k).map(|i| self.row_bits[i] as f64 + 0.5 * (self.row_nnz[i].max(1) as f64).log2()).sum();
         (by_col.min(by_row), if trans { by_row } else { by_col })
     }
+
+    /// Update the lifting residual `r <- r - K d` (or `r - K^T d`).
+    fn sub_product(&self, r: &mut [Res], d: &[u64], trans: bool) {
+        if trans {
+            for j in 0..self.k {
+                for q in self.col_start[j]..self.col_start[j + 1] {
+                    let di = d[self.row_idx[q]];
+                    if di != 0 {
+                        r[j].sub_prod(&self.vals[q], di);
+                    }
+                }
+            }
+        } else {
+            for j in 0..self.k {
+                let dj = d[j];
+                if dj != 0 {
+                    for q in self.col_start[j]..self.col_start[j + 1] {
+                        r[self.row_idx[q]].sub_prod(&self.vals[q], dj);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Exact check `K num = den * b` (or `K^T num = den * b`).
+    fn check_solution(&self, sol: &RatSol, b: &[BigInt], trans: bool) -> bool {
+        let val = |q: usize| -> BigInt {
+            match &self.vals[q] {
+                Ent::S(v) => BigInt::from(*v),
+                Ent::B(v) => v.clone(),
+            }
+        };
+        let mut lhs = vec![BigInt::zero(); self.k];
+        for j in 0..self.k {
+            for q in self.col_start[j]..self.col_start[j + 1] {
+                let i = self.row_idx[q];
+                if trans {
+                    if !sol.num[i].is_zero() {
+                        lhs[j] += val(q) * &sol.num[i];
+                    }
+                } else if !sol.num[j].is_zero() {
+                    lhs[i] += val(q) * &sol.num[j];
+                }
+            }
+        }
+        lhs.iter().zip(b).all(|(l, bi)| *l == bi * &sol.den)
+    }
 }
 
 /// Residual entry: machine integer while it fits, big integer otherwise.
@@ -210,26 +257,7 @@ impl Factored {
             let mut rm: Vec<u64> = r.iter().map(|v| v.rem(p)).collect();
             let d = if trans { self.lu.solve_t(&mut rm) } else { self.lu.solve(&mut rm) };
             // r <- (r - K d) / p
-            let m = &self.mat;
-            if trans {
-                for j in 0..k {
-                    for q in m.col_start[j]..m.col_start[j + 1] {
-                        let di = d[m.row_idx[q]];
-                        if di != 0 {
-                            r[j].sub_prod(&m.vals[q], di);
-                        }
-                    }
-                }
-            } else {
-                for j in 0..k {
-                    let dj = d[j];
-                    if dj != 0 {
-                        for q in m.col_start[j]..m.col_start[j + 1] {
-                            r[m.row_idx[q]].sub_prod(&m.vals[q], dj);
-                        }
-                    }
-                }
-            }
+            self.mat.sub_product(&mut r, &d, trans);
             for v in r.iter_mut() {
                 v.div_exact(p);
             }
@@ -287,28 +315,7 @@ impl Factored {
 
     /// Exact check `K num = den * b`.
     fn check(&self, sol: &RatSol, b: &[BigInt], trans: bool) -> bool {
-        let m = &self.mat;
-        let k = m.k;
-        let val = |q: usize| -> BigInt {
-            match &m.vals[q] {
-                Ent::S(v) => BigInt::from(*v),
-                Ent::B(v) => v.clone(),
-            }
-        };
-        let mut lhs = vec![BigInt::zero(); k];
-        for j in 0..k {
-            for q in m.col_start[j]..m.col_start[j + 1] {
-                let i = m.row_idx[q];
-                if trans {
-                    if !sol.num[i].is_zero() {
-                        lhs[j] += val(q) * &sol.num[i];
-                    }
-                } else if !sol.num[j].is_zero() {
-                    lhs[i] += val(q) * &sol.num[j];
-                }
-            }
-        }
-        lhs.iter().zip(b).all(|(l, bi)| *l == bi * &sol.den)
+        self.mat.check_solution(sol, b, trans)
     }
 }
 

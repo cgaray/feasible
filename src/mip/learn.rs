@@ -1,0 +1,908 @@
+//! Propagation, conflict analysis, dual-proof learning, incumbent updates, and reporting.
+
+use std::sync::atomic::Ordering as AO;
+
+#[cfg(test)]
+use super::Learned;
+use super::Worker;
+use super::pool::{BOUND_MAX, CLAUSE_LEN_FRAC, CONFLICT_ANALYSIS, CUTOFF_ANALYSIS, Ev, is_roundoff};
+use super::propagate::{Clause, Conflict, Fail, MAX_CLAUSES, MAX_CONFLICTS, NONE, PropIndex, Reason, Trail, resolve, row_reason};
+use crate::lp::LpResult;
+use crate::solution::BasisStatus as St;
+
+impl<'a> Worker<'a> {
+    /// Tighten integer bounds from one row `rl <= sum val x[idx] <= ru`.
+    /// Returns `None` if infeasible, else whether a bound changed.
+    pub(super) fn propagate_row(
+        &self,
+        idx: &[usize],
+        val: &[f64],
+        rl: f64,
+        ru: f64,
+        lb: &mut [f64],
+        ub: &mut [f64],
+    ) -> Option<bool> {
+        self.propagate_row_t(idx, val, rl, ru, lb, ub, None).ok()
+    }
+
+    /// `propagate_row` that records its bound changes on a trail with
+    /// reasons `why(side)`, and on failure says why.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn propagate_row_t(
+        &self,
+        idx: &[usize],
+        val: &[f64],
+        rl: f64,
+        ru: f64,
+        lb: &mut [f64],
+        ub: &mut [f64],
+        mut tr: Option<(&mut Trail, &dyn Fn(bool) -> Reason)>,
+    ) -> Result<bool, Fail> {
+        // activity bounds, counting infinite contributions separately
+        let (mut lo, mut hi, mut lo_inf, mut hi_inf) = (0.0, 0.0, 0usize, 0usize);
+        // magnitude of the summed terms (rounding errors scale with it)
+        let mut mag = 0.0f64;
+        // largest activity range of a column that could be tightened
+        let mut span = 0.0f64;
+        for (&j, &a) in idx.iter().zip(val) {
+            let (cmin, cmax) = if a > 0.0 { (a * lb[j], a * ub[j]) } else { (a * ub[j], a * lb[j]) };
+            if cmin.is_finite() {
+                lo += cmin;
+                mag += cmin.abs();
+            } else {
+                lo_inf += 1
+            }
+            if cmax.is_finite() {
+                hi += cmax;
+                mag += cmax.abs();
+            } else {
+                hi_inf += 1
+            }
+            if lb[j] < ub[j] {
+                span = span.max(cmax - cmin);
+            }
+        }
+        let tol = 1e-6 * (1.0 + rl.abs().min(ru.abs())) + 1e-12 * mag;
+        if lo_inf == 0 && lo > ru + tol {
+            return Err(Fail::Side(true));
+        }
+        if hi_inf == 0 && hi < rl - tol {
+            return Err(Fail::Side(false));
+        }
+        // no column can be tightened if its whole range fits into the slack
+        let ru_quiet = !ru.is_finite() || lo_inf >= 2 || (lo_inf == 0 && ru - lo >= span);
+        let rl_quiet = !rl.is_finite() || hi_inf >= 2 || (hi_inf == 0 && hi - rl >= span);
+        if ru_quiet && rl_quiet {
+            return Ok(false);
+        }
+        let mut rec = |j: usize, upper: bool, v: f64, side: bool| {
+            if let Some((t, why)) = tr.as_mut() {
+                t.push(j, upper, v, why(side));
+            }
+        };
+        let err = 1e-12 * mag;
+        let mut changed = false;
+        for (&j, &a) in idx.iter().zip(val) {
+            if lb[j] == ub[j] || a.abs() < 1e-6 || err / a.abs() > 1e-3 {
+                continue;
+            }
+            let is_int = self.is_int[j];
+            let (cmin, cmax) = if a > 0.0 { (a * lb[j], a * ub[j]) } else { (a * ub[j], a * lb[j]) };
+            // a x_j <= ru - (min activity of the rest)
+            if ru.is_finite() {
+                let rest = match (lo_inf, cmin.is_finite()) {
+                    (0, _) => Some(lo - cmin),
+                    (1, false) => Some(lo),
+                    _ => None,
+                };
+                if let Some(rest) = rest {
+                    let lim = (ru + err - rest) / a;
+                    if a > 0.0 {
+                        if is_int {
+                            let nu = (lim + 1e-6).floor();
+                            if nu < ub[j] && nu.abs() <= BOUND_MAX {
+                                ub[j] = nu;
+                                changed = true;
+                                rec(j, true, nu, true);
+                            }
+                        } else {
+                            let nu = lim + 1e-9 * (1.0 + lim.abs());
+                            let sig = !ub[j].is_finite()
+                                || nu < ub[j] - 1e-4 * (1.0 + ub[j].abs())
+                                || (lb[j].is_finite() && nu <= lb[j] + 1e-6 && nu < ub[j] - 1e-9);
+                            if sig && nu < ub[j] && nu.abs() <= BOUND_MAX {
+                                ub[j] = nu;
+                                changed = true;
+                                rec(j, true, nu, true);
+                            }
+                        }
+                    } else if is_int {
+                        let nl = (lim - 1e-6).ceil();
+                        if nl > lb[j] && nl.abs() <= BOUND_MAX {
+                            lb[j] = nl;
+                            changed = true;
+                            rec(j, false, nl, true);
+                        }
+                    } else {
+                        let nl = lim - 1e-9 * (1.0 + lim.abs());
+                        let sig = !lb[j].is_finite()
+                            || nl > lb[j] + 1e-4 * (1.0 + lb[j].abs())
+                            || (ub[j].is_finite() && nl >= ub[j] - 1e-6 && nl > lb[j] + 1e-9);
+                        if sig && nl > lb[j] && nl.abs() <= BOUND_MAX {
+                            lb[j] = nl;
+                            changed = true;
+                            rec(j, false, nl, true);
+                        }
+                    }
+                }
+            }
+            // a x_j >= rl - (max activity of the rest)
+            if rl.is_finite() {
+                let rest = match (hi_inf, cmax.is_finite()) {
+                    (0, _) => Some(hi - cmax),
+                    (1, false) => Some(hi),
+                    _ => None,
+                };
+                if let Some(rest) = rest {
+                    let lim = (rl - err - rest) / a;
+                    if a > 0.0 {
+                        if is_int {
+                            let nl = (lim - 1e-6).ceil();
+                            if nl > lb[j] && nl.abs() <= BOUND_MAX {
+                                lb[j] = nl;
+                                changed = true;
+                                rec(j, false, nl, false);
+                            }
+                        } else {
+                            let nl = lim - 1e-9 * (1.0 + lim.abs());
+                            let sig = !lb[j].is_finite()
+                                || nl > lb[j] + 1e-4 * (1.0 + lb[j].abs())
+                                || (ub[j].is_finite() && nl >= ub[j] - 1e-6 && nl > lb[j] + 1e-9);
+                            if sig && nl > lb[j] && nl.abs() <= BOUND_MAX {
+                                lb[j] = nl;
+                                changed = true;
+                                rec(j, false, nl, false);
+                            }
+                        }
+                    } else if is_int {
+                        let nu = (lim + 1e-6).floor();
+                        if nu < ub[j] && nu.abs() <= BOUND_MAX {
+                            ub[j] = nu;
+                            changed = true;
+                            rec(j, true, nu, false);
+                        }
+                    } else {
+                        let nu = lim + 1e-9 * (1.0 + lim.abs());
+                        let sig = !ub[j].is_finite()
+                            || nu < ub[j] - 1e-4 * (1.0 + ub[j].abs())
+                            || (lb[j].is_finite() && nu <= lb[j] + 1e-6 && nu < ub[j] - 1e-9);
+                        if sig && nu < ub[j] && nu.abs() <= BOUND_MAX {
+                            ub[j] = nu;
+                            changed = true;
+                            rec(j, true, nu, false);
+                        }
+                    }
+                }
+            }
+            if is_int {
+                if lb[j] > ub[j] {
+                    return Err(Fail::Col(j));
+                }
+            } else if lb[j] > ub[j] {
+                let ctol = 1e-6 * (1.0 + lb[j].abs().max(ub[j].abs()));
+                if lb[j] > ub[j] + ctol {
+                    return Err(Fail::Col(j));
+                }
+                let mid = 0.5 * (lb[j] + ub[j]);
+                lb[j] = mid;
+                ub[j] = mid;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Tighten integer bounds from the rows and the learned constraints,
+    /// starting from the bounds that differ from the global ones. Returns
+    /// false if the bounds are infeasible.
+    pub(super) fn propagate(&mut self, lb: &mut [f64], ub: &mut [f64]) -> bool {
+        let mut t = Trail::default();
+        self.start_trail(&mut t, lb, ub, None);
+        let mut ix = std::mem::take(&mut self.ix);
+        let r = self.propagate_ev(&mut ix, &mut t, &[], lb, ub, false);
+        self.ix = ix;
+        r.is_ok()
+    }
+
+    /// Put the local bounds that are tighter than the global ones on a fresh
+    /// trail, as decisions. Places the node's own branching decision last so
+    /// 1-UIP resolution can identify the current decision level.
+    pub(super) fn start_trail(&self, t: &mut Trail, lb: &[f64], ub: &[f64], branch: Option<(usize, bool)>) {
+        t.reset(self.n);
+        let b = self.sh.bounds.read().unwrap();
+        let last_side = branch.map(|(j, up)| (j, !up));
+        let mut deferred: Option<(usize, bool, f64)> = None;
+        for &j in &self.int_cols {
+            if lb[j] > b.0[j] {
+                if last_side == Some((j, false)) {
+                    deferred = Some((j, false, lb[j]));
+                } else {
+                    t.push(j, false, lb[j], Reason::Decision);
+                }
+            }
+            if ub[j] < b.1[j] {
+                if last_side == Some((j, true)) {
+                    deferred = Some((j, true, ub[j]));
+                } else {
+                    t.push(j, true, ub[j], Reason::Decision);
+                }
+            }
+        }
+        t.cur_level = t.ent.len();
+        if let Some((j, upper, v)) = deferred {
+            t.push(j, upper, v, Reason::Decision);
+        }
+    }
+
+    /// Propagate the global bounds over all rows and learned constraints
+    /// and store the tightenings (globally valid). Keeps the global bounds
+    /// a fixpoint, so nodes only need to propagate their own changes.
+    pub(super) fn propagate_global(&mut self) {
+        let (mut lb, mut ub) = {
+            let b = self.sh.bounds.read().unwrap();
+            (b.0.clone(), b.1.clone())
+        };
+        let mut t = Trail::default();
+        t.reset(self.n);
+        // Seed tightened global integer bounds onto the trail so watched
+        // conflict clauses fire during global propagation as well.
+        for &j in &self.int_cols {
+            if lb[j] > self.data.lb[self.m + j] {
+                t.push(j, false, lb[j], Reason::Decision);
+            }
+            if ub[j] < self.data.ub[self.m + j] {
+                t.push(j, true, ub[j], Reason::Decision);
+            }
+        }
+        let n_init = t.ent.len();
+        let mut ix = std::mem::take(&mut self.ix);
+        ix.sync(self.n, &self.sh.conflicts, &self.sh.clauses);
+        let r = self.propagate_ev(&mut ix, &mut t, &[], &mut lb, &mut ub, true);
+        self.ix = ix;
+        if r.is_err() || t.ent.len() == n_init {
+            return;
+        }
+        let mut b = self.sh.bounds.write().unwrap();
+        for &(j, upper, v, _, _) in &t.ent[n_init..] {
+            let j = j as usize;
+            if upper {
+                b.1[j] = b.1[j].min(v).max(b.0[j]);
+            } else {
+                b.0[j] = b.0[j].max(v).min(b.1[j]);
+            }
+        }
+    }
+
+    /// Event-driven propagation: every trail entry from the start (the
+    /// decisions first) queues the rows and dual proofs containing its column
+    /// and visits the clauses watching a literal it falsifies; queued rows
+    /// are propagated until nothing changes (or a work limit is hit), then
+    /// symmetry handling runs. Bound changes go on the trail with their
+    /// reasons. On failure, returns the initial conflict (trail entries
+    /// whose bounds make a constraint infeasible; `None` if not known).
+    pub(super) fn propagate_ev(
+        &self,
+        ix: &mut PropIndex,
+        t: &mut Trail,
+        branch_path: &[(usize, u8)],
+        lb: &mut [f64],
+        ub: &mut [f64],
+        all_rows: bool,
+    ) -> Result<(), Option<Vec<u32>>> {
+        self.propagate_ev_from(ix, t, 0, branch_path, lb, ub, all_rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn propagate_ev_from(
+        &self,
+        ix: &mut PropIndex,
+        t: &mut Trail,
+        start_next: usize,
+        branch_path: &[(usize, u8)],
+        lb: &mut [f64],
+        ub: &mut [f64],
+        all_rows: bool,
+    ) -> Result<(), Option<Vec<u32>>> {
+        let d = self.data;
+        let sym = self.sym.filter(|_| !self.free_worker());
+        ix.propagate_from(
+            d,
+            t,
+            start_next,
+            branch_path,
+            lb,
+            ub,
+            all_rows,
+            sym,
+            |i, t, lb, ub| {
+                let (rl, ru) = (d.lb[i], d.ub[i]);
+                if !rl.is_finite() && !ru.is_finite() {
+                    return Ok(());
+                }
+                let r = d.row_start[i]..d.row_start[i + 1];
+                let (idx, val) = (&d.col_idx[r.clone()], &d.row_vals[r]);
+                let why = |side: bool| Reason::Row(i as u32, side);
+                if let Err(f) = self.propagate_row_t(idx, val, rl, ru, lb, ub, Some((t, &why))) {
+                    return Err(self.initial_conflict(t, idx, val, rl, ru, lb, ub, f));
+                }
+                Ok(())
+            },
+            |c, t, lb, ub| {
+                let why = |side: bool| Reason::Lin(c.clone(), side);
+                if let Err(f) = self.propagate_row_t(&c.idx, &c.val, c.lo, c.hi, lb, ub, Some((t, &why))) {
+                    return Err(self.initial_conflict(t, &c.idx, &c.val, c.lo, c.hi, lb, ub, f));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// The initial conflict of a failed row: the trail entries of the
+    /// relevant bounds, minus the ones whose global bounds keep the row
+    /// infeasible (largest slack used first).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn initial_conflict(
+        &self,
+        t: &Trail,
+        idx: &[usize],
+        val: &[f64],
+        rl: f64,
+        ru: f64,
+        lb: &[f64],
+        ub: &[f64],
+        f: Fail,
+    ) -> Option<Vec<u32>> {
+        let before = t.ent.len() as u32;
+        let mut out = Vec::new();
+        match f {
+            Fail::Col(j) => {
+                // the new bound of j (last on the trail) and its other bound
+                for upper in [false, true] {
+                    let e = t.at(j, upper, before);
+                    if e != NONE {
+                        out.push(e);
+                    }
+                }
+            }
+            Fail::Side(upper) => {
+                row_reason(&self.is_int, t, idx, val, upper, usize::MAX, before, &mut out);
+                // relax entries to the global bounds while the row stays
+                // infeasible: activity bound minus the side, by its margin
+                let b = self.sh.bounds.read().unwrap();
+                let (mut act, mut infinite) = (0.0, false);
+                for (&k, &a) in idx.iter().zip(val) {
+                    let use_ub = (a < 0.0) == upper;
+                    let v = a * if use_ub { ub[k] } else { lb[k] };
+                    if v.is_finite() { act += v } else { infinite = true }
+                }
+                let slack = if upper { act - ru } else { rl - act };
+                if !infinite && slack.is_finite() && slack > 0.0 {
+                    let pos: std::collections::HashMap<usize, f64> = idx.iter().copied().zip(val.iter().copied()).collect();
+                    let mut loss: Vec<(f64, u32)> = out
+                        .iter()
+                        .map(|&e| {
+                            let (k, use_ub, v, _, _) = &t.ent[e as usize];
+                            let k = *k as usize;
+                            let g = if *use_ub { b.1[k] } else { b.0[k] };
+                            ((pos[&k] * (g - v)).abs(), e)
+                        })
+                        .collect();
+                    loss.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let budget = slack - 1e-6 * (1.0 + rl.abs().min(ru.abs())) - 1e-9;
+                    let mut used = 0.0;
+                    out.clear();
+                    for (l, e) in loss {
+                        if used + l < budget {
+                            used += l;
+                        } else {
+                            out.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Resolve an initial conflict to a clause (see `resolve`).
+    pub(super) fn analyze(&self, t: &Trail, init: &[u32], max_len: usize) -> Option<Clause> {
+        let d = self.data;
+        let row = |i: usize| {
+            let rg = d.row_start[i]..d.row_start[i + 1];
+            (&d.col_idx[rg.clone()], &d.row_vals[rg])
+        };
+        resolve(t, init, max_len, &self.is_int, &row)
+    }
+
+    #[cfg(test)]
+    pub(super) fn record(&self, l: Learned) {
+        if let Some(r) = &self.sh.learned {
+            r.lock().unwrap().push(l);
+        }
+    }
+
+    /// Report a learned constraint that cuts off the debug solution although
+    /// that solution is better than the cutoff it was derived under.
+    pub(super) fn debug_check(&self, what: &str, holds: impl Fn(&[f64]) -> bool) {
+        if let Some(x) = &self.debug_x {
+            let obj: f64 = (0..self.n).map(|j| self.data.c[self.m + j] * x[j]).sum();
+            if obj < self.cutoff() - 1e-7 * (1.0 + obj.abs()) && !holds(x) {
+                eprintln!("DEBUG SOLUTION CUT OFF by {what} (solution obj {obj:.9e} < cutoff {:.9e})", self.cutoff());
+            }
+        }
+    }
+
+    /// Store a conflict clause (a unit clause tightens the global bounds).
+    pub(super) fn add_clause(&self, c: Clause) {
+        self.debug_check(&format!("clause {:?}", c.lits), |x| {
+            c.lits.iter().any(|&(j, ge, v)| if ge { x[j as usize] >= v - 1e-6 } else { x[j as usize] <= v + 1e-6 })
+        });
+        #[cfg(test)]
+        self.record(Learned::Clause(c.lits.clone(), self.cutoff()));
+        if let [(j, ge, v)] = c.lits[..] {
+            let mut b = self.sh.bounds.write().unwrap();
+            let j = j as usize;
+            if ge {
+                b.0[j] = b.0[j].max(v).min(b.1[j]);
+            } else {
+                b.1[j] = b.1[j].min(v).max(b.0[j]);
+            }
+            self.ev(Ev::Clauses);
+            return;
+        }
+        {
+            let idx: Vec<usize> = c.lits.iter().map(|l| l.0 as usize).collect();
+            self.sh.pc.lock().unwrap().record_conflict(&idx);
+        }
+        self.sh.clauses.write().unwrap().push(std::sync::Arc::new(c), MAX_CLAUSES);
+        self.ev(Ev::Clauses);
+    }
+
+    /// Conflict analysis of an LP-proven empty subtree: the proof
+    /// `sum beta_j x_j <= rhs` is violated by the local bounds; its
+    /// relevant bounds that are tighter than the global ones (minus the
+    /// ones that can be relaxed, smallest loss first) are resolved to
+    /// decisions (Achterberg 2007).
+    pub(super) fn analyze_proof(&self, t: &Trail, beta: &[f64], rhs: f64) {
+        // Only bounds on the trail can be explained in a clause, so every
+        // other column counts with its global bound (which is what the
+        // clause will assume), not with the node's bound.
+        let before = t.ent.len() as u32;
+        let b = self.sh.bounds.read().unwrap();
+        let mut act = 0.0;
+        // relaxable trail bounds (loss of activity when relaxed, entry), and
+        // trail bounds whose global counterpart is infinite: those cannot be
+        // relaxed and always belong to the conflict
+        let mut cand: Vec<(f64, u32)> = Vec::new();
+        let mut init = Vec::new();
+        let bmax = beta.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        for j in 0..self.n {
+            let v = beta[j];
+            if v == 0.0 {
+                continue;
+            }
+            let use_ub = v < 0.0;
+            let g = v * if use_ub { b.1[j] } else { b.0[j] };
+            let e = if self.is_int[j] { t.at(j, use_ub, before) } else { NONE };
+            if e == NONE {
+                if !g.is_finite() {
+                    if is_roundoff(v, bmax) {
+                        continue;
+                    }
+                    return;
+                }
+                act += g;
+                continue;
+            }
+            let l = v * t.ent[e as usize].2;
+            if !l.is_finite() {
+                return;
+            }
+            act += l;
+            if g.is_finite() {
+                cand.push((l - g, e));
+            } else {
+                init.push(e);
+            }
+        }
+        drop(b);
+        let slack = act - rhs;
+        if !(slack > 1e-6 * (1.0 + rhs.abs())) {
+            return;
+        }
+        cand.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let budget = slack - 1e-6 * (1.0 + rhs.abs());
+        let mut used = 0.0;
+        for (l, e) in cand {
+            if used + l < budget {
+                used += l;
+            } else {
+                init.push(e);
+            }
+        }
+        if let Some(c) = self.analyze(t, &init, self.max_clause_len()) {
+            self.add_clause(c);
+        }
+    }
+
+    pub(super) fn max_clause_len(&self) -> usize {
+        (*CLAUSE_LEN_FRAC * self.int_cols.len() as f64).max(25.0) as usize
+    }
+
+    /// The dual proof of an infeasible node LP (`rho` are the row
+    /// multipliers of the engine's certificate): `lo <= beta^T x <= hi`
+    /// holds for every `x` that satisfies the rows (for any `rho`).
+    pub(super) fn farkas_row(&self, rho: &[f64]) -> Option<(Vec<f64>, f64, f64)> {
+        // the LP may contain pool cuts: they are globally valid rows too
+        let d = &*self.cur;
+        let (mut lo, mut hi) = (0.0f64, 0.0f64);
+        for i in 0..d.m {
+            let r = rho[i];
+            if r == 0.0 {
+                continue;
+            }
+            let (a, b) = if r > 0.0 { (r * d.lb[i], r * d.ub[i]) } else { (r * d.ub[i], r * d.lb[i]) };
+            lo += a;
+            hi += b;
+        }
+        if !lo.is_finite() && !hi.is_finite() {
+            return None;
+        }
+        let mut beta = vec![0.0; self.n];
+        for i in 0..d.m {
+            if rho[i] != 0.0 {
+                for p in d.row_start[i]..d.row_start[i + 1] {
+                    beta[d.col_idx[p]] += rho[i] * d.row_vals[p];
+                }
+            }
+        }
+        Some((beta, lo, hi))
+    }
+
+    /// Store the dual proof of an infeasible node LP (Witzig, Berthold &
+    /// Heinz 2017). Unlike cutoff proofs, all non-zero columns are kept so
+    /// the proof retains propagation strength elsewhere in the tree.
+    pub(super) fn add_conflict(&self, beta: &[f64], mut lo: f64, mut hi: f64) {
+        let bmax = beta.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        if bmax == 0.0 {
+            return;
+        }
+        let (mut idx, mut val) = (Vec::new(), Vec::new());
+        {
+            let b = self.sh.bounds.read().unwrap();
+            for j in 0..self.n {
+                let v = beta[j];
+                if v == 0.0 {
+                    continue;
+                }
+                if v.abs() <= 1e-9 * bmax {
+                    if is_roundoff(v, bmax) && !(b.0[j].is_finite() && b.1[j].is_finite()) {
+                        continue;
+                    }
+                    // relax the dropped term with the global bounds
+                    let (cmin, cmax) = if v > 0.0 { (v * b.0[j], v * b.1[j]) } else { (v * b.1[j], v * b.0[j]) };
+                    lo -= cmax;
+                    hi -= cmin;
+                    continue;
+                }
+                idx.push(j);
+                val.push(v);
+            }
+        }
+        if (!lo.is_finite() && !hi.is_finite()) || idx.is_empty() || idx.len() > (self.n / 5).max(20) {
+            return;
+        }
+        self.sh.pc.lock().unwrap().record_conflict(&idx);
+        self.debug_check("dual proof (infeasible LP)", |x| {
+            let s: f64 = idx.iter().zip(&val).map(|(&j, &a)| a * x[j]).sum();
+            s >= lo - 1e-6 * (1.0 + lo.abs()) && s <= hi + 1e-6 * (1.0 + hi.abs())
+        });
+        #[cfg(test)]
+        self.record(Learned::Lin(idx.clone(), val.clone(), lo, hi, self.cutoff()));
+        self.sh.conflicts.write().unwrap().push(std::sync::Arc::new(Conflict { idx, val, lo, hi }), MAX_CONFLICTS);
+        self.ev(Ev::ConflictsAdded);
+    }
+
+    /// Learn from an infeasible node LP: store its dual proof, and analyze
+    /// the side of it that the local bounds violate.
+    pub(super) fn learn_infeasible(&self, rho: &[f64], lb: &[f64], ub: &[f64]) {
+        let Some((mut beta, lo, hi)) = self.farkas_row(rho) else { return };
+        self.add_conflict(&beta, lo, hi);
+        if !*CONFLICT_ANALYSIS || self.trail.last.is_empty() {
+            return;
+        }
+        let (mut amin, mut amax) = (0.0, 0.0);
+        for j in 0..self.n {
+            let v = beta[j];
+            if v != 0.0 {
+                let (cmin, cmax) = if v > 0.0 { (v * lb[j], v * ub[j]) } else { (v * ub[j], v * lb[j]) };
+                amin += cmin;
+                amax += cmax;
+            }
+        }
+        if hi.is_finite() && amin > hi {
+            self.analyze_proof(&self.trail, &beta, hi);
+        } else if lo.is_finite() && amax < lo {
+            beta.iter_mut().for_each(|v| *v = -*v);
+            self.analyze_proof(&self.trail, &beta, -lo);
+        }
+    }
+
+    /// Learn from a node LP whose bound reached the cutoff: optionally store
+    /// its dual proof (`FEASIBLE_CUTOFF_PROOF=1`), and analyze it.
+    pub(super) fn learn_cutoff(&self, r: &LpResult, lb: &[f64], ub: &[f64]) {
+        let ca = *CONFLICT_ANALYSIS && *CUTOFF_ANALYSIS && !self.trail.last.is_empty();
+        if !(ca || self.sh.cutoff_proofs) {
+            return;
+        }
+        let Some((beta, rhs)) = self.cutoff_row(r) else { return };
+        self.debug_check("cutoff row (before analysis)", |x| {
+            let s: f64 = beta.iter().zip(x).map(|(b, v)| b * v).sum();
+            s <= rhs + 1e-6 * (1.0 + rhs.abs())
+        });
+        if self.sh.cutoff_proofs {
+            self.store_proof(&beta, rhs, lb, ub, Ev::CutoffProofs);
+        }
+        if ca {
+            self.analyze_proof(&self.trail, &beta, rhs);
+        }
+    }
+
+    /// The objective cutoff row aggregated with the rows by the node LP's
+    /// duals (see `add_cutoff_proof`): `sum_j beta_j x_j <= rhs` for every
+    /// improving solution. `None` if a row term is unbounded.
+    pub(super) fn cutoff_row(&self, r: &LpResult) -> Option<(Vec<f64>, f64)> {
+        let d = &*self.cur;
+        let cm = d.m;
+        let mut rhs = self.cutoff();
+        if !rhs.is_finite() || rhs == f64::MAX {
+            return None;
+        }
+        if self.obj_integral {
+            // improving solutions have an integral objective below the cutoff
+            // (strictly below the cutoff, as in node pruning)
+            rhs = rhs.min(rhs.ceil() - 1.0 + 1e-6);
+        }
+        let mut mag = rhs.abs();
+        // Row duals that are round-off (of basic rows, exactly zero) are
+        // dropped: with an infinite row side they would void the proof.
+        let dmax = r.d[..cm].iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        for i in 0..cm {
+            let di = r.d[i];
+            if di == 0.0 || is_roundoff(di, dmax) {
+                continue;
+            }
+            let (l, u) = (d.lb[i], d.ub[i]);
+            let mn = if di > 0.0 { di * l } else { di * u };
+            if !mn.is_finite() {
+                return None;
+            }
+            rhs -= mn;
+            mag += mn.abs();
+        }
+        // column multipliers recomputed from y = -d_rows
+        let mut beta: Vec<f64> = (0..self.n).map(|j| d.c[cm + j]).collect();
+        for i in 0..cm {
+            let y = -r.d[i];
+            if y != 0.0 && !is_roundoff(y, dmax) {
+                for p in d.row_start[i]..d.row_start[i + 1] {
+                    beta[d.col_idx[p]] += y * d.row_vals[p];
+                }
+            }
+        }
+        // round-off on basic columns (exactly zero in exact arithmetic) would
+        // make the row's activity bound infinite on unbounded columns
+        let bmax = beta.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        for v in beta.iter_mut() {
+            if is_roundoff(*v, bmax) {
+                *v = 0.0;
+            }
+        }
+        Some((beta, rhs + 1e-9 * (1.0 + mag)))
+    }
+
+    /// Reduced-cost tightening at a node: propagate the node LP's cutoff
+    /// row over the local bounds (valid in the whole subtree). Returns false
+    /// if the bounds become infeasible.
+    pub(super) fn node_rc_fixing(&self, r: &LpResult, lb: &mut [f64], ub: &mut [f64]) -> bool {
+        let Some((beta, rhs)) = self.cutoff_row(r) else { return true };
+        let (idx, val): (Vec<usize>, Vec<f64>) =
+            beta.iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(j, &v)| (j, v)).unzip();
+        self.propagate_row(&idx, &val, f64::NEG_INFINITY, rhs, lb, ub).is_some()
+    }
+
+    /// Store the globally valid constraint `sum_j beta_j x_j <= rhs` (dense
+    /// `beta`) that the local bounds `lb, ub` violate, made sparse: terms of
+    /// columns whose local bounds equal the global ones are replaced by their
+    /// global minimum (no loss at this node). Keeping the remaining terms
+    /// lets the proof propagate and fix columns elsewhere in the tree.
+    pub(super) fn store_proof(&self, beta: &[f64], mut rhs: f64, lb: &[f64], ub: &[f64], kind: Ev) {
+        let bmax = beta.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        if bmax == 0.0 || !rhs.is_finite() {
+            return;
+        }
+        let b = self.sh.bounds.read().unwrap();
+        let (glb, gub) = (&b.0, &b.1);
+        // magnitude of the terms moved to the right-hand side (for the margin)
+        let mut mag = rhs.abs();
+        let mut terms: Vec<(usize, f64)> = Vec::new();
+        let mut lmin_sum = 0.0;
+        for j in 0..self.n {
+            let v = beta[j];
+            if v == 0.0 {
+                continue;
+            }
+            let gmin = if v > 0.0 { v * glb[j] } else { v * gub[j] };
+            let lmin = if v > 0.0 { v * lb[j] } else { v * ub[j] };
+            let at_global = lb[j] <= glb[j] && ub[j] >= gub[j];
+            if gmin.is_finite() && (at_global || v.abs() <= 1e-9 * bmax) {
+                rhs -= gmin;
+                mag += gmin.abs();
+                continue;
+            }
+            lmin_sum += lmin;
+            terms.push((j, v));
+        }
+        drop(b);
+        let slack = lmin_sum - rhs;
+        if !(slack > 1e-6 * (1.0 + rhs.abs())) || terms.is_empty() {
+            return; // not violated at this node (numerically): useless
+        }
+        if terms.is_empty() || terms.len() > (self.n / 5).max(20) {
+            return;
+        }
+        // safety margin against rounding in the aggregation
+        rhs += 1e-9 * (1.0 + mag);
+        let (idx, val): (Vec<usize>, Vec<f64>) = terms.into_iter().unzip();
+        self.sh.pc.lock().unwrap().record_conflict(&idx);
+        self.debug_check("cutoff proof", |x| {
+            let s: f64 = idx.iter().zip(&val).map(|(&j, &a)| a * x[j]).sum();
+            s <= rhs + 1e-6 * (1.0 + rhs.abs())
+        });
+        #[cfg(test)]
+        self.record(Learned::Lin(idx.clone(), val.clone(), f64::NEG_INFINITY, rhs, self.cutoff()));
+        self.sh
+            .conflicts
+            .write()
+            .unwrap()
+            .push(std::sync::Arc::new(Conflict { idx, val, lo: f64::NEG_INFINITY, hi: rhs }), MAX_CONFLICTS);
+        self.ev(kind);
+    }
+
+    // ----- incumbents ---------------------------------------------------------------
+
+    /// Check a candidate (internal column values; integers are rounded) and
+    /// make it the incumbent if it is feasible and better.
+    pub(super) fn try_incumbent(&mut self, x: &[f64]) -> bool {
+        let mut x = x.to_vec();
+        for &j in &self.branch_cols {
+            x[j] = x[j].round();
+        }
+        for j in 0..self.n {
+            let (l, u) = (self.data.lb[self.m + j], self.data.ub[self.m + j]);
+            if x[j] < l - 1e-6 * (1.0 + l.abs()) || x[j] > u + 1e-6 * (1.0 + u.abs()) {
+                return false;
+            }
+        }
+        let d = self.data;
+        let mut act = vec![0.0; self.m];
+        for j in 0..self.n {
+            if x[j] != 0.0 {
+                for p in d.col_start[j]..d.col_start[j + 1] {
+                    act[d.row_idx[p]] += d.vals[p] * x[j];
+                }
+            }
+        }
+        for i in 0..self.m {
+            let tol = 1e-6 * (1.0 + act[i].abs());
+            if act[i] < d.lb[i] - tol || act[i] > d.ub[i] + tol {
+                return false;
+            }
+        }
+        let z = self.internal_obj(&x);
+        {
+            let mut inc = self.sh.incumbent.lock().unwrap();
+            if z >= self.z_inc() - 1e-9 * (1.0 + z.abs()) {
+                return false;
+            }
+            *inc = Some(x);
+            self.sh.z_inc.store(z.to_bits(), AO::SeqCst);
+        }
+        if self.opts.verbose {
+            eprintln!(
+                "{:>8} nodes {:>9} its: incumbent {:+.10e}  ({:.2}s, worker {})",
+                self.sh.nodes.load(AO::Relaxed),
+                self.sh.iterations.load(AO::Relaxed),
+                self.to_user(z),
+                self.start.elapsed().as_secs_f64(),
+                self.id
+            );
+        }
+        self.reduced_cost_fixing();
+        self.propagate_global();
+        self.report(crate::ProgressEvent::Solution);
+        true
+    }
+
+    /// Lower bound (internal) over the open and the in-process nodes.
+    pub(super) fn global_bound(&self) -> f64 {
+        let open = self.sh.pool.lock().unwrap().min_bound();
+        let held = self.sh.held.iter().map(|h| f64::from_bits(h.load(AO::Relaxed))).fold(f64::INFINITY, f64::min);
+        open.min(held).min(self.z_inc())
+    }
+
+    /// Pass a progress snapshot to the user's callback (top-level search only).
+    pub(super) fn report(&self, event: crate::ProgressEvent) {
+        let Some(cb) = &self.opts.progress else { return };
+        if self.opts.internal.heuristic_depth > 0 {
+            return;
+        }
+        let elapsed = self.opts.internal.started.unwrap_or(self.start).elapsed();
+        self.sh.last_report.store(self.start.elapsed().as_millis() as u64, AO::Relaxed);
+        let z = self.z_inc();
+        let mut bound = self.global_bound();
+        if bound == f64::INFINITY {
+            // nothing open or held: the search is over
+            bound = if z.is_finite() { z } else { f64::NEG_INFINITY };
+        }
+        let p = crate::Progress {
+            event,
+            elapsed,
+            nodes: self.sh.nodes.load(AO::Relaxed),
+            open_nodes: self.sh.pool.lock().unwrap().len(),
+            iterations: self.sh.iterations.load(AO::Relaxed),
+            incumbent: z.is_finite().then(|| self.to_user(z)),
+            bound: self.to_user(bound),
+        };
+        (cb.0)(&p);
+    }
+
+    /// A progress report if a second passed since the last one.
+    pub(super) fn heartbeat(&self) {
+        if self.opts.progress.is_none() {
+            return;
+        }
+        let now = self.start.elapsed().as_millis() as u64;
+        let last = self.sh.last_report.load(AO::Relaxed);
+        if now >= last + 1000 && self.sh.last_report.compare_exchange(last, now, AO::Relaxed, AO::Relaxed).is_ok() {
+            self.report(crate::ProgressEvent::Heartbeat);
+        }
+    }
+
+    /// Tighten global bounds of integer columns using the root reduced costs.
+    pub(super) fn reduced_cost_fixing(&self) {
+        let root = self.sh.root.lock().unwrap();
+        let Some((z_root, x_root, d_root, stat_root)) = root.as_ref() else { return };
+        let z_inc = self.z_inc();
+        let gap = z_inc - z_root;
+        if !gap.is_finite() || gap < 0.0 {
+            return;
+        }
+        let safe_gap = gap + 1e-6 * (1.0 + z_inc.abs());
+        let mut bounds = self.sh.bounds.write().unwrap();
+        let (glb, gub) = &mut *bounds;
+        for &j in &self.int_cols {
+            let dj = d_root[j];
+            if dj > 1e-6 && stat_root[j] == St::AtLower {
+                let nu = (x_root[j] + safe_gap / dj + 1e-9).floor();
+                if nu < gub[j] {
+                    gub[j] = nu.max(glb[j]);
+                }
+            } else if dj < -1e-6 && stat_root[j] == St::AtUpper {
+                let nl = (x_root[j] - safe_gap / -dj - 1e-9).ceil();
+                if nl > glb[j] {
+                    glb[j] = nl.min(gub[j]);
+                }
+            }
+        }
+    }
+}

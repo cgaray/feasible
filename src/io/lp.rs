@@ -15,7 +15,8 @@ use std::fmt::Write as _;
 
 use super::{Bnd, classify};
 use super::{Error, fmt_num, parse_err};
-use crate::model::{Constr, LinExpr, Model, Sense, Var};
+use crate::model::Model;
+use crate::problem::{LinExpr, Names, Problem, Sense, Var};
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
@@ -137,7 +138,8 @@ fn tokenize(text: &str) -> Result<Vec<Token>, Error> {
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
-    p: Model,
+    p: Problem,
+    names: Names,
     cols: HashMap<String, usize>,
 }
 
@@ -191,7 +193,7 @@ impl Parser {
             return j;
         }
         let v = self.p.add_var(0.0.., 0.0);
-        self.p.set_var_name(v, name);
+        self.names.var_names.insert(v.0, name.to_string());
         self.cols.insert(name.to_string(), v.0);
         v.0
     }
@@ -306,7 +308,7 @@ impl Parser {
     fn objective(&mut self) -> Result<(), Error> {
         let line = self.line();
         if let Some(name) = self.label() {
-            self.p.set_obj_name(name);
+            self.names.obj_name = Some(name);
         }
         let (terms, constant) = self.expr()?;
         if !constant.is_finite() {
@@ -400,7 +402,7 @@ impl Parser {
             }
             let c = self.p.add_constr(e, (lo, hi));
             if let Some(n) = name {
-                self.p.set_constr_name(c, n);
+                self.names.constr_names.insert(c.0, n);
             }
         }
         Ok(())
@@ -496,8 +498,13 @@ impl Parser {
 
 /// Parse a CPLEX LP document.
 pub fn parse(text: &str) -> Result<Model, Error> {
+    let (prob, names) = parse_problem(text)?;
+    Ok(Model::from_parts(prob, names))
+}
+
+pub(crate) fn parse_problem(text: &str) -> Result<(Problem, Names), Error> {
     let toks = tokenize(text)?;
-    let mut ps = Parser { toks, pos: 0, p: Model::new(Sense::Minimize), cols: HashMap::new() };
+    let mut ps = Parser { toks, pos: 0, p: Problem::new(Sense::Minimize), names: Names::default(), cols: HashMap::new() };
     let mut seen_obj = false;
     while ps.pos < ps.toks.len() {
         let Some((kw, len)) = ps.keyword() else {
@@ -530,7 +537,7 @@ pub fn parse(text: &str) -> Result<Model, Error> {
     if !seen_obj {
         return parse_err(1, "objective section missing");
     }
-    Ok(ps.p)
+    Ok((ps.p, ps.names))
 }
 
 /// Whether `s` can be written as a name in LP format.
@@ -551,14 +558,19 @@ fn valid_name(s: &str) -> bool {
 
 /// Serialize a problem in CPLEX LP format.
 pub fn to_string(p: &Model) -> String {
+    p.to_lp_string()
+}
+
+pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
     let m = p.num_constrs();
     let n = p.num_vars();
-    let mut used_constrs: HashSet<String> =
-        (0..m).filter_map(|i| p.constr_name(Constr(i)).filter(|s| valid_name(s)).map(str::to_string)).collect();
+    let mut used_constrs: HashSet<String> = (0..m)
+        .filter_map(|i| nm.constr_names.get(&i).map(String::as_str).filter(|s| valid_name(s)).map(str::to_string))
+        .collect();
     let mut rn: Vec<String> = Vec::with_capacity(m);
     let mut next_row = 1usize;
     for i in 0..m {
-        if let Some(s) = p.constr_name(Constr(i)).filter(|s| valid_name(s)) {
+        if let Some(s) = nm.constr_names.get(&i).map(String::as_str).filter(|s| valid_name(s)) {
             rn.push(s.to_string());
         } else {
             let mut cand = format!("r_{}", i + 1);
@@ -570,11 +582,11 @@ pub fn to_string(p: &Model) -> String {
         }
     }
     let mut used_vars: HashSet<String> =
-        (0..n).filter_map(|j| p.var_name(Var(j)).filter(|s| valid_name(s)).map(str::to_string)).collect();
+        (0..n).filter_map(|j| nm.var_names.get(&j).map(String::as_str).filter(|s| valid_name(s)).map(str::to_string)).collect();
     let mut cn: Vec<String> = Vec::with_capacity(n);
     let mut next_var = 1usize;
     for j in 0..n {
-        if let Some(s) = p.var_name(Var(j)).filter(|s| valid_name(s)) {
+        if let Some(s) = nm.var_names.get(&j).map(String::as_str).filter(|s| valid_name(s)) {
             cn.push(s.to_string());
         } else {
             let mut cand = format!("x_{}", j + 1);
@@ -587,12 +599,12 @@ pub fn to_string(p: &Model) -> String {
     }
 
     let mut out = String::new();
-    let _ = writeln!(out, "\\* Problem: {} *\\\n", p.name().unwrap_or("Unknown"));
+    let _ = writeln!(out, "\\* Problem: {} *\\\n", nm.name.as_deref().unwrap_or("Unknown"));
     out.push_str(match p.sense() {
         Sense::Minimize => "Minimize\n",
         Sense::Maximize => "Maximize\n",
     });
-    let obj_name = p.obj_name().filter(|s| valid_name(s)).unwrap_or("obj");
+    let obj_name = nm.obj_name.as_deref().filter(|s| valid_name(s)).unwrap_or("obj");
     let obj_terms: Vec<(String, f64)> =
         (0..n).filter(|&j| p.cols[j].obj != 0.0).map(|j| (cn[j].clone(), p.cols[j].obj)).collect();
     let mut line = format!(" {obj_name}:");
@@ -705,6 +717,7 @@ fn write_terms(out: &mut String, line: &mut String, terms: &[(String, f64)], fal
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::problem::Constr;
 
     const SAMPLE: &str = r"\* example *\
 Maximize

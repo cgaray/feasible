@@ -47,8 +47,9 @@ use num_traits::ToPrimitive;
 use self::basic::ExactPoint;
 use self::dy::{Dy, ratio};
 use self::refine::{CoreOutcome, Refiner};
-use crate::lpdata::LpData;
-use crate::model::{Constr, Model, Sense, Var};
+use crate::lp::LpData;
+use crate::model::Model;
+use crate::problem::{Constr, Problem, Sense, Var};
 use crate::solution::{Basis, BasisStatus as St, Error, Limit, Options, Outcome};
 
 /// Statistics of an exact solve.
@@ -266,7 +267,7 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    fn refine(&mut self, model: &Model, start: Option<Vec<St>>) -> Result<(LpData, CoreOutcome), Error> {
+    fn refine(&mut self, model: &Problem, start: Option<Vec<St>>) -> Result<(LpData, CoreOutcome), Error> {
         let ex = LpData::from_model(model);
         let sc = LpData::from_model_scaled(model);
         let params = crate::solve::lp_params(self.opts, self.start);
@@ -288,7 +289,7 @@ impl Ctx<'_> {
     /// Phase 1: `Ok(certificate)` if infeasible, `Err(hint)` with an
     /// exactly feasible basis of `model` if feasible (or `Hint::Stopped` on
     /// a limit).
-    fn prove_infeasible(&mut self, model: &Model) -> Result<Result<Vec<Dy>, Hint>, Error> {
+    fn prove_infeasible(&mut self, model: &Problem) -> Result<Result<Vec<Dy>, Hint>, Error> {
         let mut aux = model.clone();
         let mut art_row = Vec::new();
         aux.set_sense(Sense::Minimize);
@@ -334,7 +335,7 @@ impl Ctx<'_> {
     }
 
     /// `Ok(Ok((point, ray)))` if unbounded, `Ok(Err(hint))` otherwise.
-    fn prove_unbounded(&mut self, model: &Model) -> Result<Result<(Vec<BigRational>, Vec<BigRational>), Hint>, Error> {
+    fn prove_unbounded(&mut self, model: &Problem) -> Result<Result<(Vec<BigRational>, Vec<BigRational>), Hint>, Error> {
         let n = model.num_vars();
         let m = model.num_constrs();
         let mut feas = model.clone();
@@ -408,75 +409,81 @@ impl Model {
     /// assert_eq!(*sol.objective(), BigRational::new(BigInt::from(2200), BigInt::from(3)));
     /// ```
     pub fn solve_exact(&self, opts: &Options) -> Result<ExactOutcome, Error> {
-        if self.has_integers() && !opts.relax_integrality {
-            return Err(Error::Unsupported(
-                "exact MIP is not yet supported (set relax_integrality to solve the LP relaxation exactly)".into(),
-            ));
-        }
-        let start = Instant::now();
-        let mut model = self.clone();
-        for c in &mut model.cols {
-            c.integer = false;
-        }
-        let mut ctx = Ctx { opts, start, stats: ExactStats::default() };
-        let first = model.solve(&Options { warm_start: None, relax_integrality: true, ..opts.clone() });
-        ctx.stats.float_solves += 1;
-        let mut hint = match first {
-            Ok(Outcome::Optimal(sol)) => Hint::Optimal(sol.basis.as_ref().and_then(|b| crate::solve::internal_basis(&model, b))),
-            Ok(Outcome::Infeasible) => Hint::Infeasible,
-            Ok(Outcome::Unbounded) => Hint::Unbounded,
-            Ok(Outcome::Stopped { limit, .. }) => return Ok(ExactOutcome::Stopped(limit)),
-            Err(_) => Hint::Optimal(None),
-        };
-        let m = model.num_constrs();
-        let sign = if model.sense == Sense::Maximize { -1.0 } else { 1.0 };
-        for _attempt in 0..4 {
-            hint = match hint {
-                Hint::Optimal(basis) => match ctx.refine(&model, basis)? {
-                    (ex, CoreOutcome::Optimal(stat, pt)) => {
-                        let obj = Ctx::objective(&ex, &pt);
-                        let obj = ratio(&obj, &pt.xden);
-                        let objective = if sign < 0.0 { -obj } else { obj } + Dy::from_f64(model.obj_offset).to_ratio();
-                        ctx.stats.solve_time = start.elapsed();
-                        return Ok(ExactOutcome::Optimal(ExactSolution {
-                            objective,
-                            m,
-                            neg: sign < 0.0,
-                            x: pt.x,
-                            xden: pt.xden,
-                            d: pt.d,
-                            dden: pt.dden,
-                            basis: Basis { constrs: stat[..m].to_vec(), vars: stat[m..].to_vec() },
-                            stats: ctx.stats,
-                        }));
-                    }
-                    (_, CoreOutcome::Infeasible) => Hint::Infeasible,
-                    (_, CoreOutcome::Unbounded) => Hint::Unbounded,
-                    (_, CoreOutcome::Stopped(l)) => return Ok(ExactOutcome::Stopped(l)),
-                },
-                Hint::Infeasible => match ctx.prove_infeasible(&model)? {
-                    Ok(y) => {
-                        ctx.stats.solve_time = start.elapsed();
-                        let one = BigInt::from(1);
-                        return Ok(ExactOutcome::Infeasible(InfeasibilityCertificate {
-                            farkas: y.iter().map(|v| ratio(v, &one)).collect(),
-                            stats: ctx.stats,
-                        }));
-                    }
-                    Err(Hint::Stopped(l)) => return Ok(ExactOutcome::Stopped(l)),
-                    Err(h) => h,
-                },
-                Hint::Unbounded => match ctx.prove_unbounded(&model)? {
-                    Ok((point, ray)) => {
-                        ctx.stats.solve_time = start.elapsed();
-                        return Ok(ExactOutcome::Unbounded(UnboundedCertificate { point, ray, stats: ctx.stats }));
-                    }
-                    Err(Hint::Stopped(l)) => return Ok(ExactOutcome::Stopped(l)),
-                    Err(h) => h,
-                },
-                Hint::Stopped(l) => return Ok(ExactOutcome::Stopped(l)),
-            };
-        }
-        Err(Error::Numerical("exact: floating-point statuses are inconsistent".into()))
+        solve_exact_problem(&self.prob, opts)
     }
+}
+
+pub(crate) fn solve_exact_problem(prob: &Problem, opts: &Options) -> Result<ExactOutcome, Error> {
+    if prob.has_integers() && !opts.relax_integrality {
+        return Err(Error::Unsupported(
+            "exact MIP is not yet supported (set relax_integrality to solve the LP relaxation exactly)".into(),
+        ));
+    }
+    let start = Instant::now();
+    let mut model = prob.clone();
+    for c in &mut model.cols {
+        c.integer = false;
+    }
+    let mut ctx = Ctx { opts, start, stats: ExactStats::default() };
+    let first = crate::solve::solve_problem(&model, &Options { warm_start: None, relax_integrality: true, ..opts.clone() });
+    ctx.stats.float_solves += 1;
+    let mut hint = match first {
+        Ok(Outcome::Optimal(sol)) => {
+            Hint::Optimal(sol.basis.as_ref().and_then(|b| b.to_internal(model.num_constrs(), model.num_vars())))
+        }
+        Ok(Outcome::Infeasible) => Hint::Infeasible,
+        Ok(Outcome::Unbounded) => Hint::Unbounded,
+        Ok(Outcome::Stopped { limit, .. }) => return Ok(ExactOutcome::Stopped(limit)),
+        Err(_) => Hint::Optimal(None),
+    };
+    let m = model.num_constrs();
+    let sign = if model.sense == Sense::Maximize { -1.0 } else { 1.0 };
+    for _attempt in 0..4 {
+        hint = match hint {
+            Hint::Optimal(basis) => match ctx.refine(&model, basis)? {
+                (ex, CoreOutcome::Optimal(stat, pt)) => {
+                    let obj = Ctx::objective(&ex, &pt);
+                    let obj = ratio(&obj, &pt.xden);
+                    let objective = if sign < 0.0 { -obj } else { obj } + Dy::from_f64(model.obj_offset).to_ratio();
+                    ctx.stats.solve_time = start.elapsed();
+                    return Ok(ExactOutcome::Optimal(ExactSolution {
+                        objective,
+                        m,
+                        neg: sign < 0.0,
+                        x: pt.x,
+                        xden: pt.xden,
+                        d: pt.d,
+                        dden: pt.dden,
+                        basis: Basis { constrs: stat[..m].to_vec(), vars: stat[m..].to_vec() },
+                        stats: ctx.stats,
+                    }));
+                }
+                (_, CoreOutcome::Infeasible) => Hint::Infeasible,
+                (_, CoreOutcome::Unbounded) => Hint::Unbounded,
+                (_, CoreOutcome::Stopped(l)) => return Ok(ExactOutcome::Stopped(l)),
+            },
+            Hint::Infeasible => match ctx.prove_infeasible(&model)? {
+                Ok(y) => {
+                    ctx.stats.solve_time = start.elapsed();
+                    let one = BigInt::from(1);
+                    return Ok(ExactOutcome::Infeasible(InfeasibilityCertificate {
+                        farkas: y.iter().map(|v| ratio(v, &one)).collect(),
+                        stats: ctx.stats,
+                    }));
+                }
+                Err(Hint::Stopped(l)) => return Ok(ExactOutcome::Stopped(l)),
+                Err(h) => h,
+            },
+            Hint::Unbounded => match ctx.prove_unbounded(&model)? {
+                Ok((point, ray)) => {
+                    ctx.stats.solve_time = start.elapsed();
+                    return Ok(ExactOutcome::Unbounded(UnboundedCertificate { point, ray, stats: ctx.stats }));
+                }
+                Err(Hint::Stopped(l)) => return Ok(ExactOutcome::Stopped(l)),
+                Err(h) => h,
+            },
+            Hint::Stopped(l) => return Ok(ExactOutcome::Stopped(l)),
+        };
+    }
+    Err(Error::Numerical("exact: floating-point statuses are inconsistent".into()))
 }

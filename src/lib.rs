@@ -30,30 +30,19 @@
 // index), and `!(a < b)` is deliberately true when a value is NaN.
 #![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord, clippy::type_complexity)]
 
-mod basis;
-mod certify;
-mod cuts;
-mod engine;
 mod error;
 #[cfg(feature = "exact")]
 pub mod exact;
-mod fj;
 mod iis;
 pub mod io;
-mod ipm;
-mod lpdata;
-#[allow(dead_code)]
-mod lu;
+mod lp;
 mod mip;
-mod mip_presolve;
 mod model;
-mod pdlp;
 mod presolve;
+mod problem;
 mod simd;
-mod simplex;
 mod solution;
 mod solve;
-mod symmetry;
 
 pub use error::Error;
 #[cfg(feature = "exact")]

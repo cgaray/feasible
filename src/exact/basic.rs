@@ -23,7 +23,7 @@ use num_traits::One;
 
 use super::dixon::{FactorOutcome, Factored, IntMat, factorize};
 use super::dy::Dy;
-use crate::lpdata::LpData;
+use crate::lp::LpData;
 use crate::solution::BasisStatus as St;
 
 /// Exact primal-dual pair over common denominators: `x_k = x[k] / xden`,
@@ -60,7 +60,7 @@ pub(crate) fn normalize_statuses(lp: &LpData, stat: &mut [St]) -> Vec<Option<f64
             continue;
         }
         let (l, u) = (lp.lb[k], lp.ub[k]);
-        stat[k] = crate::simplex::nonbasic_status(l, u, stat[k]);
+        stat[k] = crate::lp::params::nonbasic_status(l, u, stat[k]);
         val[k] = Some(match stat[k] {
             St::AtLower | St::Fixed => l,
             St::AtUpper => u,

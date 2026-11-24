@@ -17,7 +17,9 @@
 
 use std::time::{Duration, Instant};
 
-use crate::{Constr, Error, LinExpr, Model, Options, Outcome, Sense, Var};
+use crate::problem::{Constr, LinExpr, Problem, Sense, Var};
+use crate::solve::solve_problem;
+use crate::{Error, Model, Options, Outcome};
 
 /// One member of an infeasible subsystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -73,135 +75,139 @@ impl Model {
     /// assert!(iis.minimal);
     /// ```
     pub fn compute_iis(&self, opts: &Options) -> Result<Option<Iis>, Error> {
-        let start = Instant::now();
-        let deadline = opts.time_limit.map(|t| start + t);
-        let all = self.all_members();
-        let mut oracle = Oracle { model: self, opts, deadline, undecided: false, checks: 0 };
-        if oracle.feasible(&all)? {
-            if oracle.undecided {
-                return Err(Error::Unsupported("iis: limit reached before feasibility could be decided".into()));
-            }
-            return Ok(None);
-        }
-        // candidates: the support of an elastic LP's duals when the LP
-        // relaxation is infeasible, everything otherwise
-        let cands = match self.elastic_support(opts)? {
-            Some(support) if !oracle.feasible(&support)? => support,
-            _ => all,
-        };
-        oracle.undecided = false;
-        let members = quickxplain(&mut oracle, &[], &cands, false)?;
-        let minimal = !oracle.undecided;
-        if opts.verbose {
-            eprintln!(
-                "iis: {} of {} candidates, {} feasibility checks, {:.2?}{}",
-                members.len(),
-                cands.len(),
-                oracle.checks,
-                start.elapsed(),
-                if minimal { "" } else { " (not proven irreducible)" }
-            );
-        }
-        let mut members = members;
-        members.sort();
-        Ok(Some(Iis { members, minimal }))
+        compute_iis_problem(&self.prob, opts)
     }
+}
 
-    /// Every constraint and finite variable bound.
-    fn all_members(&self) -> Vec<IisMember> {
-        let mut all: Vec<IisMember> = self.constrs().map(IisMember::Constr).collect();
-        for v in self.vars() {
-            let (l, u) = self.bounds(v);
-            // binary/integer domains: a bound only matters if it is finite
-            if l.is_finite() {
-                all.push(IisMember::Lower(v));
-            }
-            if u.is_finite() {
-                all.push(IisMember::Upper(v));
-            }
+fn compute_iis_problem(prob: &Problem, opts: &Options) -> Result<Option<Iis>, Error> {
+    let start = Instant::now();
+    let deadline = opts.time_limit.map(|t| start + t);
+    let all = all_members(prob);
+    let mut oracle = Oracle { prob, opts, deadline, undecided: false, checks: 0 };
+    if oracle.feasible(&all)? {
+        if oracle.undecided {
+            return Err(Error::Unsupported("iis: limit reached before feasibility could be decided".into()));
         }
-        all
+        return Ok(None);
     }
+    // candidates: the support of an elastic LP's duals when the LP
+    // relaxation is infeasible, everything otherwise
+    let cands = match elastic_support(prob, opts)? {
+        Some(support) if !oracle.feasible(&support)? => support,
+        _ => all,
+    };
+    oracle.undecided = false;
+    let members = quickxplain(&mut oracle, &[], &cands, false)?;
+    let minimal = !oracle.undecided;
+    if opts.verbose {
+        eprintln!(
+            "iis: {} of {} candidates, {} feasibility checks, {:.2?}{}",
+            members.len(),
+            cands.len(),
+            oracle.checks,
+            start.elapsed(),
+            if minimal { "" } else { " (not proven irreducible)" }
+        );
+    }
+    let mut members = members;
+    members.sort();
+    Ok(Some(Iis { members, minimal }))
+}
 
-    /// The model restricted to `keep`: other constraints are dropped (made
-    /// free) and other bounds relaxed to infinity; the objective is zero.
-    fn restricted(&self, keep: &[IisMember]) -> Model {
-        let mut m = self.clone();
-        let mut row = vec![false; self.num_constrs()];
-        let (mut lo, mut up) = (vec![false; self.num_vars()], vec![false; self.num_vars()]);
-        for k in keep {
-            match *k {
-                IisMember::Constr(c) => row[c.index()] = true,
-                IisMember::Lower(v) => lo[v.index()] = true,
-                IisMember::Upper(v) => up[v.index()] = true,
-            }
+/// Every constraint and finite variable bound.
+fn all_members(prob: &Problem) -> Vec<IisMember> {
+    let mut all: Vec<IisMember> = prob.constrs().map(IisMember::Constr).collect();
+    for v in prob.vars() {
+        let (l, u) = prob.bounds(v);
+        // binary/integer domains: a bound only matters if it is finite
+        if l.is_finite() {
+            all.push(IisMember::Lower(v));
         }
-        for c in self.constrs() {
-            if !row[c.index()] {
-                m.set_constr_bounds(c, (f64::NEG_INFINITY, f64::INFINITY));
-            }
+        if u.is_finite() {
+            all.push(IisMember::Upper(v));
         }
-        for v in self.vars() {
-            let (l, u) = self.bounds(v);
-            let l = if lo[v.index()] { l } else { f64::NEG_INFINITY };
-            let u = if up[v.index()] { u } else { f64::INFINITY };
-            m.set_bounds(v, (l, u));
-            m.set_obj(v, 0.0);
-        }
-        m.set_obj_offset(0.0);
-        m
     }
+    all
+}
 
-    /// Elastic LP: every row and finite bound may be violated at unit cost.
-    /// Returns the members with non-zero duals if the LP relaxation is
-    /// infeasible (positive optimum), `None` if it is feasible.
-    fn elastic_support(&self, opts: &Options) -> Result<Option<Vec<IisMember>>, Error> {
-        let mut e = Model::new(Sense::Minimize);
-        let x: Vec<Var> = self.vars().map(|_| e.add_var(.., 0.0)).collect();
-        let mut owner: Vec<IisMember> = Vec::new();
-        let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); self.num_constrs()];
-        for (j, col) in self.cols.iter().enumerate() {
-            for &(i, a) in &col.coefs {
-                rows[i].push((j, a));
-            }
+/// The problem restricted to `keep`: other constraints are dropped (made
+/// free) and other bounds relaxed to infinity; the objective is zero.
+fn restricted(prob: &Problem, keep: &[IisMember]) -> Problem {
+    let mut m = prob.clone();
+    let mut row = vec![false; prob.num_constrs()];
+    let (mut lo, mut up) = (vec![false; prob.num_vars()], vec![false; prob.num_vars()]);
+    for k in keep {
+        match *k {
+            IisMember::Constr(c) => row[c.index()] = true,
+            IisMember::Lower(v) => lo[v.index()] = true,
+            IisMember::Upper(v) => up[v.index()] = true,
         }
-        for c in self.constrs() {
-            let mut expr = LinExpr::new();
-            for &(j, a) in &rows[c.index()] {
-                expr.add_term(x[j], a);
-            }
-            let (l, u) = self.constr_bounds(c);
-            if l.is_finite() {
-                expr.add_term(e.add_var(0.0.., 1.0), 1.0);
-            }
-            if u.is_finite() {
-                expr.add_term(e.add_var(0.0.., 1.0), -1.0);
-            }
-            e.add_constr(expr, (l, u));
-            owner.push(IisMember::Constr(c));
-        }
-        for v in self.vars() {
-            let (l, u) = self.bounds(v);
-            if l.is_finite() {
-                let r = e.add_var(0.0.., 1.0);
-                e.add_constr(x[v.index()] + r, l..);
-                owner.push(IisMember::Lower(v));
-            }
-            if u.is_finite() {
-                let t = e.add_var(0.0.., 1.0);
-                e.add_constr(x[v.index()] - t, ..=u);
-                owner.push(IisMember::Upper(v));
-            }
-        }
-        let o = Options { relax_integrality: true, mip_start: None, warm_start: None, progress: None, ..opts.clone() };
-        let Outcome::Optimal(sol) = e.solve(&o)? else { return Ok(None) };
-        if sol.objective() <= 1e-7 {
-            return Ok(None);
-        }
-        let support =
-            e.constrs().zip(&owner).filter(|(c, _)| sol.dual(*c).is_some_and(|y| y.abs() > 1e-9)).map(|(_, &m)| m).collect();
-        Ok(Some(support))
     }
+    for c in prob.constrs() {
+        if !row[c.index()] {
+            m.set_constr_bounds(c, (f64::NEG_INFINITY, f64::INFINITY));
+        }
+    }
+    for v in prob.vars() {
+        let (l, u) = prob.bounds(v);
+        let l = if lo[v.index()] { l } else { f64::NEG_INFINITY };
+        let u = if up[v.index()] { u } else { f64::INFINITY };
+        m.set_bounds(v, (l, u));
+        m.set_obj(v, 0.0);
+    }
+    m.set_obj_offset(0.0);
+    m
+}
+
+/// Elastic LP: every row and finite bound may be violated at unit cost.
+/// Returns the members with non-zero duals if the LP relaxation is
+/// infeasible (positive optimum), `None` if it is feasible.
+fn elastic_support(prob: &Problem, opts: &Options) -> Result<Option<Vec<IisMember>>, Error> {
+    let mut e = Problem::new(Sense::Minimize);
+    let x: Vec<Var> = prob.vars().map(|_| e.add_var(.., 0.0)).collect();
+    let mut owner: Vec<IisMember> = Vec::new();
+    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); prob.num_constrs()];
+    for (j, col) in prob.cols.iter().enumerate() {
+        for &(i, a) in &col.coefs {
+            rows[i].push((j, a));
+        }
+    }
+    for c in prob.constrs() {
+        let mut expr = LinExpr::new();
+        for &(j, a) in &rows[c.index()] {
+            expr.add_term(x[j], a);
+        }
+        let (l, u) = prob.constr_bounds(c);
+        if l.is_finite() {
+            expr.add_term(e.add_var(0.0.., 1.0), 1.0);
+        }
+        if u.is_finite() {
+            expr.add_term(e.add_var(0.0.., 1.0), -1.0);
+        }
+        e.add_constr(expr, (l, u));
+        owner.push(IisMember::Constr(c));
+    }
+    for v in prob.vars() {
+        let (l, u) = prob.bounds(v);
+        if l.is_finite() {
+            let r = e.add_var(0.0.., 1.0);
+            e.add_constr(x[v.index()] + r, l..);
+            owner.push(IisMember::Lower(v));
+        }
+        if u.is_finite() {
+            let t = e.add_var(0.0.., 1.0);
+            e.add_constr(x[v.index()] - t, ..=u);
+            owner.push(IisMember::Upper(v));
+        }
+    }
+    let o = Options { relax_integrality: true, mip_start: None, warm_start: None, progress: None, ..opts.clone() };
+    let Outcome::Optimal(sol) = solve_problem(&e, &o)? else { return Ok(None) };
+    if sol.objective() <= 1e-7 {
+        return Ok(None);
+    }
+    let support =
+        e.constrs().zip(&owner).filter(|(c, _)| sol.dual(*c).is_some_and(|y| y.abs() > 1e-9)).map(|(_, &m)| m).collect();
+    Ok(Some(support))
 }
 
 /// Time limit of one feasibility check when the search has no overall limit.
@@ -209,7 +215,7 @@ const CHECK_TIME: Duration = Duration::from_secs(5);
 
 /// Feasibility checks of restricted models.
 struct Oracle<'a> {
-    model: &'a Model,
+    prob: &'a Problem,
     opts: &'a Options,
     deadline: Option<Instant>,
     /// Set when a check could not decide (counted as feasible).
@@ -220,7 +226,7 @@ struct Oracle<'a> {
 impl Oracle<'_> {
     fn feasible(&mut self, keep: &[IisMember]) -> Result<bool, Error> {
         self.checks += 1;
-        let sub = self.model.restricted(keep);
+        let sub = restricted(self.prob, keep);
         // a check gets the remaining time, or a few seconds without an
         // overall limit: with relaxed bounds, an integer-infeasible system
         // can have an unbounded search tree (2x - 2y = 1 over the integers)
@@ -229,7 +235,7 @@ impl Oracle<'_> {
             None => CHECK_TIME,
         });
         let o = Options { time_limit, mip_start: None, warm_start: None, progress: None, verbose: false, ..self.opts.clone() };
-        Ok(match sub.solve(&o)? {
+        Ok(match solve_problem(&sub, &o)? {
             Outcome::Infeasible => false,
             Outcome::Optimal(_) | Outcome::Unbounded | Outcome::Stopped { best: Some(_), .. } => true,
             Outcome::Stopped { best: None, .. } => {

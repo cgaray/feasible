@@ -1,0 +1,1114 @@
+//! Branching selection, node cutting planes, node pool dispatch, and worker loop.
+
+use std::sync::atomic::Ordering as AO;
+use std::time::{Duration, Instant};
+
+use super::cuts;
+use super::pool::{
+    CONFLICT_ANALYSIS, CutRef, DiveMode, Ev, GUB_BRANCHING, HYBRID_W, NODE_CUT_MIN_EFFICACY, NODE_RC, Node, PASS_FIXINGS,
+    POOL_BASIS_LIMIT, Path, branch_score,
+};
+use super::propagate::{Reason, Trail};
+use super::{MAX_RESTARTS, SB_CANDIDATES, SB_LOOKAHEAD, SB_WORK_OFFSET, SB_WORK_QUOT, Worker};
+use crate::lp::{Engine, LpData, LpResult, LpStatus, LuFactor};
+use crate::solution::{BasisStatus as St, Branching, Error, Limit, NodeSelection, Outcome, TreeSplit};
+
+impl<'a> Worker<'a> {
+    /// Collect binary set-partitioning rows (`sum x_k = 1`, `>= 3` free vars)
+    /// containing column `j`.
+    pub(super) fn partitioning_rows_of(&self, j: usize, lb: &[f64], ub: &[f64], max_rows: usize) -> Vec<Vec<usize>> {
+        let d = &*self.cur;
+        let binary = |k: usize| self.is_int[k] && d.lb[d.m + k] >= 0.0 && d.ub[d.m + k] <= 1.0;
+        let mut out = Vec::new();
+        for p in d.col_start[j]..d.col_start[j + 1] {
+            let i = d.row_idx[p];
+            let row = d.row_start[i]..d.row_start[i + 1];
+            let len = row.len();
+            if !(3..=400).contains(&len) || d.lb[i] != d.ub[i] || !d.ub[i].is_finite() {
+                continue;
+            }
+            let c = d.ub[i];
+            if c.abs() < 1e-9 {
+                continue;
+            }
+            if !row.clone().all(|q| (d.row_vals[q] - c).abs() <= 1e-9 * c.abs() && binary(d.col_idx[q])) {
+                continue;
+            }
+            let free: Vec<usize> = row.map(|q| d.col_idx[q]).filter(|&k| lb[k] < ub[k]).collect();
+            if free.len() < 3 || free.iter().any(|&k| lb[k] > 0.5) {
+                continue;
+            }
+            out.push(free);
+            if out.len() >= max_rows {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Plateau branching over binary set-partitioning rows containing `j`:
+    /// tries row-free Ryan-Foster on overlapping pairs first (`R1 △ R2` vs
+    /// `R1 ∩ R2`), then optionally falls back to a GUB half-weight split.
+    pub(super) fn plateau_split(
+        &self,
+        j: usize,
+        x: &[f64],
+        lb: &[f64],
+        ub: &[f64],
+        allow_gub: bool,
+    ) -> Option<(Vec<usize>, Vec<usize>)> {
+        let rows_j = self.partitioning_rows_of(j, lb, ub, 16);
+        if rows_j.len() >= 2 {
+            let mut best_rf: Option<(f64, Vec<usize>, Vec<usize>)> = None;
+            for a in 0..rows_j.len() {
+                for b in a + 1..rows_j.len() {
+                    let (r1, r2) = (&rows_j[a], &rows_j[b]);
+                    let mut inter = Vec::new();
+                    let mut symdiff = Vec::new();
+                    for &k in r1 {
+                        if r2.contains(&k) {
+                            inter.push(k);
+                        } else {
+                            symdiff.push(k);
+                        }
+                    }
+                    for &k in r2 {
+                        if !r1.contains(&k) {
+                            symdiff.push(k);
+                        }
+                    }
+                    if inter.len() < 2 || symdiff.len() < 2 {
+                        continue;
+                    }
+                    let w_inter: f64 = inter.iter().map(|&k| x[k]).sum();
+                    if !(0.05..=0.95).contains(&w_inter) {
+                        continue;
+                    }
+                    let balance = (0.5 - w_inter).abs();
+                    if best_rf.as_ref().is_none_or(|b| balance < b.0) {
+                        best_rf = Some((balance, symdiff, inter));
+                    }
+                }
+            }
+            if let Some((_, together_zeros, apart_zeros)) = best_rf {
+                return Some((together_zeros, apart_zeros));
+            }
+        }
+        if !allow_gub {
+            return None;
+        }
+        let mut best_gub: Option<(Vec<usize>, Vec<usize>)> = None;
+        for free in &rows_j {
+            let total: f64 = free.iter().map(|&k| x[k]).sum();
+            let mut acc = 0.0;
+            let mut cut = 0;
+            while cut < free.len() && acc + x[free[cut]] <= 0.5 * total {
+                acc += x[free[cut]];
+                cut += 1;
+            }
+            let cut = cut.clamp(1, free.len() - 1);
+            let (l, r) = free.split_at(cut);
+            let weight = |s: &[usize]| s.iter().map(|&k| x[k]).sum::<f64>();
+            if weight(l) <= 1e-6 || weight(r) <= 1e-6 {
+                continue;
+            }
+            if best_gub.as_ref().is_none_or(|b| b.0.len() + b.1.len() < free.len()) {
+                best_gub = Some((l.to_vec(), r.to_vec()));
+            }
+        }
+        best_gub
+    }
+
+    /// The node's LP proved that its subtree is empty: count a cutoff for
+    /// the branching that created it.
+    pub(super) fn record_cutoff(&self, node: &Node) {
+        if let Some((j, up, _, _)) = node.branch {
+            self.sh.pc.lock().unwrap().record_cutoff(j, up);
+        }
+    }
+
+    /// Number of integer columns whose local bounds are tighter than the
+    /// global ones.
+    pub(super) fn count_tight(&self, lb: &[f64], ub: &[f64]) -> u32 {
+        let b = self.sh.bounds.read().unwrap();
+        self.int_cols.iter().filter(|&&j| lb[j] > b.0[j] || ub[j] < b.1[j]).count() as u32
+    }
+
+    pub(super) fn record_pc(&self, j: usize, up: bool, dist: f64, gain: f64) {
+        self.sh.pc.lock().unwrap().record(j, up, dist, gain);
+    }
+
+    /// Choose the branching variable among the fractional ones.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn select_branch(
+        &mut self,
+        frac: &[usize],
+        x: &[f64],
+        lb: &mut [f64],
+        ub: &mut [f64],
+        basis: &[St],
+        z: f64,
+        branch_path: &[(usize, u8)],
+    ) -> Result<(usize, [f64; 2]), Error> {
+        // gains not measured (no strong branching on the chosen column)
+        let none = [f64::NAN; 2];
+        match self.opts.branching {
+            Branching::FirstFractional => return Ok((frac[0], none)),
+            Branching::LastFractional => return Ok((*frac.last().unwrap(), none)),
+            Branching::MostFractional => {
+                return Ok((
+                    *frac
+                        .iter()
+                        .min_by(|&&a, &&b| {
+                            let fa = (x[a] - x[a].floor() - 0.5).abs();
+                            let fb = (x[b] - x[b].floor() - 0.5).abs();
+                            fa.total_cmp(&fb)
+                        })
+                        .unwrap(),
+                    none,
+                ));
+            }
+            Branching::Pseudocost => {}
+        }
+        let hw = *HYBRID_W;
+        let (mut scored, avg_s): (Vec<(usize, f64, bool, f64)>, f64) = {
+            let pc = self.sh.pc.lock().unwrap();
+            let avg_s = pc.avg_score();
+            let scored = frac
+                .iter()
+                .map(|&j| {
+                    let f = x[j] - x[j].floor();
+                    let s = branch_score(f * pc.value(j, false), (1.0 - f) * pc.value(j, true));
+                    let ex = pc.hybrid_extra(j, &hw, self.n);
+                    (j, s, pc.reliable(j), ex)
+                })
+                .collect();
+            (scored, avg_s)
+        };
+        // hybrid score: normalized pseudocost (or strong-branching) score
+        // plus the conflict, inference and cutoff components
+        let hyb = |ex: f64, s: f64| if s.is_finite() { s / (s + avg_s) + ex } else { 2.0 + ex };
+        for c in &mut scored {
+            c.1 = hyb(c.3, c.1);
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut best = scored[0].0;
+        let mut best_score = scored.iter().filter(|c| c.2).map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+        if best_score > f64::NEG_INFINITY {
+            best = scored.iter().find(|c| c.2 && c.1 == best_score).unwrap().0;
+        }
+        let mut best_gains = none;
+        // strong branching on the most promising unreliable candidates, with
+        // look-ahead and an iteration limit relative to the average node LP
+        let nodes = self.sh.nodes.load(AO::Relaxed).max(1);
+        let avg = self.sh.iterations.load(AO::Relaxed) / nodes;
+        let sb_iters = (2 * avg).clamp(10, 500);
+        // Strong branching within the regular LP work plus a problem-size-scaled
+        // offset (cf. SCIP's iteration quotient): over budget, pseudocosts decide alone.
+        let sb_total = self.sh.sb_iters.load(AO::Relaxed) as f64;
+        let lp_total = self.sh.iterations.load(AO::Relaxed) as f64 - sb_total;
+        let sb_offset = SB_WORK_OFFSET.max(50.0 * self.m as f64);
+        let over_budget = sb_total > SB_WORK_QUOT * lp_total + sb_offset;
+        let mut evaluated = 0;
+        let mut since_improve = 0;
+        let mut sb_fixed = false;
+        let mut plb = vec![0.0; self.n];
+        let mut pub_ = vec![0.0; self.n];
+        for &(j, _, reliable, ex) in &scored {
+            if reliable || over_budget || evaluated >= SB_CANDIDATES || since_improve >= SB_LOOKAHEAD || self.timed_out() {
+                continue;
+            }
+            evaluated += 1;
+            since_improve += 1;
+            let f = x[j] - x[j].floor();
+            let mut gains = [0.0f64; 2];
+            let mut lb_gains = [0.0f64; 2];
+            for (k, up) in [false, true].into_iter().enumerate() {
+                plb.copy_from_slice(lb);
+                pub_.copy_from_slice(ub);
+                let child_b = if up {
+                    let b = x[j].ceil();
+                    plb[j] = b;
+                    b
+                } else {
+                    let b = x[j].floor();
+                    pub_[j] = b;
+                    b
+                };
+                // Fast incremental domain propagation on the tentative branch before
+                // spending simplex iterations. Pass the node's committed `branch_path`
+                // (without the uncommitted probe `j`) so any fixing derived here stays
+                // valid for sibling probes and descendants without breaking orbital stabilizers.
+                let mut sb_t = Trail::default();
+                sb_t.reset(self.n);
+                sb_t.push(j, !up, child_b, Reason::Decision);
+                let mut ix = std::mem::take(&mut self.ix);
+                let prop_ok = self.propagate_ev_from(&mut ix, &mut sb_t, 0, branch_path, &mut plb, &mut pub_, false).is_ok();
+                self.ix = ix;
+                if !prop_ok {
+                    gains[k] = f64::INFINITY;
+                    lb_gains[k] = f64::INFINITY;
+                    continue;
+                }
+                let r = self.lp(&plb, &pub_, Some(basis), Some(sb_iters));
+                if let Ok(r) = &r {
+                    self.sh.sb_iters.fetch_add(r.iterations, AO::Relaxed);
+                    // Learn globally valid Farkas conflicts from infeasible strong-branching
+                    // LPs when no extra bounds beyond the branch decision were tightened.
+                    if !sb_fixed
+                        && !self.trail.last.is_empty()
+                        && sb_t.ent.len() == 1
+                        && r.status == LpStatus::Infeasible
+                        && let Some(rho) = self.eng.farkas_ray().map(ToOwned::to_owned)
+                    {
+                        let prev_lvl = self.trail.cur_level;
+                        self.trail.cur_level = self.trail.ent.len();
+                        self.trail.push(j, !up, child_b, Reason::Decision);
+                        self.learn_infeasible(&rho, &plb, &pub_);
+                        self.trail.pop();
+                        self.trail.cur_level = prev_lvl;
+                    }
+                }
+                // a failed strong-branching LP just provides no information
+                let Ok(r) = r else {
+                    gains[k] = 0.0;
+                    lb_gains[k] = 0.0;
+                    continue;
+                };
+                gains[k] = match r.status {
+                    LpStatus::Infeasible | LpStatus::Cutoff => f64::INFINITY,
+                    _ => (r.obj - z).max(0.0),
+                };
+                lb_gains[k] = match r.status {
+                    LpStatus::Infeasible | LpStatus::Cutoff => f64::INFINITY,
+                    LpStatus::Optimal => (r.obj - z).max(0.0),
+                    LpStatus::IterationLimit if self.eng.is_dual_feasible() => (r.obj - z).max(0.0),
+                    _ => 0.0,
+                };
+                let dist = if up { 1.0 - f } else { f };
+                if gains[k].is_finite() {
+                    self.record_pc(j, up, dist, gains[k]);
+                }
+            }
+            // a direction that is infeasible or cut off can be excluded at once
+            match (lb_gains[0].is_infinite(), lb_gains[1].is_infinite()) {
+                (true, true) => return Ok((j, lb_gains)), // both children will be pruned
+                (true, false) => {
+                    lb[j] = x[j].ceil();
+                    sb_fixed = true;
+                }
+                (false, true) => {
+                    ub[j] = x[j].floor();
+                    sb_fixed = true;
+                }
+                _ => {}
+            }
+            let s = hyb(ex, branch_score(gains[0], gains[1]));
+            if s > best_score {
+                best_score = s;
+                best = j;
+                best_gains = lb_gains;
+                since_improve = 0;
+            }
+        }
+        // Only optimal/infeasible/cutoff strong-branching results give proven
+        // child lower bounds.
+        Ok((best, if best_gains.iter().any(|g| *g > 0.0) { best_gains } else { none }))
+    }
+
+    // ----- cuts at tree nodes ----------------------------------------------------------
+
+    /// Make the engine's LP the model rows plus the pool cuts `ids` (rebuilds
+    /// the engine; the caller passes a matching basis to the next solve).
+    pub(super) fn set_active(&mut self, ids: std::sync::Arc<Vec<CutRef>>) {
+        self.set_active_with_weights(ids, None);
+    }
+
+    pub(super) fn set_active_with_weights(&mut self, ids: std::sync::Arc<Vec<CutRef>>, seed_w: Option<Vec<f64>>) {
+        let same = std::sync::Arc::ptr_eq(&ids, &self.active)
+            || (ids.len() == self.active.len() && ids.iter().zip(self.active.iter()).all(|(a, b)| a.id == b.id));
+        if same {
+            self.active = ids;
+            return;
+        }
+        let rows = ids.iter().map(|c| (&c.idx[..], &c.val[..], c.lo, f64::INFINITY));
+        let data = std::sync::Arc::new(LpData::with_rows(self.c.data, rows));
+        self.eng = Engine::new_for_mip(data.clone(), self.c.params, LuFactor::new(), seed_w);
+        self.cur = data;
+        self.slack_age = vec![0; ids.len()];
+        self.active = ids;
+    }
+
+    /// Whether to separate at this node.
+    pub(super) fn want_node_cuts(&mut self, depth: usize) -> bool {
+        let cfg = self.cut_cfg;
+        if self.sep.is_none() || depth == 0 {
+            return false;
+        }
+        if !(depth <= cfg.depth || (cfg.freq > 0 && self.local_nodes.is_multiple_of(cfg.freq))) {
+            return false;
+        }
+        if self.sep_time > cfg.time_frac * self.start.elapsed().as_secs_f64() {
+            return false;
+        }
+        // Adaptive: once there is some history, separate only while a cut
+        // pass gains about as much bound as a branching does (pseudocosts),
+        // with an occasional probe to notice when that changes.
+        let (calls, avg_gain) = *self.sh.cut_gain.lock().unwrap();
+        if calls >= 10 {
+            let Some(est) = self.sh.pc.lock().unwrap().avg_branch_gain() else {
+                return true;
+            };
+            if avg_gain < cfg.gain_ratio * est {
+                self.cut_skipped += 1;
+                return self.cut_skipped.is_multiple_of(64);
+            }
+        }
+        true
+    }
+
+    /// Record the bound gain of a cut pass.
+    pub(super) fn record_cut_gain(&mut self, gain: f64) {
+        let mut g = self.sh.cut_gain.lock().unwrap();
+        g.0 += 1;
+        let a = 1.0 / (g.0.min(20) as f64);
+        g.1 += a * (gain - g.1);
+    }
+
+    /// Basis for the LP with cut rows `keep` (indices into the current
+    /// active list) followed by `added` new rows with basic slacks, from a
+    /// basis `stat` of the current LP. Dropped rows must be basic.
+    pub(super) fn remap_basis<T: Copy>(&self, stat: &[T], keep: &[usize], added: usize, fill: T) -> Vec<T> {
+        let m = self.m;
+        let cm = self.cur.m;
+        let mut b = Vec::with_capacity(m + keep.len() + added + self.n);
+        b.extend_from_slice(&stat[..m]);
+        b.extend(keep.iter().map(|&k| stat[m + k]));
+        b.extend(std::iter::repeat_n(fill, added));
+        b.extend_from_slice(&stat[cm..]);
+        b
+    }
+
+    /// Switch to the LP with the kept cut rows `keep` plus `added` (new rows,
+    /// basic slacks), carrying the DSE weights over to the new engine.
+    pub(super) fn switch_cuts(&mut self, keep: &[usize], added: Vec<CutRef>) {
+        let w = self.eng.weights_by_var();
+        let w = self.remap_basis(&w, keep, added.len(), 1.0);
+        let ages: Vec<u16> = keep.iter().map(|&k| self.slack_age[k]).chain(std::iter::repeat_n(0, added.len())).collect();
+        let mut ids: Vec<CutRef> = keep.iter().map(|&k| self.active[k].clone()).collect();
+        ids.extend(added);
+        self.set_active_with_weights(std::sync::Arc::new(ids), Some(w));
+        self.slack_age = ages;
+    }
+
+    /// Cut rounds at a node: violated pool cuts and newly separated globally
+    /// valid cuts enter the LP (cuts that stayed slack leave it), and the LP
+    /// is re-solved. Returns the final LP result, which belongs to the
+    /// (possibly changed) active cut set.
+    pub(super) fn node_cuts(&mut self, lb: &[f64], ub: &[f64], mut r: LpResult) -> Result<LpResult, Error> {
+        let t0 = Instant::now();
+        self.sh.sep_calls.fetch_add(1, AO::Relaxed);
+        let cfg = self.cut_cfg;
+        let n = self.n;
+        for _ in 0..cfg.rounds {
+            if self.timed_out() {
+                break;
+            }
+            let cm = self.cur.m;
+            let x = &r.x[cm..];
+            let mut cands = {
+                let in_lp: std::collections::HashSet<u32> = self.active.iter().map(|c| c.id).collect();
+                let pool = self.sh.cut_pool.read().unwrap();
+                pool.select_violated(x, &in_lp, *NODE_CUT_MIN_EFFICACY)
+            };
+            let sep = self.c.sep.as_ref().unwrap();
+            let (lbm, ubm) = {
+                let b = self.sh.bounds.read().unwrap();
+                let s = &self.data.col_scale;
+                ((0..n).map(|j| b.0[j] * s[j]).collect::<Vec<f64>>(), (0..n).map(|j| b.1[j] * s[j]).collect::<Vec<f64>>())
+            };
+            let xm: Vec<f64> = (0..n).map(|j| x[j] * self.data.col_scale[j]).collect();
+            let mut new = self::cuts::separate_global(sep, self.sep_round, &self.is_int, &xm, self.model, self.m0, &lbm, &ubm);
+            if let Some(s) = self.sym {
+                new.extend(s.separate_cuts(&xm));
+            }
+            self.sep_round += 1;
+            // GMI from the node tableau, complemented with global bounds
+            let nt = cm + n;
+            if cfg.gmi && (0..nt).all(|k| self.eng.status(k) == r.stat[k]) {
+                let cur = self.cur.clone();
+                let mut clb = cur.lb.clone();
+                let mut cub = cur.ub.clone();
+                {
+                    let b = self.sh.bounds.read().unwrap();
+                    clb[cm..].copy_from_slice(&b.0);
+                    cub[cm..].copy_from_slice(&b.1);
+                }
+                new.extend(self::cuts::gmi_from_engine(&mut self.eng, &cur, &clb, &cub, &self.c.is_int, &xm, 100));
+            }
+            let obj_vec: Vec<f64> = self.model.cols.iter().map(|c| c.obj).collect();
+            let inc_dir: Option<Vec<f64>> = self
+                .sh
+                .incumbent
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|inc| (0..n).map(|j| inc[j] * self.data.col_scale[j] - xm[j]).collect());
+            let new = self::cuts::select(
+                new,
+                n,
+                self.model.num_nonzeros(),
+                cfg.max_add,
+                &obj_vec,
+                &self.is_int,
+                inc_dir.as_deref(),
+                0.95,
+            );
+            self.sh.sep_rounds.fetch_add(1, AO::Relaxed);
+            // the best pool cuts and new cuts enter the LP (and new ones the pool)
+            cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+            cands.truncate(cfg.max_add);
+            if !new.is_empty() {
+                let mut pool = self.sh.cut_pool.write().unwrap();
+                let worst = if cands.len() >= cfg.max_add { cands.last().unwrap().0 } else { 0.0 };
+                for c in &new {
+                    if c.efficacy <= worst {
+                        continue;
+                    }
+                    if let Some(pc) = pool.add(c, &self.data.col_scale) {
+                        let e = pc.efficacy(x);
+                        if e > *NODE_CUT_MIN_EFFICACY {
+                            cands.push((e, pc));
+                        }
+                    }
+                }
+                cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+                cands.truncate(cfg.max_add);
+            }
+            // new LP: the old cuts that are binding, then the new ones, at
+            // most `max_active` in all
+            let keep: Vec<usize> = (0..self.active.len())
+                .filter(|&k| r.stat[self.m + k] != St::Basic || (!cfg.drop_slack && self.slack_age[k] < cfg.age))
+                .collect();
+            let max_active = cfg.max_active.max(self.m * cfg.max_active_pct / 100);
+            cands.truncate(max_active.saturating_sub(keep.len()));
+            if cands.is_empty() {
+                break;
+            }
+            self.sh.sep_added.fetch_add(cands.len() as u64, AO::Relaxed);
+            let basis = self.remap_basis(&r.stat, &keep, cands.len(), St::Basic);
+            let (old_ids, old_ages) = (self.active.clone(), self.slack_age.clone());
+            let ids_added = cands.len();
+            self.switch_cuts(&keep, cands.into_iter().map(|c| c.1).collect());
+            let r2 = match self.lp(lb, ub, Some(&basis), None) {
+                Ok(r2) => r2,
+                Err(_) => {
+                    // numerical trouble: go back to the LP we had
+                    self.set_active(old_ids);
+                    self.slack_age = old_ages;
+                    break;
+                }
+            };
+            self.sh.sep_iters.fetch_add(r2.iterations, AO::Relaxed);
+            if std::env::var_os("FEASIBLE_NODE_CUT_DEBUG").is_some() {
+                eprintln!(
+                    "node cut round: +{} cuts, {} rows, {} its, {:?}, obj {:.6e} -> {:.6e}",
+                    ids_added, self.cur.m, r2.iterations, r2.status, r.obj, r2.obj
+                );
+            }
+            if r2.status != LpStatus::Optimal {
+                self.sep_time += t0.elapsed().as_secs_f64();
+                return Ok(r2);
+            }
+            let gain = r2.obj - r.obj;
+            r = r2;
+            if gain <= 1e-6 * (1.0 + r.obj.abs()) || self.fractional(&r.x[self.cur.m..]).is_empty() {
+                break;
+            }
+        }
+        self.sep_time += t0.elapsed().as_secs_f64();
+        self.sh.sep_nanos.fetch_add(t0.elapsed().as_nanos() as u64, AO::Relaxed);
+        Ok(r)
+    }
+
+    /// Age the active cuts by the final LP of a node and drop the ones that
+    /// stayed slack too long (if there are enough of them to be worth a
+    /// rebuild). Returns the basis for the new LP if the cut set changed.
+    pub(super) fn age_cuts(&mut self, stat: &[St]) -> Option<Vec<St>> {
+        if self.active.is_empty() {
+            return None;
+        }
+        let m = self.m;
+        let mut old = 0;
+        for k in 0..self.active.len() {
+            if stat[m + k] == St::Basic {
+                self.slack_age[k] = self.slack_age[k].saturating_add(1);
+                if self.slack_age[k] >= self.cut_cfg.age {
+                    old += 1;
+                }
+            } else {
+                self.slack_age[k] = 0;
+            }
+        }
+        if old == 0 || old < self.cut_cfg.drop_min.min(self.active.len() / 4 + 1) {
+            return None;
+        }
+        let keep: Vec<usize> =
+            (0..self.active.len()).filter(|&k| stat[m + k] != St::Basic || self.slack_age[k] < self.cut_cfg.age).collect();
+        let basis = self.remap_basis(stat, &keep, 0, St::Basic);
+        self.switch_cuts(&keep, Vec::new());
+        Some(basis)
+    }
+
+    // ----- main loop ----------------------------------------------------------------
+
+    /// Take a node from the shared pool, waiting while other workers may
+    /// still produce nodes. Returns `None` when the search is over.
+    pub(super) fn acquire(&self) -> Option<Node> {
+        let mut p = self.sh.pool.lock().unwrap();
+        loop {
+            if p.done || self.sh.stopping.load(AO::Relaxed) {
+                return None;
+            }
+            let cutoff = self.z_inc() - self.prune_tol();
+            while let Some(n) = p.pop() {
+                if n.bound >= cutoff {
+                    self.ev(Ev::PrunePop);
+                    if !p.depth_first {
+                        // Min-heap ordered by bound: every remaining node is also pruned.
+                        p.heap.clear();
+                        break;
+                    }
+                    continue;
+                }
+                p.active += 1;
+                return Some(n);
+            }
+            if p.active == 0 {
+                p.done = true;
+                self.sh.finished.store(true, AO::SeqCst);
+                self.sh.cv.notify_all();
+                return None;
+            }
+            p = self.sh.cv.wait_timeout(p, Duration::from_millis(5)).unwrap().0;
+        }
+    }
+
+    /// This worker no longer holds a node.
+    pub(super) fn release(&self, give_back: Option<Node>) {
+        let mut p = self.sh.pool.lock().unwrap();
+        if let Some(n) = give_back {
+            p.push(n);
+        }
+        p.active -= 1;
+        if p.active == 0 && p.len() == 0 {
+            p.done = true;
+            self.sh.finished.store(true, AO::SeqCst);
+        }
+        self.sh.cv.notify_all();
+    }
+
+    pub(super) fn push(&self, n: Node) {
+        self.sh.pool.lock().unwrap().push(n);
+        self.sh.cv.notify_one();
+    }
+
+    pub(super) fn run(&mut self) {
+        let workers = self.sh.held.len();
+        if self.opts.internal.heuristic_depth == 0 && !self.has_incumbent() {
+            if self.id == 1 || (workers >= 4 && self.id == 2) {
+                self.run_fj(2.0);
+            } else if workers == 1 && (self.n >= 30 || self.m >= 30) {
+                self.run_fj(0.15);
+            }
+        }
+        let mut lb = vec![0.0; self.n];
+        let mut ub = vec![0.0; self.n];
+        let mut next: Option<Node> = None;
+        let mut plunge_len = 0usize;
+        loop {
+            if self.sh.stopping.load(AO::Relaxed) {
+                if let Some(nd) = next.take() {
+                    self.release(Some(nd));
+                }
+                break;
+            }
+            if self.timed_out() {
+                self.sh.set_stop(Limit::Time);
+                continue;
+            }
+            let node = match next.take() {
+                Some(nd) => nd,
+                None => {
+                    plunge_len = 0;
+                    match self.acquire() {
+                        Some(nd) => nd,
+                        None => break,
+                    }
+                }
+            };
+            self.sh.held[self.id].store(node.bound.to_bits(), AO::Relaxed);
+            self.heartbeat();
+            match self.process(node, &mut lb, &mut ub) {
+                Ok(Some(child)) => {
+                    plunge_len += 1;
+                    // In parallel hybrid search, worker 0 periodically returns to the
+                    // best-bound pool to drive the global dual bound while siblings plunge.
+                    if workers >= 2 && self.id == 0 && self.opts.node_selection == NodeSelection::Hybrid && plunge_len >= 8 {
+                        self.sh.held[self.id].store(f64::INFINITY.to_bits(), AO::Relaxed);
+                        self.release(Some(child));
+                    } else {
+                        next = Some(child);
+                    }
+                }
+                Ok(None) => {
+                    self.sh.held[self.id].store(f64::INFINITY.to_bits(), AO::Relaxed);
+                    self.release(None)
+                }
+                Err(e) => {
+                    self.sh.set_early(Err(e));
+                    self.release(None);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Process one node; returns the child to continue with (plunging).
+    pub(super) fn process(&mut self, node: Node, lb: &mut [f64], ub: &mut [f64]) -> Result<Option<Node>, Error> {
+        if node.bound >= self.z_inc() - self.prune_tol() {
+            self.ev(Ev::PrunePop);
+            return Ok(None);
+        }
+        if self.opts.node_limit.is_some_and(|l| self.sh.nodes.load(AO::Relaxed) >= l) {
+            self.push(node);
+            self.sh.set_stop(Limit::Nodes);
+            return Ok(None);
+        }
+        let nodes = self.sh.nodes.fetch_add(1, AO::Relaxed) + 1;
+        self.local_nodes += 1;
+        let is_root = node.depth == 0;
+
+        // node bounds: global bounds intersected with the branching changes
+        {
+            let b = self.sh.bounds.read().unwrap();
+            lb.copy_from_slice(&b.0);
+            ub.copy_from_slice(&b.1);
+        }
+        let mut empty = false;
+        let has_dyn_sym = self.sym.is_some_and(|s| s.has_dynamic());
+        let mut branch_path: Vec<(usize, u8)> = Vec::new();
+        let mut path = node.changes.as_deref();
+        while let Some(p) = path {
+            let (j, l, u) = p.bound;
+            lb[j] = lb[j].max(l);
+            ub[j] = ub[j].min(u);
+            empty |= lb[j] > ub[j];
+            if has_dyn_sym && p.kind != 3 {
+                branch_path.push((j, p.kind));
+            }
+            path = p.parent.as_deref();
+        }
+        if !branch_path.is_empty() {
+            branch_path.reverse();
+        }
+        let feasible = !empty && {
+            let mut t = std::mem::take(&mut self.trail);
+            self.start_trail(&mut t, lb, ub, node.branch.map(|(j, up, _, _)| (j, up)));
+            let mut ix = std::mem::take(&mut self.ix);
+            ix.sync(self.n, &self.sh.conflicts, &self.sh.clauses);
+            let res = self.propagate_ev(&mut ix, &mut t, &branch_path, lb, ub, is_root);
+            self.ix = ix;
+            let ok = match res {
+                Ok(()) => true,
+                Err(init) => {
+                    if *CONFLICT_ANALYSIS
+                        && !is_root
+                        && let Some(c) = init.and_then(|init| self.analyze(&t, &init, self.max_clause_len()))
+                    {
+                        self.add_clause(c);
+                    }
+                    false
+                }
+            };
+            if is_root && ok {
+                // root propagation is globally valid
+                let mut b = self.sh.bounds.write().unwrap();
+                for j in 0..self.n {
+                    b.0[j] = b.0[j].max(lb[j]);
+                    b.1[j] = b.1[j].min(ub[j]);
+                }
+                t.reset(self.n);
+            }
+            self.trail = t;
+            ok
+        };
+        let ntight = if feasible { self.count_tight(lb, ub) } else { 0 };
+        if let Some((j, up, _, _)) = node.branch {
+            let k = if feasible { ntight.saturating_sub(node.ntight + 1) as f64 } else { 0.0 };
+            self.sh.pc.lock().unwrap().record_inference(j, up, k, !feasible);
+        }
+        if !feasible {
+            self.ev(Ev::PruneProp);
+            if is_root {
+                self.sh.set_early(Ok(Outcome::Infeasible));
+            }
+            return Ok(None);
+        }
+
+        // The node basis belongs to the LP with the node's cuts. When the
+        // engine has to be rebuilt for them anyway, cuts that were slack at
+        // the parent are left out (removing basic rows keeps the basis valid).
+        let mut nbasis: Option<Vec<St>> = None;
+        if let Some(b) = node.basis.as_deref() {
+            let k = node.cuts.len();
+            let same = std::sync::Arc::ptr_eq(&node.cuts, &self.active)
+                || (k == self.active.len() && node.cuts.iter().zip(self.active.iter()).all(|(a, c)| a.id == c.id));
+            let m = self.m;
+            let keep: Vec<usize> = (0..k).filter(|&i| b[m + i] != St::Basic).collect();
+            if !same && keep.len() < k && self.cut_cfg.drop_on_jump {
+                let ids: Vec<CutRef> = keep.iter().map(|&i| node.cuts[i].clone()).collect();
+                let mut nb = b[..m].to_vec();
+                nb.extend(keep.iter().map(|&i| b[m + i]));
+                nb.extend_from_slice(&b[m + k..]);
+                self.set_active(std::sync::Arc::new(ids));
+                nbasis = Some(nb);
+            } else {
+                self.set_active(node.cuts.clone());
+            }
+        }
+        let start_basis = nbasis.as_deref().or(node.basis.as_deref().map(|b| b.as_slice()));
+        let mut r = match self.lp(lb, ub, start_basis, None) {
+            Ok(r) => r,
+            Err(e) => {
+                // The node LP failed numerically. Keep the search complete by
+                // splitting the widest integer domain without LP information.
+                let Some(&j) = self.int_cols.iter().filter(|&&j| lb[j] < ub[j]).max_by(|&&a, &&b| {
+                    let wa = (ub[a] - lb[a]).min(1e9);
+                    let wb = (ub[b] - lb[b]).min(1e9);
+                    wa.total_cmp(&wb)
+                }) else {
+                    return Err(e);
+                };
+                let mid = if ub[j].is_finite() && lb[j].is_finite() {
+                    ((lb[j] + ub[j]) / 2.0).floor()
+                } else if lb[j].is_finite() {
+                    lb[j]
+                } else {
+                    ub[j] - 1.0
+                };
+                let ids = [self.new_id(), self.new_id()];
+                self.record_split(TreeSplit { node: node.id, col: j, k: mid, down: ids[0], up: ids[1] });
+                for (bound, id) in [(j, f64::NEG_INFINITY, mid), (j, mid + 1.0, f64::INFINITY)].into_iter().zip(ids) {
+                    self.push(Node {
+                        id,
+                        changes: Some(std::sync::Arc::new(Path { bound, kind: 0, parent: node.changes.clone() })),
+                        basis: None,
+                        cuts: node.cuts.clone(),
+                        bound: node.bound,
+                        depth: node.depth + 1,
+                        branch: None,
+                        ntight: 0,
+                    });
+                }
+                return Ok(None);
+            }
+        };
+        if let Some((j, up, dist, parent_z)) = node.branch
+            && r.status == LpStatus::Optimal
+        {
+            self.record_pc(j, up, dist, r.obj - parent_z);
+        }
+        let mut cut_pass = false;
+        loop {
+            match r.status {
+                LpStatus::TimeLimit => {
+                    self.push(node);
+                    self.sh.set_stop(Limit::Time);
+                    return Ok(None);
+                }
+                LpStatus::IterationLimit => {
+                    self.push(node);
+                    self.sh.set_stop(Limit::Iterations);
+                    return Ok(None);
+                }
+                LpStatus::Unbounded if is_root => {
+                    self.sh.set_early(Ok(Outcome::Unbounded));
+                    return Ok(None);
+                }
+                LpStatus::Infeasible if is_root => {
+                    self.sh.set_early(Ok(Outcome::Infeasible));
+                    return Ok(None);
+                }
+                LpStatus::Optimal => {}
+                LpStatus::Infeasible => {
+                    self.ev(Ev::PruneLpInf);
+                    self.record_cutoff(&node);
+                    if let Some(rho) = self.eng.farkas_ray().map(ToOwned::to_owned) {
+                        self.learn_infeasible(&rho, lb, ub);
+                    }
+                    return Ok(None);
+                }
+                LpStatus::Cutoff => {
+                    self.ev(Ev::PruneLpCutoff);
+                    self.record_cutoff(&node);
+                    self.learn_cutoff(&r, lb, ub);
+                    return Ok(None);
+                }
+                _ => return Ok(None),
+            }
+            // cut rounds (once per node; the result goes through the checks above)
+            if !cut_pass
+                && self.want_node_cuts(node.depth)
+                && !self.fractional(&r.x[self.cur.m..]).is_empty()
+                && r.obj < self.cutoff()
+            {
+                cut_pass = true;
+                let z0 = r.obj;
+                r = self.node_cuts(lb, ub, r)?;
+                let gain = match r.status {
+                    LpStatus::Optimal => r.obj - z0,
+                    // pruned: count the whole gap to the incumbent
+                    LpStatus::Infeasible | LpStatus::Cutoff => (self.cutoff() - z0).clamp(0.0, 1e3 * (1.0 + z0.abs())),
+                    _ => 0.0,
+                };
+                self.record_cut_gain(gain.max(0.0));
+                continue;
+            }
+            break;
+        }
+
+        let mut z = r.obj;
+        if self.obj_integral {
+            z = (z - 1e-6 * (1.0 + z.abs())).ceil();
+        }
+        if z >= self.z_inc() - self.prune_tol() {
+            self.ev(Ev::PruneBound);
+            self.learn_cutoff(&r, lb, ub);
+            return Ok(None);
+        }
+        let cm = self.cur.m;
+        let x = &r.x[cm..];
+        if is_root {
+            *self.sh.root.lock().unwrap() = Some((r.obj, x.to_vec(), r.d[cm..].to_vec(), r.stat[cm..].to_vec()));
+            self.sh.held[self.id].store(r.obj.to_bits(), AO::Relaxed);
+            self.report(crate::ProgressEvent::Root);
+            self.reduced_cost_fixing();
+            self.propagate_global();
+        }
+
+        let frac = self.fractional(x);
+        if frac.is_empty() {
+            self.try_incumbent(x);
+            return Ok(None);
+        }
+        self.simple_rounding(x, &frac);
+        let periodic = (self.id == 0 && self.local_nodes.is_multiple_of(100)) || (self.id == 1 && self.local_nodes % 150 == 75);
+        if is_root || periodic {
+            // heuristics are best effort: numerical failures just end them
+            let mode = if is_root {
+                DiveMode::Fractional
+            } else {
+                match ((self.local_nodes / 50) + self.id as u64) % 3 {
+                    0 => DiveMode::Fractional,
+                    1 => DiveMode::CoefficientLock,
+                    _ => DiveMode::Pseudocost,
+                }
+            };
+            let _ = self.dive(lb, ub, &r.stat, x, mode);
+            if is_root {
+                if !self.has_incumbent() {
+                    let _ = self.dive(lb, ub, &r.stat, x, DiveMode::CoefficientLock);
+                }
+                let _ = self.rens(x, lb, ub);
+                if !self.has_incumbent() {
+                    let _ = self.feasibility_pump(lb, ub, &r.stat, x);
+                }
+            }
+        }
+        if self.has_incumbent() && (is_root || (self.id <= 1 && self.local_nodes.is_multiple_of(self.rins_interval))) {
+            if !self.run_alns(x).unwrap_or(false) {
+                self.rins_interval = (self.rins_interval * 2).min(10_000);
+            } else {
+                self.rins_interval = 200;
+                if self.opts.verbose {
+                    eprintln!("ALNS improved the incumbent");
+                }
+            }
+        }
+        // heuristics may have found an incumbent that prunes this node
+        if z >= self.z_inc() - self.prune_tol() {
+            return Ok(None);
+        }
+        // Restart: reduced-cost fixing (with improving incumbents) removed
+        // many integer columns, so presolve and cut again on the smaller
+        // problem. Checked at the root and periodically, at most once.
+        let check_restart = is_root || (self.id == 0 && self.local_nodes <= 2000 && self.local_nodes.is_multiple_of(1000));
+        if check_restart
+            && self.opts.internal.restart_depth < MAX_RESTARTS
+            && self.opts.internal.heuristic_depth == 0
+            && self.sym.is_none()
+        {
+            let fixed = {
+                let b = self.sh.bounds.read().unwrap();
+                self.int_cols.iter().filter(|&&j| b.0[j] == b.1[j]).count()
+            };
+            let newly = fixed.saturating_sub(self.sh.initially_fixed);
+            // (restarting costs presolve, cut rounds and a new root: only
+            // worth it when a substantial number of columns disappears)
+            if newly as f64 >= (0.1 * self.int_cols.len() as f64).max(10.0) {
+                if self.opts.verbose {
+                    eprintln!("root restart: {newly} of {} integer columns fixed", self.int_cols.len());
+                }
+                // Re-push this node with its proven LP bound `z` so `pool.min_bound()`
+                // stays valid if the restarted solve hits a limit without a better incumbent.
+                self.push(Node { bound: z, ..node });
+                self.sh.restart.store(true, AO::SeqCst);
+                self.sh.set_stop(Limit::Nodes);
+                return Ok(None);
+            }
+        }
+
+        // bound changes made at this node (reduced-cost tightening, strong
+        // branching fixings) are passed on to both children
+        let (lb0, ub0) = (lb.to_vec(), ub.to_vec());
+        if *NODE_RC && self.has_incumbent() && !self.node_rc_fixing(&r, lb, ub) {
+            self.ev(Ev::PruneBound);
+            return Ok(None);
+        }
+        let (j, sb_gains) = self.select_branch(&frac, x, lb, ub, &r.stat, z, &branch_path)?;
+        if z >= self.z_inc() - self.prune_tol() {
+            return Ok(None);
+        }
+        let mut changes = node.changes.clone();
+        if *PASS_FIXINGS {
+            for &k in &self.int_cols {
+                if lb[k] > lb0[k] || ub[k] < ub0[k] {
+                    let bound = (
+                        k,
+                        if lb[k] > lb0[k] { lb[k] } else { f64::NEG_INFINITY },
+                        if ub[k] < ub0[k] { ub[k] } else { f64::INFINITY },
+                    );
+                    changes = Some(std::sync::Arc::new(Path { bound, kind: 3, parent: changes }));
+                    self.ev(Ev::NodeFixings);
+                }
+            }
+        }
+        self.ev(Ev::Branched);
+        let v = x[j];
+        let f = v - v.floor();
+        let is_bin_j = self.data.lb[self.m + j] == 0.0 && self.data.ub[self.m + j] == 1.0 && v.floor() == 0.0 && v.ceil() == 1.0;
+        let stat = match self.age_cuts(&r.stat) {
+            Some(b) => b,
+            None => r.stat.clone(),
+        };
+        let large = self.sh.pool.lock().unwrap().len() > POOL_BASIS_LIMIT;
+        let basis = (!large).then(|| std::sync::Arc::new(stat));
+        let cuts = self.active.clone();
+        let child = |bound: (usize, f64, f64), up: bool, id: u64| {
+            let kind = if is_bin_j { if up { 2 } else { 1 } } else { 0 };
+            let changes = Some(std::sync::Arc::new(Path { bound, kind, parent: changes.clone() }));
+            let g = sb_gains[up as usize];
+            Node {
+                id,
+                changes,
+                basis: basis.clone(),
+                cuts: cuts.clone(),
+                bound: if g.is_nan() {
+                    z
+                } else if g.is_finite() {
+                    z + g
+                } else {
+                    f64::INFINITY
+                },
+                depth: node.depth + 1,
+                branch: Some((j, up, if up { 1.0 - f } else { f }, r.obj)),
+                ntight,
+            }
+        };
+        // On an LP plateau (strong branching moved the bound on neither
+        // side), branch on a whole partitioning row containing `j` instead
+        let tiny = 1e-9 * (1.0 + z.abs());
+        let flat_sb = sb_gains.iter().all(|g| g.is_finite() && g.abs() <= tiny);
+        // ... or the branching that created this node did not move it
+        let flat_parent = node.branch.is_some_and(|(_, _, _, parent)| r.obj - parent <= tiny);
+        let plateau = flat_sb || flat_parent;
+        let gub =
+            if plateau && self.opts.internal.tree.is_none() { self.plateau_split(j, x, lb, ub, *GUB_BRANCHING) } else { None };
+        let (first, second) = match gub {
+            Some((left, right)) => {
+                self.ev(Ev::GubBranched);
+                // each child sets one half of the row's free columns to zero
+                let side = |fix: &[usize]| {
+                    let mut ch = changes.clone();
+                    for &k in fix {
+                        ch = Some(std::sync::Arc::new(Path { bound: (k, f64::NEG_INFINITY, 0.0), kind: 0, parent: ch }));
+                    }
+                    Node {
+                        id: self.new_id(),
+                        changes: ch,
+                        basis: basis.clone(),
+                        cuts: cuts.clone(),
+                        bound: z,
+                        depth: node.depth + 1,
+                        branch: None,
+                        ntight,
+                    }
+                };
+                (side(&left), side(&right))
+            }
+            None => {
+                let ids = (self.new_id(), self.new_id());
+                self.record_split(TreeSplit { node: node.id, col: j, k: v.floor(), down: ids.0, up: ids.1 });
+                let down = child((j, f64::NEG_INFINITY, v.floor()), false, ids.0);
+                let up = child((j, v.ceil(), f64::INFINITY), true, ids.1);
+                if f > 0.5 { (up, down) } else { (down, up) }
+            }
+        };
+        if self.opts.verbose && nodes.is_multiple_of(1000) {
+            let (bound, open) = {
+                let p = self.sh.pool.lock().unwrap();
+                (p.min_bound().min(z), p.len())
+            };
+            eprintln!(
+                "{:>8} nodes {:>9} its: incumbent {:+.10e}  bound {:+.10e}  open {}  depth {} z {:+.6e} cuts {} ({:.2}s)",
+                nodes,
+                self.sh.iterations.load(AO::Relaxed),
+                self.to_user(self.z_inc()),
+                self.to_user(bound),
+                open,
+                node.depth,
+                self.to_user(z),
+                self.active.len(),
+                self.start.elapsed().as_secs_f64()
+            );
+        }
+        Ok(match self.opts.node_selection {
+            NodeSelection::BestBound => {
+                self.push(first);
+                self.push(second);
+                None
+            }
+            NodeSelection::DepthFirst => {
+                self.push(second);
+                Some(first)
+            }
+            NodeSelection::Hybrid => {
+                self.push(second);
+                static PLUNGE_Q: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| {
+                    std::env::var("XP_PLUNGE_Q").ok().and_then(|v| v.parse().ok()).unwrap_or(f64::INFINITY)
+                });
+                let q = *PLUNGE_Q;
+                let zi = self.z_inc();
+                if q.is_finite() && zi.is_finite() {
+                    let best = self.sh.pool.lock().unwrap().min_bound().min(first.bound);
+                    if first.bound - best > q * (zi - best) {
+                        self.push(first);
+                        return Ok(None);
+                    }
+                }
+                Some(first)
+            }
+        })
+    }
+}

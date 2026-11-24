@@ -6,3 +6,10 @@ cargo clippy --all-targets --all-features --quiet -- -D warnings || {
     echo "pre-push: clippy found problems (see above)" >&2
     exit 1
 }
+
+if command -v deslop-please >/dev/null 2>&1; then
+    deslop-please --all-features || {
+        echo "pre-push: deslop-please found architectural issues (see above)" >&2
+        exit 1
+    }
+fi

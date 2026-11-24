@@ -47,8 +47,7 @@ use super::basic::{
 };
 use super::dy::Dy;
 use super::verify;
-use crate::lpdata::LpData;
-use crate::simplex::{LpParams, LpResult, LpStatus, solve_lp};
+use crate::lp::{LpData, LpParams, LpResult, LpStatus, solve_lp};
 use crate::solution::{BasisStatus as St, Error, Limit};
 
 const MAX_ROUNDS: usize = 60;
