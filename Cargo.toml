@@ -18,7 +18,6 @@ exclude = [
     "/integrations",
     "/python",
     "/target-dev",
-    "/tools",
     "Highs.log",
     "/_typos.toml",
     "/deny.toml",
