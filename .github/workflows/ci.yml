@@ -8,9 +8,9 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**", "python/**"]
+    paths-ignore: ["**.md", "docs/**", "fuzz/**", "python/**"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "python/**"]
+    paths-ignore: ["**.md", "docs/**", "fuzz/**", "python/**"]
   workflow_dispatch:
 
 # One run per pull request (or per branch for pushes to main): a new commit

@@ -157,7 +157,7 @@ fn dot_col(data: &LpData, rho: &[f64], k: usize) -> f64 {
 }
 
 /// Row-wise copy of `-A` whose rows keep the entries of non-basic columns
-/// first (Hall & McKinnon 2005; the "partitioned" row matrix of HiGHS), so
+/// first (Hall & McKinnon 2005; partitioned row matrix), so
 /// that a row-wise PRICE touches only non-basic columns. Entry `t` of the
 /// column-wise matrix sits at position `pos[t]` of the row-wise one.
 #[derive(Default)]

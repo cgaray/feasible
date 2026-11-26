@@ -132,6 +132,8 @@ struct Ctx<'a> {
     sep: Option<self::cuts::SepData>,
     /// Number of rows of `model` that are not root cuts.
     m0: usize,
+    /// Simplex iterations already spent at the root (cuts + initial LP).
+    root_iterations: u64,
     cut_cfg: NodeCutCfg,
     /// A known good solution (internal space) that learned constraints are
     /// checked against (`FEASIBLE_DEBUG_SOLUTION=file` with "name value"
@@ -694,6 +696,7 @@ fn branch_and_bound(
         sym,
         sep,
         m0,
+        root_iterations,
         cut_cfg,
         debug_x: if opts.internal.heuristic_depth == 0 { load_debug_solution(opts, data) } else { None },
     };
@@ -731,7 +734,7 @@ fn branch_and_bound(
                 .to_bits(),
         ),
         bounds: RwLock::new((glb, gub)),
-        pc: Mutex::new(Pc::new(n)),
+        pc: Mutex::new(Pc::new(n, sym.map(|s| s.orbit_of()))),
         root: Mutex::new(None),
         nodes: AtomicU64::new(0),
         iterations: AtomicU64::new(root_iterations),

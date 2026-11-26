@@ -140,6 +140,131 @@ fn propagate_lex(pairs: &[(usize, usize)], lb: &mut [f64], ub: &mut [f64]) -> Op
     Some(changed)
 }
 
+/// An orbitope component (`p` rows x `q` symmetric columns under `S_q`)
+/// handled dynamically via exact column-stabilizer orbital fixing along the
+/// branch-and-bound path (Ostrowski et al. 2011; van Doornmalen & Hojny 2025).
+///
+/// Unlike static row-order orbitopal fixing, this adapts to the search's
+/// actual branching order: whenever a binary entry `(r, c)` is branched down
+/// (`= 0`), every column `c'` in `c`'s current stabilizer cell gets
+/// `x[r, c'] = 0` in one step while keeping the cell intact; branching up
+/// (`= 1`) or branching on a non-binary entry in column `c` splits `c` off
+/// into a singleton cell while keeping the rest of its cell symmetric under
+/// the full symmetric subgroup.
+struct DynOrbitope {
+    q: usize,
+    rows: Vec<Vec<usize>>,
+    /// Sorted `(global_col, orbitope_col, Option<binary_row>)` for every moved
+    /// column in the orbitope matrix (binary and non-binary).
+    lookup: Vec<(usize, u32, Option<u32>)>,
+}
+
+impl DynOrbitope {
+    fn new(full_mat: &[Vec<usize>], bin_rows: Vec<Vec<usize>>) -> DynOrbitope {
+        let q = full_mat[0].len();
+        let mut bin_pos: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+        for (r, row) in bin_rows.iter().enumerate() {
+            for &j in row {
+                bin_pos.insert(j, r as u32);
+            }
+        }
+        let mut lookup: Vec<(usize, u32, Option<u32>)> = Vec::with_capacity(full_mat.len() * q);
+        for row in full_mat {
+            for (c, &j) in row.iter().enumerate() {
+                lookup.push((j, c as u32, bin_pos.get(&j).copied()));
+            }
+        }
+        lookup.sort_unstable_by_key(|&(j, _, _)| j);
+        DynOrbitope { q, rows: bin_rows, lookup }
+    }
+
+    fn partition(&self, branch_path: &[(usize, u8)]) -> (Vec<u32>, Vec<u32>) {
+        let mut cell = vec![0u32; self.q];
+        let mut cell_size = vec![self.q as u32];
+        for &(col, kind) in branch_path {
+            let Ok(idx) = self.lookup.binary_search_by_key(&col, |&(j, _, _)| j) else { continue };
+            let (_, c32, row_opt) = self.lookup[idx];
+            let c = c32 as usize;
+            let cid = cell[c] as usize;
+            if cell_size[cid] <= 1 {
+                continue;
+            }
+            if !matches!((row_opt, kind), (Some(_), 1)) {
+                cell_size[cid] -= 1;
+                cell[c] = cell_size.len() as u32;
+                cell_size.push(1);
+            }
+        }
+        (cell, cell_size)
+    }
+
+    fn fill_orbit_keys(
+        &self,
+        oid: usize,
+        branch_path: &[(usize, u8)],
+        out: &mut std::collections::HashMap<usize, (usize, u32, u32)>,
+    ) {
+        let (cell, cell_size) = self.partition(branch_path);
+        if !cell_size.iter().any(|&sz| sz > 1) {
+            return;
+        }
+        for (r, row) in self.rows.iter().enumerate() {
+            for (c, &j) in row.iter().enumerate() {
+                let cid = cell[c] as usize;
+                if cell_size[cid] > 1 {
+                    out.insert(j, (oid, r as u32, cid as u32));
+                }
+            }
+        }
+    }
+
+    fn propagate(&self, branch_path: &[(usize, u8)], lb: &mut [f64], ub: &mut [f64]) -> Option<bool> {
+        if branch_path.is_empty() || self.rows.is_empty() {
+            return Some(false);
+        }
+        if !branch_path.iter().any(|&(col, _)| self.lookup.binary_search_by_key(&col, |&(j, _, _)| j).is_ok()) {
+            return Some(false);
+        }
+        let mut cell = vec![0u32; self.q];
+        let mut cell_size = vec![self.q as u32];
+        let mut changed = false;
+        for &(col, kind) in branch_path {
+            let Ok(idx) = self.lookup.binary_search_by_key(&col, |&(j, _, _)| j) else { continue };
+            let (_, c32, row_opt) = self.lookup[idx];
+            let c = c32 as usize;
+            let cid = cell[c] as usize;
+            if cell_size[cid] <= 1 {
+                continue;
+            }
+            match (row_opt, kind) {
+                (Some(r), 1) => {
+                    // Binary down-branch (`x[r, c] = 0`, sibling `x[r, c] = 1`):
+                    // fix every symmetric column in `cid` to 0 in row `r`.
+                    let row = &self.rows[r as usize];
+                    for (c2, &j) in row.iter().enumerate() {
+                        if cell[c2] as usize == cid && ub[j] > 0.5 {
+                            if lb[j] > 0.5 {
+                                return None;
+                            }
+                            ub[j] = 0.0;
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {
+                    // Binary up-branch (`= 1`) or non-binary/GUB branch: split
+                    // column `c` into its own singleton cell; all other columns
+                    // in `cid` remain mutually symmetric.
+                    cell_size[cid] -= 1;
+                    cell[c] = cell_size.len() as u32;
+                    cell_size.push(1);
+                }
+            }
+        }
+        Some(changed)
+    }
+}
+
 /// A non-orbitope symmetry component handled dynamically via orbital fixing
 /// along the branch-and-bound path (Ostrowski et al. 2011; van Doornmalen &
 /// Hojny 2025). Its variable support is disjoint from all static orbitope and
@@ -457,6 +582,12 @@ pub(crate) struct Symmetry {
     lex: Vec<(Vec<(usize, usize)>, usize)>,
     /// Non-orbitope binary components handled via dynamic orbital fixing.
     dynamic: Vec<DynamicComp>,
+    /// Orbitope components handled via exact `S_q` dynamic orbital fixing.
+    dyn_orbitopes: Vec<DynOrbitope>,
+    /// Symmetry orbit id per column (`u32::MAX` for fixed columns), for
+    /// sharing pseudocost estimates across symmetric variables.
+    orbit_of: Vec<u32>,
+    num_orbits: usize,
     pub(crate) stats: SymStats,
 }
 
@@ -503,11 +634,15 @@ impl Symmetry {
             orbitope_matrices: Vec::new(),
             lex: Vec::new(),
             dynamic: Vec::new(),
+            dyn_orbitopes: Vec::new(),
+            orbit_of: vec![u32::MAX; n],
+            num_orbits: 0,
             stats: SymStats { aborted, ..SymStats::default() },
         };
         sym.analyze(model, deadline);
         sym.stats.time = t0.elapsed();
-        (!sym.packing.is_empty() || !sym.lex.is_empty() || !sym.dynamic.is_empty()).then_some(sym)
+        (!sym.packing.is_empty() || !sym.lex.is_empty() || !sym.dynamic.is_empty() || !sym.dyn_orbitopes.is_empty())
+            .then_some(sym)
     }
 
     /// Orbits, components, orbitopes and lexicographic constraints.
@@ -533,7 +668,11 @@ impl Symmetry {
             orbits.entry(r).or_default().push(j);
         }
         let orbits: Vec<Vec<usize>> = orbits.into_values().filter(|o| o.len() > 1).collect();
-        for o in &orbits {
+        self.num_orbits = orbits.len();
+        for (oid, o) in orbits.iter().enumerate() {
+            for &j in o {
+                self.orbit_of[j] = oid as u32;
+            }
             if is_binary(model, o[0]) {
                 self.stats.binary_orbits += 1;
                 self.stats.binary_moved += o.len();
@@ -558,6 +697,7 @@ impl Symmetry {
                 }
             }
         }
+        let n_comps = comps.len();
         for (gk, _) in comps.values() {
             // One lexicographic order per component: the binary rows of its
             // orbitope clusters row by row (packing rows first), then its
@@ -570,7 +710,7 @@ impl Symmetry {
             let mut has_orbitope = false;
             for (cg, x) in orbitope_clusters(gens, gk, deadline) {
                 self.orbitope_matrices.push(x.clone());
-                let bin: Vec<Vec<usize>> = x.into_iter().filter(|r| is_binary(model, r[0])).collect();
+                let bin: Vec<Vec<usize>> = x.iter().filter(|r| is_binary(model, r[0])).cloned().collect();
                 if bin.is_empty() {
                     continue;
                 }
@@ -581,6 +721,25 @@ impl Symmetry {
                 let q = bin[0].len();
                 let (packing, other): (Vec<Vec<usize>>, Vec<Vec<usize>>) =
                     bin.into_iter().partition(|r| is_packing(model, &rows, r));
+                let is_whole_comp = cg.len() == gk.len();
+                // Use exact S_q dynamic orbital fixing when static packing
+                // orbitopes + SCI cuts would be weak or rigid:
+                // 1) non-packing orbitopes with q >= 3 (avoids q-1 weak static lex chains),
+                // 2) multi-component symmetry (avoids static row-order clashes and SCI cut bloat),
+                // 3) mixed orbitopes where >20% of binary rows are non-packing (static packing
+                //    would discard those rows).
+                // A single predominantly-packing orbitope keeps static orbitopal fixing + SCI cuts.
+                let total_bin = packing.len() + other.len();
+                let use_dyn = is_whole_comp
+                    && ((packing.is_empty() && q >= 3) || (!packing.is_empty() && (n_comps > 1 || other.len() * 5 > total_bin)));
+                if use_dyn {
+                    let all_bin: Vec<Vec<usize>> = packing.iter().chain(&other).cloned().collect();
+                    let stat_rows = if packing.is_empty() { other.len() } else { packing.len() };
+                    self.stats.orbitopes.push((stat_rows, q, !packing.is_empty()));
+                    self.dyn_orbitopes.push(DynOrbitope::new(&x, all_bin));
+                    order.extend(packing.iter().chain(&other).flatten().copied());
+                    continue;
+                }
                 if !packing.is_empty() {
                     self.stats.orbitopes.push((packing.len(), q, true));
                     self.packing.push(packing.clone());
@@ -655,11 +814,26 @@ impl Symmetry {
             }
         }
         self.stats.lex_constraints = self.lex.len();
-        self.stats.dynamic_components = self.dynamic.len();
+        self.stats.dynamic_components = self.dynamic.len() + self.dyn_orbitopes.len();
+    }
+
+    /// For each column `j` currently in a dynamic orbitope stabilizer cell of
+    /// size > 1, return its equivalence key `(orbitope_idx, row_idx, cell_id)`
+    /// so strong branching can skip symmetric duplicate probes.
+    pub(crate) fn dyn_orbit_keys(&self, branch_path: &[(usize, u8)]) -> std::collections::HashMap<usize, (usize, u32, u32)> {
+        let mut out = std::collections::HashMap::new();
+        for (oid, orb) in self.dyn_orbitopes.iter().enumerate() {
+            orb.fill_orbit_keys(oid, branch_path, &mut out);
+        }
+        out
+    }
+
+    pub(crate) fn orbit_of(&self) -> (&[u32], usize) {
+        (&self.orbit_of, self.num_orbits)
     }
 
     pub(crate) fn has_dynamic(&self) -> bool {
-        !self.dynamic.is_empty()
+        !self.dynamic.is_empty() || !self.dyn_orbitopes.is_empty()
     }
 
     /// Propagate static symmetry handling constraints on integer bounds.
@@ -682,6 +856,9 @@ impl Symmetry {
         if !branch_path.is_empty() {
             for comp in &self.dynamic {
                 changed |= propagate_dynamic(comp, branch_path, lb, ub)?;
+            }
+            for orb in &self.dyn_orbitopes {
+                changed |= orb.propagate(branch_path, lb, ub)?;
             }
         }
         Some(changed)

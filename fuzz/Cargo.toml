@@ -1,0 +1,36 @@
+[package]
+name = "feasible-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+feasible = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "parse_lp"
+path = "fuzz_targets/parse_lp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_mps"
+path = "fuzz_targets/parse_mps.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decompress_gzip"
+path = "fuzz_targets/decompress_gzip.rs"
+test = false
+doc = false
+bench = false

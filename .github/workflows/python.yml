@@ -1,0 +1,39 @@
+name: Python
+
+# Build and test the PyO3/maturin Python bindings when `python/**` changes
+# (or on manual dispatch).
+on:
+  push:
+    branches: [main]
+    paths: ["python/**"]
+  pull_request:
+    paths: ["python/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "python -> target"
+      - working-directory: python
+        run: |
+          python3 -m venv .venv
+          . .venv/bin/activate
+          pip install --upgrade pip maturin pytest numpy scipy
+          maturin develop --release
+          pytest -v

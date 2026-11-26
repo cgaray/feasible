@@ -346,13 +346,19 @@ pub(crate) struct Factor {
     /// Number of pivots replaced by [`HUGE_PIVOT`] in the last factorization.
     pub huge: usize,
     work: Vec<f64>,
+    threads: usize,
 }
 
 impl Factor {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(sym: Symbolic) -> Factor {
+        Factor::with_threads(sym, resolve_threads(0))
+    }
+
+    pub fn with_threads(sym: Symbolic, threads: usize) -> Factor {
         let nv = *sym.val_ptr.last().unwrap();
         let n = sym.n;
-        Factor { sym, val: vec![0.0; nv], huge: 0, work: vec![0.0; n] }
+        Factor { sym, val: vec![0.0; nv], huge: 0, work: vec![0.0; n], threads: threads.max(1) }
     }
 
     pub fn stats(&self) -> FactorStats {
@@ -419,7 +425,7 @@ impl Factor {
                 // and columns to consecutive columns)
                 tmp.clear();
                 tmp.resize(mr * q, 0.0);
-                gemm_nt_sub::<true>(lk, nrk, p, mr, p, q, nck, &mut tmp, mr);
+                gemm_nt_sub::<true>(lk, nrk, p, mr, p, q, nck, &mut tmp, mr, self.threads);
                 for c in 0..q {
                     let tc = rk[p + c] - f;
                     let dst = &mut block[tc * nr..(tc + 1) * nr];
@@ -437,7 +443,7 @@ impl Factor {
                 k = knext;
             }
             // dense factorization of the supernode
-            huge += factor_block(block, nr, nc, &diag0, pivot_tol);
+            huge += factor_block(block, nr, nc, &diag0, pivot_tol, self.threads);
             if nr > nc {
                 next_pos[s] = nc;
                 let t = sym.col_sn[rows[nc]];
@@ -508,7 +514,7 @@ impl Factor {
 
 /// Factor a supernode block (`nr x nc`, column-major) whose updates from
 /// other supernodes have been applied. Returns the number of replaced pivots.
-fn factor_block(block: &mut [f64], nr: usize, nc: usize, diag0: &[f64], tol: f64) -> usize {
+fn factor_block(block: &mut [f64], nr: usize, nc: usize, diag0: &[f64], tol: f64, nt: usize) -> usize {
     let mut huge = 0;
     let mut c0 = 0;
     while c0 < nc {
@@ -516,7 +522,7 @@ fn factor_block(block: &mut [f64], nr: usize, nc: usize, diag0: &[f64], tol: f64
         let w = c1 - c0;
         if c0 > 0 {
             let (left, right) = block.split_at_mut(c0 * nr);
-            gemm_nt_sub::<true>(left, nr, c0, nr - c0, c0, w, c0, &mut right[c0..], nr);
+            gemm_nt_sub::<true>(left, nr, c0, nr - c0, c0, w, c0, &mut right[c0..], nr, nt);
         }
         for j in c0..c1 {
             // update column j by panel columns c0..j
@@ -557,6 +563,7 @@ fn gemm_nt_sub<const LOWER: bool>(
     kd: usize,
     c: &mut [f64],
     ldc: usize,
+    nt: usize,
 ) {
     if mr == 0 || q == 0 || kd == 0 {
         return;
@@ -564,7 +571,6 @@ fn gemm_nt_sub<const LOWER: bool>(
     assert!(ar + mr <= lda && br + q <= lda && a.len() >= lda * kd);
     assert!(c.len() >= ldc * (q - 1) + mr);
     let flops = (mr as u64).saturating_mul(q as u64).saturating_mul(kd as u64);
-    let nt = threads();
     let par = if nt > 1 && flops >= 250_000 { gemm::Parallelism::Rayon(nt) } else { gemm::Parallelism::None };
     // SAFETY: bounds asserted above; `a` and `c` are disjoint slices.
     // lhs(i, k) = a[ar + i + k * lda] -> rs = 1, cs = lda
@@ -595,15 +601,14 @@ fn gemm_nt_sub<const LOWER: bool>(
     }
 }
 
-/// Worker threads for large dense updates.
-pub(crate) fn threads() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        if let Some(n) = std::env::var("FEASIBLE_IPM_THREADS").ok().and_then(|s| s.parse().ok()) {
-            return n;
-        }
-        std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4)
-    })
+/// Worker threads for large dense updates (`requested == 0` uses auto up to 4;
+/// `FEASIBLE_IPM_THREADS` overrides when set).
+pub(crate) fn resolve_threads(requested: usize) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(n) = *ENV.get_or_init(|| std::env::var("FEASIBLE_IPM_THREADS").ok().and_then(|s| s.parse().ok())) {
+        return n.max(1);
+    }
+    if requested == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4) } else { requested.clamp(1, 4) }
 }
 
 #[cfg(test)]
@@ -702,7 +707,7 @@ mod bench {
             for _ in 0..15 {
                 let t = std::time::Instant::now();
                 for _ in 0..reps {
-                    super::gemm_nt_sub::<false>(&a, lda, 0, mr, 5, q, kd, &mut c, mr);
+                    super::gemm_nt_sub::<false>(&a, lda, 0, mr, 5, q, kd, &mut c, mr, super::resolve_threads(0));
                 }
                 s = s.min(t.elapsed().as_secs_f64());
             }

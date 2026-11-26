@@ -139,6 +139,9 @@ impl<'a> Worker<'a> {
     }
 
     /// Choose the branching variable among the fractional ones.
+    /// Also returns any chronological binary decisions `(col, kind)` forced by
+    /// strong branching (where one child proved infeasible or cut off) so the
+    /// caller can attach them to the node's `Path` for dynamic orbital fixing.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn select_branch(
         &mut self,
@@ -149,12 +152,13 @@ impl<'a> Worker<'a> {
         basis: &[St],
         z: f64,
         branch_path: &[(usize, u8)],
-    ) -> Result<(usize, [f64; 2]), Error> {
+        rc_fixed: bool,
+    ) -> Result<(usize, [f64; 2], Vec<(usize, u8)>), Error> {
         // gains not measured (no strong branching on the chosen column)
         let none = [f64::NAN; 2];
         match self.opts.branching {
-            Branching::FirstFractional => return Ok((frac[0], none)),
-            Branching::LastFractional => return Ok((*frac.last().unwrap(), none)),
+            Branching::FirstFractional => return Ok((frac[0], none, Vec::new())),
+            Branching::LastFractional => return Ok((*frac.last().unwrap(), none, Vec::new())),
             Branching::MostFractional => {
                 return Ok((
                     *frac
@@ -166,6 +170,7 @@ impl<'a> Worker<'a> {
                         })
                         .unwrap(),
                     none,
+                    Vec::new(),
                 ));
             }
             Branching::Pseudocost => {}
@@ -192,35 +197,56 @@ impl<'a> Worker<'a> {
             c.1 = hyb(c.3, c.1);
         }
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut best = scored[0].0;
+        // Strong branching within the regular LP work plus a problem-size-scaled
+        // offset (iteration-quotient budget): over budget, pseudocosts decide alone.
+        let sb_total = self.sh.sb_iters.load(AO::Relaxed) as f64;
+        let lp_total = (self.sh.iterations.load(AO::Relaxed) as f64 - sb_total).max(0.0);
+        let sb_offset = SB_WORK_OFFSET.max(50.0 * self.m as f64);
+        let over_budget = sb_total > SB_WORK_QUOT * lp_total + sb_offset;
+        if over_budget {
+            return Ok((scored[0].0, none, Vec::new()));
+        }
+        let mut best: Option<usize> = None;
         let mut best_score = scored.iter().filter(|c| c.2).map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
         if best_score > f64::NEG_INFINITY {
-            best = scored.iter().find(|c| c.2 && c.1 == best_score).unwrap().0;
+            best = scored.iter().find(|c| c.2 && c.1 == best_score).map(|c| c.0);
         }
         let mut best_gains = none;
         // strong branching on the most promising unreliable candidates, with
         // look-ahead and an iteration limit relative to the average node LP
         let nodes = self.sh.nodes.load(AO::Relaxed).max(1);
-        let avg = self.sh.iterations.load(AO::Relaxed) / nodes;
-        let sb_iters = (2 * avg).clamp(10, 500);
-        // Strong branching within the regular LP work plus a problem-size-scaled
-        // offset (cf. SCIP's iteration quotient): over budget, pseudocosts decide alone.
-        let sb_total = self.sh.sb_iters.load(AO::Relaxed) as f64;
-        let lp_total = self.sh.iterations.load(AO::Relaxed) as f64 - sb_total;
-        let sb_offset = SB_WORK_OFFSET.max(50.0 * self.m as f64);
-        let over_budget = sb_total > SB_WORK_QUOT * lp_total + sb_offset;
+        let node_lp_iters = (lp_total as u64).saturating_sub(self.root_iterations);
+        let avg = node_lp_iters / nodes;
+        let sb_iters = (2 * avg).clamp(15, 300);
+        let cutoff_val = self.z_inc() - self.prune_tol();
+        let orb_keys = self.sym.filter(|s| s.has_dynamic() && !self.free_worker()).map(|s| s.dyn_orbit_keys(branch_path));
+        let mut seen_orbits: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
+        let mut cur_path: Vec<(usize, u8)> = branch_path.to_vec();
+        let mut sb_decisions: Vec<(usize, u8)> = Vec::new();
         let mut evaluated = 0;
         let mut since_improve = 0;
         let mut sb_fixed = false;
         let mut plb = vec![0.0; self.n];
         let mut pub_ = vec![0.0; self.n];
         for &(j, _, reliable, ex) in &scored {
-            if reliable || over_budget || evaluated >= SB_CANDIDATES || since_improve >= SB_LOOKAHEAD || self.timed_out() {
+            if reliable || evaluated >= SB_CANDIDATES || since_improve >= SB_LOOKAHEAD || self.timed_out() {
+                continue;
+            }
+            if lb[j] >= ub[j] {
+                continue;
+            }
+            if let Some(keys) = &orb_keys
+                && !sb_fixed
+                && let Some(&key) = keys.get(&j)
+                && !seen_orbits.insert(key)
+            {
                 continue;
             }
             evaluated += 1;
             since_improve += 1;
             let f = x[j] - x[j].floor();
+            let is_bin_j =
+                self.data.lb[self.m + j] == 0.0 && self.data.ub[self.m + j] == 1.0 && x[j].floor() == 0.0 && x[j].ceil() == 1.0;
             let mut gains = [0.0f64; 2];
             let mut lb_gains = [0.0f64; 2];
             for (k, up) in [false, true].into_iter().enumerate() {
@@ -235,39 +261,89 @@ impl<'a> Worker<'a> {
                     pub_[j] = b;
                     b
                 };
-                // Fast incremental domain propagation on the tentative branch before
-                // spending simplex iterations. Pass the node's committed `branch_path`
-                // (without the uncommitted probe `j`) so any fixing derived here stays
-                // valid for sibling probes and descendants without breaking orbital stabilizers.
-                let mut sb_t = Trail::default();
-                sb_t.reset(self.n);
-                sb_t.push(j, !up, child_b, Reason::Decision);
-                let mut ix = std::mem::take(&mut self.ix);
-                let prop_ok = self.propagate_ev_from(&mut ix, &mut sb_t, 0, branch_path, &mut plb, &mut pub_, false).is_ok();
-                self.ix = ix;
+                let probe_kind = if is_bin_j { if up { 2 } else { 1 } } else { 0 };
+                cur_path.push((j, probe_kind));
+                // Fast incremental domain propagation (including dynamic orbital
+                // fixing) on the tentative branch before spending simplex
+                // iterations. Push onto `self.trail` temporarily so 1-UIP
+                // conflict analysis works on propagation, infeasible, and cutoff probes.
+                let can_learn = !rc_fixed && !sb_fixed && !self.trail.last.is_empty();
+                let saved_trail = self.trail.ent.len();
+                let saved_lvl = self.trail.cur_level;
+                let prop_ok = if can_learn {
+                    let mut t = std::mem::take(&mut self.trail);
+                    t.cur_level = saved_trail;
+                    t.push(j, !up, child_b, Reason::Decision);
+                    let mut ix = std::mem::take(&mut self.ix);
+                    let res = self.propagate_ev_from(&mut ix, &mut t, saved_trail, &cur_path, &mut plb, &mut pub_, false);
+                    self.ix = ix;
+                    let ok = if let Err(init) = res {
+                        if *CONFLICT_ANALYSIS
+                            && let Some(c) = init.and_then(|init| self.analyze(&t, &init, self.max_clause_len()))
+                        {
+                            self.add_clause(c);
+                        }
+                        false
+                    } else {
+                        true
+                    };
+                    self.trail = t;
+                    ok
+                } else {
+                    let mut sb_t = Trail::default();
+                    sb_t.reset(self.n);
+                    sb_t.push(j, !up, child_b, Reason::Decision);
+                    let mut ix = std::mem::take(&mut self.ix);
+                    let ok = self.propagate_ev_from(&mut ix, &mut sb_t, 0, &cur_path, &mut plb, &mut pub_, false).is_ok();
+                    self.ix = ix;
+                    ok
+                };
+                cur_path.pop();
                 if !prop_ok {
+                    if can_learn {
+                        while self.trail.ent.len() > saved_trail {
+                            self.trail.pop();
+                        }
+                        self.trail.cur_level = saved_lvl;
+                    }
                     gains[k] = f64::INFINITY;
                     lb_gains[k] = f64::INFINITY;
                     continue;
                 }
                 let r = self.lp(&plb, &pub_, Some(basis), Some(sb_iters));
+                let dual_bound_ok = r.as_ref().is_ok_and(|r| {
+                    r.status == LpStatus::Optimal || (r.status == LpStatus::IterationLimit && self.eng.is_dual_feasible())
+                });
+                let is_obj_cutoff = r.as_ref().is_ok_and(|r| {
+                    if r.status == LpStatus::Cutoff {
+                        return true;
+                    }
+                    if !dual_bound_ok {
+                        return false;
+                    }
+                    let mut rz = r.obj;
+                    if self.obj_integral {
+                        rz = (rz - 1e-6 * (1.0 + rz.abs())).ceil();
+                    }
+                    rz >= cutoff_val
+                });
                 if let Ok(r) = &r {
                     self.sh.sb_iters.fetch_add(r.iterations, AO::Relaxed);
-                    // Learn globally valid Farkas conflicts from infeasible strong-branching
-                    // LPs when no extra bounds beyond the branch decision were tightened.
-                    if !sb_fixed
-                        && !self.trail.last.is_empty()
-                        && sb_t.ent.len() == 1
-                        && r.status == LpStatus::Infeasible
-                        && let Some(rho) = self.eng.farkas_ray().map(ToOwned::to_owned)
-                    {
-                        let prev_lvl = self.trail.cur_level;
-                        self.trail.cur_level = self.trail.ent.len();
-                        self.trail.push(j, !up, child_b, Reason::Decision);
-                        self.learn_infeasible(&rho, &plb, &pub_);
-                        self.trail.pop();
-                        self.trail.cur_level = prev_lvl;
+                    if can_learn {
+                        if r.status == LpStatus::Infeasible
+                            && let Some(rho) = self.eng.farkas_ray().map(ToOwned::to_owned)
+                        {
+                            self.learn_infeasible(&rho, &plb, &pub_);
+                        } else if is_obj_cutoff {
+                            self.learn_cutoff(r, &plb, &pub_);
+                        }
                     }
+                }
+                if can_learn {
+                    while self.trail.ent.len() > saved_trail {
+                        self.trail.pop();
+                    }
+                    self.trail.cur_level = saved_lvl;
                 }
                 // a failed strong-branching LP just provides no information
                 let Ok(r) = r else {
@@ -275,15 +351,14 @@ impl<'a> Worker<'a> {
                     lb_gains[k] = 0.0;
                     continue;
                 };
-                gains[k] = match r.status {
-                    LpStatus::Infeasible | LpStatus::Cutoff => f64::INFINITY,
-                    _ => (r.obj - z).max(0.0),
-                };
-                lb_gains[k] = match r.status {
-                    LpStatus::Infeasible | LpStatus::Cutoff => f64::INFINITY,
-                    LpStatus::Optimal => (r.obj - z).max(0.0),
-                    LpStatus::IterationLimit if self.eng.is_dual_feasible() => (r.obj - z).max(0.0),
-                    _ => 0.0,
+                let pruned = r.status == LpStatus::Infeasible || is_obj_cutoff;
+                gains[k] = if pruned { f64::INFINITY } else { (r.obj - z).max(0.0) };
+                lb_gains[k] = if pruned {
+                    f64::INFINITY
+                } else if dual_bound_ok {
+                    (r.obj - z).max(0.0)
+                } else {
+                    0.0
                 };
                 let dist = if up { 1.0 - f } else { f };
                 if gains[k].is_finite() {
@@ -292,28 +367,42 @@ impl<'a> Worker<'a> {
             }
             // a direction that is infeasible or cut off can be excluded at once
             match (lb_gains[0].is_infinite(), lb_gains[1].is_infinite()) {
-                (true, true) => return Ok((j, lb_gains)), // both children will be pruned
+                (true, true) => return Ok((j, lb_gains, sb_decisions)), // both children will be pruned
                 (true, false) => {
                     lb[j] = x[j].ceil();
                     sb_fixed = true;
+                    if is_bin_j {
+                        cur_path.push((j, 2));
+                        sb_decisions.push((j, 2));
+                    }
                 }
                 (false, true) => {
                     ub[j] = x[j].floor();
                     sb_fixed = true;
+                    if is_bin_j {
+                        cur_path.push((j, 1));
+                        sb_decisions.push((j, 1));
+                        if let Some(s) = self.sym.filter(|s| s.has_dynamic() && !self.free_worker())
+                            && s.propagate_with_path(&cur_path, lb, ub).is_none()
+                        {
+                            return Ok((j, [f64::INFINITY, f64::INFINITY], sb_decisions));
+                        }
+                    }
                 }
                 _ => {}
             }
             let s = hyb(ex, branch_score(gains[0], gains[1]));
             if s > best_score {
                 best_score = s;
-                best = j;
+                best = Some(j);
                 best_gains = lb_gains;
                 since_improve = 0;
             }
         }
+        let chosen = best.unwrap_or(scored[0].0);
         // Only optimal/infeasible/cutoff strong-branching results give proven
         // child lower bounds.
-        Ok((best, if best_gains.iter().any(|g| *g > 0.0) { best_gains } else { none }))
+        Ok((chosen, if best_gains.iter().any(|g| *g > 0.0) { best_gains } else { none }, sb_decisions))
     }
 
     // ----- cuts at tree nodes ----------------------------------------------------------
@@ -976,13 +1065,22 @@ impl<'a> Worker<'a> {
             self.ev(Ev::PruneBound);
             return Ok(None);
         }
-        let (j, sb_gains) = self.select_branch(&frac, x, lb, ub, &r.stat, z, &branch_path)?;
+        let rc_fixed = (0..self.n).any(|k| lb[k] > lb0[k] || ub[k] < ub0[k]);
+        let (j, sb_gains, sb_decisions) = self.select_branch(&frac, x, lb, ub, &r.stat, z, &branch_path, rc_fixed)?;
         if z >= self.z_inc() - self.prune_tol() {
             return Ok(None);
         }
         let mut changes = node.changes.clone();
+        for &(k, kind) in &sb_decisions {
+            let bound = if kind == 2 { (k, 1.0, f64::INFINITY) } else { (k, f64::NEG_INFINITY, 0.0) };
+            changes = Some(std::sync::Arc::new(Path { bound, kind, parent: changes }));
+            self.ev(Ev::NodeFixings);
+        }
         if *PASS_FIXINGS {
             for &k in &self.int_cols {
+                if sb_decisions.iter().any(|&(dk, _)| dk == k) {
+                    continue;
+                }
                 if lb[k] > lb0[k] || ub[k] < ub0[k] {
                     let bound = (
                         k,

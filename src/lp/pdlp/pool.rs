@@ -69,7 +69,7 @@ impl<'s> Pool<'s> {
     }
 
     /// Run `f(t)` for every `t in 0..threads()`; `f(0)` runs on this thread.
-    pub(crate) fn run(&self, f: &(dyn Fn(usize) + Sync)) {
+    pub(crate) fn run(&mut self, f: &(dyn Fn(usize) + Sync)) {
         if self.workers.is_empty() {
             f(0);
             return;

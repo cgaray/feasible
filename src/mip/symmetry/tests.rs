@@ -522,3 +522,115 @@ fn dynamic_orbital_fixing_is_sound_on_cyclic_models() {
     }
     assert!(dyn_seen >= 20, "expected dynamic orbital fixing on cyclic models, got {dyn_seen}");
 }
+
+#[test]
+fn dyn_orbitope_is_sound_on_non_packing_and_multi_component_models() {
+    // Part 1: non-packing S_q orbitopes (q >= 3) with continuous overflow vars
+    let mut rng = Rng(271828);
+    let mut dyn_nonpack = 0;
+    for trial in 0..20 {
+        let q = rng.int(3, 4) as usize;
+        let p = rng.int(2, 3) as usize;
+        let mut m = Model::new(Sense::Minimize);
+        let mut x = vec![vec![Var(0); q]; p];
+        let costs: Vec<f64> = (0..p).map(|_| rng.int(-3, 4) as f64).collect();
+        for i in 0..p {
+            for c in 0..q {
+                x[i][c] = m.add_bin_var(costs[i]);
+            }
+        }
+        let u: Vec<Var> = (0..q).map(|_| m.add_var(0.0.., 2.0)).collect();
+        // Per-column capacity with continuous overflow u_c
+        let w: Vec<f64> = (0..p).map(|_| rng.int(1, 5) as f64).collect();
+        let cap = rng.int(2, 6) as f64;
+        for c in 0..q {
+            let mut e = LinExpr::new();
+            for i in 0..p {
+                e.add_term(x[i][c], w[i]);
+            }
+            e.add_term(u[c], -1.0);
+            m.add_constr(e, ..=cap);
+        }
+        // Covering (non-packing) row constraints: sum_c x[i, c] >= rhs_i
+        for i in 0..p {
+            let mut e = LinExpr::new();
+            for c in 0..q {
+                e.add_term(x[i][c], 1.0);
+            }
+            let rhs = rng.int(1, (q - 1) as i64) as f64;
+            m.add_constr(e, rhs..);
+        }
+        if let Some(s) = detect(&m)
+            && !s.dyn_orbitopes.is_empty()
+        {
+            dyn_nonpack += 1;
+        }
+        let on = m.solve(&Options { mip_gap: 0.0, cuts: trial % 2 == 0, ..Options::default() }).unwrap();
+        let off = m.solve(&Options { mip_gap: 0.0, symmetry: false, ..Options::default() }).unwrap();
+        match (on, off) {
+            (Outcome::Optimal(a), Outcome::Optimal(b)) => {
+                assert!(
+                    (a.objective() - b.objective()).abs() < 1e-6,
+                    "non-packing trial {trial}: {} vs {}",
+                    a.objective(),
+                    b.objective()
+                );
+            }
+            (Outcome::Infeasible, Outcome::Infeasible) => {}
+            (a, b) => panic!("non-packing trial {trial}: {a:?} vs {b:?}"),
+        }
+    }
+    assert!(dyn_nonpack >= 15, "expected DynOrbitope on non-packing S_q models, got {dyn_nonpack}");
+
+    // Part 2: multi-component packing orbitopes (2 disjoint bin groups)
+    let mut dyn_multi = 0;
+    for trial in 0..15 {
+        let items = 5usize;
+        let mut m = Model::new(Sense::Minimize);
+        // 3 bins of capacity A + 3 bins of capacity B (different costs -> 2 components)
+        let bins = 6usize;
+        let mut x = vec![vec![Var(0); bins]; items];
+        for i in 0..items {
+            for b in 0..bins {
+                let cost = if b < 3 { 1.0 } else { 2.0 };
+                x[i][b] = m.add_bin_var(cost * (1 + (i % 3)) as f64);
+            }
+        }
+        let sizes: Vec<f64> = (0..items).map(|_| rng.int(2, 5) as f64).collect();
+        for b in 0..bins {
+            let cap = if b < 3 { 5.0 } else { 7.0 };
+            let mut e = LinExpr::new();
+            for i in 0..items {
+                e.add_term(x[i][b], sizes[i]);
+            }
+            m.add_constr(e, ..=cap);
+        }
+        for i in 0..items {
+            let mut e = LinExpr::new();
+            for b in 0..bins {
+                e.add_term(x[i][b], 1.0);
+            }
+            m.add_constr(e, 1.0);
+        }
+        if let Some(s) = detect(&m)
+            && s.dyn_orbitopes.len() >= 2
+        {
+            dyn_multi += 1;
+        }
+        let on = m.solve(&Options { mip_gap: 0.0, cuts: trial % 2 == 0, ..Options::default() }).unwrap();
+        let off = m.solve(&Options { mip_gap: 0.0, symmetry: false, ..Options::default() }).unwrap();
+        match (on, off) {
+            (Outcome::Optimal(a), Outcome::Optimal(b)) => {
+                assert!(
+                    (a.objective() - b.objective()).abs() < 1e-6,
+                    "multi-comp trial {trial}: {} vs {}",
+                    a.objective(),
+                    b.objective()
+                );
+            }
+            (Outcome::Infeasible, Outcome::Infeasible) => {}
+            (a, b) => panic!("multi-comp trial {trial}: {a:?} vs {b:?}"),
+        }
+    }
+    assert!(dyn_multi >= 10, "expected >= 2 DynOrbitopes on multi-component models, got {dyn_multi}");
+}

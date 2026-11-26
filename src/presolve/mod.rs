@@ -671,12 +671,26 @@ impl Work {
             // the two shortest columns of q (pivot candidates)
             let mut keys: Vec<(usize, usize)> = self.rows[q].iter().map(|&(k, _)| (self.cols[k].len(), k)).collect();
             keys.sort_unstable();
-            let piv: Vec<usize> = keys.iter().take(2).filter(|&&(clen, _)| clen <= 200).map(|e| e.1).collect();
-            if piv.is_empty() {
-                continue;
-            }
+            let (mut q_min, mut q_max) = (f64::INFINITY, 0.0f64);
             for &(k, v) in &self.rows[q] {
                 val[k] = v;
+                let a = v.abs();
+                q_min = q_min.min(a);
+                q_max = q_max.max(a);
+            }
+            if q_max > 1e4 * q_min {
+                for &(k, _) in &self.rows[q] {
+                    val[k] = 0.0;
+                }
+                continue;
+            }
+            let piv: Vec<usize> =
+                keys.iter().take(2).filter(|&&(clen, k)| clen <= 200 && val[k].abs() >= 1e-2 * q_max).map(|e| e.1).collect();
+            if piv.is_empty() {
+                for &(k, _) in &self.rows[q] {
+                    val[k] = 0.0;
+                }
+                continue;
             }
             let mut cand: Vec<usize> = Vec::new();
             for &k in &piv {
@@ -696,12 +710,22 @@ impl Work {
                 if !self.row_alive[r] {
                     continue;
                 }
+                let (mut r_min, mut r_max) = (f64::INFINITY, 0.0f64);
+                for &(_, v) in &self.rows[r] {
+                    let a = v.abs();
+                    r_min = r_min.min(a);
+                    r_max = r_max.max(a);
+                }
+                if r_max > 1e4 * r_min {
+                    continue;
+                }
                 let mut best: Option<(f64, i64)> = None;
                 budget -= self.rows[r].len() as i64;
                 for &k in &piv {
                     let Some(&(_, ark)) = self.rows[r].iter().find(|e| e.0 == k) else { continue };
                     let s = ark / val[k];
-                    if !(s.abs() <= 1000.0 && s.abs() >= 1e-3) {
+                    let sa = s.abs();
+                    if !(0.1..=10.0).contains(&sa) || (r_max > 0.0 && (sa * q_max > 1e2 * r_max || sa * q_min < 1e-2 * r_min)) {
                         continue;
                     }
                     let (mut overlap, mut cancel) = (0i64, 0i64);

@@ -202,13 +202,14 @@ impl<'a> Worker<'a> {
     }
 
     /// Tighten integer bounds from the rows and the learned constraints,
-    /// starting from the bounds that differ from the global ones. Returns
-    /// false if the bounds are infeasible.
+    /// starting from the bounds that differ from the global ones. Used by
+    /// primal heuristics (skips symmetry breaking so dives can find solutions
+    /// outside the canonical representative). Returns false if infeasible.
     pub(super) fn propagate(&mut self, lb: &mut [f64], ub: &mut [f64]) -> bool {
         let mut t = Trail::default();
         self.start_trail(&mut t, lb, ub, None);
         let mut ix = std::mem::take(&mut self.ix);
-        let r = self.propagate_ev(&mut ix, &mut t, &[], lb, ub, false);
+        let r = self.propagate_ev_inner(&mut ix, &mut t, 0, &[], lb, ub, false, false);
         self.ix = ix;
         r.is_ok()
     }
@@ -312,8 +313,23 @@ impl<'a> Worker<'a> {
         ub: &mut [f64],
         all_rows: bool,
     ) -> Result<(), Option<Vec<u32>>> {
+        self.propagate_ev_inner(ix, t, start_next, branch_path, lb, ub, all_rows, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propagate_ev_inner(
+        &self,
+        ix: &mut PropIndex,
+        t: &mut Trail,
+        start_next: usize,
+        branch_path: &[(usize, u8)],
+        lb: &mut [f64],
+        ub: &mut [f64],
+        all_rows: bool,
+        use_sym: bool,
+    ) -> Result<(), Option<Vec<u32>>> {
         let d = self.data;
-        let sym = self.sym.filter(|_| !self.free_worker());
+        let sym = if use_sym { self.sym.filter(|_| !self.free_worker()) } else { None };
         ix.propagate_from(
             d,
             t,
@@ -672,36 +688,95 @@ impl<'a> Worker<'a> {
             // (strictly below the cutoff, as in node pruning)
             rhs = rhs.min(rhs.ceil() - 1.0 + 1e-6);
         }
-        let mut mag = rhs.abs();
-        // Row duals that are round-off (of basic rows, exactly zero) are
-        // dropped: with an infinite row side they would void the proof.
+        // Sanitize row duals: clamp tiny wrong-sign duals (within simplex dual
+        // tolerance on one-sided rows) to 0.0 so `beta` and `rhs` stay an exact
+        // valid aggregation instead of failing on `di * ±inf`.
         let dmax = r.d[..cm].iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        let mut duals = vec![0.0; cm];
         for i in 0..cm {
             let di = r.d[i];
             if di == 0.0 || is_roundoff(di, dmax) {
                 continue;
             }
             let (l, u) = (d.lb[i], d.ub[i]);
-            let mn = if di > 0.0 { di * l } else { di * u };
+            if (di > 0.0 && !l.is_finite()) || (di < 0.0 && !u.is_finite()) {
+                if di.abs() <= 1e-5 * dmax.max(1.0) {
+                    continue;
+                }
+                return None;
+            }
+            duals[i] = di;
+        }
+        // column multipliers recomputed from y = -duals
+        let mut beta: Vec<f64> = (0..self.n).map(|j| d.c[cm + j]).collect();
+        for (i, &di) in duals.iter().enumerate() {
+            if di != 0.0 {
+                let y = -di;
+                for p in d.row_start[i]..d.row_start[i + 1] {
+                    beta[d.col_idx[p]] += y * d.row_vals[p];
+                }
+            }
+        }
+        // Repair tiny dual-tolerance violations on unbounded column singletons
+        // (e.g. non-negative slack/overflow variables) by shifting their sole
+        // row's dual so `beta[j] == 0` exactly while keeping the aggregation valid.
+        let bmax = beta.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        let b = self.sh.bounds.read().unwrap();
+        let mut repaired = false;
+        let mut repaired_row = vec![false; cm];
+        for j in 0..self.n {
+            let v = beta[j];
+            if v == 0.0 || v.abs() > 1e-5 * bmax.max(1.0) {
+                continue;
+            }
+            let bad_ub = v < 0.0 && !b.1[j].is_finite();
+            let bad_lb = v > 0.0 && !b.0[j].is_finite();
+            if !(bad_ub || bad_lb) {
+                continue;
+            }
+            if d.col_start[j + 1] - d.col_start[j] != 1 {
+                continue;
+            }
+            let p = d.col_start[j];
+            let i = d.row_idx[p];
+            if repaired_row[i] {
+                continue;
+            }
+            let aij = d.vals[p];
+            if aij.abs() <= 1e-12 {
+                continue;
+            }
+            // beta[j] = c[j] - duals[i] * aij; want new_di such that beta[j] = 0.
+            let new_di = duals[i] + v / aij;
+            let (l, u) = (d.lb[i], d.ub[i]);
+            if (new_di > 0.0 && !l.is_finite()) || (new_di < 0.0 && !u.is_finite()) {
+                continue;
+            }
+            let delta = new_di - duals[i];
+            duals[i] = new_di;
+            for q in d.row_start[i]..d.row_start[i + 1] {
+                beta[d.col_idx[q]] -= delta * d.row_vals[q];
+            }
+            beta[j] = 0.0;
+            repaired_row[i] = true;
+            repaired = true;
+        }
+        drop(b);
+        let bmax = if repaired { beta.iter().fold(0.0f64, |a, v| a.max(v.abs())) } else { bmax };
+        let mut mag = rhs.abs();
+        for (i, &di) in duals.iter().enumerate() {
+            if di == 0.0 {
+                continue;
+            }
+            let mn = if di > 0.0 { di * d.lb[i] } else { di * d.ub[i] };
             if !mn.is_finite() {
                 return None;
             }
             rhs -= mn;
             mag += mn.abs();
         }
-        // column multipliers recomputed from y = -d_rows
-        let mut beta: Vec<f64> = (0..self.n).map(|j| d.c[cm + j]).collect();
-        for i in 0..cm {
-            let y = -r.d[i];
-            if y != 0.0 && !is_roundoff(y, dmax) {
-                for p in d.row_start[i]..d.row_start[i + 1] {
-                    beta[d.col_idx[p]] += y * d.row_vals[p];
-                }
-            }
-        }
         // round-off on basic columns (exactly zero in exact arithmetic) would
         // make the row's activity bound infinite on unbounded columns
-        let bmax = beta.iter().fold(0.0f64, |a, v| a.max(v.abs()));
         for v in beta.iter_mut() {
             if is_roundoff(*v, bmax) {
                 *v = 0.0;

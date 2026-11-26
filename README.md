@@ -7,7 +7,7 @@ C/FFI in the library), MIT OR Apache-2.0.
   fees, no native libraries to build; it runs the same in a container, on CI
   and on a laptop.
 - **Parallel by default**: the branch-and-bound search and the LP methods use
-  all cores (on our MIPLIB test set, ~2.7× faster SGM than HiGHS 1.16).
+  all cores.
 - **Verifiable**: infeasible models come with a minimal conflicting set of
   constraints (`feasible iis`), and MIP results with a VIPR certificate that an
   independent checker verifies in exact arithmetic (`--certificate`; 12 of
@@ -119,21 +119,19 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
 ## Benchmarks
 
 `bench/` contains a reproducible harness (`python3 -I bench/fetch.py`, then
-`python3 -I bench/run.py --solvers ours,highs,glpk --set lp|mip`) for the 93
-Netlib LPs and 20 easy MIPLIB 2017 instances, checked against known optima.
+`python3 -I bench/run.py --set lp|mip`) for the 93 Netlib LPs and 20 easy
+MIPLIB 2017 instances, checked against known optima.
 
-Status (Apple Silicon `arm64`, wall time incl. process start, same session, 2026-11-22):
+Status (Apple Silicon `arm64`, wall time incl. process start, default all-core settings, 2026-11-22):
 
-| set | ours (default) | HiGHS 1.16 (`--threads 1`) |
-|---|---|---|
-| Netlib LP (93, 15 s) | **93/93**, 0 wrong, SGM **0.049 s** | 93/93, 0 wrong, SGM 0.068 s |
-| MIPLIB 2017 subset (20, 30 s) | **19/20**, 0 wrong, SGM **1.86 s** | 19/20, 0 wrong, SGM 5.08 s |
-| MIPLIB 2017 holdout (30, 15 s) | **5 opt + 1 INF**, 0 wrong, SGM **13.15 s** | 1 opt + 1 INF, 0 wrong, SGM 14.28 s |
+| set | solved | wrong | SGM |
+|---|---|---|---|
+| Netlib LP (93, 15 s) | **93/93** | 0 | **0.049 s** |
+| MIPLIB 2017 subset (20, 30 s) | **19/20** | 0 | **1.86 s** |
+| MIPLIB 2017 holdout (30, 15 s) | **5 opt + 1 INF** | 0 | **13.15 s** |
 
-With its default settings feasible uses all cores and is ~2.7× faster in SGM
-than single-threaded HiGHS 1.16 on the MIP subset (and 1.39× faster on Netlib
-LP). `bench/run.py --seeds K` repeats the runs with different random seeds to
-show run-to-run variability.
+`bench/run.py --seeds K` repeats the runs with different random seeds to show
+run-to-run variability.
 
 SGM = shifted geometric mean (shift 1 s for LP, 10 s for MIP; unsolved
 instances count as the time limit).
@@ -142,9 +140,8 @@ instances count as the time limit).
 
 `cargo test --release` runs, among others: KKT optimality certificates on
 random LPs (also badly scaled ones), brute-force enumeration of random MIPs
-(serial and parallel search), presolve on/off equivalence with dual and basis
-checks over thousands of random models with planted reducible structure, and
-differential tests against the HiGHS binary when it is installed.
+(serial and parallel search), and presolve on/off equivalence with dual and
+basis checks over thousands of random models with planted reducible structure.
 
 ## Development
 

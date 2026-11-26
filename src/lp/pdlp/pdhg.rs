@@ -283,15 +283,15 @@ impl Kkt {
 pub(crate) fn run(prob: &Prob, set: &Settings, threads: usize) -> Output {
     let shared = super::pool::Shared::new();
     std::thread::scope(|scope| {
-        let pool = Pool::new(scope, &shared, threads);
-        Solver::new(prob, set, &pool).solve()
+        let mut pool = Pool::new(scope, &shared, threads);
+        Solver::new(prob, set, &mut pool).solve()
     })
 }
 
 struct Solver<'a, 'p> {
     p: &'a Prob,
     set: &'a Settings,
-    pool: &'a Pool<'p>,
+    pool: &'a mut Pool<'p>,
     rcuts: Vec<usize>,
     ccuts: Vec<usize>,
     red: Vec<f64>,
@@ -320,7 +320,7 @@ struct Solver<'a, 'p> {
 }
 
 impl<'a, 'p> Solver<'a, 'p> {
-    fn new(p: &'a Prob, set: &'a Settings, pool: &'a Pool<'p>) -> Self {
+    fn new(p: &'a Prob, set: &'a Settings, pool: &'a mut Pool<'p>) -> Self {
         let t = pool.threads();
         let rcuts = balanced_split(&p.rp, t);
         let ccuts = balanced_split(&p.cp, t);
@@ -376,7 +376,7 @@ impl<'a, 'p> Solver<'a, 'p> {
     }
 
     /// `out = K v` (row-parallel).
-    fn mul_k(&self, v: &[f64], out: &mut [f64]) {
+    fn mul_k(&mut self, v: &[f64], out: &mut [f64]) {
         let p = self.p;
         let o = SyncPtr::new(out);
         let cuts = &self.rcuts;
@@ -392,7 +392,7 @@ impl<'a, 'p> Solver<'a, 'p> {
     }
 
     /// `out = K^T v` (column-parallel).
-    fn mul_kt(&self, v: &[f64], out: &mut [f64]) {
+    fn mul_kt(&mut self, v: &[f64], out: &mut [f64]) {
         let p = self.p;
         let o = SyncPtr::new(out);
         let cuts = &self.ccuts;
@@ -408,7 +408,7 @@ impl<'a, 'p> Solver<'a, 'p> {
     }
 
     /// Estimate `||K||_2` by power iteration on `K^T K`.
-    fn norm_estimate(&self) -> f64 {
+    fn norm_estimate(&mut self) -> f64 {
         let (m, n) = (self.p.m, self.p.n);
         let mut v: Vec<f64> = (0..n).map(|j| 1.0 + ((j * 7919) % 13) as f64 * 0.01).collect();
         let mut w = vec![0.0; m];

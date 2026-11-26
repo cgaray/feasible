@@ -99,7 +99,7 @@ fn mul_a(p: &Problem, v: &[f64], out: &mut [f64]) {
 
 pub(crate) fn run(p: &Problem, params: &LpParams, verbose: bool) -> IpmResult {
     let t0 = Instant::now();
-    let ne = Normal::new(p);
+    let ne = Normal::new(p, params.threads);
     let fs = ne.factor_stats();
     if verbose {
         eprintln!(
