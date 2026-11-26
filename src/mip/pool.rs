@@ -380,12 +380,17 @@ impl Pool {
     }
 }
 
-/// Pseudocosts with a running global average for uninitialized variables.
+/// Pseudocosts with a running global average for uninitialized variables,
+/// plus optional symmetry-orbit averages so unprobed variables inherit
+/// observations from their symmetric peers.
 pub(super) struct Pc {
     sum: [Vec<f64>; 2],
     cnt: [Vec<u32>; 2],
     tot: [f64; 2],
     tot_cnt: [u64; 2],
+    orbit_of: Vec<u32>,
+    orbit_sum: [Vec<f64>; 2],
+    orbit_cnt: [Vec<u32>; 2],
     /// Inference history: bound changes that propagation derived after
     /// branching on a column (sum and count per direction).
     inf_sum: [Vec<f64>; 2],
@@ -419,6 +424,11 @@ impl Pc {
         let k = up as usize;
         if self.cnt[k][j] > 0 {
             self.sum[k][j] / self.cnt[k][j] as f64
+        } else if let Some(&oid) = self.orbit_of.get(j)
+            && oid != u32::MAX
+            && self.orbit_cnt[k][oid as usize] > 0
+        {
+            self.orbit_sum[k][oid as usize] / self.orbit_cnt[k][oid as usize] as f64
         } else if self.tot_cnt[k] > 0 {
             self.tot[k] / self.tot_cnt[k] as f64
         } else {
@@ -428,12 +438,19 @@ impl Pc {
     pub(super) fn reliable(&self, j: usize) -> bool {
         self.cnt[0][j] >= RELIABILITY && self.cnt[1][j] >= RELIABILITY
     }
-    pub(super) fn new(n: usize) -> Pc {
+    pub(super) fn new(n: usize, orbits: Option<(&[u32], usize)>) -> Pc {
+        let (orbit_of, n_orb) = match orbits {
+            Some((o, k)) => (o.to_vec(), k),
+            None => (Vec::new(), 0),
+        };
         Pc {
             sum: [vec![0.0; n], vec![0.0; n]],
             cnt: [vec![0; n], vec![0; n]],
             tot: [0.0; 2],
             tot_cnt: [0; 2],
+            orbit_of,
+            orbit_sum: [vec![0.0; n_orb], vec![0.0; n_orb]],
+            orbit_cnt: [vec![0; n_orb], vec![0; n_orb]],
             inf_sum: [vec![0.0; n], vec![0.0; n]],
             inf_cnt: [vec![0; n], vec![0; n]],
             inf_tot: [0.0; 2],
@@ -512,6 +529,12 @@ impl Pc {
             self.cnt[k][j] += 1;
             self.tot[k] += v;
             self.tot_cnt[k] += 1;
+            if let Some(&oid) = self.orbit_of.get(j)
+                && oid != u32::MAX
+            {
+                self.orbit_sum[k][oid as usize] += v;
+                self.orbit_cnt[k][oid as usize] += 1;
+            }
         }
     }
 }
