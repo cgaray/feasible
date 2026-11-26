@@ -489,15 +489,27 @@ impl PyModel {
         opts.iteration_limit = iteration_limit;
         opts.node_limit = node_limit;
         if let Some(v) = mip_gap {
+            if !v.is_finite() || v < 0.0 {
+                return Err(PyValueError::new_err("mip_gap must be finite and non-negative"));
+            }
             opts.mip_gap = v;
         }
         if let Some(v) = int_tol {
+            if !v.is_finite() || v < 0.0 {
+                return Err(PyValueError::new_err("int_tol must be finite and non-negative"));
+            }
             opts.int_tol = v;
         }
         if let Some(v) = primal_tol {
+            if !v.is_finite() || v < 0.0 {
+                return Err(PyValueError::new_err("primal_tol must be finite and non-negative"));
+            }
             opts.primal_tol = v;
         }
         if let Some(v) = dual_tol {
+            if !v.is_finite() || v < 0.0 {
+                return Err(PyValueError::new_err("dual_tol must be finite and non-negative"));
+            }
             opts.dual_tol = v;
         }
         if let Some(m) = method {

@@ -1,7 +1,15 @@
 #!/bin/sh
-# Lints before pushing (slower than the pre-commit checks). Same command as
-# the CI lint job. Skip once with --no-verify.
+# Guardrails + lints before pushing (slower than the pre-commit checks).
+# Same command as the CI lint job. Skip once with --no-verify.
 set -eu
+
+while read -r _local_ref _local_sha remote_ref _remote_sha; do
+    if [ "$remote_ref" = "refs/heads/main" ]; then
+        echo "pre-push: direct pushes to main are blocked; push a branch and open a PR" >&2
+        exit 1
+    fi
+done
+
 cargo clippy --all-targets --all-features --quiet -- -D warnings || {
     echo "pre-push: clippy found problems (see above)" >&2
     exit 1

@@ -125,7 +125,7 @@ fn solve_option_props() -> Vec<(&'static str, Json)> {
         ("mip_gap", prop("number", "Relative MIP optimality gap tolerance (default 1e-6).")),
         ("node_limit", prop("integer", "Maximum MIP branch-and-bound nodes.")),
         ("relax", prop("boolean", "If true, ignore integrality and solve the LP relaxation.")),
-        ("method", prop("string", "LP method: auto, simplex, barrier, or pdlp.")),
+        ("method", prop("string", "LP method: auto, simplex, primal, barrier, or pdlp.")),
         ("threads", prop("integer", "Number of threads (0 = all cores).")),
         ("presolve", prop("boolean", "Enable presolve (default true).")),
     ]
@@ -158,7 +158,8 @@ fn tool_schemas() -> Json {
         ("model", prop("string", "Inline model text to convert (provide either model or input_path).")),
         ("input_path", prop("string", "Input model file path (provide either model or input_path).")),
         ("input_format", prop("string", "Format for inline model: 'lp' (default), 'mps', or 'fixed_mps'.")),
-        ("output_format", prop("string", "Target format: 'lp' or 'mps'.")),
+        ("fixed_mps", prop("boolean", "If true, parse input MPS file in fixed-column format.")),
+        ("output_format", prop("string", "Target format: 'lp', 'mps', or 'fixed_mps'.")),
         ("output_path", prop("string", "Optional file path to write converted output; if omitted, returns text.")),
     ];
 
@@ -235,9 +236,10 @@ fn dispatch_tool(name: &str, args: Option<JsonObj<'_>>) -> Result<Json, String> 
             let model = load_model_arg(args)?;
             let mut opts = Options::default();
             let tl = args.get_f64("time_limit").unwrap_or(30.0);
-            if tl >= 0.0 && tl.is_finite() {
-                opts = opts.time_limit(Duration::from_secs_f64(tl));
+            if !(tl >= 0.0 && tl.is_finite()) {
+                return Err(format!("invalid time_limit: {tl}"));
             }
+            opts = opts.time_limit(Duration::from_secs_f64(tl));
             explain_iis(&model, &opts)
         }
         "convert_model" => convert_tool(args),
@@ -291,7 +293,7 @@ fn solve_model(model: &Model, args: JsonObj<'_>) -> Result<Json, String> {
         opts = opts.mip_gap(gap);
     }
     if let Some(nodes) = args.get_f64("node_limit") {
-        if !(nodes >= 0.0 && nodes.is_finite()) {
+        if !(nodes >= 0.0 && nodes.is_finite() && nodes.fract() == 0.0 && nodes <= 9_007_199_254_740_992.0) {
             return Err(format!("invalid node_limit: {nodes}"));
         }
         opts = opts.node_limit(nodes as u64);
@@ -303,7 +305,7 @@ fn solve_model(model: &Model, args: JsonObj<'_>) -> Result<Json, String> {
         opts = opts.presolve(presolve);
     }
     if let Some(threads) = args.get_f64("threads") {
-        if !(threads >= 0.0 && threads.is_finite()) {
+        if !(threads >= 0.0 && threads.is_finite() && threads.fract() == 0.0 && threads <= 1024.0) {
             return Err(format!("invalid threads: {threads}"));
         }
         opts = opts.threads(threads as usize);
@@ -472,7 +474,8 @@ fn explain_iis(model: &Model, opts: &Options) -> Result<Json, String> {
 
 fn convert_tool(args: JsonObj<'_>) -> Result<Json, String> {
     let model = if let Some(path) = args.get_str("input_path") {
-        read_model_file(path, false)?
+        let fixed = args.get_bool("fixed_mps").unwrap_or(false);
+        read_model_file(path, fixed)?
     } else if let Some(text) = args.get_str("model") {
         let fmt = args.get_str("input_format").unwrap_or("lp");
         parse_inline(text, fmt)?
@@ -561,7 +564,7 @@ impl Json {
         }
     }
     fn parse(s: &str) -> Result<Json, String> {
-        let mut p = Parser { s: s.as_bytes(), i: 0 };
+        let mut p = Parser { s: s.as_bytes(), i: 0, depth: 0 };
         let v = p.value()?;
         p.skip_ws();
         if p.i != p.s.len() {
@@ -636,9 +639,12 @@ fn write_escaped_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -762,11 +768,16 @@ impl Parser<'_> {
         Ok(Json::Num(n))
     }
     fn array(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".into());
+        }
+        self.depth += 1;
         self.i += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.i += 1;
+            self.depth -= 1;
             return Ok(Json::Arr(items));
         }
         loop {
@@ -776,6 +787,7 @@ impl Parser<'_> {
                 Some(b',') => self.i += 1,
                 Some(b']') => {
                     self.i += 1;
+                    self.depth -= 1;
                     return Ok(Json::Arr(items));
                 }
                 _ => return Err(format!("expected ',' or ']' at byte {}", self.i)),
@@ -783,11 +795,16 @@ impl Parser<'_> {
         }
     }
     fn object(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".into());
+        }
+        self.depth += 1;
         self.i += 1;
         let mut pairs = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.i += 1;
+            self.depth -= 1;
             return Ok(Json::Obj(pairs));
         }
         loop {
@@ -805,6 +822,7 @@ impl Parser<'_> {
                 Some(b',') => self.i += 1,
                 Some(b'}') => {
                     self.i += 1;
+                    self.depth -= 1;
                     return Ok(Json::Obj(pairs));
                 }
                 _ => return Err(format!("expected ',' or '}}' at byte {}", self.i)),
@@ -842,5 +860,49 @@ mod tests {
         let resp = handle_message(&req.to_string()).unwrap();
         assert!(resp.contains("optimal"), "unexpected response: {resp}");
         assert!(resp.contains("733.333333"), "unexpected objective: {resp}");
+    }
+
+    #[test]
+    fn json_rejects_excessive_nesting() {
+        let deep = "[".repeat(MAX_JSON_DEPTH + 1) + &"]".repeat(MAX_JSON_DEPTH + 1);
+        assert!(Json::parse(&deep).is_err());
+        let ok = "[".repeat(MAX_JSON_DEPTH) + &"]".repeat(MAX_JSON_DEPTH);
+        assert!(Json::parse(&ok).is_ok());
+    }
+
+    #[test]
+    fn mcp_rejects_invalid_limits() {
+        let lp = "Minimize\n x\nSubject To\n c1: x >= 1\n c2: x <= 0\nEnd\n";
+        let req = Json::obj([
+            ("jsonrpc", Json::str("2.0")),
+            ("id", Json::Num(3.0)),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj([
+                    ("name", Json::str("explain_infeasible")),
+                    ("arguments", Json::obj([("model", Json::str(lp)), ("time_limit", Json::Num(-1.0))])),
+                ]),
+            ),
+        ]);
+        let resp = handle_message(&req.to_string()).unwrap();
+        assert!(resp.contains("\"isError\":true"), "expected error: {resp}");
+        assert!(resp.contains("invalid time_limit"), "expected time_limit error: {resp}");
+
+        let req2 = Json::obj([
+            ("jsonrpc", Json::str("2.0")),
+            ("id", Json::Num(4.0)),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj([
+                    ("name", Json::str("solve_lp_text")),
+                    ("arguments", Json::obj([("model", Json::str(lp)), ("node_limit", Json::Num(1.5))])),
+                ]),
+            ),
+        ]);
+        let resp2 = handle_message(&req2.to_string()).unwrap();
+        assert!(resp2.contains("\"isError\":true"), "expected error: {resp2}");
+        assert!(resp2.contains("invalid node_limit"), "expected node_limit error: {resp2}");
     }
 }

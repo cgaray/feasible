@@ -7,8 +7,8 @@
 //! `End`. Comments start with `\`. Section keywords are recognized only at
 //! the beginning of a line.
 //!
-//! The writer follows GLPK's conventions: ranged rows get a `~r_<i>` slack
-//! column and free rows are omitted.
+//! Ranged rows are written with a `~r_<i>` slack column and free rows are
+//! omitted.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;

@@ -32,6 +32,7 @@ pub(crate) struct Normal {
     best: Vec<f64>,
     perm: Vec<usize>,
     iperm: Vec<usize>,
+    threads: usize,
 }
 
 /// Apply the preconditioner: `x = P^{-1} r` (original indexing).
@@ -101,7 +102,8 @@ fn apply_normal(delta: f64, p: &Problem, theta: &[f64], v: &[f64], out: &mut [f6
 }
 
 impl Normal {
-    pub fn new(p: &Problem) -> Normal {
+    pub fn new(p: &Problem, requested_threads: usize) -> Normal {
+        let threads = super::chol::resolve_threads(requested_threads);
         let (m, n) = (p.m, p.n);
         // dense columns
         let nnz = p.ci.len();
@@ -145,7 +147,7 @@ impl Normal {
             m,
             is_dense,
             dense,
-            fac: Factor::new(sym),
+            fac: Factor::with_threads(sym, threads),
             v: vec![0.0; m * k],
             s: vec![0.0; k * k],
             delta: 0.0,
@@ -159,6 +161,7 @@ impl Normal {
             best: vec![0.0; m],
             perm,
             iperm,
+            threads,
         }
     }
 
@@ -214,7 +217,7 @@ impl Normal {
             let v = &self.v;
             // S = I + V^T V via SIMD/parallel GEMM (V is m x k col-major, S is k x k col-major).
             let flops = (k as u64).saturating_mul(k as u64).saturating_mul(m as u64);
-            let nt = super::chol::threads();
+            let nt = self.threads;
             let par = if nt > 1 && flops >= 250_000 { gemm::Parallelism::Rayon(nt) } else { gemm::Parallelism::None };
             // SAFETY: v has length m * k, s has length k * k, and they are disjoint.
             // lhs(b, i) = V(i, b) = v[i + b * m] -> rs = m, cs = 1

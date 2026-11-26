@@ -7,5 +7,8 @@ Highs.log
 /python/target
 /python/.venv
 /python/python/feasible/*.so
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
 __pycache__/
 .pytest_cache/

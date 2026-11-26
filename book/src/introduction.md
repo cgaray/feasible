@@ -22,7 +22,7 @@ where some or none of the variables are required to be integers. It is a library
 <a href="getting-started.html"><strong>Getting started</strong><span>Install, build a first model, read the answer.</span></a>
 <a href="guide/solving.html"><strong>Solving and options</strong><span>Methods, limits, threads, warm starts.</span></a>
 <a href="how-it-works/simplex.html"><strong>How it works</strong><span>The simplex method and branch-and-bound, step by step.</span></a>
-<a href="performance.html"><strong>Performance</strong><span>Benchmarks against HiGHS, measured fairly.</span></a>
+<a href="performance.html"><strong>Performance</strong><span>Netlib LP and MIPLIB 2017 benchmark results.</span></a>
 </div>
 
 ## What is inside

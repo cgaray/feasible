@@ -57,6 +57,11 @@ pub fn read_to_string(path: impl AsRef<Path>) -> Result<String, Error> {
     String::from_utf8(bytes).map_err(|e| Error::Parse { line: 0, msg: format!("not UTF-8 text: {e}") })
 }
 
+#[doc(hidden)]
+pub fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>, Error> {
+    gzip::decompress(data)
+}
+
 /// Whether `path` names a CPLEX LP file (`.lp` or `.lp.gz`, any case).
 pub fn is_lp_path(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();

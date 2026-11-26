@@ -4,7 +4,7 @@
 //! `MARKER` lines), `RHS`, `RANGES`, `BOUNDS` (`UP LO FX FR MI PL BV LI UI`)
 //! and `ENDATA`. The first `N` row is the objective; further `N` rows become
 //! free rows. An RHS entry on the objective row is the *negated* objective
-//! constant (the CPLEX/HiGHS convention). Only the first RHS, RANGES and
+//! constant (standard MPS convention). Only the first RHS, RANGES and
 //! BOUNDS vector is used.
 
 use std::collections::{HashMap, HashSet};
