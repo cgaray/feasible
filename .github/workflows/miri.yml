@@ -22,7 +22,7 @@ jobs:
       FEASIBLE_PDLP_THREADS: "2"
       MIRIFLAGS: -Zmiri-env-forward=FEASIBLE_PDLP_THREADS
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
