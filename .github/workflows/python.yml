@@ -30,8 +30,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "python -> target"
-      - run: python3 -m pip install --upgrade pip maturin pytest numpy scipy
       - working-directory: python
-        run: maturin develop --release
-      - working-directory: python
-        run: pytest -v
+        run: |
+          python3 -m venv .venv
+          . .venv/bin/activate
+          pip install --upgrade pip maturin pytest numpy scipy
+          maturin develop --release
+          pytest -v
