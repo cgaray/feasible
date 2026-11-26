@@ -7,8 +7,22 @@ rust-version = "1.88"
 description = "A fast pure-Rust linear and mixed-integer programming solver (clean-room implementation)"
 authors = ["Christopher Garay"]
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/cgaray/feasible"
 readme = "README.md"
-exclude = ["/bench", "/.github", "/.githooks", "/docs", "/fuzz", "/target-dev", "Highs.log", "/integrations", "/python"]
+exclude = [
+    "/bench",
+    "/book",
+    "/.github",
+    "/.githooks",
+    "/fuzz",
+    "/integrations",
+    "/python",
+    "/target-dev",
+    "Highs.log",
+    "/_typos.toml",
+    "/deny.toml",
+    "/rustfmt.toml",
+]
 keywords = ["linear-programming", "simplex", "optimization", "mip", "lp"]
 categories = ["mathematics", "science"]
 
