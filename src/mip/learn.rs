@@ -683,10 +683,12 @@ impl<'a> Worker<'a> {
         if !rhs.is_finite() || rhs == f64::MAX {
             return None;
         }
-        if self.obj_integral {
-            // improving solutions have an integral objective below the cutoff
-            // (strictly below the cutoff, as in node pruning)
-            rhs = rhs.min(rhs.ceil() - 1.0 + 1e-6);
+        if self.obj_step > 0.0 {
+            // improving solutions have an objective multiple of `obj_step`
+            // strictly below the cutoff (as in node pruning)
+            let s = self.obj_step;
+            let q = rhs / s;
+            rhs = rhs.min((q.ceil() - 1.0) * s + 1e-6 * s.max(1.0));
         }
         // Sanitize row duals: clamp tiny wrong-sign duals (within simplex dual
         // tolerance on one-sided rows) to 0.0 so `beta` and `rhs` stay an exact

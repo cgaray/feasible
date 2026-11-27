@@ -78,6 +78,102 @@ const SB_LOOKAHEAD: usize = 8;
 /// has a right-hand side that is not a multiple of the coefficients' gcd
 /// (e.g. `3x + 3y = 2`): no integer point satisfies it, but with unbounded
 /// columns the search tree would never end.
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// Detect objective granularity `step > 0` such that every optimal solution's
+/// `sum_j c_j x_j` is an integer multiple of `step`. Handles both integer
+/// columns with rational/decimal costs and continuous column singletons whose
+/// sole constraint has integer-multiple coefficients and bounds.
+fn compute_obj_step(model: &Problem, is_int: &[bool]) -> f64 {
+    let n = model.cols.len();
+    let near_int = |v: f64| !v.is_finite() || (v.abs() <= 1e12 && (v - v.round()).abs() <= 1e-9 * (1.0 + v.abs()));
+    let mut rows: Option<Vec<Vec<(usize, f64)>>> = None;
+    let mut col_terms: Vec<f64> = Vec::new();
+    for j in 0..n {
+        let c = model.cols[j].obj.abs();
+        if c == 0.0 {
+            continue;
+        }
+        if is_int[j] {
+            col_terms.push(c);
+            continue;
+        }
+        // Continuous column singleton: check if its sole row forces `s * x_j`
+        // to be integral at any optimum for a small decimal scale `s`.
+        let col = &model.cols[j];
+        if col.coefs.len() != 1 {
+            return 0.0;
+        }
+        let (i, a) = col.coefs[0];
+        if a == 0.0 {
+            return 0.0;
+        }
+        let rows_ref = rows.get_or_insert_with(|| {
+            let mut r = vec![Vec::new(); model.rows.len()];
+            for (jj, cc) in model.cols.iter().enumerate() {
+                for &(ii, aa) in &cc.coefs {
+                    if aa != 0.0 {
+                        r[ii].push((jj, aa));
+                    }
+                }
+            }
+            r
+        });
+        if !rows_ref[i].iter().all(|&(k, _)| k == j || is_int[k]) {
+            return 0.0;
+        }
+        let r = &model.rows[i];
+        let mut found_s = 0.0;
+        for s in [1.0, 10.0, 100.0, 1000.0] {
+            if near_int(s * col.lb)
+                && near_int(s * col.ub)
+                && near_int(s * (r.lb / a))
+                && near_int(s * (r.ub / a))
+                && rows_ref[i].iter().all(|&(k, b)| k == j || near_int(s * (b / a)))
+            {
+                found_s = s;
+                break;
+            }
+        }
+        if found_s == 0.0 {
+            return 0.0;
+        }
+        col_terms.push(c / found_s);
+    }
+    if col_terms.is_empty() {
+        return 0.0;
+    }
+    for scale in [1u64, 10, 100, 1000, 10_000] {
+        let sf = scale as f64;
+        if col_terms.iter().all(|&t| {
+            let v = t * sf;
+            v <= 1e12 && (v - v.round()).abs() <= 1e-9 * (1.0 + v)
+        }) {
+            let mut g = 0u64;
+            for &t in &col_terms {
+                let v = (t * sf).round() as u64;
+                if v > 0 {
+                    g = if g == 0 { v } else { gcd_u64(g, v) };
+                }
+            }
+            if g > 0 {
+                let step = g as f64 / sf;
+                if step >= 1e-4 {
+                    return step;
+                }
+            }
+        }
+    }
+    0.0
+}
+
 fn lattice_infeasible(model: &Problem) -> bool {
     fn gcd(a: u64, b: u64) -> u64 {
         if b == 0 { a } else { gcd(b, a % b) }
@@ -125,7 +221,9 @@ struct Ctx<'a> {
     /// Number of constraints that may become violated when `x_j` decreases / increases.
     down_locks: Vec<u32>,
     up_locks: Vec<u32>,
-    obj_integral: bool,
+    /// Objective granularity `step > 0` when every optimal solution's objective
+    /// (minus offset) is an exact integer multiple of `step`; `0.0` otherwise.
+    obj_step: f64,
     /// Symmetry handling propagated at every node (see `symmetry.rs`).
     sym: Option<&'a self::symmetry::Symmetry>,
     /// Separation structures for cuts at tree nodes (None: no node cuts).
@@ -645,7 +743,10 @@ fn branch_and_bound(
             }
         }
     }
-    let obj_integral = (0..n).all(|j| data.c[m + j] == 0.0 || (is_int[j] && data.c[m + j].fract() == 0.0));
+    let obj_step = compute_obj_step(orig, &is_int);
+    if opts.verbose && obj_step > 0.0 {
+        eprintln!("objective granularity: {obj_step}");
+    }
     let (is_int_root, glb_root, gub_root) = (is_int.clone(), glb.clone(), gub.clone());
     let threads = match opts.threads {
         0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(16),
@@ -692,7 +793,7 @@ fn branch_and_bound(
         down_locks,
         up_locks,
         is_int,
-        obj_integral,
+        obj_step,
         sym,
         sep,
         m0,
@@ -1094,23 +1195,44 @@ impl<'a> Worker<'a> {
         (self.opts.mip_gap * zu).max(1e-9 * (1.0 + z.abs().max(zu)))
     }
 
+    /// Round a valid LP lower bound up to the next multiple of `obj_step`.
+    #[inline]
+    fn round_bound(&self, z: f64) -> f64 {
+        if self.obj_step > 0.0 && z.is_finite() {
+            let q = z / self.obj_step;
+            (q - 1e-6 * (1.0 + q.abs())).ceil() * self.obj_step
+        } else {
+            z
+        }
+    }
+
     fn cutoff(&self) -> f64 {
         // A finite cutoff also disables cost perturbation, which keeps the
         // dual objective a valid bound at every iteration.
         let z = self.z_inc();
-        if z.is_finite() { z - self.prune_tol() } else { f64::MAX }
+        if !z.is_finite() {
+            return f64::MAX;
+        }
+        let mut c = z - self.prune_tol();
+        if self.obj_step > 0.0 {
+            let s = self.obj_step;
+            let best_below = ((c / s) + 1e-6 * (1.0 + (c / s).abs())).floor() * s;
+            // Allow LP values slightly above `best_below` to be cut off immediately.
+            let tol = 1e-6 * (s + c.abs());
+            if best_below + tol < c {
+                c = best_below + tol;
+            }
+        }
+        c
     }
 
-    /// With 4 or more workers, the last one skips symmetry propagation.
-    /// Symmetry handling keeps one representative per orbit of solutions,
-    /// which can delay finding good incumbents when heuristics land outside
-    /// the canonical representative; a worker searching the unrestricted space
-    /// finds them while the others still prune symmetric subtrees. Sound: the
-    /// restriction is global and preserves an optimum, so a node without it is
-    /// a superset.
+    /// With 4 or more workers, the last one skips symmetry propagation while
+    /// searching for an initial incumbent (once a tight incumbent is found,
+    /// all workers enforce symmetry so the free worker does not repopulate
+    /// symmetric subtrees in the shared pool).
     fn free_worker(&self) -> bool {
         let workers = self.sh.held.len();
-        workers >= 4 && self.id == workers - 1
+        workers >= 4 && self.id == workers - 1 && !self.has_incumbent()
     }
 
     fn timed_out(&self) -> bool {

@@ -229,3 +229,32 @@ fn check_learned(generate: fn(&mut Rng) -> Model, seed: u64, trials: usize) -> (
     }
     (clauses, lins, runs)
 }
+
+#[test]
+fn obj_step_detects_gcd_and_implied_granular_singletons() {
+    // Integer objective with GCD 5
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_bin_var(10.0);
+    let y = m.add_bin_var(15.0);
+    m.add_constr(x + y, 1.0..);
+    let is_int = vec![true, true];
+    assert!((super::compute_obj_step(&m.prob, &is_int) - 5.0).abs() < 1e-12);
+
+    // Continuous singleton overflow with 0.01-granular coefficients
+    let mut m2 = Model::new(Sense::Minimize);
+    let s = m2.add_var(0.0.., 1.0);
+    let a = m2.add_bin_var(0.0);
+    let b = m2.add_bin_var(0.0);
+    m2.add_constr(5.43 * a + 5.56 * b - s, ..=6.5);
+    m2.add_constr(a + b, 1.0..);
+    let is_int2 = vec![false, true, true];
+    assert!((super::compute_obj_step(&m2.prob, &is_int2) - 0.01).abs() < 1e-12);
+
+    // Non-granular continuous variable is rejected
+    let mut m3 = Model::new(Sense::Minimize);
+    let u = m3.add_var(0.0.., 1.0);
+    let z = m3.add_bin_var(0.0);
+    m3.add_constr(std::f64::consts::PI * z - u, ..=1.0);
+    let is_int3 = vec![false, true];
+    assert_eq!(super::compute_obj_step(&m3.prob, &is_int3), 0.0);
+}
