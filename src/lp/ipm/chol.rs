@@ -16,7 +16,7 @@
 //!   factorizations in interior-point algorithms for linear programming",
 //!   SIAM J. Optim. 9, 1999).
 
-use super::amd::amd;
+use super::amd::amd_abortable;
 
 const NONE: usize = usize::MAX;
 /// Panel width of the blocked dense factorization of a supernode.
@@ -58,9 +58,17 @@ impl Symbolic {
 
     /// Analyze the symmetric pattern given column-wise in original indices
     /// (both triangles, diagonal optional).
+    #[cfg(test)]
     pub fn analyze(n: usize, ptr: &[usize], idx: &[usize]) -> Symbolic {
-        let perm0 = amd(n, ptr, idx);
-        Self::analyze_with_order(n, ptr, idx, perm0)
+        Self::analyze_abortable(n, ptr, idx, &|| false).expect("non-abortable analyze")
+    }
+
+    pub fn analyze_abortable(n: usize, ptr: &[usize], idx: &[usize], stop: &dyn Fn() -> bool) -> Option<Symbolic> {
+        let perm0 = amd_abortable(n, ptr, idx, stop)?;
+        if stop() {
+            return None;
+        }
+        Some(Self::analyze_with_order(n, ptr, idx, perm0))
     }
 
     pub fn analyze_with_order(n: usize, ptr: &[usize], idx: &[usize], perm0: Vec<usize>) -> Symbolic {
@@ -369,7 +377,18 @@ impl Factor {
     /// of the matrix into `work` (permuted indices), touching only rows
     /// `>= k`. `pivot_tol` is the relative tolerance below which a pivot is
     /// replaced.
+    #[cfg(test)]
     pub fn factorize(&mut self, assemble: &mut dyn FnMut(usize, &mut [f64]), pivot_tol: f64) {
+        self.factorize_abortable(assemble, pivot_tol, &|| false);
+    }
+
+    /// As [`Self::factorize`], returning `false` promptly when `stop()` becomes true.
+    pub fn factorize_abortable(
+        &mut self,
+        assemble: &mut dyn FnMut(usize, &mut [f64]),
+        pivot_tol: f64,
+        stop: &dyn Fn() -> bool,
+    ) -> bool {
         let sym = &self.sym;
         let ns = sym.sn_start.len() - 1;
         let n = sym.n;
@@ -382,6 +401,9 @@ impl Factor {
         let work = &mut self.work;
         let mut huge = 0;
         for s in 0..ns {
+            if s.is_multiple_of(16) && stop() {
+                return false;
+            }
             let (f, l) = (sym.sn_start[s], sym.sn_start[s + 1]);
             let nc = l - f;
             let rows = &sym.rows[sym.rows_ptr[s]..sym.rows_ptr[s + 1]];
@@ -409,7 +431,12 @@ impl Factor {
             // updates from descendant supernodes
             let mut k = link_head[s];
             link_head[s] = NONE;
+            let mut upd = 0usize;
             while k != NONE {
+                if upd.is_multiple_of(8) && stop() {
+                    return false;
+                }
+                upd += 1;
                 let knext = link_next[k];
                 let rk = &sym.rows[sym.rows_ptr[k]..sym.rows_ptr[k + 1]];
                 let nrk = rk.len();
@@ -452,6 +479,7 @@ impl Factor {
             }
         }
         self.huge = huge;
+        true
     }
 
     /// Solve `M x = b` in place (original indexing); `tmp` has length `n`.

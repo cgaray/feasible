@@ -99,7 +99,10 @@ fn mul_a(p: &Problem, v: &[f64], out: &mut [f64]) {
 
 pub(crate) fn run(p: &Problem, params: &LpParams, verbose: bool) -> IpmResult {
     let t0 = Instant::now();
-    let ne = Normal::new(p, params.threads);
+    let ne = match Normal::new(p, params) {
+        Ok(ne) => ne,
+        Err(status) => return IpmResult { status, x: Vec::new(), y: Vec::new(), iterations: 0 },
+    };
     let fs = ne.factor_stats();
     if verbose {
         eprintln!(
@@ -139,7 +142,9 @@ pub(crate) fn run(p: &Problem, params: &LpParams, verbose: bool) -> IpmResult {
         max_res: 0.0,
         factor_time: 0.0,
     };
-    ipm.starting_point();
+    if !ipm.starting_point(params) {
+        return IpmResult { status: Status::TimeLimit, x: Vec::new(), y: Vec::new(), iterations: 0 };
+    }
     let status = ipm.iterate(params, verbose);
     if verbose {
         eprintln!("ipm: factorization time {:.3}s", ipm.factor_time);
@@ -156,12 +161,15 @@ impl<'a> Ipm<'a> {
         simd::sparse_dot_usize(&p.cv[q0..q1], &p.ri[q0..q1], v)
     }
 
-    /// Mehrotra-type starting point adapted to bounds.
-    fn starting_point(&mut self) {
+    /// Mehrotra-type starting point adapted to bounds. Returns `false` if interrupted.
+    fn starting_point(&mut self, params: &LpParams) -> bool {
         let p = self.p;
         let (m, n) = (p.m, p.n);
         let theta = vec![1.0; n];
-        self.ne.factor(p, &theta, 1e-8);
+        let stop = || params.interrupted() || params.deadline.is_some_and(|d| Instant::now() >= d);
+        if !self.ne.factor(p, &theta, 1e-8, &stop) {
+            return false;
+        }
         // reference point inside the bounds
         let x0: Vec<f64> = (0..n)
             .map(|j| match (self.hl[j], self.hu[j]) {
@@ -263,6 +271,7 @@ impl<'a> Ipm<'a> {
         self.y = y;
         self.zl = zl;
         self.zu = zu;
+        true
     }
 
     fn update_theta(&mut self, mu: f64) {
@@ -440,7 +449,10 @@ impl<'a> Ipm<'a> {
             // factorize
             self.update_theta(mu);
             let tf = Instant::now();
-            self.ne.factor(p, &self.theta, REG_D);
+            let stop = || params.interrupted() || params.deadline.is_some_and(|d| Instant::now() >= d);
+            if !self.ne.factor(p, &self.theta, REG_D, &stop) {
+                return (Status::TimeLimit, iter);
+            }
             self.factor_time += tf.elapsed().as_secs_f64();
 
             // predictor

@@ -23,9 +23,15 @@ enum State {
 /// Fill-reducing ordering of a symmetric pattern given column-wise
 /// (`ptr`, `idx`; both triangles, the diagonal and duplicates are ignored).
 /// Returns `perm` with `perm[k]` = node eliminated `k`-th.
+#[cfg(test)]
 pub(crate) fn amd(n: usize, ptr: &[usize], idx: &[usize]) -> Vec<usize> {
+    amd_abortable(n, ptr, idx, &|| false).expect("non-abortable AMD")
+}
+
+/// As [`amd`], returning `None` promptly when `stop()` becomes true.
+pub(crate) fn amd_abortable(n: usize, ptr: &[usize], idx: &[usize], stop: &dyn Fn() -> bool) -> Option<Vec<usize>> {
     if n == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let mut state = vec![State::Var; n];
     // adjacency: variables (for variables) / members L_e (for elements)
@@ -119,7 +125,12 @@ pub(crate) fn amd(n: usize, ptr: &[usize], idx: &[usize]) -> Vec<usize> {
     let mut mindeg = 0usize;
     let mut lp: Vec<usize> = Vec::new();
     let mut cand: Vec<(u64, usize)> = Vec::new();
+    let mut steps = 0usize;
     while nel < total {
+        if steps.is_multiple_of(64) && stop() {
+            return None;
+        }
+        steps += 1;
         // select pivot
         while mindeg <= n && head[mindeg] == NONE {
             mindeg += 1;
@@ -315,7 +326,7 @@ pub(crate) fn amd(n: usize, ptr: &[usize], idx: &[usize]) -> Vec<usize> {
         }
     }
     debug_assert_eq!(order.len(), n);
-    order
+    Some(order)
 }
 
 #[cfg(test)]
