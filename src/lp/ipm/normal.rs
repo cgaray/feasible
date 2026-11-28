@@ -8,8 +8,12 @@
 //! complement method for handling dense columns in interior-point methods
 //! for linear programming", ACM TOMS 22, 1996).
 
+use std::time::Instant;
+
+use super::super::params::LpParams;
 use super::Problem;
 use super::chol::{Factor, FactorStats, Symbolic};
+use super::ipm::Status;
 use crate::simd;
 
 pub(crate) struct Normal {
@@ -102,8 +106,8 @@ fn apply_normal(delta: f64, p: &Problem, theta: &[f64], v: &[f64], out: &mut [f6
 }
 
 impl Normal {
-    pub fn new(p: &Problem, requested_threads: usize) -> Normal {
-        let threads = super::chol::resolve_threads(requested_threads);
+    pub fn new(p: &Problem, params: &LpParams) -> Result<Normal, Status> {
+        let threads = super::chol::resolve_threads(params.threads);
         let (m, n) = (p.m, p.n);
         // dense columns
         let nnz = p.ci.len();
@@ -120,11 +124,18 @@ impl Normal {
                 dense.push(j);
             }
         }
+        // When racing, abandon early if the lower triangle of A_s A_s^T alone
+        // already exceeds the factor-size cap (L has at least as many nonzeros).
+        let race_nnz_cap =
+            if params.interrupt.is_some() { Some((1e8_f64.min(50.0 * nnz as f64).max(5e6)) as usize) } else { None };
         // pattern of A_s A_s^T
         let mut ptr = vec![0usize];
         let mut idx = Vec::new();
         let mut mark = vec![usize::MAX; m];
         for i in 0..m {
+            if i % 256 == 0 && (params.interrupted() || params.deadline.is_some_and(|d| Instant::now() >= d)) {
+                return Err(Status::TimeLimit);
+            }
             mark[i] = i;
             for t in p.rp[i]..p.rp[i + 1] {
                 let j = p.ci[t];
@@ -138,12 +149,23 @@ impl Normal {
                     }
                 }
             }
+            if let Some(cap) = race_nnz_cap
+                && idx.len() / 2 > cap
+            {
+                return Err(Status::Abandoned);
+            }
             ptr.push(idx.len());
         }
-        let sym = Symbolic::analyze(m, &ptr, &idx);
+        let stop = || params.interrupted() || params.deadline.is_some_and(|d| Instant::now() >= d);
+        if stop() {
+            return Err(Status::TimeLimit);
+        }
+        let Some(sym) = Symbolic::analyze_abortable(m, &ptr, &idx, &stop) else {
+            return Err(Status::TimeLimit);
+        };
         let (perm, iperm) = (sym.perm.clone(), sym.iperm.clone());
         let k = dense.len();
-        Normal {
+        Ok(Normal {
             m,
             is_dense,
             dense,
@@ -162,7 +184,7 @@ impl Normal {
             perm,
             iperm,
             threads,
-        }
+        })
     }
 
     pub fn num_dense(&self) -> usize {
@@ -174,7 +196,8 @@ impl Normal {
     }
 
     /// Factorize `A Theta A^T + delta I` (sparse part plus dense correction).
-    pub fn factor(&mut self, p: &Problem, theta: &[f64], delta: f64) {
+    /// Returns `false` if aborted early via `stop`.
+    pub fn factor(&mut self, p: &Problem, theta: &[f64], delta: f64, stop: &dyn Fn() -> bool) -> bool {
         let m = self.m;
         self.delta = delta;
         let perm = &self.perm;
@@ -200,7 +223,9 @@ impl Normal {
                 }
             }
         };
-        self.fac.factorize(&mut assemble, 1e-14);
+        if !self.fac.factorize_abortable(&mut assemble, 1e-14, stop) {
+            return false;
+        }
         // dense columns
         let k = self.dense.len();
         if k > 0 {
@@ -264,6 +289,7 @@ impl Normal {
                 simd::scale(&mut colj[j..k], 1.0 / d);
             }
         }
+        true
     }
 
     /// Solve the normal equations with preconditioned conjugate gradients.

@@ -110,11 +110,6 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     if !is_lp && let Some(start) = opts.mip_start.as_ref() {
         return solve_from_start(prob, start, opts);
     }
-    if opts.concurrent && is_lp && threads > 1 && opts.warm_start.is_none() && prob.num_constrs() + prob.num_vars() >= 1000 {
-        // dual simplex vs barrier + crossover (wider races with extra
-        // simplex variants only added contention once PAMI landed)
-        return solve_concurrent(prob, opts, threads.min(2));
-    }
     if opts.presolve && opts.warm_start.is_none() {
         let start = Instant::now();
         // MIP reductions keep the variable space: solutions of the
@@ -196,6 +191,12 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
                 other => other,
             });
         }
+    }
+    if opts.concurrent && is_lp && threads > 1 && opts.warm_start.is_none() && prob.num_constrs() + prob.num_vars() >= 1000 {
+        // dual simplex vs barrier + crossover on the (already presolved) model
+        let mut c_opts = opts.clone();
+        c_opts.presolve = false;
+        return solve_concurrent(prob, &c_opts, threads.min(2));
     }
     let start = Instant::now();
     let data = LpData::from_model_scaled(prob);
