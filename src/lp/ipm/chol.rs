@@ -628,7 +628,8 @@ mod tests {
     #[test]
     fn factor_random_spd() {
         let mut rng = Rng(12345);
-        for trial in 0..30 {
+        let trials = if cfg!(miri) { 5 } else { 30 };
+        for trial in 0..trials {
             let n = 5 + trial * 7;
             // random sparse B (n x 2n); M = B B^T + I
             let ncol = 2 * n;
