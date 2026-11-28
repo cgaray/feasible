@@ -998,7 +998,7 @@ impl<'a> Worker<'a> {
                 }
             };
             let _ = self.dive(lb, ub, &r.stat, x, mode);
-            if is_root {
+            if is_root && self.opts.internal.heuristic_depth == 0 {
                 if !self.has_incumbent() {
                     let _ = self.dive(lb, ub, &r.stat, x, DiveMode::CoefficientLock);
                 }
