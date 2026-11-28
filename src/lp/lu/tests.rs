@@ -184,7 +184,8 @@ fn empty_basis() {
 #[test]
 fn identity_and_slack_bases() {
     let mut rng = Rng::new(1);
-    for &m in &[1, 7, 100, 1000] {
+    let sizes: &[usize] = if cfg!(miri) { &[1, 7, 40] } else { &[1, 7, 100, 1000] };
+    for &m in sizes {
         let p = rng.perm(m);
         let cols: Cols = (0..m).map(|k| vec![(p[k], if k % 3 == 0 { -1.0 } else { 1.0 })]).collect();
         let mut lu = LuFactor::new();
@@ -197,7 +198,8 @@ fn identity_and_slack_bases() {
 #[test]
 fn triangular_bases() {
     let mut rng = Rng::new(2);
-    for &m in &[5, 50, 400] {
+    let sizes: &[usize] = if cfg!(miri) { &[5, 30] } else { &[5, 50, 400] };
+    for &m in sizes {
         for upper in [false, true] {
             let pr = rng.perm(m);
             let pc = rng.perm(m);
@@ -221,8 +223,14 @@ fn triangular_bases() {
 #[test]
 fn random_sparse_bases() {
     let mut rng = Rng::new(3);
-    for &(m, extra) in &[(2, 1), (10, 2), (50, 3), (200, 2), (500, 4), (1000, 3), (150, 40), (60, 59)] {
-        for _ in 0..3 {
+    let cases: &[(usize, usize)] = if cfg!(miri) {
+        &[(2, 1), (10, 2), (25, 3), (20, 15)]
+    } else {
+        &[(2, 1), (10, 2), (50, 3), (200, 2), (500, 4), (1000, 3), (150, 40), (60, 59)]
+    };
+    let reps = if cfg!(miri) { 1 } else { 3 };
+    for &(m, extra) in cases {
+        for _ in 0..reps {
             let cols = random_matrix(&mut rng, m, extra);
             for dense_max in [0, LuParams::default().dense_max] {
                 let mut lu = LuFactor::new();
@@ -250,7 +258,7 @@ fn duplicate_entries_are_summed() {
 #[test]
 fn hypersparse_and_sweep_paths_agree() {
     let mut rng = Rng::new(4);
-    let m = 600;
+    let m = if cfg!(miri) { 60 } else { 600 };
     let cols = random_matrix(&mut rng, m, 2);
     let mut hyper = LuFactor::new();
     hyper.params.hyper_in = 2.0;
@@ -259,7 +267,7 @@ fn hypersparse_and_sweep_paths_agree() {
     sweep.params.hyper_in = 0.0;
     factor(&mut hyper, &cols).unwrap();
     factor(&mut sweep, &cols).unwrap();
-    for &nnz in &[1, 3, 30, 600] {
+    for &nnz in &[1, 3, 30.min(m), m] {
         let b = random_rhs(&mut rng, m, nnz);
         let (mut x1, mut x2) = (b.clone(), b.clone());
         hyper.ftran(&mut x1);
@@ -316,7 +324,9 @@ fn singular_detection() {
     singular_case(&vec![vec![(1, 1.0)], vec![(1, 1.0)], vec![(0, 1.0), (2, 4.0)]], 1);
     // random matrices with dependent columns (linear combinations) and a zero column
     let mut rng = Rng::new(5);
-    for &(m, extra, ndep) in &[(30, 2, 3), (200, 3, 5), (120, 30, 4)] {
+    let cases: &[(usize, usize, usize)] =
+        if cfg!(miri) { &[(20, 2, 2), (35, 8, 3)] } else { &[(30, 2, 3), (200, 3, 5), (120, 30, 4)] };
+    for &(m, extra, ndep) in cases {
         let mut cols = random_matrix(&mut rng, m, extra);
         let targets = rng.perm(m);
         for k in 0..ndep {
@@ -398,6 +408,11 @@ fn run_updates(seed: u64, m: usize, extra: usize, steps: usize) {
 
 #[test]
 fn update_sequences() {
+    if cfg!(miri) {
+        run_updates(10, 20, 2, 25);
+        run_updates(12, 30, 6, 20);
+        return;
+    }
     run_updates(10, 40, 2, 400);
     run_updates(11, 300, 3, 500);
     run_updates(12, 80, 15, 300);
@@ -615,7 +630,7 @@ fn blocked_dense_phase_full_and_singular() {
     // Exercise the `gemm`-blocked panel LU (`NB = 64`) with both full-rank and
     // singular columns inside panels.
     let mut rng = Rng(20261123);
-    let m = 150;
+    let m = if cfg!(miri) { 72 } else { 150 };
     let mut cols: Cols = Vec::with_capacity(m);
     for j in 0..m {
         let mut c = Vec::with_capacity(m);
@@ -630,11 +645,12 @@ fn blocked_dense_phase_full_and_singular() {
     factor(&mut lu, &cols).expect("full-rank dense matrix must factorize");
     check_solves(&mut lu, &cols, &mut rng, 1e-10);
 
-    // Make columns 10 and 75 linear combinations of earlier columns (singular
-    // inside both the first and second 64-column panels).
+    // Make columns in both the first and second 64-column panels linear
+    // combinations of earlier columns.
     let mut scols = cols.clone();
+    let second = if cfg!(miri) { 68 } else { 75 };
     scols[10] = cols[3].iter().map(|&(i, v)| (i, 2.0 * v)).collect();
-    scols[75] = cols[1].iter().zip(&cols[2]).map(|(&(i, a), &(_, b))| (i, a - 0.5 * b)).collect();
+    scols[second] = cols[1].iter().zip(&cols[2]).map(|(&(i, a), &(_, b))| (i, a - 0.5 * b)).collect();
     let err = factor(&mut lu, &scols).expect_err("singular dense matrix must report bad columns");
     assert_eq!(err.bad_positions.len(), 2);
     assert_eq!(err.free_rows.len(), 2);
