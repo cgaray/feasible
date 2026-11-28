@@ -1,6 +1,7 @@
 //! Domain propagation index, implication trail, conflict clauses, and 1-UIP resolution.
 
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering as AO};
 
 use super::symmetry;
 use crate::lp::LpData;
@@ -72,6 +73,9 @@ pub(super) struct PropIndex {
     /// Row queue (model rows, then dual proofs) and membership flags.
     row_q: Vec<u32>,
     in_q: Vec<bool>,
+    /// Reusable scratch buffers for symmetry propagation (avoids per-node allocations).
+    sym_lb: Vec<f64>,
+    sym_ub: Vec<f64>,
 }
 
 impl PropIndex {
@@ -96,12 +100,19 @@ impl PropIndex {
     }
     /// Index the entries of the shared logs not seen yet; trim to the
     /// limits (dual proofs: the newest half; clauses: the most active half).
-    pub(super) fn sync(&mut self, n: usize, lin: &RwLock<Log<Conflict>>, cls: &RwLock<Log<Clause>>) {
+    pub(super) fn sync(
+        &mut self,
+        n: usize,
+        lin: &RwLock<Log<Conflict>>,
+        lin_end: &AtomicU64,
+        cls: &RwLock<Log<Clause>>,
+        cls_end: &AtomicU64,
+    ) {
         if self.lin_occ.len() != n {
             self.lin_occ = vec![Vec::new(); n];
             self.watch = vec![Vec::new(); 2 * n];
         }
-        {
+        if lin_end.load(AO::Acquire) > self.lin_seen {
             let log = lin.read().unwrap();
             if log.end() > self.lin_seen {
                 let start = self.lin_seen.max(log.base);
@@ -111,7 +122,7 @@ impl PropIndex {
                 self.lin_seen = log.end();
             }
         }
-        {
+        if cls_end.load(AO::Acquire) > self.cls_seen {
             let log = cls.read().unwrap();
             if log.end() > self.cls_seen {
                 let start = self.cls_seen.max(log.base);
@@ -174,7 +185,6 @@ impl PropIndex {
         let budget = 20 * (m + nl) + 10_000;
         let mut work = 0;
         let mut next = start_next;
-        let mut sym_buf: Option<(Vec<f64>, Vec<f64>)> = None;
         loop {
             while next < t.ent.len() {
                 let (j, upper) = (t.ent[next].0 as usize, t.ent[next].1);
@@ -205,24 +215,26 @@ impl PropIndex {
                 if i < m {
                     prop_model_row(i, t, lb, ub)?;
                 } else {
-                    let c = self.lin[i - m].clone();
-                    prop_conflict(&c, t, lb, ub)?;
+                    prop_conflict(&self.lin[i - m], t, lb, ub)?;
                 }
                 continue;
             }
             let Some(s) = sym else { break };
-            let (bl, bu) = sym_buf.get_or_insert_with(|| (lb.to_vec(), ub.to_vec()));
-            bl.copy_from_slice(lb);
-            bu.copy_from_slice(ub);
+            if self.sym_lb.len() != n {
+                self.sym_lb.resize(n, 0.0);
+                self.sym_ub.resize(n, 0.0);
+            }
+            self.sym_lb.copy_from_slice(lb);
+            self.sym_ub.copy_from_slice(ub);
             if s.propagate_with_path(branch_path, lb, ub).is_none() {
                 return Err(None);
             }
             let before = t.ent.len();
             for j in 0..n {
-                if lb[j] > bl[j] {
+                if lb[j] > self.sym_lb[j] {
                     t.push(j, false, lb[j], Reason::Decision);
                 }
-                if ub[j] < bu[j] {
+                if ub[j] < self.sym_ub[j] {
                     t.push(j, true, ub[j], Reason::Decision);
                 }
             }

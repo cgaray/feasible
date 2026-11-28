@@ -532,7 +532,6 @@ impl<'a> Worker<'a> {
                 }
                 new.extend(self::cuts::gmi_from_engine(&mut self.eng, &cur, &clb, &cub, &self.c.is_int, &xm, 100));
             }
-            let obj_vec: Vec<f64> = self.model.cols.iter().map(|c| c.obj).collect();
             let inc_dir: Option<Vec<f64>> = self
                 .sh
                 .incumbent
@@ -545,7 +544,7 @@ impl<'a> Worker<'a> {
                 n,
                 self.model.num_nonzeros(),
                 cfg.max_add,
-                &obj_vec,
+                &self.obj_vec,
                 &self.is_int,
                 inc_dir.as_deref(),
                 0.95,
@@ -802,7 +801,7 @@ impl<'a> Worker<'a> {
             let mut t = std::mem::take(&mut self.trail);
             self.start_trail(&mut t, lb, ub, node.branch.map(|(j, up, _, _)| (j, up)));
             let mut ix = std::mem::take(&mut self.ix);
-            ix.sync(self.n, &self.sh.conflicts, &self.sh.clauses);
+            ix.sync(self.n, &self.sh.conflicts, &self.sh.conflicts_end, &self.sh.clauses, &self.sh.clauses_end);
             let res = self.propagate_ev(&mut ix, &mut t, &branch_path, lb, ub, is_root);
             self.ix = ix;
             let ok = match res {
@@ -1054,12 +1053,13 @@ impl<'a> Worker<'a> {
 
         // bound changes made at this node (reduced-cost tightening, strong
         // branching fixings) are passed on to both children
-        let (lb0, ub0) = (lb.to_vec(), ub.to_vec());
+        self.lb0.copy_from_slice(lb);
+        self.ub0.copy_from_slice(ub);
         if *NODE_RC && self.has_incumbent() && !self.node_rc_fixing(&r, lb, ub) {
             self.ev(Ev::PruneBound);
             return Ok(None);
         }
-        let rc_fixed = (0..self.n).any(|k| lb[k] > lb0[k] || ub[k] < ub0[k]);
+        let rc_fixed = (0..self.n).any(|k| lb[k] > self.lb0[k] || ub[k] < self.ub0[k]);
         let (j, sb_gains, sb_decisions) = self.select_branch(&frac, x, lb, ub, &r.stat, z, &branch_path, rc_fixed)?;
         if z >= self.z_inc() - self.prune_tol() {
             return Ok(None);
@@ -1075,11 +1075,11 @@ impl<'a> Worker<'a> {
                 if sb_decisions.iter().any(|&(dk, _)| dk == k) {
                     continue;
                 }
-                if lb[k] > lb0[k] || ub[k] < ub0[k] {
+                if lb[k] > self.lb0[k] || ub[k] < self.ub0[k] {
                     let bound = (
                         k,
-                        if lb[k] > lb0[k] { lb[k] } else { f64::NEG_INFINITY },
-                        if ub[k] < ub0[k] { ub[k] } else { f64::INFINITY },
+                        if lb[k] > self.lb0[k] { lb[k] } else { f64::NEG_INFINITY },
+                        if ub[k] < self.ub0[k] { ub[k] } else { f64::INFINITY },
                     );
                     changes = Some(std::sync::Arc::new(Path { bound, kind: 3, parent: changes }));
                     self.ev(Ev::NodeFixings);

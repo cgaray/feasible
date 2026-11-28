@@ -196,28 +196,11 @@ pub(crate) fn gmi_splits_from_engine(
     let mut pi = vec![0.0; nt];
     let mut pi_struct = vec![0.0; n];
     let mut terms: Vec<(usize, f64, f64, f64)> = Vec::new();
-    // Rows whose model-space activity `sum_j a_ij x_j` is guaranteed integral
-    // for every integer-feasible point (all columns integer with unit column
-    // scale, and all unscaled coefficients exact integers). Since `row_scale`
-    // is a power of two, `row_vals[p] / row_scale[i]` is bit-exact for original
-    // integer-coefficient rows.
-    let row_int: Vec<bool> = (0..m)
-        .map(|i| {
-            let rs = data.row_scale[i];
-            let start = data.row_start[i];
-            let end = data.row_start[i + 1];
-            start < end
-                && rs > 0.0
-                && (start..end).all(|p| {
-                    let j = data.col_idx[p];
-                    if !is_int[j] || data.col_scale[j] != 1.0 {
-                        return false;
-                    }
-                    let am = data.row_vals[p] / rs;
-                    am.is_finite() && am.abs() < 1e9 && am.fract() == 0.0
-                })
-        })
-        .collect();
+    // Lazily cached check for rows whose model-space activity `sum_j a_ij x_j`
+    // is guaranteed integral for every integer-feasible point (0 = unknown,
+    // 1 = false, 2 = true). Checking lazily avoids scanning all `m` rows of
+    // large models when only a handful of row slacks appear in tableau rows.
+    let mut row_int = vec![0u8; m];
     'rows: for &(j, _) in cands.iter().take(4 * max_cuts) {
         let Some((xb, row)) = eng.tableau_row(m + j) else { continue };
         // x_b = -sum alpha_k x_k; substituting x_k = bound + dir * s_k with
@@ -292,9 +275,27 @@ pub(crate) fn gmi_splits_from_engine(
                     split_k += p * dir * bound;
                 }
                 if fk <= f0 { fk / f0 } else { (1.0 - fk) / (1.0 - f0) }
-            } else if k < m && row_int[k] && {
-                let bm = bound / data.row_scale[k];
-                bm.is_finite() && bm.abs() < 1e9 && bm.fract() == 0.0
+            } else if k < m && {
+                if row_int[k] == 0 {
+                    let rs = data.row_scale[k];
+                    let start = data.row_start[k];
+                    let end = data.row_start[k + 1];
+                    let ok = start < end
+                        && rs > 0.0
+                        && (start..end).all(|p| {
+                            let col = data.col_idx[p];
+                            if !is_int[col] || data.col_scale[col] != 1.0 {
+                                return false;
+                            }
+                            let am = data.row_vals[p] / rs;
+                            am.is_finite() && am.abs() < 1e9 && am.fract() == 0.0
+                        });
+                    row_int[k] = if ok { 2 } else { 1 };
+                }
+                row_int[k] == 2 && {
+                    let bm = bound / data.row_scale[k];
+                    bm.is_finite() && bm.abs() < 1e9 && bm.fract() == 0.0
+                }
             } {
                 // Model-space row slack `s_model = s_scaled / row_scale[k]` is
                 // a non-negative integer, with tableau coefficient `a * row_scale[k]`.
