@@ -559,14 +559,18 @@ impl<'a> Worker<'a> {
     /// The dual proof of an infeasible node LP (`rho` are the row
     /// multipliers of the engine's certificate): `lo <= beta^T x <= hi`
     /// holds for every `x` that satisfies the rows (for any `rho`).
+    /// Returns `None` if any node-local cut carries a non-zero multiplier,
+    /// since the resulting row would not be globally valid.
     pub(super) fn farkas_row(&self, rho: &[f64]) -> Option<(Vec<f64>, f64, f64)> {
-        // the LP may contain pool cuts: they are globally valid rows too
         let d = &*self.cur;
         let (mut lo, mut hi) = (0.0f64, 0.0f64);
         for i in 0..d.m {
             let r = rho[i];
             if r == 0.0 {
                 continue;
+            }
+            if i >= self.m && self.active[i - self.m].local {
+                return None;
             }
             let (a, b) = if r > 0.0 { (r * d.lb[i], r * d.ub[i]) } else { (r * d.ub[i], r * d.lb[i]) };
             lo += a;
@@ -664,7 +668,7 @@ impl<'a> Worker<'a> {
         if !(ca || self.sh.cutoff_proofs) {
             return;
         }
-        let Some((beta, rhs)) = self.cutoff_row(r) else { return };
+        let Some((beta, rhs)) = self.cutoff_row(r, true) else { return };
         self.debug_check("cutoff row (before analysis)", |x| {
             let s: f64 = beta.iter().zip(x).map(|(b, v)| b * v).sum();
             s <= rhs + 1e-6 * (1.0 + rhs.abs())
@@ -679,8 +683,9 @@ impl<'a> Worker<'a> {
 
     /// The objective cutoff row aggregated with the rows by the node LP's
     /// duals (see `add_cutoff_proof`): `sum_j beta_j x_j <= rhs` for every
-    /// improving solution. `None` if a row term is unbounded.
-    pub(super) fn cutoff_row(&self, r: &LpResult) -> Option<(Vec<f64>, f64)> {
+    /// improving solution. `None` if a row term is unbounded (or if
+    /// `require_global` is set and any node-local cut carries a non-zero dual).
+    pub(super) fn cutoff_row(&self, r: &LpResult, require_global: bool) -> Option<(Vec<f64>, f64)> {
         let d = &*self.cur;
         let cm = d.m;
         let mut rhs = self.cutoff();
@@ -703,6 +708,9 @@ impl<'a> Worker<'a> {
             let di = r.d[i];
             if di == 0.0 || is_roundoff(di, dmax) {
                 continue;
+            }
+            if require_global && i >= self.m && self.active[i - self.m].local {
+                return None;
             }
             let (l, u) = (d.lb[i], d.ub[i]);
             if (di > 0.0 && !l.is_finite()) || (di < 0.0 && !u.is_finite()) {
@@ -745,7 +753,7 @@ impl<'a> Worker<'a> {
             }
             let p = d.col_start[j];
             let i = d.row_idx[p];
-            if repaired_row[i] {
+            if repaired_row[i] || (require_global && i >= self.m && self.active[i - self.m].local) {
                 continue;
             }
             let aij = d.vals[p];
@@ -795,7 +803,7 @@ impl<'a> Worker<'a> {
     /// row over the local bounds (valid in the whole subtree). Returns false
     /// if the bounds become infeasible.
     pub(super) fn node_rc_fixing(&self, r: &LpResult, lb: &mut [f64], ub: &mut [f64]) -> bool {
-        let Some((beta, rhs)) = self.cutoff_row(r) else { return true };
+        let Some((beta, rhs)) = self.cutoff_row(r, false) else { return true };
         let (idx, val): (Vec<usize>, Vec<f64>) =
             beta.iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(j, &v)| (j, v)).unzip();
         self.propagate_row(&idx, &val, f64::NEG_INFINITY, rhs, lb, ub).is_some()
