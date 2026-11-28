@@ -310,6 +310,101 @@ impl Work {
         count
     }
 
+    /// GCD row normalization and RHS rounding for pure-integer rows with exact
+    /// integer coefficients. Returns `Ok((coef_rows_scaled, rhs_rounded))` or
+    /// `Err(())` if rounding proves a row infeasible (`rl > ru`).
+    fn tighten_gcd_rows(&mut self) -> Result<(usize, usize), ()> {
+        fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+            while b != 0 {
+                let t = a % b;
+                a = b;
+                b = t;
+            }
+            a
+        }
+        let mut scaled = 0usize;
+        let mut rounded = 0usize;
+        for i in 0..self.rows.len() {
+            if self.rows[i].is_empty() || (!self.rl[i].is_finite() && !self.ru[i].is_finite()) {
+                continue;
+            }
+            let mut g = 0u64;
+            let mut all_int = true;
+            for &(j, a) in &self.rows[i] {
+                if !self.is_int[j] || !a.is_finite() || a.abs() > 1e12 || a.fract() != 0.0 {
+                    all_int = false;
+                    break;
+                }
+                g = gcd_u64(g, a.abs() as u64);
+            }
+            if !all_int || g == 0 {
+                continue;
+            }
+            let gf = g as f64;
+            if g > 1 {
+                for &mut (_, ref mut a) in &mut self.rows[i] {
+                    *a /= gf;
+                }
+                if self.rl[i].is_finite() {
+                    let v = self.rl[i] / gf;
+                    self.rl[i] = if v.abs() < 1e12 { (v - 1e-9 * v.abs().max(1.0)).ceil() } else { v };
+                }
+                if self.ru[i].is_finite() {
+                    let v = self.ru[i] / gf;
+                    self.ru[i] = if v.abs() < 1e12 { (v + 1e-9 * v.abs().max(1.0)).floor() } else { v };
+                }
+                scaled += 1;
+            } else {
+                if self.rl[i].is_finite() && self.rl[i].abs() < 1e12 && self.rl[i].fract() != 0.0 {
+                    let nrl = (self.rl[i] - 1e-9 * self.rl[i].abs().max(1.0)).ceil();
+                    if nrl > self.rl[i] {
+                        self.rl[i] = nrl;
+                        rounded += 1;
+                    }
+                }
+                if self.ru[i].is_finite() && self.ru[i].abs() < 1e12 && self.ru[i].fract() != 0.0 {
+                    let nru = (self.ru[i] + 1e-9 * self.ru[i].abs().max(1.0)).floor();
+                    if nru < self.ru[i] {
+                        self.ru[i] = nru;
+                        rounded += 1;
+                    }
+                }
+            }
+            if self.rl[i] > self.ru[i] {
+                return Err(());
+            }
+        }
+        Ok((scaled, rounded))
+    }
+
+    /// Drop row sides that are already guaranteed satisfied by column bounds
+    /// (`act.max <= ru` or `act.min >= rl`), freeing locks for dual fixing and
+    /// allowing LP presolve to delete fully redundant rows.
+    fn drop_redundant_sides(&mut self) -> usize {
+        let mut dropped = 0usize;
+        for i in 0..self.rows.len() {
+            let (l_fin, u_fin) = (self.rl[i].is_finite(), self.ru[i].is_finite());
+            if !l_fin && !u_fin {
+                continue;
+            }
+            let act = activity(&self.rows[i], &self.lb, &self.ub);
+            let err = 1e-12 * act.mag;
+            let exact_int = act.max_inf == 0
+                && act.min_inf == 0
+                && act.mag < 1e12
+                && self.rows[i].iter().all(|&(j, a)| a.fract() == 0.0 && self.lb[j].fract() == 0.0 && self.ub[j].fract() == 0.0);
+            if u_fin && act.max_inf == 0 && (act.max <= self.ru[i] - err || (exact_int && act.max <= self.ru[i])) {
+                self.ru[i] = f64::INFINITY;
+                dropped += 1;
+            }
+            if l_fin && act.min_inf == 0 && (act.min >= self.rl[i] + err || (exact_int && act.min >= self.rl[i])) {
+                self.rl[i] = f64::NEG_INFINITY;
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
     /// Dual fixing; returns the number of fixed columns, or `Err(())` if
     /// infeasible.
     fn dual_fixing(&mut self) -> Result<usize, ()> {
@@ -650,12 +745,19 @@ fn scc_equivalences(
 impl Work {
     /// Materialize the tightened problem from `Work` and proved binary
     /// equivalences.
-    fn apply_to_problem(&self, model: &Problem, stats: &mut MipPresolveStats, probe_conflicts: &[(usize, usize)]) -> MipPresolve {
+    fn apply_to_problem(
+        &self,
+        model: &Problem,
+        stats: &mut MipPresolveStats,
+        probe_conflicts: &[(usize, usize)],
+        coefs_changed: bool,
+        rhs_changed: bool,
+    ) -> MipPresolve {
         let Ok(equivs) = scc_equivalences(self.cols.len(), probe_conflicts, &self.lb, &self.ub, &self.is_int) else {
             return MipPresolve::Infeasible;
         };
         let mut out = model.clone();
-        let mut changed = stats.coefs > 0 || !equivs.is_empty();
+        let mut changed = coefs_changed || rhs_changed || !equivs.is_empty();
         for (j, col) in out.cols.iter_mut().enumerate() {
             if self.lb[j] > col.lb || self.ub[j] < col.ub {
                 if self.lb[j] > self.ub[j] {
@@ -669,10 +771,12 @@ impl Work {
                     return MipPresolve::Infeasible;
                 }
             }
-            for &(i, p) in &self.cols[j] {
-                let a = self.rows[i][p].1;
-                if let Ok(q) = col.coefs.binary_search_by_key(&i, |&(r, _)| r) {
-                    col.coefs[q].1 = a;
+            if coefs_changed {
+                for &(i, p) in &self.cols[j] {
+                    let a = self.rows[i][p].1;
+                    if let Ok(q) = col.coefs.binary_search_by_key(&i, |&(r, _)| r) {
+                        col.coefs[q].1 = a;
+                    }
                 }
             }
         }
@@ -720,12 +824,21 @@ pub(crate) fn presolve(model: &Problem, deadline: Option<Instant>) -> MipPresolv
         return MipPresolve::Unchanged;
     };
     let mut stats = MipPresolveStats::default();
+    let (gcd_scaled, gcd_rounded) = match w.tighten_gcd_rows() {
+        Ok(r) => r,
+        Err(()) => return MipPresolve::Infeasible,
+    };
+    let mut rhs_changed = gcd_rounded > 0;
     let probe_deadline = Instant::now() + PROBE_TIME;
     let probe_deadline = deadline.map_or(probe_deadline, |d| d.min(probe_deadline));
     let mut probe_conflicts: Vec<(usize, usize)> = Vec::new();
     for round in 0..4 {
         if w.tighten_all() == Prop::Infeasible {
             return MipPresolve::Infeasible;
+        }
+        let r = w.drop_redundant_sides();
+        if r > 0 {
+            rhs_changed = true;
         }
         let c = if on("coefs") { w.tighten_coefficients() } else { 0 };
         stats.coefs += c;
@@ -750,7 +863,8 @@ pub(crate) fn presolve(model: &Problem, deadline: Option<Instant>) -> MipPresolv
     if w.tighten_all() == Prop::Infeasible {
         return MipPresolve::Infeasible;
     }
-    w.apply_to_problem(model, &mut stats, &probe_conflicts)
+    let coefs_changed = stats.coefs > 0 || gcd_scaled > 0;
+    w.apply_to_problem(model, &mut stats, &probe_conflicts, coefs_changed, rhs_changed)
 }
 
 /// Mark continuous columns that take integral values in some optimal
@@ -880,5 +994,40 @@ mod tests {
             }
         }
         assert!(changed > 300, "too few presolved models ({changed})");
+    }
+
+    #[test]
+    fn gcd_and_redundant_side_presolve() {
+        // 1) GCD infeasibility: 2*x + 2*y = 3 over integers is infeasible.
+        let mut inf = Model::new(Sense::Minimize);
+        let x = inf.add_bin_var(1.0);
+        let y = inf.add_bin_var(1.0);
+        inf.add_constr(2.0 * x + 2.0 * y, 3.0);
+        assert!(matches!(super::presolve(&inf.prob, None), super::MipPresolve::Infeasible));
+
+        // 2) GCD normalization + RHS rounding: 4*x + 6*y <= 9 -> 2*x + 3*y <= 4.
+        let mut gcd_m = Model::new(Sense::Minimize);
+        let a = gcd_m.add_int_var(0.0..=5.0, -1.0);
+        let b = gcd_m.add_int_var(0.0..=5.0, -2.0);
+        gcd_m.add_constr(4.0 * a + 6.0 * b, ..=9.0);
+        let super::MipPresolve::Reduced(red, _) = super::presolve(&gcd_m.prob, None) else {
+            panic!("expected GCD reduction");
+        };
+        assert_eq!(red.rows[0].ub, 4.0);
+        assert_eq!(red.cols[0].coefs[0].1, 2.0);
+        assert_eq!(red.cols[1].coefs[0].1, 3.0);
+
+        // 3) Redundant row side removal unlocks dual fixing:
+        //    min x0 + x1  s.t.  x0 + x1 <= 2 (redundant on [0,1]^2) => both fix to 0.
+        let mut dual_m = Model::new(Sense::Minimize);
+        let d0 = dual_m.add_bin_var(1.0);
+        let d1 = dual_m.add_bin_var(2.0);
+        dual_m.add_constr(d0 + d1, ..=2.0);
+        let super::MipPresolve::Reduced(red, stats) = super::presolve(&dual_m.prob, None) else {
+            panic!("expected redundant-side dual fixing");
+        };
+        assert!(stats.dual_fixed >= 2);
+        assert_eq!(red.cols[0].ub, 0.0);
+        assert_eq!(red.cols[1].ub, 0.0);
     }
 }
