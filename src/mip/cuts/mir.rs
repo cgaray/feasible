@@ -22,12 +22,16 @@ const MIR_F0_MAX: f64 = 0.999;
 #[cfg(any(test, feature = "exact"))]
 pub(crate) fn mir_cuts(model: &crate::problem::Problem, x: &[f64], lb: &[f64], ub: &[f64], max_cuts: usize) -> Vec<Cut> {
     let rows = row_lists(model, model.rows.len());
-    mir_cuts_rows(model, &rows, x, lb, ub, max_cuts)
+    let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
+    mir_cuts_rows(model, &rows, None, &is_int, x, lb, ub, max_cuts)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn mir_cuts_rows(
     model: &crate::problem::Problem,
     rows: &[Vec<(usize, f64)>],
+    cached_col_rows: Option<&[Vec<(usize, f64)>]>,
+    is_int: &[bool],
     x: &[f64],
     lb: &[f64],
     ub: &[f64],
@@ -35,9 +39,8 @@ pub(super) fn mir_cuts_rows(
 ) -> Vec<Cut> {
     let m = rows.len();
     let n = model.cols.len();
-    let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let act: Vec<f64> = rows.iter().map(|r| r.iter().map(|&(j, a)| a * x[j]).sum()).collect();
-    let (vlb, vub) = variable_bounds(model, rows, x, lb, ub, &is_int);
+    let (vlb, vub) = variable_bounds(model, rows, x, lb, ub, is_int);
     // tight side of each row as a "<=" multiplier: +1 (a x <= u), -1 (-a x <= -l),
     // 0 (both: equality), or None (not tight)
     let tight = |i: usize| -> Option<i8> {
@@ -52,12 +55,20 @@ pub(super) fn mir_cuts_rows(
             _ => None,
         }
     };
-    let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, r) in rows.iter().enumerate() {
-        for &(j, _) in r {
-            col_rows[j].push(i);
+    let owned_col_rows;
+    let col_rows: &[Vec<(usize, f64)>] = match cached_col_rows {
+        Some(c) => c,
+        None => {
+            let mut cr: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+            for (i, r) in rows.iter().enumerate() {
+                for &(j, a) in r {
+                    cr[j].push((i, a));
+                }
+            }
+            owned_col_rows = cr;
+            &owned_col_rows
         }
-    }
+    };
 
     let mut cuts = Vec::new();
     let mut agg = vec![0.0f64; n];
@@ -90,13 +101,15 @@ pub(super) fn mir_cuts_rows(
             used.push(start);
             for _round in 0..6 {
                 scratch.extra.clear();
-                if let Some(cut) = mir_from(&agg, &touched, rhs, x, lb, ub, &is_int, &vlb, &vub, &mut scratch) {
+                if let Some(cut) = mir_from(&agg, &touched, rhs, x, lb, ub, is_int, &vlb, &vub, &mut scratch) {
                     cuts.push(cut);
                     primary += 1;
                     cuts.append(&mut scratch.extra);
                     break;
                 }
-                // eliminate the continuous variable farthest from its bounds
+                // eliminate the continuous variable farthest from its bounds;
+                // if none, fall back to eliminating the most fractional integer
+                // variable (Marchand & Wolsey multi-row aggregation on pure/general-int rows)
                 let mut pick: Option<(usize, f64)> = None;
                 for &j in &touched {
                     if is_int[j] || agg[j] == 0.0 {
@@ -107,17 +120,33 @@ pub(super) fn mir_cuts_rows(
                         pick = Some((j, dist));
                     }
                 }
+                let mut int_elim = false;
+                if pick.is_none() && _round < 3 && touched.len() <= 200 {
+                    for &j in &touched {
+                        if !is_int[j] || agg[j] == 0.0 {
+                            continue;
+                        }
+                        let f = x[j] - x[j].floor();
+                        let frac = f.min(1.0 - f);
+                        if frac > 1e-4 && pick.is_none_or(|(_, d)| frac > d) {
+                            pick = Some((j, frac));
+                            int_elim = true;
+                        }
+                    }
+                }
                 let Some((j, _)) = pick else { break };
                 let cj = agg[j];
                 let mut next: Option<(usize, f64)> = None;
-                for &i in &col_rows[j] {
-                    if used.contains(&i) {
+                for &(i, a) in &col_rows[j] {
+                    if used.contains(&i) || (int_elim && rows[i].len() > 200) {
                         continue;
                     }
                     let Some(s) = tight(i) else { continue };
-                    let a = rows[i].iter().find(|&&(k, _)| k == j).unwrap().1;
                     // multiplier lambda on the row's "<=" form must cancel x_j
                     let lambda = -cj / a; // in terms of the raw row a.x
+                    if int_elim && !(1e-4..=1e4).contains(&lambda.abs()) {
+                        continue;
+                    }
                     let ok = match s {
                         0 => true,
                         1 => lambda > 0.0,

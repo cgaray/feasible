@@ -221,6 +221,8 @@ struct Ctx<'a> {
     /// Number of constraints that may become violated when `x_j` decreases / increases.
     down_locks: Vec<u32>,
     up_locks: Vec<u32>,
+    /// Model-space objective coefficients, cached for cut selection.
+    obj_vec: Vec<f64>,
     /// Objective granularity `step > 0` when every optimal solution's objective
     /// (minus offset) is an exact integer multiple of `step`; `0.0` otherwise.
     obj_step: f64,
@@ -258,8 +260,10 @@ struct Shared {
     /// Early result (root infeasible/unbounded) or error.
     early: Mutex<Option<Result<Outcome, Error>>>,
     conflicts: RwLock<Log<Conflict>>,
+    conflicts_end: AtomicU64,
     /// Conflict clauses from conflict analysis.
     clauses: RwLock<Log<Clause>>,
+    clauses_end: AtomicU64,
     /// Globally valid cuts for the node LPs.
     cut_pool: RwLock<CutPool>,
     /// Time spent in node separation (nanoseconds) and node cut rounds.
@@ -382,6 +386,9 @@ struct Worker<'a> {
     sep_time: f64,
     /// Node cut passes skipped by the adaptive rule (for occasional probes).
     cut_skipped: u64,
+    /// Reusable scratch buffers for pre-fixing node bounds (avoids per-node allocations).
+    lb0: Vec<f64>,
+    ub0: Vec<f64>,
 }
 
 impl Ctx<'_> {
@@ -793,6 +800,7 @@ fn branch_and_bound(
         down_locks,
         up_locks,
         is_int,
+        obj_vec: model.cols.iter().map(|c| c.obj).collect(),
         obj_step,
         sym,
         sep,
@@ -824,6 +832,65 @@ fn branch_and_bound(
             cpool.add(c, &data.col_scale);
         }
     }
+    let init_conflicts: Vec<std::sync::Arc<Conflict>> = cut_pool
+        .into_iter()
+        .filter(|c| c.coefs.len() <= 20)
+        .map(|c| {
+            std::sync::Arc::new(Conflict {
+                // model space -> internal: x_model = s_j * x_internal
+                idx: c.coefs.iter().map(|&(j, _)| j).collect(),
+                val: c.coefs.iter().map(|&(j, v)| v * data.col_scale[j]).collect(),
+                lo: c.rhs,
+                hi: f64::INFINITY,
+            })
+        })
+        .collect();
+    let init_conflicts_end = init_conflicts.len() as u64;
+    let init_clauses: Vec<std::sync::Arc<Clause>> = {
+        let mut init_clauses = Vec::new();
+        if let Some(sep) = &ctx.sep {
+            const MAX_PROBING_CLAUSES: usize = 2048;
+            let neg_lit = |l: usize| -> (u32, bool, f64) {
+                let j = (l / 2) as u32;
+                if l.is_multiple_of(2) { (j, false, 0.0) } else { (j, true, 1.0) }
+            };
+            // Prioritize conflicts involving higher-degree literals when capping.
+            let mut deg = vec![0u32; 2 * n];
+            for &(p, q) in &sep.probing_conflicts {
+                if p < 2 * n && q < 2 * n {
+                    deg[p] += 1;
+                    deg[q] += 1;
+                }
+            }
+            let mut pairs: Vec<(usize, usize)> = sep
+                .probing_conflicts
+                .iter()
+                .copied()
+                .filter(|&(p, q)| {
+                    let (jp, jq) = (p / 2, q / 2);
+                    jp < n
+                        && jq < n
+                        && jp != jq
+                        && ctx.is_int[jp]
+                        && ctx.is_int[jq]
+                        && glb_root[jp] == 0.0
+                        && gub_root[jp] == 1.0
+                        && glb_root[jq] == 0.0
+                        && gub_root[jq] == 1.0
+                })
+                .collect();
+            if pairs.len() > MAX_PROBING_CLAUSES {
+                pairs.sort_by(|&(p1, q1), &(p2, q2)| (deg[p2] + deg[q2]).cmp(&(deg[p1] + deg[q1])));
+                pairs.truncate(MAX_PROBING_CLAUSES);
+            }
+            init_clauses.reserve(pairs.len());
+            for (p, q) in pairs {
+                init_clauses.push(std::sync::Arc::new(Clause { lits: vec![neg_lit(p), neg_lit(q)] }));
+            }
+        }
+        init_clauses
+    };
+    let init_clauses_end = init_clauses.len() as u64;
     let sh = Shared {
         pool: Mutex::new(pool),
         cv: Condvar::new(),
@@ -858,65 +925,10 @@ fn branch_and_bound(
         alns_turn: std::sync::atomic::AtomicUsize::new(0),
         sb_iters: AtomicU64::new(0),
         ev: Default::default(),
-        conflicts: RwLock::new(Log::new(
-            cut_pool
-                .into_iter()
-                .filter(|c| c.coefs.len() <= 20)
-                .map(|c| {
-                    std::sync::Arc::new(Conflict {
-                        // model space -> internal: x_model = s_j * x_internal
-                        idx: c.coefs.iter().map(|&(j, _)| j).collect(),
-                        val: c.coefs.iter().map(|&(j, v)| v * data.col_scale[j]).collect(),
-                        lo: c.rhs,
-                        hi: f64::INFINITY,
-                    })
-                })
-                .collect(),
-        )),
-        clauses: RwLock::new(Log::new({
-            let mut init_clauses = Vec::new();
-            if let Some(sep) = &ctx.sep {
-                const MAX_PROBING_CLAUSES: usize = 2048;
-                let neg_lit = |l: usize| -> (u32, bool, f64) {
-                    let j = (l / 2) as u32;
-                    if l.is_multiple_of(2) { (j, false, 0.0) } else { (j, true, 1.0) }
-                };
-                // Prioritize conflicts involving higher-degree literals when capping.
-                let mut deg = vec![0u32; 2 * n];
-                for &(p, q) in &sep.probing_conflicts {
-                    if p < 2 * n && q < 2 * n {
-                        deg[p] += 1;
-                        deg[q] += 1;
-                    }
-                }
-                let mut pairs: Vec<(usize, usize)> = sep
-                    .probing_conflicts
-                    .iter()
-                    .copied()
-                    .filter(|&(p, q)| {
-                        let (jp, jq) = (p / 2, q / 2);
-                        jp < n
-                            && jq < n
-                            && jp != jq
-                            && ctx.is_int[jp]
-                            && ctx.is_int[jq]
-                            && glb_root[jp] == 0.0
-                            && gub_root[jp] == 1.0
-                            && glb_root[jq] == 0.0
-                            && gub_root[jq] == 1.0
-                    })
-                    .collect();
-                if pairs.len() > MAX_PROBING_CLAUSES {
-                    pairs.sort_by(|&(p1, q1), &(p2, q2)| (deg[p2] + deg[q2]).cmp(&(deg[p1] + deg[q1])));
-                    pairs.truncate(MAX_PROBING_CLAUSES);
-                }
-                init_clauses.reserve(pairs.len());
-                for (p, q) in pairs {
-                    init_clauses.push(std::sync::Arc::new(Clause { lits: vec![neg_lit(p), neg_lit(q)] }));
-                }
-            }
-            init_clauses
-        })),
+        conflicts: RwLock::new(Log::new(init_conflicts)),
+        conflicts_end: AtomicU64::new(init_conflicts_end),
+        clauses: RwLock::new(Log::new(init_clauses)),
+        clauses_end: AtomicU64::new(init_clauses_end),
         cutoff_proofs: cutoff_proofs() || recording(),
         #[cfg(test)]
         learned: LEARNED.with(|l| l.borrow().is_some()).then(Default::default),
@@ -942,6 +954,8 @@ fn branch_and_bound(
                     sep_round: 0,
                     sep_time: 0.0,
                     cut_skipped: 0,
+                    lb0: vec![0.0; ctx.n],
+                    ub0: vec![0.0; ctx.n],
                 };
                 w.run();
             });

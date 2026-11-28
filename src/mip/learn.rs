@@ -266,7 +266,7 @@ impl<'a> Worker<'a> {
         }
         let n_init = t.ent.len();
         let mut ix = std::mem::take(&mut self.ix);
-        ix.sync(self.n, &self.sh.conflicts, &self.sh.clauses);
+        ix.sync(self.n, &self.sh.conflicts, &self.sh.conflicts_end, &self.sh.clauses, &self.sh.clauses_end);
         let r = self.propagate_ev(&mut ix, &mut t, &[], &mut lb, &mut ub, true);
         self.ix = ix;
         if r.is_err() || t.ent.len() == n_init {
@@ -479,7 +479,9 @@ impl<'a> Worker<'a> {
             let idx: Vec<usize> = c.lits.iter().map(|l| l.0 as usize).collect();
             self.sh.pc.lock().unwrap().record_conflict(&idx);
         }
-        self.sh.clauses.write().unwrap().push(std::sync::Arc::new(c), MAX_CLAUSES);
+        let mut log = self.sh.clauses.write().unwrap();
+        log.push(std::sync::Arc::new(c), MAX_CLAUSES);
+        self.sh.clauses_end.store(log.end(), AO::Release);
         self.ev(Ev::Clauses);
     }
 
@@ -624,7 +626,9 @@ impl<'a> Worker<'a> {
         });
         #[cfg(test)]
         self.record(Learned::Lin(idx.clone(), val.clone(), lo, hi, self.cutoff()));
-        self.sh.conflicts.write().unwrap().push(std::sync::Arc::new(Conflict { idx, val, lo, hi }), MAX_CONFLICTS);
+        let mut log = self.sh.conflicts.write().unwrap();
+        log.push(std::sync::Arc::new(Conflict { idx, val, lo, hi }), MAX_CONFLICTS);
+        self.sh.conflicts_end.store(log.end(), AO::Release);
         self.ev(Ev::ConflictsAdded);
     }
 

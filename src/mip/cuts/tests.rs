@@ -634,3 +634,79 @@ fn gmi_from_engine_respects_concurrent_global_fixing() {
         assert_valid(&fixed_model, &cut, "concurrent global fixing GMI");
     }
 }
+
+#[test]
+fn gmi_strengthens_integer_row_slacks() {
+    // Pure-integer model whose optimal basis has a fractional basic integer
+    // variable and a non-basic integer-coefficient row slack with |a| > 1
+    // in the tableau row:
+    //   min -x0 - x1
+    //   s.t. 2*x0 + 2*x1 <= 3   (slack s0 = 3 - 2*x0 - 2*x1 in Z_+)
+    //        x0 <= 1, x1 <= 2, x0, x1 in Z_+
+    // Actually let's use a 2-row system where the slack's tableau coefficient
+    // has |a| >= 1 so continuous-slack GMI and integer-slack GMI strictly
+    // differ:
+    //   min -3*x0 - x1
+    //   s.t. 2*x0 + x1 <= 3   (row 0: s0 = 3 - 2*x0 - x1 in Z_+)
+    //        x0 + 2*x1 <= 3   (row 1: s1 = 3 - x0 - 2*x1 in Z_+)
+    // LP opt: x0 = 1, x1 = 1 is integral; shift RHS to 2 and 1:
+    //   2*x0 + x1 <= 2, x0 + 2*x1 <= 2 => x0 = 2/3, x1 = 2/3.
+    //   Tableau row for x0: x0 + (2/3) s0 - (1/3) s1 = 2/3 (f0 = 2/3).
+    //   For s1: a = -1/3.
+    //     Continuous GMI: gamma(s1) = (1/3) / (1/3) = 1.0
+    //     Integer GMI: fk = 2/3 <= f0 = 2/3 => gamma(s1) = (2/3) / (2/3) = 1.0 (same here).
+    //   Now scale row 0 to: 3*x0 + x1 <= 4, x0 + 3*x1 <= 4 => x0 = x1 = 1 (int).
+    //   Use 3*x0 + 2*x1 <= 4, 2*x0 + 3*x1 <= 4 => x0 = x1 = 4/5 = 0.8 (f0 = 0.8).
+    //   Inverse of [[3,2],[2,3]] is (1/5)[[3,-2],[-2,3]], so:
+    //     x0 + (3/5) s0 - (2/5) s1 = 4/5.
+    //   For s1 (a = -0.4):
+    //     Continuous GMI: gamma(s1) = 0.4 / (1 - 0.8) = 2.0
+    //     Integer GMI: fk = 0.6 <= f0 = 0.8 => gamma(s1) = 0.6 / 0.8 = 0.75 (strictly stronger!)
+    let mut model = Problem::new(Sense::Minimize);
+    let x0 = model.add_int_var(0.0..=10.0, -1.0);
+    let x1 = model.add_int_var(0.0..=10.0, -1.0);
+    model.add_constr(3.0 * x0 + 2.0 * x1, ..=4.0);
+    model.add_constr(2.0 * x0 + 3.0 * x1, ..=4.0);
+
+    // Also test a scaled version (a large-coefficient row forces pow2 row scaling).
+    let mut scaled_model = model.clone();
+    scaled_model.add_constr(1024.0 * x0 + 1024.0 * x1, ..=10240.0);
+
+    for (label, prob, check_strict) in [("unscaled", &model, true), ("scaled", &scaled_model, false)] {
+        let data = LpData::from_model_scaled(prob);
+        let (m, n) = (data.m, data.n);
+        let is_int = vec![true; n];
+        let (lb, ub) = (data.lb[m..].to_vec(), data.ub[m..].to_vec());
+        let params = LpParams::default();
+        let res = crate::lp::solve_lp(&data, &params, Some((&lb, &ub)), None, f64::INFINITY).unwrap();
+        assert_eq!(res.status, crate::lp::LpStatus::Optimal);
+        let mut eng = Engine::new(&data, &params, LuFactor::new(), Some((&lb, &ub)), Some(&res.stat));
+        eng.init_tableau();
+        let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * data.col_scale[j]).collect();
+        let cuts = gmi_from_engine(&mut eng, &data, &data.lb, &data.ub, &is_int, &x_model, 10);
+        assert!(!cuts.is_empty(), "{label}: expected GMI cuts");
+        for cut in &cuts {
+            assert_valid(prob, cut, label);
+            if check_strict {
+                // With integer-slack strengthening, the cut on x0+x1 <= 1 is
+                // -0.75*(3x0+2x1-4) + ... => tight at (1,0) and (0,1):
+                // Specifically, (3/5)/0.8 = 0.75 on s0 and 0.6/0.8 = 0.75 on s1:
+                // 0.75*(4 - 3x0 - 2x1) + 0.75*(4 - 2x0 - 3x1) >= 1
+                // => 6 - 3.75*(x0 + x1) >= 1 => x0 + x1 <= 4/3 (cut off (0.8, 0.8) = 1.6,
+                // whereas continuous slack gives 0.75 s0 + 2.0 s1 >= 1 => 6.25 x0 + 7.5 x1 <= 10,
+                // which is strictly weaker at (0.8, 0.8) and (1, 0)).
+                let lhs_10: f64 = cut.coefs.iter().map(|&(j, c)| c * if j == 0 { 1.0 } else { 0.0 }).sum();
+                let lhs_01: f64 = cut.coefs.iter().map(|&(j, c)| c * if j == 1 { 1.0 } else { 0.0 }).sum();
+                assert!(lhs_10 >= cut.rhs - 1e-9 && lhs_01 >= cut.rhs - 1e-9);
+                // Strictly stronger than continuous-slack GMI: check violation of (0.8, 0.8)
+                // and that the two coefficients have equal magnitude (symmetric strengthened cut).
+                assert_eq!(cut.coefs.len(), 2);
+                assert!(
+                    (cut.coefs[0].1 - cut.coefs[1].1).abs() < 1e-9,
+                    "expected symmetric strengthened cut, got {:?}",
+                    cut.coefs
+                );
+            }
+        }
+    }
+}

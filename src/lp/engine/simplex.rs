@@ -997,14 +997,47 @@ impl<F: Factor> Engine<'_, F> {
         cutoff: f64,
         iteration_limit: u64,
     ) -> Result<LpStatus, Stop> {
+        self.resolve_inner(col_lb, col_ub, None, basis, cutoff, iteration_limit)
+    }
+
+    /// Re-solve with new column bounds and column objective costs (internal
+    /// space), reusing the current factorization and basis. The next call to
+    /// [`Self::resolve`] automatically restores `data.c`.
+    pub fn resolve_with_costs(
+        &mut self,
+        col_lb: &[f64],
+        col_ub: &[f64],
+        col_cost: &[f64],
+        basis: Option<&[St]>,
+        cutoff: f64,
+        iteration_limit: u64,
+    ) -> Result<LpStatus, Stop> {
+        self.resolve_inner(col_lb, col_ub, Some(col_cost), basis, cutoff, iteration_limit)
+    }
+
+    fn resolve_inner(
+        &mut self,
+        col_lb: &[f64],
+        col_ub: &[f64],
+        col_cost: Option<&[f64]>,
+        basis: Option<&[St]>,
+        cutoff: f64,
+        iteration_limit: u64,
+    ) -> Result<LpStatus, Stop> {
         let m = self.m;
         self.iter_start = self.iterations;
         self.farkas = None;
         self.iter_cap = self.iterations.saturating_add(iteration_limit);
         // reset per-solve state
-        let had_cost_change = self.perturbed || (0..self.nt).any(|k| self.cost[k] != self.data.c[k]);
+        let had_cost_change = col_cost.is_some() || self.perturbed || (0..self.nt).any(|k| self.cost[k] != self.data.c[k]);
         let had_shifts = !self.shifts.is_empty();
-        self.cost.copy_from_slice(&self.data.c);
+        match col_cost {
+            Some(c_cols) => {
+                self.cost[..m].fill(0.0);
+                self.cost[m..].copy_from_slice(c_cols);
+            }
+            None => self.cost.copy_from_slice(&self.data.c),
+        }
         self.perturbed = false;
         self.perturb_scale = 1.0;
         self.dtol.copy_from_slice(&self.base_dtol);

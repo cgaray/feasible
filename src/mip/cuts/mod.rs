@@ -135,6 +135,8 @@ pub(crate) struct SepData {
     /// Cached row-wise view of the original `m0` model rows so `separate_global`
     /// avoids transposing and heap-allocating `m0` row Vecs on every call.
     base_rows: Vec<Vec<(usize, f64)>>,
+    /// Cached column-wise `(row, coef)` view of `base_rows` for c-MIR aggregation.
+    base_col_rows: Vec<Vec<(usize, f64)>>,
     implications: Vec<crate::presolve::mip::Implication>,
     flow: Option<FlowNetwork>,
     multi: Option<MultiNetwork>,
@@ -144,6 +146,12 @@ pub(crate) struct SepData {
 impl SepData {
     pub fn new(model: &crate::problem::Problem, lb: &[f64], ub: &[f64], solve_deadline: Option<std::time::Instant>) -> SepData {
         let base_rows = row_lists(model, model.rows.len());
+        let mut base_col_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); model.cols.len()];
+        for (i, r) in base_rows.iter().enumerate() {
+            for &(j, a) in r {
+                base_col_rows[j].push((i, a));
+            }
+        }
         let flow = FlowNetwork::from_model(model, lb, ub);
         let multi = MultiNetwork::from_model(model, lb);
         // Probing within a work budget, capped to at most 5s and 10% of any
@@ -158,7 +166,7 @@ impl SepData {
         probing_conflicts.sort_unstable();
         probing_conflicts.dedup();
         let cliques = CliqueTable::with_conflicts(model, lb, ub, conflicts);
-        SepData { cliques, probing_conflicts, base_rows, implications, flow, multi, round: 0 }
+        SepData { cliques, probing_conflicts, base_rows, base_col_rows, implications, flow, multi, round: 0 }
     }
 }
 
@@ -335,8 +343,9 @@ pub(crate) fn separate_global(
         owned_rows = row_lists(work, work.rows.len());
         &owned_rows
     };
+    let cached_col_rows = if use_cached { Some(sep.base_col_rows.as_slice()) } else { None };
     let orig_rows: &[Vec<(usize, f64)>] = if sep.base_rows.len() == m0 { &sep.base_rows } else { &all_rows[..m0] };
-    run("mir", &mut || mir_cuts_rows(work, all_rows, x, lbm, ubm, cap));
+    run("mir", &mut || mir_cuts_rows(work, all_rows, cached_col_rows, is_int, x, lbm, ubm, cap));
     run("cover", &mut || knapsack_cover_cuts_rows(work, orig_rows, x, lbm, ubm, cap));
     run("mixedcover", &mut || mixed_cover_cuts_rows(work, orig_rows, x, lbm, ubm, cap));
     run("flowcover", &mut || flow_cover_cuts_rows(work, orig_rows, &sep.implications, x, lbm, ubm, cap.min(20)));
