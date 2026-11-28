@@ -321,10 +321,7 @@ impl<'a> Worker<'a> {
                     if !dual_bound_ok {
                         return false;
                     }
-                    let mut rz = r.obj;
-                    if self.obj_integral {
-                        rz = (rz - 1e-6 * (1.0 + rz.abs())).ceil();
-                    }
+                    let rz = self.round_bound(r.obj);
                     rz >= cutoff_val
                 });
                 if let Ok(r) = &r {
@@ -967,10 +964,7 @@ impl<'a> Worker<'a> {
             break;
         }
 
-        let mut z = r.obj;
-        if self.obj_integral {
-            z = (z - 1e-6 * (1.0 + z.abs())).ceil();
-        }
+        let z = self.round_bound(r.obj);
         if z >= self.z_inc() - self.prune_tol() {
             self.ev(Ev::PruneBound);
             self.learn_cutoff(&r, lb, ub);
