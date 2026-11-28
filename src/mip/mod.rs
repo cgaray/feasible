@@ -223,6 +223,8 @@ struct Ctx<'a> {
     up_locks: Vec<u32>,
     /// Model-space objective coefficients, cached for cut selection.
     obj_vec: Vec<f64>,
+    /// True when every column has zero objective coefficient (feasibility MIP).
+    zero_obj: bool,
     /// Objective granularity `step > 0` when every optimal solution's objective
     /// (minus offset) is an exact integer multiple of `step`; `0.0` otherwise.
     obj_step: f64,
@@ -388,9 +390,12 @@ struct Worker<'a> {
     sep_time: f64,
     /// Node cut passes skipped by the adaptive rule (for occasional probes).
     cut_skipped: u64,
-    /// Reusable scratch buffers for pre-fixing node bounds (avoids per-node allocations).
+    /// Reusable scratch buffers for pre-fixing node bounds and strong branching.
     lb0: Vec<f64>,
     ub0: Vec<f64>,
+    plb: Vec<f64>,
+    pub_: Vec<f64>,
+    sb_trail: Trail,
 }
 
 impl Ctx<'_> {
@@ -802,6 +807,7 @@ fn branch_and_bound(
         down_locks,
         up_locks,
         is_int,
+        zero_obj: model.cols.iter().all(|c| c.obj == 0.0),
         obj_vec: model.cols.iter().map(|c| c.obj).collect(),
         obj_step,
         sym,
@@ -959,6 +965,9 @@ fn branch_and_bound(
                     cut_skipped: 0,
                     lb0: vec![0.0; ctx.n],
                     ub0: vec![0.0; ctx.n],
+                    plb: vec![0.0; ctx.n],
+                    pub_: vec![0.0; ctx.n],
+                    sb_trail: Trail::default(),
                 };
                 w.run();
             });
