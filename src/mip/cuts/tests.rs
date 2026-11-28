@@ -683,9 +683,9 @@ fn gmi_strengthens_integer_row_slacks() {
         let mut eng = Engine::new(&data, &params, LuFactor::new(), Some((&lb, &ub)), Some(&res.stat));
         eng.init_tableau();
         let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * data.col_scale[j]).collect();
-        let cuts = gmi_splits_from_engine(&mut eng, &data, &data.lb, &data.ub, &is_int, &x_model, 10);
+        let cuts = gmi_from_engine(&mut eng, &data, &data.lb, &data.ub, &is_int, &x_model, 10);
         assert!(!cuts.is_empty(), "{label}: expected GMI cuts");
-        for (cut, _) in &cuts {
+        for cut in &cuts {
             assert_valid(prob, cut, label);
             if check_strict {
                 // With integer-slack strengthening, the cut on x0+x1 <= 1 is
