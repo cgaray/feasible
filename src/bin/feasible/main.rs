@@ -822,7 +822,43 @@ fn catch_ctrl_c(stop: &Interrupt) {
     });
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn catch_ctrl_c(stop: &Interrupt) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static HIT: AtomicBool = AtomicBool::new(false);
+    type Handler = unsafe extern "system" fn(u32) -> i32;
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<Handler>, add: i32) -> i32;
+        fn ExitProcess(code: u32) -> !;
+    }
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
+            if HIT.swap(true, Ordering::SeqCst) {
+                // second Ctrl-C: give up at once
+                // SAFETY: terminates the process immediately with code 130.
+                unsafe { ExitProcess(130) }
+            }
+            return 1;
+        }
+        0
+    }
+    // SAFETY: installs a console control handler that only touches an atomic or exits.
+    unsafe {
+        SetConsoleCtrlHandler(Some(on_ctrl), 1);
+    }
+    let stop = stop.clone();
+    std::thread::spawn(move || {
+        while !HIT.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("\ninterrupted: stopping (Ctrl-C again to quit)");
+        stop.trigger();
+    });
+}
+
+#[cfg(not(any(unix, windows)))]
 fn catch_ctrl_c(_: &Interrupt) {}
 
 /// `--certificate`: solve and write a VIPR certificate.

@@ -34,3 +34,10 @@ path = "fuzz_targets/decompress_gzip.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "parse_mcp"
+path = "fuzz_targets/parse_mcp.rs"
+test = false
+doc = false
+bench = false

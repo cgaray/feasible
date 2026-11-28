@@ -31,6 +31,16 @@ pub fn serve_stdio() -> io::Result<()> {
     Ok(())
 }
 
+/// Parse a JSON document and round-trip it through the serializer (used by the
+/// out-of-crate `parse_mcp` fuzz target without touching files or running solves).
+#[allow(dead_code)]
+pub fn fuzz_json(input: &str) {
+    if let Ok(v) = Json::parse(input) {
+        let serialized = v.to_string();
+        let _ = Json::parse(&serialized);
+    }
+}
+
 /// Process one JSON-RPC 2.0 request/notification line and return the response
 /// JSON string (or `None` for notifications).
 pub fn handle_message(line: &str) -> Option<String> {
