@@ -448,17 +448,24 @@ impl Factor {
                 }
                 let mr = nrk - p;
                 let lk = &done[sym.val_ptr[k]..sym.val_ptr[k] + nrk * nck];
-                // contiguous target? (rows of k map to consecutive rows of s
-                // and columns to consecutive columns)
-                tmp.clear();
-                tmp.resize(mr * q, 0.0);
-                gemm_nt_sub::<true>(lk, nrk, p, mr, p, q, nck, &mut tmp, mr, self.threads);
-                for c in 0..q {
-                    let tc = rk[p + c] - f;
-                    let dst = &mut block[tc * nr..(tc + 1) * nr];
-                    let src = &tmp[c * mr..(c + 1) * mr];
-                    for r in c..mr {
-                        dst[relpos[rk[p + r]]] += src[r];
+                // Contiguous target: when descendant rows map to consecutive rows
+                // of `s` and columns to consecutive columns, accumulate the GEMM
+                // directly into `block` (no `tmp` zeroing or scatter pass).
+                let r0 = relpos[rk[p]];
+                let tc0 = rk[p] - f;
+                if mr > 0 && q > 0 && relpos[rk[p + mr - 1]] - r0 == mr - 1 && rk[p + q - 1] - rk[p] == q - 1 {
+                    gemm_nt_sub::<true>(lk, nrk, p, mr, p, q, nck, &mut block[tc0 * nr + r0..], nr, self.threads);
+                } else {
+                    tmp.clear();
+                    tmp.resize(mr * q, 0.0);
+                    gemm_nt_sub::<true>(lk, nrk, p, mr, p, q, nck, &mut tmp, mr, self.threads);
+                    for c in 0..q {
+                        let tc = rk[p + c] - f;
+                        let dst = &mut block[tc * nr..(tc + 1) * nr];
+                        let src = &tmp[c * mr..(c + 1) * mr];
+                        for r in c..mr {
+                            dst[relpos[rk[p + r]]] += src[r];
+                        }
                     }
                 }
                 next_pos[k] = p + q;
