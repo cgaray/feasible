@@ -196,6 +196,28 @@ pub(crate) fn gmi_splits_from_engine(
     let mut pi = vec![0.0; nt];
     let mut pi_struct = vec![0.0; n];
     let mut terms: Vec<(usize, f64, f64, f64)> = Vec::new();
+    // Rows whose model-space activity `sum_j a_ij x_j` is guaranteed integral
+    // for every integer-feasible point (all columns integer with unit column
+    // scale, and all unscaled coefficients exact integers). Since `row_scale`
+    // is a power of two, `row_vals[p] / row_scale[i]` is bit-exact for original
+    // integer-coefficient rows.
+    let row_int: Vec<bool> = (0..m)
+        .map(|i| {
+            let rs = data.row_scale[i];
+            let start = data.row_start[i];
+            let end = data.row_start[i + 1];
+            start < end
+                && rs > 0.0
+                && (start..end).all(|p| {
+                    let j = data.col_idx[p];
+                    if !is_int[j] || data.col_scale[j] != 1.0 {
+                        return false;
+                    }
+                    let am = data.row_vals[p] / rs;
+                    am.is_finite() && am.abs() < 1e9 && am.fract() == 0.0
+                })
+        })
+        .collect();
     'rows: for &(j, _) in cands.iter().take(4 * max_cuts) {
         let Some((xb, row)) = eng.tableau_row(m + j) else { continue };
         // x_b = -sum alpha_k x_k; substituting x_k = bound + dir * s_k with
@@ -262,18 +284,31 @@ pub(crate) fn gmi_splits_from_engine(
         let mut split: Vec<(usize, f64)> = vec![(j, 1.0)];
         let mut split_k = beta.floor();
         for &(k, a, dir, bound) in &terms {
-            let k_int = k >= m && is_int[k - m] && bound.fract() == 0.0;
-            if k_int {
+            let gamma = if k >= m && is_int[k - m] && bound.fract() == 0.0 {
                 let fk = a - a.floor();
                 let p = if fk <= f0 { a.floor() } else { a.ceil() };
                 if p != 0.0 {
                     split.push((k - m, p * dir / data.col_scale[k - m]));
                     split_k += p * dir * bound;
                 }
-            }
-            let gamma = if k_int {
-                let fk = a - a.floor();
                 if fk <= f0 { fk / f0 } else { (1.0 - fk) / (1.0 - f0) }
+            } else if k < m && row_int[k] && {
+                let bm = bound / data.row_scale[k];
+                bm.is_finite() && bm.abs() < 1e9 && bm.fract() == 0.0
+            } {
+                // Model-space row slack `s_model = s_scaled / row_scale[k]` is
+                // a non-negative integer, with tableau coefficient `a * row_scale[k]`.
+                let rs = data.row_scale[k];
+                let a_eff = a * rs;
+                let fk = a_eff - a_eff.floor();
+                let p = if fk <= f0 { a_eff.floor() } else { a_eff.ceil() };
+                if p != 0.0 {
+                    for pos in data.row_start[k]..data.row_start[k + 1] {
+                        split.push((data.col_idx[pos], p * dir * (data.row_vals[pos] / rs)));
+                    }
+                    split_k += p * dir * (bound / rs);
+                }
+                (if fk <= f0 { fk / f0 } else { (1.0 - fk) / (1.0 - f0) }) / rs
             } else if a > 0.0 {
                 a / f0
             } else {
