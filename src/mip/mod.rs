@@ -266,6 +266,8 @@ struct Shared {
     clauses_end: AtomicU64,
     /// Globally valid cuts for the node LPs.
     cut_pool: RwLock<CutPool>,
+    /// Next unique ID for node-local cuts (disjoint from global `CutPool` IDs).
+    next_local_cut_id: std::sync::atomic::AtomicU32,
     /// Time spent in node separation (nanoseconds) and node cut rounds.
     sep_nanos: AtomicU64,
     sep_rounds: AtomicU64,
@@ -916,6 +918,7 @@ fn branch_and_bound(
         next_id: AtomicU64::new(1),
         initially_fixed: (0..n).filter(|&j| is_int_root[j] && glb_root[j] == gub_root[j]).count(),
         cut_pool: RwLock::new(cpool),
+        next_local_cut_id: std::sync::atomic::AtomicU32::new(1u32 << 31),
         sep_nanos: AtomicU64::new(0),
         sep_rounds: AtomicU64::new(0),
         sep_calls: AtomicU64::new(0),

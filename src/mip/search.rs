@@ -519,18 +519,27 @@ impl<'a> Worker<'a> {
                 new.extend(s.separate_cuts(&xm));
             }
             self.sep_round += 1;
-            // GMI from the node tableau, complemented with global bounds
+            // GMI from the node tableau: global bounds when no local cut is
+            // active (cuts enter the global pool), plus local bounds (kept local
+            // to this node and its descendants).
             let nt = cm + n;
+            let mut new_local = Vec::new();
             if cfg.gmi && (0..nt).all(|k| self.eng.status(k) == r.stat[k]) {
                 let cur = self.cur.clone();
                 let mut clb = cur.lb.clone();
                 let mut cub = cur.ub.clone();
-                {
-                    let b = self.sh.bounds.read().unwrap();
-                    clb[cm..].copy_from_slice(&b.0);
-                    cub[cm..].copy_from_slice(&b.1);
+                let has_local_active = self.active.iter().any(|c| c.local);
+                if !has_local_active {
+                    {
+                        let b = self.sh.bounds.read().unwrap();
+                        clb[cm..].copy_from_slice(&b.0);
+                        cub[cm..].copy_from_slice(&b.1);
+                    }
+                    new.extend(self::cuts::gmi_from_engine(&mut self.eng, &cur, &clb, &cub, &self.c.is_int, &xm, 100));
                 }
-                new.extend(self::cuts::gmi_from_engine(&mut self.eng, &cur, &clb, &cub, &self.c.is_int, &xm, 100));
+                clb[cm..].copy_from_slice(lb);
+                cub[cm..].copy_from_slice(ub);
+                new_local.extend(self::cuts::gmi_from_engine(&mut self.eng, &cur, &clb, &cub, &self.c.is_int, &xm, 100));
             }
             let inc_dir: Option<Vec<f64>> = self
                 .sh
@@ -549,8 +558,23 @@ impl<'a> Worker<'a> {
                 inc_dir.as_deref(),
                 0.95,
             );
+            let new_local = if new_local.is_empty() {
+                Vec::new()
+            } else {
+                self::cuts::select(
+                    new_local,
+                    n,
+                    self.model.num_nonzeros(),
+                    cfg.max_add,
+                    &self.obj_vec,
+                    &self.is_int,
+                    inc_dir.as_deref(),
+                    0.95,
+                )
+            };
             self.sh.sep_rounds.fetch_add(1, AO::Relaxed);
-            // the best pool cuts and new cuts enter the LP (and new ones the pool)
+            // the best pool cuts, new global cuts (entering the pool), and new
+            // local cuts (valid only in this subtree) enter the node LP
             cands.sort_by(|a, b| b.0.total_cmp(&a.0));
             cands.truncate(cfg.max_add);
             if !new.is_empty() {
@@ -561,6 +585,27 @@ impl<'a> Worker<'a> {
                         continue;
                     }
                     if let Some(pc) = pool.add(c, &self.data.col_scale) {
+                        let e = pc.efficacy(x);
+                        if e > *NODE_CUT_MIN_EFFICACY {
+                            cands.push((e, pc));
+                        }
+                    }
+                }
+                cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+                cands.truncate(cfg.max_add);
+            }
+            if !new_local.is_empty() {
+                let mut seen_hashes: std::collections::HashSet<u64> =
+                    self.active.iter().map(|c| c.hash).chain(cands.iter().map(|(_, c)| c.hash)).collect();
+                let worst = if cands.len() >= cfg.max_add { cands.last().unwrap().0 } else { 0.0 };
+                for c in &new_local {
+                    if c.efficacy <= worst {
+                        continue;
+                    }
+                    let id = self.sh.next_local_cut_id.fetch_add(1, AO::Relaxed);
+                    if let Some(pc) = super::pool::PoolCut::from_cut(id, c, &self.data.col_scale, true)
+                        && seen_hashes.insert(pc.hash)
+                    {
                         let e = pc.efficacy(x);
                         if e > *NODE_CUT_MIN_EFFICACY {
                             cands.push((e, pc));

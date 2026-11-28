@@ -34,8 +34,10 @@ impl Drop for Path {
     }
 }
 
-/// A globally valid cut `sum val x[idx] >= lo` over internal (scaled)
-/// columns, normalized to a largest coefficient of about 1.
+/// A cut `sum val x[idx] >= lo` over internal (scaled) columns, normalized to
+/// a largest coefficient of about 1. Global cuts (`local == false`) live in
+/// the shared `CutPool`; local cuts (`local == true`) are valid only in the
+/// subtree rooted at the node where they were separated.
 pub(super) struct PoolCut {
     pub(super) id: u32,
     pub(super) hash: u64,
@@ -43,11 +45,43 @@ pub(super) struct PoolCut {
     pub(super) val: Vec<f64>,
     pub(super) lo: f64,
     pub(super) norm: f64,
+    pub(super) local: bool,
     /// Pool scans since the cut was last violated.
     pub(super) age: std::sync::atomic::AtomicU32,
 }
 
 impl PoolCut {
+    /// Normalize a model-space cut (`sum a x_model >= rhs`) into internal
+    /// scaled space; returns `None` if empty or numerically unsafe.
+    pub(super) fn from_cut(id: u32, cut: &cuts::Cut, col_scale: &[f64], local: bool) -> Option<CutRef> {
+        if cut.coefs.is_empty() || !cut.rhs.is_finite() {
+            return None;
+        }
+        let mut t: Vec<(usize, f64)> = cut.coefs.iter().map(|&(j, a)| (j, a * col_scale[j])).filter(|&(_, a)| a != 0.0).collect();
+        if t.is_empty() {
+            return None;
+        }
+        t.sort_by_key(|&(j, _)| j);
+        let amax = t.iter().fold(0.0f64, |a, &(_, v)| a.max(v.abs()));
+        let amin = t.iter().fold(f64::INFINITY, |a, &(_, v)| a.min(v.abs()));
+        if !(amax.is_finite() && amax / amin <= 1e7) {
+            return None;
+        }
+        // power-of-two normalization keeps the coefficients exact
+        let f = amax.log2().round().exp2();
+        let (idx, val): (Vec<usize>, Vec<f64>) = t.iter().map(|&(j, a)| (j, a / f)).unzip();
+        let lo = cut.rhs / f;
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        idx.hash(&mut h);
+        for v in val.iter().chain(std::iter::once(&lo)) {
+            v.to_bits().hash(&mut h);
+        }
+        let hash = h.finish();
+        let norm = val.iter().map(|v| v * v).sum::<f64>().sqrt();
+        Some(std::sync::Arc::new(PoolCut { id, hash, idx, val, lo, norm, local, age: Default::default() }))
+    }
+
     /// Relative violation by `x` (internal column values).
     pub(super) fn efficacy(&self, x: &[f64]) -> f64 {
         let act: f64 = self.idx.iter().zip(&self.val).map(|(&j, &a)| a * x[j]).sum();
@@ -105,38 +139,13 @@ impl CutPool {
     /// Add a model-space cut (`sum a x_model >= rhs`); returns it, or `None`
     /// if it is a duplicate or numerically unsafe.
     pub(super) fn add(&mut self, cut: &cuts::Cut, col_scale: &[f64]) -> Option<CutRef> {
-        if cut.coefs.is_empty() || !cut.rhs.is_finite() {
-            return None;
-        }
-        let mut t: Vec<(usize, f64)> = cut.coefs.iter().map(|&(j, a)| (j, a * col_scale[j])).filter(|&(_, a)| a != 0.0).collect();
-        if t.is_empty() {
-            return None;
-        }
-        t.sort_by_key(|&(j, _)| j);
-        let amax = t.iter().fold(0.0f64, |a, &(_, v)| a.max(v.abs()));
-        let amin = t.iter().fold(f64::INFINITY, |a, &(_, v)| a.min(v.abs()));
-        if !(amax.is_finite() && amax / amin <= 1e7) {
-            return None;
-        }
-        // power-of-two normalization keeps the coefficients exact
-        let f = amax.log2().round().exp2();
-        let (idx, val): (Vec<usize>, Vec<f64>) = t.iter().map(|&(j, a)| (j, a / f)).unzip();
-        let lo = cut.rhs / f;
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        idx.hash(&mut h);
-        for v in val.iter().chain(std::iter::once(&lo)) {
-            v.to_bits().hash(&mut h);
-        }
-        let hash = h.finish();
-        if !self.seen.insert(hash) {
+        let c = PoolCut::from_cut(self.next_id, cut, col_scale, false)?;
+        if !self.seen.insert(c.hash) {
             return None;
         }
         if self.cuts.len() >= MAX_POOL_CUTS {
             self.purge();
         }
-        let norm = val.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let c = std::sync::Arc::new(PoolCut { id: self.next_id, hash, idx, val, lo, norm, age: Default::default() });
         self.next_id += 1;
         self.cuts.push(c.clone());
         Some(c)
