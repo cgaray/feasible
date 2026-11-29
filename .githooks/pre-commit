@@ -62,3 +62,8 @@ if printf '%s\n' "$staged" | grep -q '^specs/.*\.\(tla\|cfg\)$' && command -v ev
     everystate -workers auto specs/ParallelBnB.tla >/dev/null || { echo "pre-commit: everystate failed on specs/ParallelBnB.tla" >&2; exit 1; }
     everystate -workers auto specs/ConcurrentLP.tla >/dev/null || { echo "pre-commit: everystate failed on specs/ConcurrentLP.tla" >&2; exit 1; }
 fi
+
+# 9. Architectural lints on Rust source changes.
+if printf '%s\n' "$staged" | grep -q '^src/.*\.rs$' && command -v deslop-please >/dev/null 2>&1; then
+    deslop-please --all-features || { echo "pre-commit: deslop-please found architectural issues (see above)" >&2; exit 1; }
+fi
