@@ -10,6 +10,7 @@ TLA+ models of `feasible`'s concurrent protocols, checked with [`everystate`](ht
 - **`ConcurrentLP.tla`** (`ConcurrentLP.cfg`): Models the concurrent LP race protocol (`solve_concurrent` in `src/solve.rs`) — parallel LP variants racing over an `mpsc` channel with a shared `AtomicBool` interrupt flag.
   - **Safety**: `TypeOK`, `AlwaysHasResult`, `NeverDropsWinner`, `FlagImpliesWinner`, and deadlock freedom.
   - **Liveness**: `EventuallyDone`.
+- **`ParallelBnBTrace.tla`** (`ParallelBnBTrace.cfg`): Abstracted protocol spec for `everystate conform` trace conformance checking of real multi-threaded `feasible` B&B runs (`mip::tla_tests::parallel_bnb_trace_conforms_to_tla_spec`).
 
 ## Running
 
@@ -17,4 +18,5 @@ TLA+ models of `feasible`'s concurrent protocols, checked with [`everystate`](ht
 cargo install everystate
 everystate -workers auto specs/ParallelBnB.tla
 everystate -workers auto specs/ConcurrentLP.tla
+cargo test --release --lib mip::tla_tests::parallel_bnb_trace_conforms_to_tla_spec
 ```

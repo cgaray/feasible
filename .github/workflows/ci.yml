@@ -104,3 +104,18 @@ jobs:
       - run: python3 -I bench/fetch.py --lp
       - run: cargo build --release --bin feasible
       - run: python3 -I bench/run.py --solvers ours --set lp --time-limit 120 --jobs 2 --require-solved --no-logs
+
+  # Model-check TLA+ concurrency specs and verify real multi-threaded B&B trace conformance.
+  tla:
+    name: TLA+ model checking + trace conformance
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install everystate --locked
+      - run: everystate -workers auto specs/ParallelBnB.tla
+      - run: everystate -workers auto specs/ConcurrentLP.tla
+      - run: cargo test --release --lib mip::tla_tests::parallel_bnb_trace_conforms_to_tla_spec
