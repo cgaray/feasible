@@ -927,9 +927,12 @@ impl<'a> Worker<'a> {
         (feasible, branch_path, ntight)
     }
 
-    /// Run primal heuristics at a node (rounding, diving, RENS, FP, ALNS).
+    /// Run primal heuristics at a node (rounding, ZI-Round, diving, RENS, FP, ALNS).
     fn run_node_heuristics(&mut self, is_root: bool, x: &[f64], frac: &[usize], stat: &[St], lb: &[f64], ub: &[f64]) {
         self.simple_rounding(x, frac);
+        if is_root || !self.has_incumbent() || self.local_nodes.is_multiple_of(16) {
+            self.zi_round(x, frac, lb, ub);
+        }
         let periodic = (self.id == 0 && self.local_nodes.is_multiple_of(100)) || (self.id == 1 && self.local_nodes % 150 == 75);
         if is_root || periodic {
             // heuristics are best effort: numerical failures just end them
@@ -949,9 +952,17 @@ impl<'a> Worker<'a> {
                 }
                 let _ = self.rens(x, lb, ub);
                 if !self.has_incumbent() {
-                    let _ = self.feasibility_pump(lb, ub, stat, x);
+                    let _ = self.feasibility_pump(lb, ub, stat, x, 2.0, 80);
                 }
             }
+        }
+        if !is_root
+            && self.id == 0
+            && !self.has_incumbent()
+            && self.opts.internal.heuristic_depth == 0
+            && (self.local_nodes == 50 || self.local_nodes == 250)
+        {
+            let _ = self.feasibility_pump(lb, ub, stat, x, 0.35, 25);
         }
         if self.has_incumbent() && (is_root || (self.id <= 1 && self.local_nodes.is_multiple_of(self.rins_interval))) {
             if !self.run_alns(x).unwrap_or(false) {
