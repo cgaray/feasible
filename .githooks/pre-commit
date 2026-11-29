@@ -16,3 +16,8 @@ fi
 if git diff --cached --name-only | grep -q '^bench/.*\.py$' && command -v ruff >/dev/null 2>&1; then
     ruff check bench || { echo "pre-commit: ruff found problems in bench/" >&2; exit 1; }
 fi
+
+if git diff --cached --name-only | grep -q '^specs/.*\.\(tla\|cfg\)$' && command -v everystate >/dev/null 2>&1; then
+    everystate -workers auto specs/ParallelBnB.tla >/dev/null || { echo "pre-commit: everystate failed on specs/ParallelBnB.tla" >&2; exit 1; }
+    everystate -workers auto specs/ConcurrentLP.tla >/dev/null || { echo "pre-commit: everystate failed on specs/ConcurrentLP.tla" >&2; exit 1; }
+fi
