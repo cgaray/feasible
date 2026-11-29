@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use super::cuts;
 use super::pool::{
-    CONFLICT_ANALYSIS, CutRef, DiveMode, Ev, GUB_BRANCHING, HYBRID_W, NODE_CUT_MIN_EFFICACY, NODE_RC, Node, PASS_FIXINGS,
-    POOL_BASIS_LIMIT, Path, branch_score,
+    CONFLICT_ANALYSIS, CutRef, DiveMode, Ev, GUB_BRANCHING, HYBRID_W, NODE_CUT_DEBUG, NODE_CUT_MIN_EFFICACY, NODE_RC, Node,
+    PASS_FIXINGS, PLUNGE_Q, POOL_BASIS_LIMIT, Path, branch_score,
 };
 use super::propagate::Reason;
 use super::{MAX_RESTARTS, SB_CANDIDATES, SB_LOOKAHEAD, SB_WORK_OFFSET, SB_WORK_QUOT, Worker};
@@ -663,7 +663,7 @@ impl<'a> Worker<'a> {
                 }
             };
             self.sh.sep_iters.fetch_add(r2.iterations, AO::Relaxed);
-            if std::env::var_os("FEASIBLE_NODE_CUT_DEBUG").is_some() {
+            if *NODE_CUT_DEBUG {
                 eprintln!(
                     "node cut round: +{} cuts, {} rows, {} its, {:?}, obj {:.6e} -> {:.6e}",
                     ids_added, self.cur.m, r2.iterations, r2.status, r.obj, r2.obj
@@ -857,22 +857,15 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Process one node; returns the child to continue with (plunging).
-    pub(super) fn process(&mut self, node: Node, lb: &mut [f64], ub: &mut [f64]) -> Result<Option<Node>, Error> {
-        if node.bound >= self.z_inc() - self.prune_tol() {
-            self.ev(Ev::PrunePop);
-            return Ok(None);
-        }
-        if self.opts.node_limit.is_some_and(|l| self.sh.nodes.load(AO::Relaxed) >= l) {
-            self.push(node);
-            self.sh.set_stop(Limit::Nodes);
-            return Ok(None);
-        }
-        let nodes = self.sh.nodes.fetch_add(1, AO::Relaxed) + 1;
-        self.local_nodes += 1;
-        let is_root = node.depth == 0;
-
-        // node bounds: global bounds intersected with the branching changes
+    /// Apply global + branching path bounds to `lb`/`ub`, run domain
+    /// propagation and conflict analysis, and return `(feasible, branch_path, ntight)`.
+    fn apply_node_bounds_and_propagate(
+        &mut self,
+        node: &Node,
+        is_root: bool,
+        lb: &mut [f64],
+        ub: &mut [f64],
+    ) -> (bool, Vec<(usize, u8)>, u32) {
         {
             let b = self.sh.bounds.read().unwrap();
             lb.copy_from_slice(&b.0);
@@ -931,6 +924,90 @@ impl<'a> Worker<'a> {
             let k = if feasible { ntight.saturating_sub(node.ntight + 1) as f64 } else { 0.0 };
             self.sh.pc.lock().unwrap().record_inference(j, up, k, !feasible);
         }
+        (feasible, branch_path, ntight)
+    }
+
+    /// Run primal heuristics at a node (rounding, diving, RENS, FP, ALNS).
+    fn run_node_heuristics(&mut self, is_root: bool, x: &[f64], frac: &[usize], stat: &[St], lb: &[f64], ub: &[f64]) {
+        self.simple_rounding(x, frac);
+        let periodic = (self.id == 0 && self.local_nodes.is_multiple_of(100)) || (self.id == 1 && self.local_nodes % 150 == 75);
+        if is_root || periodic {
+            // heuristics are best effort: numerical failures just end them
+            let mode = if is_root {
+                DiveMode::Fractional
+            } else {
+                match ((self.local_nodes / 50) + self.id as u64) % 3 {
+                    0 => DiveMode::Fractional,
+                    1 => DiveMode::CoefficientLock,
+                    _ => DiveMode::Pseudocost,
+                }
+            };
+            let _ = self.dive(lb, ub, stat, x, mode);
+            if is_root && self.opts.internal.heuristic_depth == 0 {
+                if !self.has_incumbent() {
+                    let _ = self.dive(lb, ub, stat, x, DiveMode::CoefficientLock);
+                }
+                let _ = self.rens(x, lb, ub);
+                if !self.has_incumbent() {
+                    let _ = self.feasibility_pump(lb, ub, stat, x);
+                }
+            }
+        }
+        if self.has_incumbent() && (is_root || (self.id <= 1 && self.local_nodes.is_multiple_of(self.rins_interval))) {
+            if !self.run_alns(x).unwrap_or(false) {
+                self.rins_interval = (self.rins_interval * 2).min(10_000);
+            } else {
+                self.rins_interval = 200;
+                if self.opts.verbose {
+                    eprintln!("ALNS improved the incumbent");
+                }
+            }
+        }
+    }
+
+    /// Whether global reduced-cost fixings warrant a root restart.
+    fn should_restart(&self, is_root: bool) -> bool {
+        let check_restart = is_root || (self.id == 0 && self.local_nodes <= 2000 && self.local_nodes.is_multiple_of(1000));
+        if !check_restart
+            || self.opts.internal.restart_depth >= MAX_RESTARTS
+            || self.opts.internal.heuristic_depth != 0
+            || self.sym.is_some()
+        {
+            return false;
+        }
+        let fixed = {
+            let b = self.sh.bounds.read().unwrap();
+            self.int_cols.iter().filter(|&&j| b.0[j] == b.1[j]).count()
+        };
+        let newly = fixed.saturating_sub(self.sh.initially_fixed);
+        // (restarting costs presolve, cut rounds and a new root: only
+        // worth it when a substantial number of columns disappears)
+        if newly as f64 >= (0.1 * self.int_cols.len() as f64).max(10.0) {
+            if self.opts.verbose {
+                eprintln!("root restart: {newly} of {} integer columns fixed", self.int_cols.len());
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Process one node; returns the child to continue with (plunging).
+    pub(super) fn process(&mut self, node: Node, lb: &mut [f64], ub: &mut [f64]) -> Result<Option<Node>, Error> {
+        if node.bound >= self.z_inc() - self.prune_tol() {
+            self.ev(Ev::PrunePop);
+            return Ok(None);
+        }
+        if self.opts.node_limit.is_some_and(|l| self.sh.nodes.load(AO::Relaxed) >= l) {
+            self.push(node);
+            self.sh.set_stop(Limit::Nodes);
+            return Ok(None);
+        }
+        let nodes = self.sh.nodes.fetch_add(1, AO::Relaxed) + 1;
+        self.local_nodes += 1;
+        let is_root = node.depth == 0;
+
+        let (feasible, branch_path, ntight) = self.apply_node_bounds_and_propagate(&node, is_root, lb, ub);
         if !feasible {
             self.ev(Ev::PruneProp);
             if is_root {
@@ -1082,71 +1159,18 @@ impl<'a> Worker<'a> {
             self.try_incumbent(x);
             return Ok(None);
         }
-        self.simple_rounding(x, &frac);
-        let periodic = (self.id == 0 && self.local_nodes.is_multiple_of(100)) || (self.id == 1 && self.local_nodes % 150 == 75);
-        if is_root || periodic {
-            // heuristics are best effort: numerical failures just end them
-            let mode = if is_root {
-                DiveMode::Fractional
-            } else {
-                match ((self.local_nodes / 50) + self.id as u64) % 3 {
-                    0 => DiveMode::Fractional,
-                    1 => DiveMode::CoefficientLock,
-                    _ => DiveMode::Pseudocost,
-                }
-            };
-            let _ = self.dive(lb, ub, &r.stat, x, mode);
-            if is_root && self.opts.internal.heuristic_depth == 0 {
-                if !self.has_incumbent() {
-                    let _ = self.dive(lb, ub, &r.stat, x, DiveMode::CoefficientLock);
-                }
-                let _ = self.rens(x, lb, ub);
-                if !self.has_incumbent() {
-                    let _ = self.feasibility_pump(lb, ub, &r.stat, x);
-                }
-            }
-        }
-        if self.has_incumbent() && (is_root || (self.id <= 1 && self.local_nodes.is_multiple_of(self.rins_interval))) {
-            if !self.run_alns(x).unwrap_or(false) {
-                self.rins_interval = (self.rins_interval * 2).min(10_000);
-            } else {
-                self.rins_interval = 200;
-                if self.opts.verbose {
-                    eprintln!("ALNS improved the incumbent");
-                }
-            }
-        }
+        self.run_node_heuristics(is_root, x, &frac, &r.stat, lb, ub);
         // heuristics may have found an incumbent that prunes this node
         if z >= self.z_inc() - self.prune_tol() {
             return Ok(None);
         }
-        // Restart: reduced-cost fixing (with improving incumbents) removed
-        // many integer columns, so presolve and cut again on the smaller
-        // problem. Checked at the root and periodically, at most once.
-        let check_restart = is_root || (self.id == 0 && self.local_nodes <= 2000 && self.local_nodes.is_multiple_of(1000));
-        if check_restart
-            && self.opts.internal.restart_depth < MAX_RESTARTS
-            && self.opts.internal.heuristic_depth == 0
-            && self.sym.is_none()
-        {
-            let fixed = {
-                let b = self.sh.bounds.read().unwrap();
-                self.int_cols.iter().filter(|&&j| b.0[j] == b.1[j]).count()
-            };
-            let newly = fixed.saturating_sub(self.sh.initially_fixed);
-            // (restarting costs presolve, cut rounds and a new root: only
-            // worth it when a substantial number of columns disappears)
-            if newly as f64 >= (0.1 * self.int_cols.len() as f64).max(10.0) {
-                if self.opts.verbose {
-                    eprintln!("root restart: {newly} of {} integer columns fixed", self.int_cols.len());
-                }
-                // Re-push this node with its proven LP bound `z` so `pool.min_bound()`
-                // stays valid if the restarted solve hits a limit without a better incumbent.
-                self.push(Node { bound: z, ..node });
-                self.sh.restart.store(true, AO::SeqCst);
-                self.sh.set_stop(Limit::Nodes);
-                return Ok(None);
-            }
+        if self.should_restart(is_root) {
+            // Re-push this node with its proven LP bound `z` so `pool.min_bound()`
+            // stays valid if the restarted solve hits a limit without a better incumbent.
+            self.push(Node { bound: z, ..node });
+            self.sh.restart.store(true, AO::SeqCst);
+            self.sh.set_stop(Limit::Nodes);
+            return Ok(None);
         }
 
         // bound changes made at this node (reduced-cost tightening, strong
@@ -1285,9 +1309,6 @@ impl<'a> Worker<'a> {
             }
             NodeSelection::Hybrid => {
                 self.push(second);
-                static PLUNGE_Q: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| {
-                    std::env::var("XP_PLUNGE_Q").ok().and_then(|v| v.parse().ok()).unwrap_or(f64::INFINITY)
-                });
                 let q = *PLUNGE_Q;
                 let zi = self.z_inc();
                 if q.is_finite() && zi.is_finite() {

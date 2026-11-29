@@ -1,7 +1,7 @@
 //! Postsolve: restore primal values, duals, reduced costs and basis from a
 //! presolved solution.
 
-use super::{Op, Presolved, Restored, Snapshot};
+use super::{FEAS_TOL, Op, Presolved, Restored, Snapshot};
 use crate::problem::{Problem, Sense};
 use crate::solution::BasisStatus as St;
 
@@ -16,6 +16,219 @@ impl Snapshot {
             }
         }
         d
+    }
+}
+
+struct PostState<'a> {
+    sense: Sense,
+    sense_sign: f64,
+    with_duals_or_basis: bool,
+    x: &'a mut [f64],
+    y: &'a mut [f64],
+    rstat: &'a mut [St],
+    cstat: &'a mut [St],
+}
+
+impl PostState<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn undo_singleton_row(
+        &mut self,
+        i: usize,
+        j: usize,
+        a: f64,
+        rl: f64,
+        ru: f64,
+        before: (f64, f64),
+        after: (f64, f64),
+        col: &Snapshot,
+    ) {
+        self.y[i] = 0.0;
+        self.rstat[i] = St::Basic;
+        if !self.with_duals_or_basis {
+            return;
+        }
+        let st = self.cstat[j];
+        let at_lower = match st {
+            St::AtLower => Some(true),
+            St::AtUpper => Some(false),
+            St::Fixed => {
+                let d = col.reduced_cost(self.sense, self.y, i);
+                Some(self.sense_sign * d >= 0.0)
+            }
+            _ => None,
+        };
+        let Some(lower) = at_lower else { return };
+        let from_row = if lower { after.0 > before.0 } else { after.1 < before.1 };
+        if !from_row {
+            if st == St::Fixed && before.0 != before.1 {
+                // Fixed only because this row tightened the other side: the active side is an earlier bound.
+                self.cstat[j] = if lower { St::AtLower } else { St::AtUpper };
+            }
+            return;
+        }
+        let d = col.reduced_cost(self.sense, self.y, i);
+        self.y[i] = d / a;
+        self.cstat[j] = St::Basic;
+        let row_at_lower = (a > 0.0) == lower;
+        self.rstat[i] = if rl == ru {
+            St::Fixed
+        } else if row_at_lower {
+            St::AtLower
+        } else {
+            St::AtUpper
+        };
+    }
+
+    fn undo_dup_col(&mut self, j: usize, k: usize, lambda: f64, bj: (f64, f64), bk: (f64, f64)) {
+        let v = self.x[j];
+        let st = self.cstat[j];
+        let stat_of = |val: f64, b: (f64, f64)| {
+            let tol = FEAS_TOL * (1.0 + val.abs());
+            if b.0 == b.1 {
+                St::Fixed
+            } else if b.0.is_finite() && (val - b.0).abs() <= tol {
+                St::AtLower
+            } else if b.1.is_finite() && (val - b.1).abs() <= tol {
+                St::AtUpper
+            } else if !b.0.is_finite() && !b.1.is_finite() && val == 0.0 {
+                St::Free
+            } else {
+                St::Basic
+            }
+        };
+        if self.with_duals_or_basis && st != St::Basic {
+            let (xj, xk, sj, sk) = if st == St::Free {
+                (0.0, 0.0, St::Free, St::Free)
+            } else {
+                let lower = st != St::AtUpper;
+                let (xj, xk) = if lower {
+                    (bj.0, if lambda > 0.0 { bk.0 } else { bk.1 })
+                } else {
+                    (bj.1, if lambda > 0.0 { bk.1 } else { bk.0 })
+                };
+                (xj, xk, stat_of(xj, bj), stat_of(xk, bk))
+            };
+            if xj.is_finite() && xk.is_finite() && (xj + lambda * xk - v).abs() <= 1e-7 * (1.0 + v.abs()) {
+                self.x[j] = xj;
+                self.x[k] = xk;
+                self.cstat[j] = sj;
+                self.cstat[k] = sk;
+                return;
+            }
+        }
+        // Put x_k on a bound that leaves x_j feasible; x_j stays basic.
+        let fits = |xk: f64| {
+            let xj = v - lambda * xk;
+            xj >= bj.0 - FEAS_TOL * (1.0 + xj.abs()) && xj <= bj.1 + FEAS_TOL * (1.0 + xj.abs())
+        };
+        if let Some(xk) = [bk.0, bk.1].into_iter().find(|&b| b.is_finite() && fits(b)) {
+            self.x[k] = xk;
+            self.x[j] = v - lambda * xk;
+            self.cstat[k] = stat_of(xk, bk);
+            self.cstat[j] = St::Basic;
+        } else {
+            let xj = if bj.0.is_finite() {
+                bj.0
+            } else if bj.1.is_finite() {
+                bj.1
+            } else {
+                0.0
+            };
+            self.x[j] = xj;
+            self.x[k] = (v - xj) / lambda;
+            self.cstat[j] = if bj.0.is_finite() || bj.1.is_finite() { stat_of(xj, bj) } else { St::Free };
+            self.cstat[k] = St::Basic;
+        }
+    }
+
+    fn undo_forcing_row(&mut self, i: usize, at_upper: bool, rl: f64, ru: f64, cols: &[(usize, f64, f64, St, Snapshot)]) {
+        for &(j, _, v, st, _) in cols {
+            self.x[j] = v;
+            self.cstat[j] = st;
+        }
+        self.y[i] = 0.0;
+        self.rstat[i] = St::Basic;
+        if !self.with_duals_or_basis {
+            return;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        for (t, &(_, a, _, st, ref col)) in cols.iter().enumerate() {
+            if st == St::Fixed {
+                continue;
+            }
+            let d = self.sense_sign * col.reduced_cost(self.sense, self.y, i);
+            let lim = d / a;
+            let better = if at_upper { lim < best.map_or(0.0, |b| b.1) } else { lim > best.map_or(0.0, |b| b.1) };
+            if better {
+                best = Some((t, lim));
+            }
+        }
+        if let Some((t, lim)) = best {
+            self.y[i] = self.sense_sign * lim;
+            self.cstat[cols[t].0] = St::Basic;
+            self.rstat[i] = if rl == ru {
+                St::Fixed
+            } else if at_upper {
+                St::AtUpper
+            } else {
+                St::AtLower
+            };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn undo_doubleton(
+        &mut self,
+        i: usize,
+        j: usize,
+        k: usize,
+        a: f64,
+        b: f64,
+        c: f64,
+        before: (f64, f64),
+        after: (f64, f64),
+        kb: (f64, f64),
+        colj: &Snapshot,
+        colk: &Snapshot,
+    ) {
+        self.x[k] = (c - a * self.x[j]) / b;
+        self.rstat[i] = St::Fixed;
+        if !self.with_duals_or_basis {
+            return;
+        }
+        let from_k = |lower: bool| if lower { after.0 > before.0 } else { after.1 < before.1 };
+        let side = match self.cstat[j] {
+            St::AtLower => Some(true),
+            St::AtUpper => Some(false),
+            St::Fixed if before.0 != before.1 => {
+                let d_red = colj.reduced_cost(self.sense, self.y, i) - (a / b) * colk.reduced_cost(self.sense, self.y, i);
+                Some(self.sense_sign * d_red >= 0.0)
+            }
+            _ => None,
+        };
+        match side {
+            Some(lower) if from_k(lower) => {
+                self.y[i] = colj.reduced_cost(self.sense, self.y, i) / a;
+                self.cstat[j] = St::Basic;
+                let tol = FEAS_TOL * (1.0 + self.x[k].abs());
+                self.cstat[k] = if kb.0 == kb.1 {
+                    St::Fixed
+                } else if (self.x[k] - kb.0).abs() <= tol {
+                    St::AtLower
+                } else {
+                    St::AtUpper
+                };
+            }
+            Some(lower) if self.cstat[j] == St::Fixed => {
+                self.cstat[j] = if lower { St::AtLower } else { St::AtUpper };
+                self.y[i] = colk.reduced_cost(self.sense, self.y, i) / b;
+                self.cstat[k] = St::Basic;
+            }
+            _ => {
+                self.y[i] = colk.reduced_cost(self.sense, self.y, i) / b;
+                self.cstat[k] = St::Basic;
+            }
+        }
     }
 }
 
@@ -47,8 +260,6 @@ impl Presolved {
                 cstat[j] = cs[k];
             }
         }
-        let rc_snap = |y: &[f64], col: &Snapshot, skip: usize| col.reduced_cost(orig.sense, y, skip);
-
         // Duals of substituted equality rows are constants (c_j / a); set them
         // first so every reduced cost computed below already includes them.
         let sense_sign = if orig.sense == Sense::Maximize { -1.0 } else { 1.0 };
@@ -60,188 +271,55 @@ impl Presolved {
             }
         }
 
+        let mut st = PostState {
+            sense: orig.sense,
+            sense_sign,
+            with_duals_or_basis: with_duals || with_basis,
+            x: &mut x,
+            y: &mut y,
+            rstat: &mut rstat,
+            cstat: &mut cstat,
+        };
         for op in self.ops.iter().rev() {
             match *op {
-                Op::Sparsify { q, r, s } => {
-                    // A' = A with row r - s q: y_r = y'_r, y_q = y'_q - s y'_r
-                    y[q] -= s * y[r];
-                }
+                Op::Sparsify { q, r, s } => st.y[q] -= s * st.y[r],
                 Op::DropRow { i } | Op::DependentRow { i } => {
-                    y[i] = 0.0;
-                    rstat[i] = St::Basic;
+                    st.y[i] = 0.0;
+                    st.rstat[i] = St::Basic;
                 }
                 Op::FixCol { j, v, status } => {
-                    x[j] = v;
-                    cstat[j] = status;
+                    st.x[j] = v;
+                    st.cstat[j] = status;
                 }
                 Op::SingletonRow { i, j, a, rl, ru, before, after, ref col } => {
-                    y[i] = 0.0;
-                    rstat[i] = St::Basic;
-                    if !(with_duals || with_basis) {
-                        continue;
-                    }
-                    // Is x_j held at a bound that came from this row?
-                    let st = cstat[j];
-                    let at_lower = match st {
-                        St::AtLower => Some(true),
-                        St::AtUpper => Some(false),
-                        St::Fixed => {
-                            let d = rc_snap(&y, col, i);
-                            let s = if orig.sense == Sense::Maximize { -1.0 } else { 1.0 };
-                            Some(s * d >= 0.0)
-                        }
-                        _ => None,
-                    };
-                    let Some(lower) = at_lower else { continue };
-                    let from_row = if lower { after.0 > before.0 } else { after.1 < before.1 };
-                    if !from_row {
-                        if st == St::Fixed && before.0 != before.1 {
-                            // Fixed only because this row tightened the other
-                            // side: the active side is an earlier bound.
-                            cstat[j] = if lower { St::AtLower } else { St::AtUpper };
-                        }
-                        continue;
-                    }
-                    let d = rc_snap(&y, col, i);
-                    y[i] = d / a;
-                    cstat[j] = St::Basic;
-                    // row activity a x_j sits at the row bound matching the side
-                    let row_at_lower = (a > 0.0) == lower;
-                    rstat[i] = if rl == ru {
-                        St::Fixed
-                    } else if row_at_lower {
-                        St::AtLower
-                    } else {
-                        St::AtUpper
-                    };
+                    st.undo_singleton_row(i, j, a, rl, ru, before, after, col);
                 }
                 Op::FreeColSingleton { i, j, a, b, cj, ref rest, row_stat } => {
-                    let s: f64 = rest.iter().map(|&(k, ak)| ak * x[k]).sum();
-                    x[j] = (b - s) / a;
-                    y[i] = sense_sign * cj / a;
-                    cstat[j] = St::Basic;
-                    rstat[i] = row_stat;
+                    let s: f64 = rest.iter().map(|&(k, ak)| ak * st.x[k]).sum();
+                    st.x[j] = (b - s) / a;
+                    st.y[i] = st.sense_sign * cj / a;
+                    st.cstat[j] = St::Basic;
+                    st.rstat[i] = row_stat;
                 }
                 Op::Aggregate { i, j, a, b, ref rest, ref col } => {
-                    let s: f64 = rest.iter().map(|&(k, ak)| ak * x[k]).sum();
-                    x[j] = (b - s) / a;
-                    cstat[j] = St::Basic;
-                    rstat[i] = St::Fixed;
-                    y[i] = rc_snap(&y, col, i) / a;
+                    let s: f64 = rest.iter().map(|&(k, ak)| ak * st.x[k]).sum();
+                    st.x[j] = (b - s) / a;
+                    st.cstat[j] = St::Basic;
+                    st.rstat[i] = St::Fixed;
+                    st.y[i] = col.reduced_cost(st.sense, st.y, i) / a;
                 }
-                Op::DupCol { j, k, lambda, bj, bk } => {
-                    let v = x[j];
-                    let st = cstat[j];
-                    let stat_of = |val: f64, b: (f64, f64)| {
-                        let tol = 1e-9 * (1.0 + val.abs());
-                        if b.0 == b.1 {
-                            St::Fixed
-                        } else if b.0.is_finite() && (val - b.0).abs() <= tol {
-                            St::AtLower
-                        } else if b.1.is_finite() && (val - b.1).abs() <= tol {
-                            St::AtUpper
-                        } else if !b.0.is_finite() && !b.1.is_finite() && val == 0.0 {
-                            St::Free
-                        } else {
-                            St::Basic
-                        }
-                    };
-                    let mut done = false;
-                    if (with_duals || with_basis) && st != St::Basic {
-                        let (xj, xk, sj, sk) = if st == St::Free {
-                            (0.0, 0.0, St::Free, St::Free)
-                        } else {
-                            let lower = st != St::AtUpper;
-                            let (xj, xk) = if lower {
-                                (bj.0, if lambda > 0.0 { bk.0 } else { bk.1 })
-                            } else {
-                                (bj.1, if lambda > 0.0 { bk.1 } else { bk.0 })
-                            };
-                            (xj, xk, stat_of(xj, bj), stat_of(xk, bk))
-                        };
-                        if xj.is_finite() && xk.is_finite() && (xj + lambda * xk - v).abs() <= 1e-7 * (1.0 + v.abs()) {
-                            x[j] = xj;
-                            x[k] = xk;
-                            cstat[j] = sj;
-                            cstat[k] = sk;
-                            done = true;
-                        }
-                    }
-                    if !done {
-                        // put x_k on a bound that leaves x_j feasible; x_j stays basic
-                        let fits = |xk: f64| {
-                            let xj = v - lambda * xk;
-                            xj >= bj.0 - 1e-9 * (1.0 + xj.abs()) && xj <= bj.1 + 1e-9 * (1.0 + xj.abs())
-                        };
-                        if let Some(xk) = [bk.0, bk.1].into_iter().find(|&b| b.is_finite() && fits(b)) {
-                            x[k] = xk;
-                            x[j] = v - lambda * xk;
-                            cstat[k] = stat_of(xk, bk);
-                            cstat[j] = St::Basic;
-                        } else {
-                            // x_j on a bound (or 0 if free), x_k basic
-                            let xj = if bj.0.is_finite() {
-                                bj.0
-                            } else if bj.1.is_finite() {
-                                bj.1
-                            } else {
-                                0.0
-                            };
-                            x[j] = xj;
-                            x[k] = (v - xj) / lambda;
-                            cstat[j] = if bj.0.is_finite() || bj.1.is_finite() { stat_of(xj, bj) } else { St::Free };
-                            cstat[k] = St::Basic;
-                        }
-                    }
-                }
-                Op::ForcingRow { i, at_upper, rl, ru, ref cols } => {
-                    for &(j, _, v, st, _) in cols {
-                        x[j] = v;
-                        cstat[j] = st;
-                    }
-                    y[i] = 0.0;
-                    rstat[i] = St::Basic;
-                    if !(with_duals || with_basis) {
-                        continue;
-                    }
-                    // Largest |y| keeping every fixed column dual feasible:
-                    // with the activity at the upper bound y <= 0 (min sense)
-                    // and y <= d_j / a_ij for each column (and symmetric).
-                    let mut best: Option<(usize, f64)> = None;
-                    for (t, &(_, a, _, st, ref col)) in cols.iter().enumerate() {
-                        if st == St::Fixed {
-                            continue;
-                        }
-                        let d = sense_sign * rc_snap(&y, col, i);
-                        let lim = d / a;
-                        let better = if at_upper { lim < best.map_or(0.0, |b| b.1) } else { lim > best.map_or(0.0, |b| b.1) };
-                        if better {
-                            best = Some((t, lim));
-                        }
-                    }
-                    if let Some((t, lim)) = best {
-                        y[i] = sense_sign * lim;
-                        cstat[cols[t].0] = St::Basic;
-                        rstat[i] = if rl == ru {
-                            St::Fixed
-                        } else if at_upper {
-                            St::AtUpper
-                        } else {
-                            St::AtLower
-                        };
-                    }
-                }
+                Op::DupCol { j, k, lambda, bj, bk } => st.undo_dup_col(j, k, lambda, bj, bk),
+                Op::ForcingRow { i, at_upper, rl, ru, ref cols } => st.undo_forcing_row(i, at_upper, rl, ru, cols),
                 Op::ParallelRow { i, k, lambda, bi, bk } => {
-                    y[k] = 0.0;
-                    rstat[k] = St::Basic;
-                    if !(with_duals || with_basis) || rstat[i] == St::Basic {
+                    st.y[k] = 0.0;
+                    st.rstat[k] = St::Basic;
+                    if !st.with_duals_or_basis || st.rstat[i] == St::Basic {
                         continue;
                     }
-                    // the merged row is at a bound: give it to the row that owns it
-                    let lower = match rstat[i] {
+                    let lower = match st.rstat[i] {
                         St::AtLower => true,
                         St::AtUpper => false,
-                        _ => sense_sign * y[i] >= 0.0,
+                        _ => st.sense_sign * st.y[i] >= 0.0,
                     };
                     let (ml, mu) = if lambda > 0.0 { (bk.0 / lambda, bk.1 / lambda) } else { (bk.1 / lambda, bk.0 / lambda) };
                     let i_owns = if lower { bi.0 >= ml } else { bi.1 <= mu };
@@ -255,57 +333,16 @@ impl Presolved {
                         }
                     };
                     if i_owns {
-                        rstat[i] = stat(bi, lower);
+                        st.rstat[i] = stat(bi, lower);
                     } else {
-                        y[k] = y[i] / lambda;
-                        y[i] = 0.0;
-                        rstat[k] = stat(bk, lower == (lambda > 0.0));
-                        rstat[i] = St::Basic;
+                        st.y[k] = st.y[i] / lambda;
+                        st.y[i] = 0.0;
+                        st.rstat[k] = stat(bk, lower == (lambda > 0.0));
+                        st.rstat[i] = St::Basic;
                     }
                 }
                 Op::Doubleton { i, j, k, a, b, c, before, after, kb, ref colj, ref colk } => {
-                    x[k] = (c - a * x[j]) / b;
-                    rstat[i] = St::Fixed;
-                    if !(with_duals || with_basis) {
-                        continue;
-                    }
-                    // Is x_j held at a bound that came from x_k's bounds?
-                    let from_k = |lower: bool| if lower { after.0 > before.0 } else { after.1 < before.1 };
-                    let side = match cstat[j] {
-                        St::AtLower => Some(true),
-                        St::AtUpper => Some(false),
-                        St::Fixed if before.0 != before.1 => {
-                            // binding side from the sign of x_j's reduced cost
-                            // in the reduced problem: d_j' - (a / b) d_k'
-                            let d_red = rc_snap(&y, colj, i) - (a / b) * rc_snap(&y, colk, i);
-                            Some(sense_sign * d_red >= 0.0)
-                        }
-                        _ => None,
-                    };
-                    match side {
-                        Some(lower) if from_k(lower) => {
-                            // x_k sits at one of its bounds: swap roles
-                            y[i] = rc_snap(&y, colj, i) / a;
-                            cstat[j] = St::Basic;
-                            let tol = 1e-9 * (1.0 + x[k].abs());
-                            cstat[k] = if kb.0 == kb.1 {
-                                St::Fixed
-                            } else if (x[k] - kb.0).abs() <= tol {
-                                St::AtLower
-                            } else {
-                                St::AtUpper
-                            };
-                        }
-                        Some(lower) if cstat[j] == St::Fixed => {
-                            cstat[j] = if lower { St::AtLower } else { St::AtUpper };
-                            y[i] = rc_snap(&y, colk, i) / b;
-                            cstat[k] = St::Basic;
-                        }
-                        _ => {
-                            y[i] = rc_snap(&y, colk, i) / b;
-                            cstat[k] = St::Basic;
-                        }
-                    }
+                    st.undo_doubleton(i, j, k, a, b, c, before, after, kb, colj, colk);
                 }
             }
         }

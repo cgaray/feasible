@@ -56,6 +56,33 @@ use crate::problem::{Names, Problem, Sense};
 use crate::solution::BasisStatus as St;
 
 const FEAS_TOL: f64 = 1e-9;
+const INT_TOL: f64 = 1e-6;
+const ZERO_TOL: f64 = 1e-12;
+const EXACT_INT_MAX: f64 = 1e9;
+
+fn is_exact_int(v: f64) -> bool {
+    v.is_finite() && v.abs() <= EXACT_INT_MAX && (v - v.round()).abs() <= ZERO_TOL
+}
+
+struct AggCfg {
+    max_row: usize,
+    max_fill: i64,
+    min_piv: f64,
+    max_col: usize,
+}
+
+impl AggCfg {
+    fn from_env() -> Self {
+        let params: Vec<f64> =
+            std::env::var("FEASIBLE_AGG").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+        Self {
+            max_row: params.first().map_or(32, |&v| v as usize),
+            max_fill: params.get(1).map_or(16, |&v| v as i64),
+            min_piv: params.get(2).copied().unwrap_or(0.01),
+            max_col: params.get(3).map_or(64, |&v| v as usize),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum Op {
@@ -164,6 +191,7 @@ struct Work {
     passes: usize,
     /// The last aggregator call found (almost) nothing.
     agg_idle: bool,
+    agg_cfg: AggCfg,
     rows: Vec<Vec<(usize, f64)>>,
     cols: Vec<Vec<(usize, f64)>>,
     row_alive: Vec<bool>,
@@ -381,19 +409,13 @@ impl Work {
     /// Returns the number of substitutions.
     fn aggregate(&mut self) -> usize {
         use std::cmp::Reverse;
-        let params: Vec<f64> =
-            std::env::var("FEASIBLE_AGG").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
-        let max_row = params.first().map_or(32, |&v| v as usize);
-        let max_fill = params.get(1).map_or(16, |&v| v as i64);
-        let min_piv = params.get(2).copied().unwrap_or(0.01);
-        let max_col = params.get(3).map_or(64, |&v| v as usize);
+        let AggCfg { max_row, max_fill, min_piv, max_col } = self.agg_cfg;
         let n = self.cols.len();
         let markowitz = |w: &Work, i: usize, j: usize| (w.rows[i].len() - 1) * (w.cols[j].len() - 1);
         let mut heap = std::collections::BinaryHeap::new();
-        let is_exact_int = |v: f64| v.is_finite() && v.abs() <= 1e9 && (v - v.round()).abs() <= 1e-12;
         let can_int_agg = |w: &Work, i: usize, j: usize| -> bool {
             let Some(&(_, a)) = w.rows[i].iter().find(|e| e.0 == j) else { return false };
-            if a.abs() < 1e-9 || !is_exact_int(w.rl[i] / a) {
+            if a.abs() < FEAS_TOL || !is_exact_int(w.rl[i] / a) {
                 return false;
             }
             w.rows[i].iter().all(|&(k, ak)| k == j || (w.integer[k] && is_exact_int(ak / a)))
@@ -732,9 +754,8 @@ impl Work {
                     }
                     let tol = 1e-9 * (1.0 + self.c[k].abs() + (lambda * self.c[j]).abs());
                     // sign of d_j (+1: d_j >= 0, -1: d_j <= 0, 0: unknown)
-                    let is_int_ratio = |r: f64| r.is_finite() && r.abs() <= 1e9 && (r - r.round()).abs() <= 1e-12;
                     let dsign = |w: &Work, j: usize, k: usize, mu: f64| -> f64 {
-                        if w.integer[j] && (!w.integer[k] || !is_int_ratio(mu)) {
+                        if w.integer[j] && (!w.integer[k] || !is_exact_int(mu)) {
                             0.0
                         } else if w.cl[j] == -inf && w.cu[j] == inf {
                             2.0
@@ -1319,16 +1340,12 @@ impl Work {
     }
 
     fn round_int(&self, j: usize, l: f64, u: f64) -> (f64, f64) {
-        if self.integer[j] { ((l - 1e-6).ceil(), (u + 1e-6).floor()) } else { (l, u) }
+        if self.integer[j] { ((l - INT_TOL).ceil(), (u + INT_TOL).floor()) } else { (l, u) }
     }
 
-    fn pass(&mut self) -> Result<bool, Abandon> {
-        let t0 = std::time::Instant::now();
+    fn pass_rows(&mut self) -> Result<bool, Abandon> {
         let mut changed = false;
-        let m = self.rows.len();
-        let n = self.cols.len();
-
-        for i in 0..m {
+        for i in 0..self.rows.len() {
             if !self.row_alive[i] {
                 continue;
             }
@@ -1379,9 +1396,13 @@ impl Work {
                 }
             }
         }
+        Ok(changed)
+    }
 
+    fn pass_cols(&mut self) -> Result<bool, Abandon> {
+        let mut changed = false;
         self.refresh_implied_bounds();
-        for j in 0..n {
+        for j in 0..self.cols.len() {
             if !self.col_alive[j] {
                 continue;
             }
@@ -1390,7 +1411,7 @@ impl Work {
                 return Err(Abandon);
             }
             if l == u {
-                if self.integer[j] && (l - l.round()).abs() > 1e-6 {
+                if self.integer[j] && (l - l.round()).abs() > INT_TOL {
                     return Err(Abandon);
                 }
                 self.fix_col(j, l, St::Fixed);
@@ -1411,7 +1432,7 @@ impl Work {
                 } else {
                     (0.0, St::Free)
                 };
-                if !v.is_finite() || (self.integer[j] && (v - v.round()).abs() > 1e-6) {
+                if !v.is_finite() || (self.integer[j] && (v - v.round()).abs() > INT_TOL) {
                     return Err(Abandon); // unbounded (or infeasible)
                 }
                 self.fix_col(j, v, st);
@@ -1433,8 +1454,7 @@ impl Work {
                 };
                 if let Some((b, row_stat)) = target {
                     let int_ok = if self.integer[j] {
-                        let is_exact_int = |v: f64| v.is_finite() && v.abs() <= 1e9 && (v - v.round()).abs() <= 1e-12;
-                        a.abs() >= 1e-9
+                        a.abs() >= FEAS_TOL
                             && is_exact_int(b / a)
                             && self.rows[i].iter().all(|&(k, ak)| k == j || (self.integer[k] && is_exact_int(ak / a)))
                     } else {
@@ -1471,15 +1491,19 @@ impl Work {
                 changed = true;
             }
         }
+        Ok(changed)
+    }
+
+    fn pass_doubletons(&mut self) -> Result<bool, Abandon> {
+        let mut changed = false;
         // doubleton equations (continuous, mixed, and exact integer substitutions)
-        for i in 0..m {
+        for i in 0..self.rows.len() {
             if !self.row_alive[i] || self.rows[i].len() != 2 || self.rl[i] != self.ru[i] {
                 continue;
             }
             let (e0, e1) = (self.rows[i][0], self.rows[i][1]);
             let (i0, i1) = (self.integer[e0.0], self.integer[e1.0]);
             let c = self.rl[i];
-            let is_exact_int = |v: f64| v.is_finite() && v.abs() <= 1e9 && (v - v.round()).abs() <= 1e-12;
             // Choose (j, a) to keep and (k, b) to eliminate:
             // - if mixed, always eliminate the continuous column;
             // - if both integer, eliminate k only when a/b and c/b are exact integers
@@ -1524,7 +1548,7 @@ impl Work {
             let before = (self.cl[j], self.cu[j]);
             let mut after = (before.0.max(il), before.1.min(iu));
             if self.integer[j] {
-                after = ((after.0 - 1e-6).ceil(), (after.1 + 1e-6).floor());
+                after = ((after.0 - INT_TOL).ceil(), (after.1 + INT_TOL).floor());
             }
             if after.0 > after.1 + FEAS_TOL * (1.0 + after.0.abs()) {
                 return Err(Abandon);
@@ -1555,6 +1579,14 @@ impl Work {
             self.remove_col(k);
             changed = true;
         }
+        Ok(changed)
+    }
+
+    fn pass(&mut self) -> Result<bool, Abandon> {
+        let t0 = std::time::Instant::now();
+        let mut changed = self.pass_rows()?;
+        changed |= self.pass_cols()?;
+        changed |= self.pass_doubletons()?;
         self.times[0] += t0.elapsed().as_secs_f64();
         let mut t = std::time::Instant::now();
         let mut lap = |w: &mut Work, k: usize| {
@@ -1607,6 +1639,7 @@ pub(crate) fn presolve(model: &Problem) -> Option<Presolved> {
         times: [0.0; 8],
         passes: 0,
         agg_idle: false,
+        agg_cfg: AggCfg::from_env(),
         rows,
         cols: model.cols.iter().map(|c| c.coefs.clone()).collect(),
         row_alive: vec![true; m],

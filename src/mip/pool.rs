@@ -264,6 +264,10 @@ pub(super) static NODE_RC: std::sync::LazyLock<bool> = std::sync::LazyLock::new(
 pub(super) static GUB_BRANCHING: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("FEASIBLE_GUB_BRANCHING").is_ok_and(|v| v != "0"));
 pub(super) static PASS_FIXINGS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("FEASIBLE_NO_PASS_FIXINGS"));
+pub(super) static NODE_CUT_DEBUG: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("FEASIBLE_NODE_CUT_DEBUG").is_some());
+pub(super) static PLUNGE_Q: std::sync::LazyLock<f64> =
+    std::sync::LazyLock::new(|| std::env::var("XP_PLUNGE_Q").ok().and_then(|v| v.parse().ok()).unwrap_or(f64::INFINITY));
 
 /// Decay of conflict scores (the weight of new conflicts grows by 1/decay).
 pub(super) const CONFLICT_DECAY: f64 = 0.98;
