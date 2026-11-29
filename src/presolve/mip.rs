@@ -447,6 +447,431 @@ impl Work {
         }
         dropped
     }
+}
+
+/// Classification of a normalized binary unit-coefficient row `sum_{l in lits} l`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetRowKind {
+    /// `sum l <= 1`
+    Packing,
+    /// `sum l >= 1`
+    Covering,
+    /// `sum l = 1`
+    Partitioning,
+}
+
+struct SetRow {
+    row: usize,
+    kind: SetRowKind,
+    lits: Vec<usize>,
+    sig: u64,
+}
+
+fn is_sorted_subset(a: &[usize], b: &[usize]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => return false,
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    i == a.len()
+}
+
+impl Work {
+    /// Collect normalized set-packing (`<= 1`), set-covering (`>= 1`), and
+    /// set-partitioning (`= 1`) rows over unfixed binary literals, then apply
+    /// subset subsumption and variable fixing (`S1 ⊂ S2`):
+    /// - `Packing ⊂ Packing|Partitioning` -> drop `S1`
+    /// - `Covering|Partitioning ⊂ Covering` -> drop `S2`
+    /// - `Covering|Partitioning ⊂ Packing|Partitioning` -> fix `S2 \ S1` to `0`
+    ///
+    /// Returns `(dropped_rows, fixed_vars, cliques)` where `cliques` are the
+    /// surviving `(source_row, lits)` packing/partitioning sets (size 2..=128).
+    #[allow(clippy::type_complexity)]
+    fn reduce_set_rows(&mut self) -> Result<(usize, usize, Vec<(usize, Vec<usize>)>), ()> {
+        let n = self.cols.len();
+        let mut set_rows: Vec<SetRow> = Vec::new();
+        for i in 0..self.rows.len() {
+            if self.rows[i].len() < 2 || (!self.rl[i].is_finite() && !self.ru[i].is_finite()) {
+                continue;
+            }
+            let mut fixed_sum = 0.0;
+            let mut scale = 0.0;
+            let mut n_neg = 0usize;
+            let mut ok = true;
+            let mut lits = Vec::new();
+            for &(j, a) in &self.rows[i] {
+                if self.lb[j] == self.ub[j] {
+                    fixed_sum += a * self.lb[j];
+                    continue;
+                }
+                if !self.is_binary(j, &self.lb, &self.ub) || a.abs() < 1e-12 {
+                    ok = false;
+                    break;
+                }
+                if scale == 0.0 {
+                    scale = a.abs();
+                } else if (a.abs() - scale).abs() > 1e-12 * scale {
+                    ok = false;
+                    break;
+                }
+                if a > 0.0 {
+                    lits.push(2 * j);
+                } else {
+                    lits.push(2 * j + 1);
+                    n_neg += 1;
+                }
+                if lits.len() > 256 {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok || lits.len() < 2 {
+                continue;
+            }
+            let lo = if self.rl[i].is_finite() { (self.rl[i] - fixed_sum) / scale + n_neg as f64 } else { f64::NEG_INFINITY };
+            let hi = if self.ru[i].is_finite() { (self.ru[i] - fixed_sum) / scale + n_neg as f64 } else { f64::INFINITY };
+            let is_lo_1 = lo.is_finite() && (lo - 1.0).abs() <= 1e-9;
+            let is_hi_1 = hi.is_finite() && (hi - 1.0).abs() <= 1e-9;
+            let kind = if is_lo_1 && is_hi_1 {
+                SetRowKind::Partitioning
+            } else if is_hi_1 && (!lo.is_finite() || lo <= 1e-9) {
+                SetRowKind::Packing
+            } else if is_lo_1 && (!hi.is_finite() || hi >= lits.len() as f64 - 1e-9) {
+                SetRowKind::Covering
+            } else {
+                continue;
+            };
+            lits.sort_unstable();
+            let mut sig = 0u64;
+            for &l in &lits {
+                sig |= 1u64 << (l & 63);
+            }
+            set_rows.push(SetRow { row: i, kind, lits, sig });
+        }
+        if set_rows.is_empty() {
+            return Ok((0, 0, Vec::new()));
+        }
+        let mut lit_rows: Vec<Vec<usize>> = vec![Vec::new(); 2 * n];
+        for (idx, sr) in set_rows.iter().enumerate() {
+            for &l in &sr.lits {
+                lit_rows[l].push(idx);
+            }
+        }
+        let mut alive = vec![true; set_rows.len()];
+        let mut dropped = 0usize;
+        let mut fixed = 0usize;
+        let mut budget: i64 = 5_000_000;
+        for idx1 in 0..set_rows.len() {
+            if budget <= 0 {
+                break;
+            }
+            if !alive[idx1] {
+                continue;
+            }
+            let Some(&l_min) = set_rows[idx1].lits.iter().min_by_key(|&&l| lit_rows[l].len()) else { continue };
+            if lit_rows[l_min].len() > 256 {
+                continue;
+            }
+            let len1 = set_rows[idx1].lits.len();
+            let sig1 = set_rows[idx1].sig;
+            let kind1 = set_rows[idx1].kind;
+            for &idx2 in &lit_rows[l_min] {
+                if !alive[idx1] || budget <= 0 {
+                    break;
+                }
+                if idx2 == idx1 || !alive[idx2] {
+                    continue;
+                }
+                let sr2 = &set_rows[idx2];
+                if sr2.lits.len() <= len1 || (sig1 & sr2.sig) != sig1 {
+                    continue;
+                }
+                budget -= (len1 + sr2.lits.len()) as i64;
+                if !is_sorted_subset(&set_rows[idx1].lits, &sr2.lits) {
+                    continue;
+                }
+                let kind2 = sr2.kind;
+                match (kind1, kind2) {
+                    (SetRowKind::Packing, SetRowKind::Packing | SetRowKind::Partitioning) => {
+                        let r1 = set_rows[idx1].row;
+                        self.rl[r1] = f64::NEG_INFINITY;
+                        self.ru[r1] = f64::INFINITY;
+                        alive[idx1] = false;
+                        dropped += 1;
+                    }
+                    (SetRowKind::Covering | SetRowKind::Partitioning, SetRowKind::Covering) => {
+                        let r2 = sr2.row;
+                        self.rl[r2] = f64::NEG_INFINITY;
+                        self.ru[r2] = f64::INFINITY;
+                        alive[idx2] = false;
+                        dropped += 1;
+                    }
+                    (SetRowKind::Covering | SetRowKind::Partitioning, SetRowKind::Packing | SetRowKind::Partitioning) => {
+                        // 1 <= sum(S1) <= sum(S2) <= 1 => every literal in S2 \ S1 is 0.
+                        let s1 = &set_rows[idx1].lits;
+                        let s2 = &set_rows[idx2].lits;
+                        let mut p = 0;
+                        for &l in s2 {
+                            while p < s1.len() && s1[p] < l {
+                                p += 1;
+                            }
+                            if p < s1.len() && s1[p] == l {
+                                continue;
+                            }
+                            let j = l / 2;
+                            let val = if l & 1 == 0 { 0.0 } else { 1.0 };
+                            if self.lb[j] > val || self.ub[j] < val {
+                                return Err(());
+                            }
+                            if self.lb[j] != self.ub[j] {
+                                self.lb[j] = val;
+                                self.ub[j] = val;
+                                fixed += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let cliques: Vec<(usize, Vec<usize>)> = set_rows
+            .into_iter()
+            .enumerate()
+            .filter(|&(idx, ref sr)| {
+                alive[idx] && matches!(sr.kind, SetRowKind::Packing | SetRowKind::Partitioning) && sr.lits.len() <= 128
+            })
+            .map(|(_, sr)| (sr.row, sr.lits))
+            .collect();
+        Ok((dropped, fixed, cliques))
+    }
+
+    /// Use set-packing/partitioning cliques to tighten row max activities,
+    /// dropping newly redundant row sides and strengthening binary coefficients.
+    /// Returns `(dropped_sides, coefs_tightened)`.
+    fn tighten_with_cliques(&mut self, cliques: &[(usize, Vec<usize>)]) -> (usize, usize) {
+        if cliques.is_empty() {
+            return (0, 0);
+        }
+        let n = self.cols.len();
+        let mut order: Vec<usize> = (0..cliques.len()).collect();
+        order.sort_unstable_by_key(|&ci| std::cmp::Reverse(cliques[ci].1.len()));
+        let mut lit_cliques: Vec<Vec<usize>> = vec![Vec::new(); 2 * n];
+        for ci in order {
+            for &l in &cliques[ci].1 {
+                if lit_cliques[l].len() < 16 {
+                    lit_cliques[l].push(ci);
+                }
+            }
+        }
+        let mut stamp = vec![0u32; cliques.len()];
+        let mut cnt = vec![0u32; cliques.len()];
+        let mut cur_stamp = 0u32;
+        let mut touched: Vec<usize> = Vec::new();
+        let mut dropped = 0usize;
+        let mut coefs = 0usize;
+        let mut budget: i64 = 5_000_000;
+
+        for i in 0..self.rows.len() {
+            if budget <= 0 {
+                break;
+            }
+            if self.rows[i].len() < 2 || self.rows[i].len() > 256 {
+                continue;
+            }
+            let (rl, ru) = (self.rl[i], self.ru[i]);
+            let (sign, mut rhs) = match (rl.is_finite(), ru.is_finite()) {
+                (false, true) => (1.0, ru),
+                (true, false) => (-1.0, -rl),
+                _ => continue,
+            };
+            let act = activity(&self.rows[i], &self.lb, &self.ub);
+            let (maxact, inf) = if sign > 0.0 { (act.max, act.max_inf) } else { (-act.min, act.min_inf) };
+            if inf > 0 {
+                continue;
+            }
+            // Binary terms in row `i`: (pos_in_row, signed_coef, max_act_lit, weight)
+            let mut terms: Vec<(usize, f64, usize, f64)> = Vec::new();
+            for (k, &(j, a0)) in self.rows[i].iter().enumerate() {
+                if self.is_binary(j, &self.lb, &self.ub) && a0 != 0.0 {
+                    let a = sign * a0;
+                    let lit = if a > 0.0 { 2 * j } else { 2 * j + 1 };
+                    terms.push((k, a, lit, a.abs()));
+                }
+            }
+            if terms.len() < 2 {
+                continue;
+            }
+            cur_stamp = cur_stamp.wrapping_add(1);
+            if cur_stamp == 0 {
+                stamp.fill(0);
+                cur_stamp = 1;
+            }
+            touched.clear();
+            for &(_, _, lit, _) in &terms {
+                for &ci in &lit_cliques[lit] {
+                    let src_row = cliques[ci].0;
+                    if src_row == i || (!self.rl[src_row].is_finite() && !self.ru[src_row].is_finite()) {
+                        continue;
+                    }
+                    if stamp[ci] != cur_stamp {
+                        stamp[ci] = cur_stamp;
+                        cnt[ci] = 1;
+                        touched.push(ci);
+                    } else {
+                        cnt[ci] += 1;
+                    }
+                }
+                budget -= lit_cliques[lit].len() as i64;
+            }
+            touched.retain(|&ci| cnt[ci] >= 2);
+            if touched.is_empty() {
+                continue;
+            }
+            touched.sort_unstable_by_key(|&ci| std::cmp::Reverse(cnt[ci]));
+            let mut term_group = vec![usize::MAX; terms.len()];
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            let mut total_saving = 0.0;
+            for &ci in &touched {
+                let c = &cliques[ci].1;
+                let mut g: Vec<usize> = Vec::new();
+                for (t, &(_, _, lit, _)) in terms.iter().enumerate() {
+                    if term_group[t] == usize::MAX && c.binary_search(&lit).is_ok() {
+                        g.push(t);
+                    }
+                }
+                if g.len() >= 2 {
+                    let gid = groups.len();
+                    let (mut sum_w, mut max_w) = (0.0, 0.0f64);
+                    for &t in &g {
+                        term_group[t] = gid;
+                        let w = terms[t].3;
+                        sum_w += w;
+                        max_w = max_w.max(w);
+                    }
+                    total_saving += sum_w - max_w;
+                    groups.push(g);
+                }
+            }
+            if total_saving <= 1e-9 {
+                continue;
+            }
+            let err = 1e-12 * act.mag;
+            let exact_int = act.mag < 1e12
+                && rhs.fract() == 0.0
+                && self.rows[i].iter().all(|&(j, a)| a.fract() == 0.0 && self.lb[j].fract() == 0.0 && self.ub[j].fract() == 0.0);
+            let mut tight_maxact = maxact - total_saving;
+            if tight_maxact <= rhs - err || (exact_int && tight_maxact <= rhs) {
+                if sign > 0.0 {
+                    self.ru[i] = f64::INFINITY;
+                } else {
+                    self.rl[i] = f64::NEG_INFINITY;
+                }
+                dropped += 1;
+                continue;
+            }
+            for t in 0..terms.len() {
+                let eps = 1e-9 * (1.0 + rhs.abs());
+                if tight_maxact <= rhs + eps {
+                    break;
+                }
+                let (k, a, _, w) = terms[t];
+                let delta = if term_group[t] == usize::MAX {
+                    w
+                } else {
+                    let g = &groups[term_group[t]];
+                    let (mut max1, mut max2) = (0.0f64, 0.0f64);
+                    for &u in g {
+                        let wu = terms[u].3;
+                        if wu >= max1 {
+                            max2 = max1;
+                            max1 = wu;
+                        } else if wu > max2 {
+                            max2 = wu;
+                        }
+                    }
+                    if w == max1 { max1 - max2 } else { 0.0 }
+                };
+                if delta <= 1e-9 {
+                    continue;
+                }
+                let rest = tight_maxact - delta + err;
+                if rest >= rhs - 1e-7 * (1.0 + rhs.abs()) {
+                    continue;
+                }
+                let d = rhs - rest;
+                let (new_a, new_rhs) = if a > 0.0 {
+                    tight_maxact -= d;
+                    (a - d, rhs - d)
+                } else {
+                    (a + d, rhs)
+                };
+                rhs = new_rhs;
+                self.rows[i][k].1 = sign * new_a;
+                terms[t].1 = new_a;
+                terms[t].3 = new_a.abs();
+                coefs += 1;
+            }
+            if sign > 0.0 {
+                self.ru[i] = rhs;
+            } else {
+                self.rl[i] = -rhs;
+            }
+        }
+        (dropped, coefs)
+    }
+
+    /// Extract all 2-literal binary conflicts directly from rows with exactly
+    /// two unfixed binary variables, seeding the implication graph in O(nnz)
+    /// even when probing hits its work budget.
+    fn extract_binary_2var_conflicts(&self, out: &mut Vec<(usize, usize)>) {
+        for i in 0..self.rows.len() {
+            if !self.rl[i].is_finite() && !self.ru[i].is_finite() {
+                continue;
+            }
+            let mut fixed_sum = 0.0;
+            let mut mag = 0.0;
+            let mut pair = [(0usize, 0.0f64); 2];
+            let mut n_unfixed = 0usize;
+            let mut ok = true;
+            for &(j, a) in &self.rows[i] {
+                if self.lb[j] == self.ub[j] {
+                    let term = a * self.lb[j];
+                    fixed_sum += term;
+                    mag += term.abs();
+                    continue;
+                }
+                if !self.is_binary(j, &self.lb, &self.ub) || n_unfixed == 2 {
+                    ok = false;
+                    break;
+                }
+                pair[n_unfixed] = (j, a);
+                mag += a.abs();
+                n_unfixed += 1;
+            }
+            if !ok || n_unfixed != 2 {
+                continue;
+            }
+            let (j, a) = pair[0];
+            let (k, b) = pair[1];
+            let rl = self.rl[i] - fixed_sum;
+            let ru = self.ru[i] - fixed_sum;
+            let tol = 1e-6 * (1.0 + rl.abs().min(ru.abs()).min(1e6)) + 1e-12 * mag;
+            for vj in 0..2usize {
+                for vk in 0..2usize {
+                    let act = a * vj as f64 + b * vk as f64;
+                    if act < rl - tol || act > ru + tol {
+                        out.push((2 * j + 1 - vj, 2 * k + 1 - vk));
+                    }
+                }
+            }
+        }
+    }
 
     /// Dual fixing; returns the number of fixed columns, or `Err(())` if
     /// infeasible.
@@ -672,20 +1097,21 @@ pub(crate) struct MipPresolveStats {
     pub probed: usize,
 }
 
-/// Iterative Tarjan SCC on the binary implication graph built from probing
-/// conflicts `(p, q)` (meaning `p -> q^1` and `q -> p^1`, where `2j` is
-/// `x_j = 1` and `2j + 1` is `x_j = 0`).
-/// Returns `Err(())` if any binary conflicts with its own negation, else a list
-/// of proved binary equivalences `(rep_col, other_col, complemented)`.
+/// Iterative Tarjan SCC on the binary implication graph built from 2-variable
+/// binary rows and probing conflicts `(p, q)` (meaning `p -> q^1` and
+/// `q -> p^1`, where `2j` is `x_j = 1` and `2j + 1` is `x_j = 0`).
+/// Returns `Err(())` if any binary conflicts with its own negation, else
+/// `(equivalences, forced_fixings)`.
+#[allow(clippy::type_complexity)]
 fn scc_equivalences(
     n: usize,
     conflicts: &[(usize, usize)],
     lb: &[f64],
     ub: &[f64],
     is_int: &[bool],
-) -> Result<Vec<(usize, usize, bool)>, ()> {
+) -> Result<(Vec<(usize, usize, bool)>, Vec<(usize, f64)>), ()> {
     if conflicts.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let nv = 2 * n;
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nv];
@@ -753,11 +1179,56 @@ fn scc_equivalences(
             return Err(());
         }
     }
-    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); cur_scc as usize];
+    // O(V + E) 2-SAT forced-literal check: if SCC(u) has an edge to SCC(u^1),
+    // then every literal l in SCC(u) implies l^1 and must be false.
+    let n_scc = cur_scc as usize;
+    let mut comp_scc = vec![u32::MAX; n_scc];
+    for l in 0..nv {
+        if scc[l] != u32::MAX && scc[l ^ 1] != u32::MAX {
+            comp_scc[scc[l] as usize] = scc[l ^ 1];
+        }
+    }
+    let mut forced_false_scc = vec![false; n_scc];
+    for u in 0..nv {
+        let cu = scc[u];
+        if cu == u32::MAX {
+            continue;
+        }
+        let target = comp_scc[cu as usize];
+        if target == u32::MAX {
+            continue;
+        }
+        for &v in &adj[u] {
+            if scc[v] == target {
+                forced_false_scc[cu as usize] = true;
+                break;
+            }
+        }
+    }
+    let mut fixings = Vec::new();
+    let mut fixed_col = vec![false; n];
+    for j in 0..n {
+        if !(is_int[j] && lb[j] == 0.0 && ub[j] == 1.0) {
+            continue;
+        }
+        let f1 = scc[2 * j] != u32::MAX && forced_false_scc[scc[2 * j] as usize];
+        let f0 = scc[2 * j + 1] != u32::MAX && forced_false_scc[scc[2 * j + 1] as usize];
+        if f1 && f0 {
+            return Err(());
+        }
+        if f1 {
+            fixings.push((j, 0.0));
+            fixed_col[j] = true;
+        } else if f0 {
+            fixings.push((j, 1.0));
+            fixed_col[j] = true;
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); n_scc];
     for l in 0..nv {
         if scc[l] != u32::MAX {
             let j = l / 2;
-            if is_int[j] && lb[j] == 0.0 && ub[j] == 1.0 {
+            if !fixed_col[j] && is_int[j] && lb[j] == 0.0 && ub[j] == 1.0 {
                 groups[scc[l] as usize].push(l);
             }
         }
@@ -782,7 +1253,7 @@ fn scc_equivalences(
             }
         }
     }
-    Ok(equivs)
+    Ok((equivs, fixings))
 }
 
 impl Work {
@@ -792,13 +1263,10 @@ impl Work {
         &self,
         model: &Problem,
         stats: &mut MipPresolveStats,
-        probe_conflicts: &[(usize, usize)],
+        equivs: Vec<(usize, usize, bool)>,
         coefs_changed: bool,
         rhs_changed: bool,
     ) -> MipPresolve {
-        let Ok(equivs) = scc_equivalences(self.cols.len(), probe_conflicts, &self.lb, &self.ub, &self.is_int) else {
-            return MipPresolve::Infeasible;
-        };
         let mut out = model.clone();
         let mut changed = coefs_changed || rhs_changed || !equivs.is_empty();
         for (j, col) in out.cols.iter_mut().enumerate() {
@@ -892,6 +1360,18 @@ pub(crate) fn presolve_with_budget(model: &Problem, deadline: Option<Instant>, p
         if r > 0 {
             rhs_changed = true;
         }
+        let (set_dropped, set_fixed, cliques) = match w.reduce_set_rows() {
+            Ok(res) => res,
+            Err(()) => return MipPresolve::Infeasible,
+        };
+        if set_dropped > 0 {
+            rhs_changed = true;
+        }
+        let (clq_dropped, clq_coefs) = if on("coefs") { w.tighten_with_cliques(&cliques) } else { (0, 0) };
+        if clq_dropped > 0 {
+            rhs_changed = true;
+        }
+        stats.coefs += clq_coefs;
         let c = if on("coefs") { w.tighten_coefficients() } else { 0 };
         stats.coefs += c;
         let f = if on("dual") {
@@ -903,20 +1383,52 @@ pub(crate) fn presolve_with_budget(model: &Problem, deadline: Option<Instant>, p
             0
         };
         stats.dual_fixed += f;
-        if round == 0 && on("probe") && probe_work > 0 && Instant::now() < probe_deadline {
-            match w.probe(probe_deadline, probe_work, Some(&mut probe_conflicts), None) {
-                Ok(p) => stats.probed += p,
-                Err(()) => return MipPresolve::Infeasible,
+        let mut scc_fixed = 0usize;
+        if round == 0 {
+            w.extract_binary_2var_conflicts(&mut probe_conflicts);
+            if on("probe") && probe_work > 0 && Instant::now() < probe_deadline {
+                match w.probe(probe_deadline, probe_work, Some(&mut probe_conflicts), None) {
+                    Ok(p) => stats.probed += p,
+                    Err(()) => return MipPresolve::Infeasible,
+                }
             }
-        } else if c + f == 0 {
+            if !probe_conflicts.is_empty() {
+                let Ok((_, fixings)) = scc_equivalences(w.cols.len(), &probe_conflicts, &w.lb, &w.ub, &w.is_int) else {
+                    return MipPresolve::Infeasible;
+                };
+                for (j, v) in fixings {
+                    if w.lb[j] > v || w.ub[j] < v {
+                        return MipPresolve::Infeasible;
+                    }
+                    if w.lb[j] != w.ub[j] {
+                        w.lb[j] = v;
+                        w.ub[j] = v;
+                        scc_fixed += 1;
+                    }
+                }
+            }
+        } else if c + f + set_dropped + set_fixed + clq_dropped + clq_coefs == 0 {
             break;
+        }
+        if round == 0 && set_fixed + scc_fixed > 0 {
+            stats.probed += scc_fixed;
         }
     }
     if w.tighten_all() == Prop::Infeasible {
         return MipPresolve::Infeasible;
     }
+    let Ok((equivs, fixings)) = scc_equivalences(w.cols.len(), &probe_conflicts, &w.lb, &w.ub, &w.is_int) else {
+        return MipPresolve::Infeasible;
+    };
+    for (j, v) in fixings {
+        if w.lb[j] > v || w.ub[j] < v {
+            return MipPresolve::Infeasible;
+        }
+        w.lb[j] = v;
+        w.ub[j] = v;
+    }
     let coefs_changed = stats.coefs > 0 || gcd_scaled > 0;
-    w.apply_to_problem(model, &mut stats, &probe_conflicts, coefs_changed, rhs_changed)
+    w.apply_to_problem(model, &mut stats, equivs, coefs_changed, rhs_changed)
 }
 
 /// Mark continuous columns that take integral values in some optimal
@@ -1117,5 +1629,53 @@ mod tests {
         assert!((sol.value(x) - 1.0).abs() < 1e-6);
         assert!((sol.value(y) - 0.0).abs() < 1e-6);
         assert!((sol.value(s) - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn set_subsumption_2sat_and_clique_tightening() {
+        // 1) Set-partitioning / packing subsumption:
+        //    x0 + x1 = 1 and x0 + x1 + x2 <= 1  =>  x2 = 0.
+        let mut m1 = Model::new(Sense::Minimize);
+        let x0 = m1.add_bin_var(1.0);
+        let x1 = m1.add_bin_var(2.0);
+        let x2 = m1.add_bin_var(-5.0);
+        m1.add_constr(x0 + x1, 1.0);
+        m1.add_constr(x0 + x1 + x2, ..=1.0);
+        let super::MipPresolve::Reduced(red, _) = super::presolve_with_budget(&m1.prob, None, 0) else {
+            panic!("expected set subsumption fixing");
+        };
+        assert_eq!(red.cols[x2.index()].ub, 0.0);
+
+        // 2) 2-SAT forced literal without probing (probe_work = 0):
+        //    x0 - x1 <= 0 (x0 => x1), x1 - x0 <= 0 (x1 => x0), x0 + x1 <= 1 (x0 => !x1)
+        //    => SCC({x0, x1}) has edge to SCC({!x0, !x1}) => x0 = x1 = 0.
+        let mut m2 = Model::new(Sense::Minimize);
+        let a = m2.add_bin_var(-3.0);
+        let b = m2.add_bin_var(-4.0);
+        m2.add_constr(a - b, ..=0.0);
+        m2.add_constr(b - a, ..=0.0);
+        m2.add_constr(a + b, ..=1.0);
+        let super::MipPresolve::Reduced(red, _) = super::presolve_with_budget(&m2.prob, None, 0) else {
+            panic!("expected 2-SAT forced fixing");
+        };
+        assert_eq!(red.cols[a.index()].ub, 0.0);
+        assert_eq!(red.cols[b.index()].ub, 0.0);
+
+        // 3) Clique-strengthened activity:
+        //    x0 + x1 <= 1 makes `10 x0 + 8 x1 <= 11` redundant (max 10 <= 11)
+        //    and tightens `10 x0 + 8 x1 + 3 x2 <= 12` (naive max 21, clique max 13).
+        let mut m3 = Model::new(Sense::Minimize);
+        let c0 = m3.add_bin_var(-1.0);
+        let c1 = m3.add_bin_var(-1.0);
+        let c2 = m3.add_bin_var(-1.0);
+        m3.add_constr(c0 + c1, ..=1.0);
+        m3.add_constr(10.0 * c0 + 8.0 * c1, ..=11.0);
+        m3.add_constr(10.0 * c0 + 8.0 * c1 + 3.0 * c2, ..=12.0);
+        let super::MipPresolve::Reduced(red, stats) = super::presolve_with_budget(&m3.prob, None, 0) else {
+            panic!("expected clique tightening");
+        };
+        assert!(!red.rows[1].ub.is_finite(), "clique-redundant row side should be dropped");
+        assert!(stats.coefs > 0, "clique-strengthened coef tightening should fire");
+        assert!(red.rows[2].ub < 12.0, "clique-strengthened RHS should shrink");
     }
 }
