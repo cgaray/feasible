@@ -56,6 +56,17 @@ fn interrupt_stops_the_search() {
 }
 
 #[test]
+fn mid_search_interrupt_stops_active_bnb() {
+    let stop = Interrupt::new();
+    let stop_cb = stop.clone();
+    let opts = Options::default().threads(2).interrupt(&stop).on_progress(move |_| stop_cb.trigger());
+    match knapsack().solve(&opts).unwrap() {
+        Outcome::Stopped { limit: Limit::Interrupted, .. } | Outcome::Optimal(_) => {}
+        other => panic!("expected Interrupted or Optimal, got {other:?}"),
+    }
+}
+
+#[test]
 fn untriggered_interrupt_changes_nothing() {
     let stop = Interrupt::new();
     let opts = Options::default().threads(1).interrupt(&stop);

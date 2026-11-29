@@ -295,3 +295,94 @@ fn integer_presolve_aggregate_and_duplicate_cols() {
         other => panic!("expected Optimal/Optimal, got {other:?}"),
     }
 }
+
+#[test]
+fn concurrent_lp_matches_simplex_and_restores_duals() {
+    // Build a sparse 600-row x 600-col LP (m + n = 1200 >= 1000) so `solve_concurrent`
+    // actually races dual simplex against barrier + crossover.
+    let mut m = Model::new(Sense::Minimize);
+    let n = 600;
+    let x: Vec<_> = (0..n).map(|j| m.add_var(0.0..=10.0, ((j * 7 + 3) % 19) as f64 - 5.0)).collect();
+    for i in 0..n {
+        let j1 = (i + 1) % n;
+        let j2 = (i * 3 + 5) % n;
+        m.add_constr(x[i] + 0.5 * x[j1] + 0.25 * x[j2], 1.0..=8.0);
+    }
+    let conc = m.solve(&Options::default().concurrent(true).threads(2)).unwrap();
+    let seq = m.solve(&Options::default().concurrent(false).threads(1)).unwrap();
+    match (conc, seq) {
+        (Outcome::Optimal(s1), Outcome::Optimal(s2)) => {
+            assert!((s1.objective() - s2.objective()).abs() <= 1e-6 * (1.0 + s2.objective().abs()));
+            assert!(s1.basis().is_some(), "concurrent LP should return a basis");
+            assert!(s1.certified_bound().is_some(), "concurrent LP should return a certified dual bound");
+        }
+        other => panic!("expected Optimal/Optimal, got {other:?}"),
+    }
+}
+
+#[test]
+fn maximize_with_obj_offset_presolve_lp_and_mip() {
+    // LP with Maximize + nonzero obj_offset exercising FreeColSingleton, Doubleton,
+    // and two-column dominance in presolve + dual/basis postsolve.
+    let mut lp = Model::new(Sense::Maximize);
+    lp.set_obj_offset(42.5);
+    let x0 = lp.add_var(0.0.., 5.0);
+    let x1 = lp.add_var(0.0..=4.0, 2.0);
+    let x2 = lp.add_var(0.0..=10.0, 3.0);
+    let x3 = lp.add_var(0.0..=20.0, 1.0);
+    lp.add_constr(x0 + 2.0 * x1 + x2, ..=10.0);
+    lp.add_constr(x2 - x3, 0.0);
+    let (Outcome::Optimal(p1), Outcome::Optimal(p0)) = (
+        lp.solve(&Options::default().presolve(true).threads(1)).unwrap(),
+        lp.solve(&Options::default().presolve(false).threads(1)).unwrap(),
+    ) else {
+        panic!("expected Optimal LP");
+    };
+    assert!((p1.objective() - p0.objective()).abs() < 1e-6, "LP obj {} vs {}", p1.objective(), p0.objective());
+    assert!(p1.basis().is_some() && p1.certified_bound().is_some());
+
+    // MIP with Maximize + nonzero obj_offset exercising alternating MIP<->LP presolve.
+    let mut mip = Model::new(Sense::Maximize);
+    mip.set_obj_offset(-17.25);
+    let b0 = mip.add_bin_var(4.0);
+    let b1 = mip.add_bin_var(3.0);
+    let s = mip.add_var(0.0..=10.0, 1.0);
+    mip.add_constr(s - 2.0 * b0, 0.0);
+    mip.add_constr(s + 2.0 * b1, ..=3.0);
+    let (Outcome::Optimal(m1), Outcome::Optimal(m0)) = (
+        mip.solve(&Options::default().presolve(true).threads(1)).unwrap(),
+        mip.solve(&Options::default().presolve(false).threads(1)).unwrap(),
+    ) else {
+        panic!("expected Optimal MIP");
+    };
+    assert!((m1.objective() - m0.objective()).abs() < 1e-6, "MIP obj {} vs {}", m1.objective(), m0.objective());
+}
+
+#[test]
+fn root_heuristics_produce_feasible_integral_incumbent() {
+    // Mixed-integer knapsack/linking model stopped at node 1 (no cuts, no presolve):
+    // root heuristics (rounding, diving, RENS, FP) must only accept feasible integer solutions.
+    let mut m = Model::new(Sense::Minimize);
+    let y: Vec<_> = (0..12).map(|i| m.add_bin_var((i % 5 + 1) as f64)).collect();
+    let x: Vec<_> = (0..12).map(|i| m.add_var(0.0..=10.0, 0.5 + (i % 3) as f64)).collect();
+    for i in 0..12 {
+        m.add_constr(x[i] - 5.0 * y[i], ..=0.0);
+    }
+    m.add_constr(x.iter().copied().sum::<feasible::LinExpr>(), 18.0..);
+    let opts = Options::default().presolve(false).cuts(false).node_limit(1).threads(1);
+    let best = match m.solve(&opts).unwrap() {
+        Outcome::Optimal(s) => Some(s),
+        Outcome::Stopped { best, .. } => best,
+        other => panic!("unexpected outcome {other:?}"),
+    };
+    let sol = best.expect("root heuristics should find a feasible incumbent");
+    for &yi in &y {
+        let v = sol.value(yi);
+        assert!((v - v.round()).abs() <= 1e-6 && (-1e-6..=1.0 + 1e-6).contains(&v), "binary {v} invalid");
+    }
+    let sum_x: f64 = x.iter().map(|&xi| sol.value(xi)).sum();
+    assert!(sum_x >= 18.0 - 1e-6, "demand constraint violated: sum_x={sum_x}");
+    for i in 0..12 {
+        assert!(sol.value(x[i]) <= 5.0 * sol.value(y[i]) + 1e-6, "linking row {i} violated");
+    }
+}
