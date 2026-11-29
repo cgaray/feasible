@@ -710,3 +710,48 @@ fn gmi_strengthens_integer_row_slacks() {
         }
     }
 }
+
+#[test]
+fn zerohalf_odd_bound_parity_and_continuous_relaxation() {
+    // 1) Odd-bound parity: x0 = 1 (ub = 1, odd), x1 = x2 = x3 = 0.5.
+    //    Row 0: x0 + x1 + x2 <= 2  (even RHS, but adding x0 <= 1 makes RHS = 3 odd!)
+    //    Row 1: x1 + x3 <= 1
+    //    Row 2: x2 + x3 <= 1
+    //    Sum of all 3 rows + (x0 <= 1): 2x0 + 2x1 + 2x2 + 2x3 <= 5 => x0+x1+x2+x3 <= 2
+    //    Violated at (1, 0.5, 0.5, 0.5) where sum = 2.5 > 2.
+    let mut m1 = Model::new(Sense::Maximize);
+    let x0 = m1.add_bin_var(1.0);
+    let x1 = m1.add_bin_var(1.0);
+    let x2 = m1.add_bin_var(1.0);
+    let x3 = m1.add_bin_var(1.0);
+    m1.add_constr(x0 + x1 + x2, ..=2.0);
+    m1.add_constr(x1 + x3, ..=1.0);
+    m1.add_constr(x2 + x3, ..=1.0);
+    let x = [1.0, 0.5, 0.5, 0.5];
+    let lb = [0.0; 4];
+    let ub = [1.0; 4];
+    let cuts1 = zerohalf_cuts(&m1.prob, 3, &x, &lb, &ub, 10);
+    assert!(!cuts1.is_empty(), "expected zero-half cut using odd-bound parity");
+    for c in &cuts1 {
+        assert_valid(&m1.prob, c, "zerohalf odd-bound parity");
+    }
+
+    // 2) Continuous variable relaxed to its lower bound (s >= 0, s = 0):
+    //    x0 + x1 + s <= 1, x1 + x2 <= 1, x0 + x2 <= 1 at (0.5, 0.5, 0.5, s=0).
+    let mut m2 = Model::new(Sense::Maximize);
+    let a = m2.add_bin_var(1.0);
+    let b = m2.add_bin_var(1.0);
+    let c = m2.add_bin_var(1.0);
+    let s = m2.add_var(0.0.., 0.0);
+    m2.add_constr(a + b + s, ..=1.0);
+    m2.add_constr(b + c, ..=1.0);
+    m2.add_constr(a + c, ..=1.0);
+    let x2 = [0.5, 0.5, 0.5, 0.0];
+    let lb2 = [0.0, 0.0, 0.0, 0.0];
+    let ub2 = [1.0, 1.0, 1.0, f64::INFINITY];
+    let cuts2 = zerohalf_cuts(&m2.prob, 3, &x2, &lb2, &ub2, 10);
+    assert!(!cuts2.is_empty(), "expected zero-half cut after continuous relaxation");
+    for cut in &cuts2 {
+        assert_valid(&m2.prob, cut, "zerohalf continuous relaxation");
+    }
+}

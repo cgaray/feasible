@@ -585,38 +585,91 @@ pub(super) fn zerohalf_cuts_rows(
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let integral = |v: f64| v.is_finite() && v.abs() < 1e15 && (v - v.round()).abs() <= 1e-12 * (1.0 + v.abs());
     let bound_ok = |v: f64| !v.is_finite() || integral(v);
-    // bound distance (the cost of making a column even); integral bounds needed
-    let dist: Vec<f64> = (0..n)
-        .map(|j| {
-            let d = (x[j] - lb[j]).min(ub[j] - x[j]);
-            if is_int[j] && d.is_finite() && bound_ok(lb[j]) && bound_ok(ub[j]) { d.max(0.0) } else { f64::INFINITY }
-        })
-        .collect();
-    // candidate "<=" rows: (row, sign, slack)
-    let mut cand: Vec<(usize, f64, f64)> = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        if row.is_empty() || !row.iter().all(|&(j, a)| is_int[j] && integral(a) && dist[j].is_finite()) {
+    // Bound distance (cost of making an odd integer coefficient even) and
+    // parity of the closer bound (even-izing with an odd bound flips RHS parity).
+    let mut dist = vec![f64::INFINITY; n];
+    let mut bound_odd = vec![false; n];
+    for j in 0..n {
+        if !is_int[j] || !bound_ok(lb[j]) || !bound_ok(ub[j]) {
             continue;
         }
-        let act: f64 = row.iter().map(|&(j, a)| a * x[j]).sum();
-        let (l, u) = (model.rows[i].lb, model.rows[i].ub);
-        if u.is_finite() && integral(u) && u - act < 1.0 - 1e-3 {
-            cand.push((i, 1.0, (u - act).max(0.0)));
-        }
-        if l.is_finite() && integral(l) && act - l < 1.0 - 1e-3 && l != u {
-            cand.push((i, -1.0, (act - l).max(0.0)));
+        let dl = x[j] - lb[j];
+        let du = ub[j] - x[j];
+        let d = dl.min(du);
+        if d.is_finite() {
+            dist[j] = d.max(0.0);
+            let closer = if du <= dl { ub[j] } else { lb[j] };
+            bound_odd[j] = (closer.round() as i64).rem_euclid(2) == 1;
         }
     }
-    if cand.is_empty() || cand.len() > 5000 {
+    // Candidate pure-integer "<=" rows (continuous terms relaxed to their bounds):
+    // (row_idx, sign, b_int, slack)
+    let mut cand: Vec<(usize, f64, f64, f64)> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if row.is_empty() {
+            continue;
+        }
+        let (l, u) = (model.rows[i].lb, model.rows[i].ub);
+        for (sign, raw_rhs) in [(1.0, u), (-1.0, -l)] {
+            if !raw_rhs.is_finite() || (sign < 0.0 && l == u) {
+                continue;
+            }
+            let mut int_act = 0.0;
+            let mut cont_shift = 0.0;
+            let mut n_int = 0usize;
+            let mut ok = true;
+            for &(j, a0) in row {
+                let a = sign * a0;
+                if is_int[j] {
+                    if !integral(a) || !dist[j].is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    int_act += a.round() * x[j];
+                    n_int += 1;
+                } else if a > 0.0 {
+                    if !lb[j].is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    cont_shift += a * lb[j];
+                } else if a < 0.0 {
+                    if !ub[j].is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    cont_shift += a * ub[j];
+                }
+            }
+            if !ok || n_int == 0 {
+                continue;
+            }
+            let b_eff = raw_rhs - cont_shift;
+            if !b_eff.is_finite() || b_eff.abs() >= 1e15 {
+                continue;
+            }
+            let b_int = (b_eff + 1e-9 * (1.0 + b_eff.abs())).floor();
+            let slack = (b_int - int_act).max(0.0);
+            if slack < 1.0 - 1e-3 {
+                cand.push((i, sign, b_int, slack));
+            }
+        }
+    }
+    if cand.is_empty() {
         return Vec::new();
     }
-    // columns with odd coefficients and positive cost take part in the
-    // elimination; the others are even-ized for free
+    if cand.len() > 2000 {
+        cand.sort_by(|a, b| a.3.total_cmp(&b.3));
+        cand.truncate(2000);
+    }
+    // Columns with odd coefficients and positive cost take part in mod-2
+    // elimination; columns at their bound (dist <= 1e-6) are even-ized for free
+    // and their bound parity is folded directly into `ZRow::rhs`.
     let mut col_idx = vec![usize::MAX; n];
     let mut cols: Vec<usize> = Vec::new();
-    for &(i, _, _) in &cand {
+    for &(i, _, _, _) in &cand {
         for &(j, a) in &rows[i] {
-            if (a.round() as i64) % 2 != 0 && dist[j] > 1e-6 && col_idx[j] == usize::MAX {
+            if is_int[j] && (a.round() as i64) % 2 != 0 && dist[j] > 1e-6 && col_idx[j] == usize::MAX {
                 col_idx[j] = cols.len();
                 cols.push(j);
             }
@@ -632,37 +685,53 @@ pub(super) fn zerohalf_cuts_rows(
     let mut zr: Vec<ZRow> = cand
         .iter()
         .enumerate()
-        .map(|(k, &(i, sign, slack))| {
+        .map(|(k, &(i, _, b_int, slack))| {
             let mut bits = vec![0u64; words];
+            let mut rhs = (b_int.round() as i64).rem_euclid(2) == 1;
             for &(j, a) in &rows[i] {
-                if (a.round() as i64) % 2 != 0 && col_idx[j] != usize::MAX {
+                if !is_int[j] || (a.round() as i64) % 2 == 0 {
+                    continue;
+                }
+                if col_idx[j] != usize::MAX {
                     bits[col_idx[j] / 64] ^= 1 << (col_idx[j] % 64);
+                } else if bound_odd[j] {
+                    rhs ^= true;
                 }
             }
-            let b = if sign > 0.0 { model.rows[i].ub } else { -model.rows[i].lb };
-            ZRow { bits, rhs: (b.round() as i64).rem_euclid(2) == 1, slack, rows: vec![k] }
+            ZRow { bits, rhs, slack, rows: vec![k] }
         })
         .collect();
-    let cost = |r: &ZRow| -> f64 {
+    // Compute both total even-ization cost and effective RHS parity (including
+    // parity flips from even-izing remaining odd columns in `r.bits`).
+    let eval_row = |r: &ZRow| -> (f64, bool) {
         let mut c = r.slack;
+        let mut rhs = r.rhs;
         for (w, &word) in r.bits.iter().enumerate() {
             let mut b = word;
             while b != 0 {
                 let t = b.trailing_zeros() as usize;
-                c += dist[cols[w * 64 + t]];
+                let j = cols[w * 64 + t];
+                c += dist[j];
+                if bound_odd[j] {
+                    rhs ^= true;
+                }
                 b &= b - 1;
             }
         }
-        c
+        (c, rhs)
     };
+    let popcount = |bits: &[u64]| -> u32 { bits.iter().map(|w| w.count_ones()).sum() };
     let mut found: Vec<Vec<usize>> = Vec::new();
     let mut seen: std::collections::HashSet<Vec<usize>> = std::collections::HashSet::new();
     for r in &zr {
-        if r.rhs && r.slack < 1.0 - 1e-3 && cost(r) < 1.0 - 1e-3 && seen.insert(r.rows.clone()) {
-            found.push(r.rows.clone());
+        if r.slack < 1.0 - 1e-3 {
+            let (c, eff_rhs) = eval_row(r);
+            if eff_rhs && c < 1.0 - 1e-3 && seen.insert(r.rows.clone()) {
+                found.push(r.rows.clone());
+            }
         }
     }
-    // eliminate the most expensive columns first
+    // Eliminate the most expensive columns first, preferring tight sparse pivots.
     let mut order: Vec<usize> = (0..cols.len()).collect();
     order.sort_by(|&p, &q| dist[cols[q]].total_cmp(&dist[cols[p]]));
     let mut alive = vec![true; zr.len()];
@@ -672,8 +741,11 @@ pub(super) fn zerohalf_cuts_rows(
             break;
         }
         let (w, bit) = (c / 64, 1u64 << (c % 64));
-        let piv =
-            (0..zr.len()).filter(|&k| alive[k] && zr[k].bits[w] & bit != 0).min_by(|&p, &q| zr[p].slack.total_cmp(&zr[q].slack));
+        let piv = (0..zr.len()).filter(|&k| alive[k] && zr[k].bits[w] & bit != 0).min_by(|&p, &q| {
+            let sp = zr[p].slack + 1e-4 * popcount(&zr[p].bits) as f64;
+            let sq = zr[q].slack + 1e-4 * popcount(&zr[q].bits) as f64;
+            sp.total_cmp(&sq)
+        });
         let Some(p) = piv else { continue };
         alive[p] = false;
         n_alive -= 1;
@@ -720,8 +792,11 @@ pub(super) fn zerohalf_cuts_rows(
             if r.slack >= 1.0 {
                 alive[k] = false;
                 n_alive -= 1;
-            } else if r.rhs && r.slack < 1.0 - 1e-3 && cost(r) < 1.0 - 1e-3 && seen.insert(r.rows.clone()) {
-                found.push(r.rows.clone());
+            } else if r.slack < 1.0 - 1e-3 {
+                let (c, eff_rhs) = eval_row(r);
+                if eff_rhs && c < 1.0 - 1e-3 && seen.insert(r.rows.clone()) {
+                    found.push(r.rows.clone());
+                }
             }
         }
     }
@@ -736,15 +811,18 @@ pub(super) fn zerohalf_cuts_rows(
         }
         let mut rhs = 0.0;
         for &k in &set {
-            let (i, sign, _) = cand[k];
+            let (i, sign, b_int, _) = cand[k];
             for &(j, a) in &rows[i] {
+                if !is_int[j] {
+                    continue;
+                }
                 if !mark[j] {
                     mark[j] = true;
                     touched.push(j);
                 }
                 dense[j] += sign * a.round();
             }
-            rhs += if sign > 0.0 { model.rows[i].ub.round() } else { -model.rows[i].lb.round() };
+            rhs += b_int;
         }
         // make odd coefficients even with the closer bound
         let mut ok = rhs.is_finite() && rhs.abs() < 1e15;
