@@ -239,6 +239,49 @@ impl Work {
         result
     }
 
+    /// Mark continuous columns that must be integral in every feasible solution
+    /// (equality row whose other columns are integral with exact integer ratios).
+    /// Updates `self.is_int` internally without mutating the output `Problem`'s
+    /// integer flags, so B&B still does not branch on implied integers.
+    fn mark_primal_implied_integers(&mut self) -> Result<usize, ()> {
+        let integral = |v: f64| v.is_finite() && v.abs() <= 1e9 && (v - v.round()).abs() <= 1e-12;
+        let mut marked = 0usize;
+        for _ in 0..3 {
+            let mut found = 0usize;
+            for j in 0..self.cols.len() {
+                if self.is_int[j] || self.cols[j].is_empty() {
+                    continue;
+                }
+                let primal = self.cols[j].iter().any(|&(i, p)| {
+                    if self.rl[i] != self.ru[i] || !self.rl[i].is_finite() {
+                        return false;
+                    }
+                    let a = self.rows[i][p].1;
+                    if a.abs() < 1e-12 || !integral(self.rl[i] / a) {
+                        return false;
+                    }
+                    self.rows[i].iter().all(|&(k, b)| k == j || (self.is_int[k] && integral(b / a)))
+                });
+                if primal {
+                    self.is_int[j] = true;
+                    let nl = (self.lb[j] - 1e-6).ceil();
+                    let nu = (self.ub[j] + 1e-6).floor();
+                    if nl > nu {
+                        return Err(());
+                    }
+                    self.lb[j] = nl;
+                    self.ub[j] = nu;
+                    found += 1;
+                }
+            }
+            marked += found;
+            if found == 0 {
+                break;
+            }
+        }
+        Ok(marked)
+    }
+
     /// Bound tightening on all rows.
     fn tighten_all(&mut self) -> Prop {
         let m = self.rows.len();
@@ -812,7 +855,13 @@ pub(crate) enum MipPresolve {
 }
 
 /// Apply the MIP reductions; returns `Unchanged`, `Reduced`, or `Infeasible`.
+#[cfg(test)]
 pub(crate) fn presolve(model: &Problem, deadline: Option<Instant>) -> MipPresolve {
+    presolve_with_budget(model, deadline, PROBE_WORK)
+}
+
+/// Apply the MIP reductions with a custom probing work budget.
+pub(crate) fn presolve_with_budget(model: &Problem, deadline: Option<Instant>, probe_work: u64) -> MipPresolve {
     // experiment switch: FEASIBLE_MIP_PRESOLVE lists the enabled reductions
     // (bounds, coefs, dual, probe); unset enables all
     let env = std::env::var("FEASIBLE_MIP_PRESOLVE").ok();
@@ -824,6 +873,9 @@ pub(crate) fn presolve(model: &Problem, deadline: Option<Instant>) -> MipPresolv
         return MipPresolve::Unchanged;
     };
     let mut stats = MipPresolveStats::default();
+    if w.mark_primal_implied_integers().is_err() {
+        return MipPresolve::Infeasible;
+    }
     let (gcd_scaled, gcd_rounded) = match w.tighten_gcd_rows() {
         Ok(r) => r,
         Err(()) => return MipPresolve::Infeasible,
@@ -851,8 +903,8 @@ pub(crate) fn presolve(model: &Problem, deadline: Option<Instant>) -> MipPresolv
             0
         };
         stats.dual_fixed += f;
-        if round == 0 && on("probe") {
-            match w.probe(probe_deadline, PROBE_WORK, Some(&mut probe_conflicts), None) {
+        if round == 0 && on("probe") && probe_work > 0 && Instant::now() < probe_deadline {
+            match w.probe(probe_deadline, probe_work, Some(&mut probe_conflicts), None) {
                 Ok(p) => stats.probed += p,
                 Err(()) => return MipPresolve::Infeasible,
             }
@@ -1029,5 +1081,41 @@ mod tests {
         assert!(stats.dual_fixed >= 2);
         assert_eq!(red.cols[0].ub, 0.0);
         assert_eq!(red.cols[1].ub, 0.0);
+    }
+
+    #[test]
+    fn primal_implied_integer_and_outer_loop_presolve() {
+        // 1) Continuous variable `t` equals `x + y` (both binary) -> primal implied integer.
+        //    Its bounds [0.2, 1.8] round to [1, 1] without flipping `t.integer`.
+        let mut m = Model::new(Sense::Minimize);
+        let x = m.add_bin_var(1.0);
+        let y = m.add_bin_var(2.0);
+        let t = m.add_var(0.2..=1.8, 0.0);
+        m.add_constr(x + y - t, 0.0);
+        let super::MipPresolve::Reduced(red, _) = super::presolve(&m.prob, None) else {
+            panic!("expected primal implied integer bound rounding");
+        };
+        assert!(!red.is_integer(t));
+        assert_eq!(red.cols[t.index()].lb, 1.0);
+        assert_eq!(red.cols[t.index()].ub, 1.0);
+
+        // 2) Multi-round MIP <-> LP presolve + chained postsolve:
+        //    LP round 1 eliminates continuous `s` via doubleton `s - 2*x = 0`,
+        //    turning `s + 2*y <= 3` into `2*x + 2*y <= 3`, which MIP round 2
+        //    GCD-tightens to `x + y <= 1`.
+        let mut m2 = Model::new(Sense::Maximize);
+        let x = m2.add_bin_var(3.0);
+        let y = m2.add_bin_var(2.0);
+        let s = m2.add_var(0.0..=10.0, 0.0);
+        m2.add_constr(s - 2.0 * x, 0.0);
+        m2.add_constr(s + 2.0 * y, ..=3.0);
+        let out = m2.solve(&crate::Options::default()).unwrap();
+        let crate::Outcome::Optimal(sol) = out else {
+            panic!("expected optimal, got {out:?}");
+        };
+        assert!((sol.objective() - 3.0).abs() < 1e-6);
+        assert!((sol.value(x) - 1.0).abs() < 1e-6);
+        assert!((sol.value(y) - 0.0).abs() < 1e-6);
+        assert!((sol.value(s) - 2.0).abs() < 1e-6);
     }
 }
