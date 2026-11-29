@@ -112,84 +112,152 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     }
     if opts.presolve && opts.warm_start.is_none() {
         let start = Instant::now();
-        // MIP reductions keep the variable space: solutions of the
-        // tightened model are solutions of this one
-        let tightened = if prob.has_integers() && !opts.relax_integrality {
-            match mip_presolve::presolve(prob, opts.time_limit.map(|t| start + t / 10)) {
-                mip_presolve::MipPresolve::Reduced(m, st) => Some((*m, st)),
-                mip_presolve::MipPresolve::Infeasible if opts.internal.tree.is_none() => {
-                    if opts.verbose {
-                        eprintln!("mip presolve: infeasible");
-                    }
-                    return Ok(Outcome::Infeasible);
+        let remaining = || opts.time_limit.map(|t| t.saturating_sub(start.elapsed()));
+        if is_lp {
+            let pre = presolve::presolve(prob);
+            let sub = Options { presolve: false, time_limit: remaining(), ..opts.clone() };
+            if opts.verbose {
+                match &pre {
+                    Some(p) => eprintln!(
+                        "presolve: {} rows, {} columns, {} non-zeros -> {} rows, {} columns, {} non-zeros",
+                        prob.num_constrs(),
+                        prob.num_vars(),
+                        prob.num_nonzeros(),
+                        p.model.num_constrs(),
+                        p.model.num_vars(),
+                        p.model.num_nonzeros()
+                    ),
+                    None => eprintln!("presolve: no reductions"),
                 }
-                _ => None,
+            }
+            if let Some(pre) = pre {
+                let restore = |sol: Solution| {
+                    let r = pre.postsolve(
+                        prob,
+                        &sol.x,
+                        sol.duals.as_deref(),
+                        sol.basis.as_ref().map(|b| (&b.constrs[..], &b.vars[..])),
+                    );
+                    let mut stats = sol.stats.clone();
+                    stats.solve_time = start.elapsed();
+                    Solution {
+                        objective: prob.eval_objective(&r.x),
+                        activities: prob.eval_activities(&r.x),
+                        x: r.x,
+                        certified: r.duals.as_deref().map(|y| certify::safe_dual_bound(prob, y)).filter(|b| b.is_finite()),
+                        duals: r.duals,
+                        reduced_costs: r.reduced_costs,
+                        basis: r.basis.map(|(constrs, vars)| Basis { constrs, vars }),
+                        stats,
+                    }
+                };
+                match solve_problem(&pre.model, &sub) {
+                    Ok(Outcome::Optimal(sol)) => return Ok(Outcome::Optimal(restore(sol))),
+                    Ok(Outcome::Stopped { limit, best }) => {
+                        return Ok(Outcome::Stopped { limit, best: best.map(restore) });
+                    }
+                    Ok(other) => return Ok(other),
+                    Err(e) if opts.internal.interrupt.is_some() => return Err(e),
+                    // numerical trouble on the reduced model: solve the original
+                    Err(_) => return solve_problem(prob, &Options { presolve: false, time_limit: remaining(), ..opts.clone() }),
+                }
             }
         } else {
-            None
-        };
-        if let Some((_, st)) = &tightened
-            && opts.verbose
-        {
-            eprintln!("mip presolve: {st:?}");
-        }
-        let base = tightened.as_ref().map_or(prob, |t| &t.0);
-        let pre = presolve::presolve(base);
-        let remaining = || opts.time_limit.map(|t| t.saturating_sub(start.elapsed()));
-        let sub = Options { presolve: false, time_limit: remaining(), ..opts.clone() };
-        if opts.verbose {
-            match &pre {
-                Some(p) => eprintln!(
-                    "presolve: {} rows, {} columns, {} non-zeros -> {} rows, {} columns, {} non-zeros",
-                    base.num_constrs(),
-                    base.num_vars(),
-                    base.num_nonzeros(),
-                    p.model.num_constrs(),
-                    p.model.num_vars(),
-                    p.model.num_nonzeros()
-                ),
-                None => eprintln!("presolve: no reductions"),
-            }
-        }
-        if let Some(pre) = pre {
-            let restore = |sol: Solution| {
-                let r =
-                    pre.postsolve(base, &sol.x, sol.duals.as_deref(), sol.basis.as_ref().map(|b| (&b.constrs[..], &b.vars[..])));
-                let mut stats = sol.stats.clone();
-                stats.solve_time = start.elapsed();
-                Solution {
-                    objective: prob.eval_objective(&r.x),
-                    activities: prob.eval_activities(&r.x),
-                    x: r.x,
-                    certified: r.duals.as_deref().map(|y| certify::safe_dual_bound(prob, y)).filter(|b| b.is_finite()),
-                    duals: r.duals,
-                    reduced_costs: r.reduced_costs,
-                    basis: r.basis.map(|(constrs, vars)| Basis { constrs, vars }),
-                    stats,
+            // Alternating MIP <-> LP presolve loop: LP eliminations/aggregations/
+            // sparsifications expose new integer-rounding, GCD, coefficient-
+            // tightening, dual-fixing, and probing reductions, and vice versa.
+            const MAX_OUTER_ROUNDS: usize = 3;
+            let pre_deadline = opts.time_limit.map(|t| start + t / 10);
+            let mut cur_owned: Option<Problem> = None;
+            let mut pre_stack: Vec<presolve::Presolved> = Vec::new();
+            let mut mip_stats = mip_presolve::MipPresolveStats::default();
+            let mut any_mip = false;
+            for outer in 0..MAX_OUTER_ROUNDS {
+                if outer > 0 && pre_deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
                 }
-            };
-            match solve_problem(&pre.model, &sub) {
-                Ok(Outcome::Optimal(sol)) => return Ok(Outcome::Optimal(restore(sol))),
-                Ok(Outcome::Stopped { limit, best }) => {
-                    return Ok(Outcome::Stopped { limit, best: best.map(restore) });
+                let cur_ref = cur_owned.as_ref().unwrap_or(prob);
+                if !cur_ref.has_integers() {
+                    break;
                 }
-                Ok(other) => return Ok(other),
-                Err(e) if opts.internal.interrupt.is_some() => return Err(e),
-                // numerical trouble on the reduced model: solve the original
-                Err(_) => return solve_problem(prob, &Options { presolve: false, time_limit: remaining(), ..opts.clone() }),
+                let probe_work = if outer == 0 { 30_000_000 } else { 7_500_000 };
+                let mip_changed = match mip_presolve::presolve_with_budget(cur_ref, pre_deadline, probe_work) {
+                    mip_presolve::MipPresolve::Reduced(m, st) => {
+                        mip_stats.bounds += st.bounds;
+                        mip_stats.coefs += st.coefs;
+                        mip_stats.dual_fixed += st.dual_fixed;
+                        mip_stats.probed += st.probed;
+                        cur_owned = Some(*m);
+                        any_mip = true;
+                        true
+                    }
+                    mip_presolve::MipPresolve::Infeasible if opts.internal.tree.is_none() => {
+                        if opts.verbose {
+                            eprintln!("mip presolve: infeasible");
+                        }
+                        return Ok(Outcome::Infeasible);
+                    }
+                    _ => false,
+                };
+                if outer > 0 && !mip_changed {
+                    break;
+                }
+                let base_ref = cur_owned.as_ref().unwrap_or(prob);
+                if let Some(mut pre) = presolve::presolve(base_ref) {
+                    let next = std::mem::replace(&mut pre.model, Problem::new(prob.sense));
+                    cur_owned = Some(next);
+                    pre_stack.push(pre);
+                } else {
+                    break;
+                }
             }
-        }
-        if tightened.is_some() {
-            let restore = |sol: Solution| Solution {
-                objective: prob.eval_objective(&sol.x),
-                activities: prob.eval_activities(&sol.x),
-                ..sol
-            };
-            return Ok(match solve_problem(base, &sub)? {
-                Outcome::Optimal(sol) => Outcome::Optimal(restore(sol)),
-                Outcome::Stopped { limit, best } => Outcome::Stopped { limit, best: best.map(restore) },
-                other => other,
-            });
+            if any_mip && opts.verbose {
+                eprintln!("mip presolve: {mip_stats:?}");
+            }
+            if let Some(reduced) = cur_owned {
+                if opts.verbose {
+                    eprintln!(
+                        "presolve: {} rows, {} columns, {} non-zeros -> {} rows, {} columns, {} non-zeros ({} rounds)",
+                        prob.num_constrs(),
+                        prob.num_vars(),
+                        prob.num_nonzeros(),
+                        reduced.num_constrs(),
+                        reduced.num_vars(),
+                        reduced.num_nonzeros(),
+                        pre_stack.len().max(1),
+                    );
+                }
+                let sub = Options { presolve: false, time_limit: remaining(), ..opts.clone() };
+                let restore = |sol: Solution| {
+                    let mut x = sol.x;
+                    for pre in pre_stack.iter().rev() {
+                        x = pre.postsolve(prob, &x, None, None).x;
+                    }
+                    let mut stats = sol.stats.clone();
+                    stats.solve_time = start.elapsed();
+                    Solution {
+                        objective: prob.eval_objective(&x),
+                        activities: prob.eval_activities(&x),
+                        x,
+                        certified: None,
+                        duals: None,
+                        reduced_costs: None,
+                        basis: None,
+                        stats,
+                    }
+                };
+                match solve_problem(&reduced, &sub) {
+                    Ok(Outcome::Optimal(sol)) => return Ok(Outcome::Optimal(restore(sol))),
+                    Ok(Outcome::Stopped { limit, best }) => {
+                        return Ok(Outcome::Stopped { limit, best: best.map(restore) });
+                    }
+                    Ok(other) => return Ok(other),
+                    Err(e) if opts.internal.interrupt.is_some() => return Err(e),
+                    Err(_) => return solve_problem(prob, &Options { presolve: false, time_limit: remaining(), ..opts.clone() }),
+                }
+            } else if opts.verbose {
+                eprintln!("presolve: no reductions");
+            }
         }
     }
     if opts.concurrent && is_lp && threads > 1 && opts.warm_start.is_none() && prob.num_constrs() + prob.num_vars() >= 1000 {
