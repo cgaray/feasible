@@ -123,7 +123,10 @@ fn check(integer: bool, seed: u64, trials: usize) {
     let mut rng = Rng(seed);
     let feasible = |m: &Model| if integer { int_feasible(m) } else { lp_feasible(m) };
     let mut checked = 0;
-    let opts = Options::default().time_limit(std::time::Duration::from_secs(20));
+    // 2-4 variable random models decide in <1ms unless a relaxed bound creates
+    // an unbounded integer-infeasible tree (e.g. 2x - 2y = 1), which will never
+    // finish regardless of how long we wait.
+    let opts = Options::default().time_limit(std::time::Duration::from_millis(500));
     'trials: for trial in 0..trials {
         let m = random_model(&mut rng, integer);
         let iis = m.compute_iis(&opts).unwrap();
