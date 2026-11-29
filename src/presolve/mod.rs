@@ -175,6 +175,13 @@ struct Work {
     integer: Vec<bool>,
     offset: f64,
     ops: Vec<Op>,
+    /// Depth-1 implied column bounds computed from explicit bounds (used only
+    /// for cycle-free `implied_free_by` checks; never modifies explicit bounds).
+    imp_lb: Vec<f64>,
+    imp_ub: Vec<f64>,
+    imp_l_src: Vec<usize>,
+    imp_u_src: Vec<usize>,
+    row_dirty: Vec<bool>,
 }
 
 /// Presolve failed because the model was found infeasible or unbounded.
@@ -187,11 +194,13 @@ impl Work {
         }
         self.rows[i].clear();
         self.row_alive[i] = false;
+        self.row_dirty[i] = true;
     }
 
     fn remove_col(&mut self, j: usize) {
         for &(i, _) in &self.cols[j] {
             self.rows[i].retain(|&(k, _)| k != j);
+            self.row_dirty[i] = true;
         }
         self.cols[j].clear();
         self.col_alive[j] = false;
@@ -523,9 +532,151 @@ impl Work {
     }
 
     fn run_aggregate(&mut self) -> bool {
+        self.refresh_implied_bounds();
         let subs = self.aggregate();
         self.agg_idle = subs < 16;
         subs > 0
+    }
+
+    /// Generalized two-column dominance (Achterberg et al. 2020, Sec. 5.1):
+    /// if column `j` has `cu[j] = +inf` (resp. `cl[j] = -inf`) and `c_k >= c_j`
+    /// (resp. `c_k <= c_j`) with `a_ij <= a_ik` on `<=` rows, `a_ij >= a_ik` on
+    /// `>=` rows, and `a_ij == a_ik` on equality/ranged rows (reversed for `-inf`),
+    /// then any feasible solution can shift `x_k` to its finite bound `cl[k]`
+    /// (resp. `cu[k]`) and absorb the delta into `x_j` without hurting feasibility
+    /// or objective, so `x_k` is fixed at that bound.
+    fn dominated_columns(&mut self) -> Result<bool, Abandon> {
+        if self.off & 8 != 0 {
+            return Ok(false);
+        }
+        let m = self.rows.len();
+        let n = self.cols.len();
+        let inf = f64::INFINITY;
+        let mut val = vec![0.0f64; m];
+        let mut req_stamp = vec![0u32; m];
+        let mut cur_stamp = 0u32;
+        let mut budget: i64 = 2_000_000;
+        let mut changed = false;
+
+        for j in 0..n {
+            if budget <= 0 {
+                break;
+            }
+            if !self.col_alive[j] || self.cols[j].is_empty() || self.cols[j].len() > 32 || self.cl[j] == self.cu[j] {
+                continue;
+            }
+            let inf_up = self.cu[j] == inf;
+            let inf_lo = self.cl[j] == -inf;
+            if !inf_up && !inf_lo {
+                continue;
+            }
+            for &(i, aj) in &self.cols[j] {
+                val[i] = aj;
+            }
+            for up in [true, false] {
+                if !self.col_alive[j] || budget <= 0 {
+                    break;
+                }
+                if (up && !inf_up) || (!up && !inf_lo) {
+                    continue;
+                }
+                cur_stamp = cur_stamp.wrapping_add(1);
+                if cur_stamp == 0 {
+                    req_stamp.fill(0);
+                    cur_stamp = 1;
+                }
+                // Identify rows of `j` where `ak == 0` violates dominance, and pick
+                // the shortest such row to enumerate candidate columns `k`.
+                let mut n_req = 0usize;
+                let mut piv_row = usize::MAX;
+                let mut piv_len = usize::MAX;
+                for &(i, aj) in &self.cols[j] {
+                    let (rl, ru) = (self.rl[i], self.ru[i]);
+                    let req = if rl.is_finite() && ru.is_finite() {
+                        true
+                    } else if rl == -inf && ru.is_finite() {
+                        if up { aj > 0.0 } else { aj < 0.0 }
+                    } else if ru == inf && rl.is_finite() {
+                        if up { aj < 0.0 } else { aj > 0.0 }
+                    } else {
+                        false
+                    };
+                    if req {
+                        req_stamp[i] = cur_stamp;
+                        n_req += 1;
+                        let rlen = self.rows[i].len();
+                        if rlen < piv_len {
+                            piv_len = rlen;
+                            piv_row = i;
+                        }
+                    }
+                }
+                if n_req == 0 || piv_len > 64 {
+                    continue;
+                }
+                let cands: Vec<usize> = self.rows[piv_row].iter().map(|&(k, _)| k).filter(|&k| k != j).collect();
+                let cj = self.c[j];
+                let int_j = self.integer[j];
+                for k in cands {
+                    if budget <= 0 {
+                        break;
+                    }
+                    if !self.col_alive[k] || self.cl[k] == self.cu[k] || (int_j && !self.integer[k]) {
+                        continue;
+                    }
+                    if up {
+                        if !self.cl[k].is_finite() || self.c[k] < cj {
+                            continue;
+                        }
+                    } else if !self.cu[k].is_finite() || self.c[k] > cj {
+                        continue;
+                    }
+                    budget -= self.cols[k].len() as i64;
+                    let mut hit_req = 0usize;
+                    let mut ok = true;
+                    for &(i, ak) in &self.cols[k] {
+                        let aj = val[i];
+                        let (rl, ru) = (self.rl[i], self.ru[i]);
+                        let pass = if rl.is_finite() && ru.is_finite() {
+                            aj != 0.0 && (aj - ak).abs() <= 1e-12 * aj.abs().max(ak.abs())
+                        } else if rl == -inf && ru.is_finite() {
+                            if up { aj <= ak } else { ak <= aj }
+                        } else if ru == inf && rl.is_finite() {
+                            if up { aj >= ak } else { ak >= aj }
+                        } else {
+                            true
+                        };
+                        if !pass {
+                            ok = false;
+                            break;
+                        }
+                        if req_stamp[i] == cur_stamp {
+                            hit_req += 1;
+                        }
+                    }
+                    if !ok || hit_req != n_req {
+                        continue;
+                    }
+                    let (l, u) = self.round_int(k, self.cl[k], self.cu[k]);
+                    if l > u {
+                        for &(i, _) in &self.cols[j] {
+                            val[i] = 0.0;
+                        }
+                        return Err(Abandon);
+                    }
+                    if up {
+                        self.fix_col(k, l, St::AtLower);
+                    } else {
+                        self.fix_col(k, u, St::AtUpper);
+                    }
+                    changed = true;
+                }
+            }
+            for &(i, _) in &self.cols[j] {
+                val[i] = 0.0;
+            }
+        }
+        Ok(changed)
     }
 
     /// Parallel columns `A_k = lambda A_j` (Andersen & Andersen 1995,
@@ -970,6 +1121,7 @@ impl Work {
     /// Add `v` to the coefficient of column `j` in row `i` (dropping it if
     /// it becomes negligible).
     fn add_coef(&mut self, i: usize, j: usize, v: f64) {
+        self.row_dirty[i] = true;
         let pos = self.rows[i].iter().position(|&(k, _)| k == j);
         let new = match pos {
             Some(p) => self.rows[i][p].1 + v,
@@ -1029,15 +1181,111 @@ impl Work {
             && (!u.is_finite() || best_u.is_finite() && best_u <= u + tol * (1.0 + u.abs()))
     }
 
+    /// Compute depth-1 implied column bounds from explicit bounds `(cl, cu)`.
+    /// Recording the source row `imp_l_src`/`imp_u_src` allows `implied_by_row`
+    /// to use an implied bound on column `k` whenever column `j` does not appear
+    /// in that source row (preventing circular self-implication).
+    fn refresh_implied_bounds(&mut self) {
+        let n = self.cols.len();
+        self.imp_lb.copy_from_slice(&self.cl);
+        self.imp_ub.copy_from_slice(&self.cu);
+        self.imp_l_src.fill(usize::MAX);
+        self.imp_u_src.fill(usize::MAX);
+        self.row_dirty.fill(false);
+        for i in 0..self.rows.len() {
+            if !self.row_alive[i] || self.rows[i].len() < 2 || self.rows[i].len() > 64 {
+                continue;
+            }
+            let (rl, ru) = (self.rl[i], self.ru[i]);
+            if !rl.is_finite() && !ru.is_finite() {
+                continue;
+            }
+            let (mut min_act, mut min_inf, mut max_act, mut max_inf, mut mag) = (0.0, 0usize, 0.0, 0usize, 0.0);
+            for &(k, ak) in &self.rows[i] {
+                let (lo, hi) = if ak > 0.0 { (ak * self.cl[k], ak * self.cu[k]) } else { (ak * self.cu[k], ak * self.cl[k]) };
+                if lo.is_finite() {
+                    min_act += lo;
+                    mag += lo.abs();
+                } else {
+                    min_inf += 1;
+                }
+                if hi.is_finite() {
+                    max_act += hi;
+                    mag += hi.abs();
+                } else {
+                    max_inf += 1;
+                }
+            }
+            let useful_u = ru.is_finite() && min_inf <= 1;
+            let useful_l = rl.is_finite() && max_inf <= 1;
+            if !useful_u && !useful_l {
+                continue;
+            }
+            let err = 1e-12 * mag;
+            for &(k, ak) in &self.rows[i] {
+                if ak.abs() < 1e-9 || k >= n {
+                    continue;
+                }
+                let (lo, hi) = if ak > 0.0 { (ak * self.cl[k], ak * self.cu[k]) } else { (ak * self.cu[k], ak * self.cl[k]) };
+                if useful_u {
+                    let rest =
+                        if lo.is_finite() { (min_inf == 0).then_some(min_act - lo) } else { (min_inf == 1).then_some(min_act) };
+                    if let Some(r) = rest {
+                        let v = (ru + err - r) / ak;
+                        if v.is_finite() && v.abs() < 1e9 {
+                            if ak > 0.0 {
+                                if v < self.imp_ub[k] - 1e-9 * (1.0 + v.abs()) {
+                                    self.imp_ub[k] = v;
+                                    self.imp_u_src[k] = i;
+                                }
+                            } else if v > self.imp_lb[k] + 1e-9 * (1.0 + v.abs()) {
+                                self.imp_lb[k] = v;
+                                self.imp_l_src[k] = i;
+                            }
+                        }
+                    }
+                }
+                if useful_l {
+                    let rest =
+                        if hi.is_finite() { (max_inf == 0).then_some(max_act - hi) } else { (max_inf == 1).then_some(max_act) };
+                    if let Some(r) = rest {
+                        let v = (rl - err - r) / ak;
+                        if v.is_finite() && v.abs() < 1e9 {
+                            if ak > 0.0 {
+                                if v > self.imp_lb[k] + 1e-9 * (1.0 + v.abs()) {
+                                    self.imp_lb[k] = v;
+                                    self.imp_l_src[k] = i;
+                                }
+                            } else if v < self.imp_ub[k] - 1e-9 * (1.0 + v.abs()) {
+                                self.imp_ub[k] = v;
+                                self.imp_u_src[k] = i;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Bounds on column `j` (coefficient `a` in row `i`) implied by row `i`
-    /// and the current bounds of its other variables.
+    /// and the current bounds of its other variables (strengthened with
+    /// cycle-free depth-1 implied bounds).
     fn implied_by_row(&self, j: usize, i: usize, a: f64) -> (f64, f64) {
         let (mut lo, mut hi) = (0.0, 0.0);
         for &(k, ak) in &self.rows[i] {
             if k == j {
                 continue;
             }
-            let (kl, ku) = (self.cl[k], self.cu[k]);
+            let mut kl = self.cl[k];
+            let sl = self.imp_l_src[k];
+            if sl != usize::MAX && sl != i && !self.row_dirty[sl] && !self.cols[j].iter().any(|&(r, _)| r == sl) {
+                kl = kl.max(self.imp_lb[k]);
+            }
+            let mut ku = self.cu[k];
+            let su = self.imp_u_src[k];
+            if su != usize::MAX && su != i && !self.row_dirty[su] && !self.cols[j].iter().any(|&(r, _)| r == su) {
+                ku = ku.min(self.imp_ub[k]);
+            }
             if ak > 0.0 {
                 lo += ak * kl;
                 hi += ak * ku;
@@ -1131,6 +1379,7 @@ impl Work {
             }
         }
 
+        self.refresh_implied_bounds();
         for j in 0..n {
             if !self.col_alive[j] {
                 continue;
@@ -1168,7 +1417,7 @@ impl Work {
                 changed = true;
                 continue;
             }
-            if self.cols[j].len() == 1 && !self.integer[j] && self.implied_free(j) {
+            if self.cols[j].len() == 1 && self.implied_free(j) {
                 let (i, a) = self.cols[j][0];
                 let (rl, ru) = (self.rl[i], self.ru[i]);
                 let cj = self.c[j];
@@ -1182,16 +1431,26 @@ impl Work {
                     ru.is_finite().then_some((ru, St::AtUpper))
                 };
                 if let Some((b, row_stat)) = target {
-                    let rest: Vec<(usize, f64)> = self.rows[i].iter().copied().filter(|&(k, _)| k != j).collect();
-                    for &(k, ak) in &rest {
-                        self.c[k] -= cj * ak / a;
+                    let int_ok = if self.integer[j] {
+                        let is_exact_int = |v: f64| v.is_finite() && v.abs() <= 1e9 && (v - v.round()).abs() <= 1e-12;
+                        a.abs() >= 1e-9
+                            && is_exact_int(b / a)
+                            && self.rows[i].iter().all(|&(k, ak)| k == j || (self.integer[k] && is_exact_int(ak / a)))
+                    } else {
+                        true
+                    };
+                    if int_ok {
+                        let rest: Vec<(usize, f64)> = self.rows[i].iter().copied().filter(|&(k, _)| k != j).collect();
+                        for &(k, ak) in &rest {
+                            self.c[k] -= cj * ak / a;
+                        }
+                        self.offset += cj * b / a;
+                        self.ops.push(Op::FreeColSingleton { i, j, a, b, cj, rest, row_stat });
+                        self.remove_row(i);
+                        self.remove_col(j);
+                        changed = true;
+                        continue;
                     }
-                    self.offset += cj * b / a;
-                    self.ops.push(Op::FreeColSingleton { i, j, a, b, cj, rest, row_stat });
-                    self.remove_row(i);
-                    self.remove_col(j);
-                    changed = true;
-                    continue;
                 }
             }
             // dominated column: moving towards one bound never hurts
@@ -1312,10 +1571,11 @@ impl Work {
         // columns dominated through implied dual bounds
         changed |= self.dual_bound_domination()?;
         lap(self, 4);
-        // The hashing rules (parallel columns and rows) cost a sweep over all
-        // non-zeros: run them when the cheap rules stall, and now and then.
+        // The hashing and two-column dominance rules cost a sweep over the
+        // matrix: run them when the cheap rules stall, and now and then.
         if !changed || self.passes.is_multiple_of(8) {
             changed |= self.duplicate_columns()?;
+            changed |= self.dominated_columns()?;
             lap(self, 1);
             changed |= self.parallel_rows()?;
             lap(self, 2);
@@ -1358,6 +1618,11 @@ pub(crate) fn presolve(model: &Problem) -> Option<Presolved> {
         integer: model.cols.iter().map(|c| c.integer).collect(),
         offset: 0.0,
         ops: Vec::new(),
+        imp_lb: vec![f64::NEG_INFINITY; n],
+        imp_ub: vec![f64::INFINITY; n],
+        imp_l_src: vec![usize::MAX; n],
+        imp_u_src: vec![usize::MAX; n],
+        row_dirty: vec![true; m],
     };
     for j in 0..n {
         if w.integer[j] {
@@ -1759,5 +2024,74 @@ impl Presolved {
                 .collect()
         });
         Restored { x, duals: with_duals.then_some(y), reduced_costs, basis: with_basis.then_some((rstat, cstat)) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Model, Options, Outcome, Sense};
+
+    #[test]
+    fn lp_presolve_depth_rules() {
+        // 1) Exact-integer FreeColSingleton:
+        //    z in [0, 5] is implied free by x + y - z = 0 (x, y binary),
+        //    and all ratios are exact integers => z is eliminated.
+        let mut m1 = Model::new(Sense::Minimize);
+        let x = m1.add_bin_var(1.0);
+        let y = m1.add_bin_var(2.0);
+        let z = m1.add_int_var(0.0..=5.0, -3.0);
+        m1.add_constr(x + y - z, 0.0);
+        m1.add_constr(x + y, ..=1.0);
+        let pre1 = super::presolve(&m1.prob).expect("expected integer FreeColSingleton");
+        assert!(pre1.model.num_vars() < m1.prob.num_vars());
+        let Outcome::Optimal(sol1) = m1.solve(&Options::default()).unwrap() else {
+            panic!("expected optimal");
+        };
+        assert!((sol1.objective() - (-2.0)).abs() < 1e-6);
+        assert!((sol1.value(z) - 1.0).abs() < 1e-6);
+
+        // 2) Depth-1 implied bounds unlock FreeColSingleton without circularity:
+        //    x1 >= -inf, x2 >= 0, x3 >= 0, x1 - x2 - x3 = 0 => imp_lb[x1] = 0
+        //    x4 >= 0, x5 >= 0, x4 - x1 - x5 = 0 => x4 is implied free (singleton)
+        let mut m2 = Model::new(Sense::Minimize);
+        let x1 = m2.add_var(..=10.0, 0.0);
+        let x2 = m2.add_var(0.0..=5.0, 1.0);
+        let x3 = m2.add_var(0.0..=5.0, 2.0);
+        let x4 = m2.add_var(0.0.., 1.0);
+        let x5 = m2.add_var(0.0..=5.0, 1.0);
+        m2.add_constr(x1 - x2 - x3, 0.0);
+        m2.add_constr(x4 - x1 - x5, 0.0);
+        m2.add_constr(x2 + x3 + x5, 3.0..);
+        let pre2 = super::presolve(&m2.prob).expect("expected implied-bound reduction");
+        assert!(pre2.ops.iter().any(|op| matches!(op, super::Op::FreeColSingleton { j, .. } if *j == x4.index())));
+        let Outcome::Optimal(sol2) = m2.solve(&Options::default()).unwrap() else {
+            panic!("expected optimal");
+        };
+        let Outcome::Optimal(ref2) = m2.solve(&Options { presolve: false, ..Options::default() }).unwrap() else {
+            panic!("expected optimal");
+        };
+        assert!((sol2.objective() - ref2.objective()).abs() < 1e-6);
+
+        // 3) Generalized two-column dominance (non-parallel columns):
+        //    min 1*j + 2*k + 10*s
+        //    s.t. 1*j + 2*k <= 10   (<=: a_j=1 <= a_k=2)
+        //         2*j + 1*k + s >= 6 (>=: a_j=2 >= a_k=1)
+        //    j in [0, inf), k in [0, 5], s in [0, inf) => j dominates k => k = 0.
+        let mut m3 = Model::new(Sense::Minimize);
+        let j = m3.add_var(0.0.., 1.0);
+        let k = m3.add_var(0.0..=5.0, 2.0);
+        let s = m3.add_var(0.0.., 10.0);
+        m3.add_constr(1.0 * j + 2.0 * k, ..=10.0);
+        m3.add_constr(2.0 * j + 1.0 * k + s, 6.0..);
+        let pre3 = super::presolve(&m3.prob).expect("expected two-column dominance");
+        assert!(pre3.ops.iter().any(|op| matches!(op, super::Op::FixCol { j: col, v, .. } if *col == k.index() && *v == 0.0)));
+        let Outcome::Optimal(sol3) = m3.solve(&Options::default()).unwrap() else {
+            panic!("expected optimal");
+        };
+        let Outcome::Optimal(ref3) = m3.solve(&Options { presolve: false, ..Options::default() }).unwrap() else {
+            panic!("expected optimal");
+        };
+        assert!((sol3.objective() - ref3.objective()).abs() < 1e-6);
+        assert!(sol3.duals.is_some() && sol3.basis.is_some());
     }
 }
