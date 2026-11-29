@@ -67,6 +67,33 @@ pub(crate) struct Problem {
     col_var: Vec<usize>,
     /// Interior-point row of each internal row (`NONE` if dropped).
     row_of: Vec<usize>,
+    /// When `true`, `Problem` is the dual LP (`A^T y + z = c`), so `m` is the
+    /// number of unfixed primal columns and `row_y[i]` maps primal row `i` to
+    /// its 1 or 2 dual-variable columns in `res.x` (while `x[j] = -res.y[col_var[j]]`).
+    dualized: bool,
+    row_y: Vec<(usize, usize)>,
+}
+
+fn build_row_major(m: usize, n: usize, cp: &[usize], ri: &[usize], cv: &[f64]) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+    let mut rp = vec![0usize; m + 1];
+    for &r in ri {
+        rp[r + 1] += 1;
+    }
+    for i in 0..m {
+        rp[i + 1] += rp[i];
+    }
+    let mut pos = rp.clone();
+    let mut ci = vec![0; ri.len()];
+    let mut rv = vec![0.0; ri.len()];
+    for j in 0..n {
+        for q in cp[j]..cp[j + 1] {
+            let r = ri[q];
+            ci[pos[r]] = j;
+            rv[pos[r]] = cv[q];
+            pos[r] += 1;
+        }
+    }
+    (rp, ci, rv)
 }
 
 impl Problem {
@@ -154,26 +181,130 @@ impl Problem {
             }
         }
         let n = n_struct + nslack;
-        // row-wise copy
-        let mut rp = vec![0usize; m + 1];
-        for &r in &ri {
-            rp[r + 1] += 1;
+        let (rp, ci, rv) = build_row_major(m, n, &cp, &ri, &cv);
+        Some(Problem { m, n, cp, ri, cv, rp, ci, rv, b, c, l, u, col_var, row_of, dualized: false, row_y: Vec::new() })
+    }
+
+    /// Build the dual LP (`min -rl^T y^+ - ru^T y^- - cl^T zl - cu^T zu` s.t.
+    /// `A^T y + zl + zu = c`) so the normal equations have dimension `n_unfixed`
+    /// instead of `m_alive`. Used automatically on tall LPs (`m_alive > 1.5 * n_unfixed`).
+    fn new_dual(data: &LpData, lb: &[f64], ub: &[f64], force: bool) -> Option<Problem> {
+        let (m0, n0) = (data.m, data.n);
+        if (0..m0 + n0).any(|k| !(lb[k] <= ub[k]) || lb[k] == f64::INFINITY || ub[k] == f64::NEG_INFINITY) {
+            return None;
         }
-        for i in 0..m {
-            rp[i + 1] += rp[i];
-        }
-        let mut pos = rp.clone();
-        let mut ci = vec![0; ri.len()];
-        let mut rv = vec![0.0; ri.len()];
-        for j in 0..n {
-            for q in cp[j]..cp[j + 1] {
-                let r = ri[q];
-                ci[pos[r]] = j;
-                rv[pos[r]] = cv[q];
-                pos[r] += 1;
+        let mut contrib = vec![0.0; m0];
+        let mut cnt = vec![0usize; m0];
+        let mut col_var = vec![NONE; n0];
+        let mut m = 0usize; // number of dual rows = unfixed primal columns
+        for j in 0..n0 {
+            let (l, u) = (lb[m0 + j], ub[m0 + j]);
+            if l == u {
+                for p in data.col_start[j]..data.col_start[j + 1] {
+                    contrib[data.row_idx[p]] += data.vals[p] * l;
+                }
+            } else {
+                col_var[j] = m;
+                m += 1;
+                for p in data.col_start[j]..data.col_start[j + 1] {
+                    if data.vals[p] != 0.0 {
+                        cnt[data.row_idx[p]] += 1;
+                    }
+                }
             }
         }
-        Some(Problem { m, n, cp, ri, cv, rp, ci, rv, b, c, l, u, col_var, row_of })
+        let m_alive = (0..m0).filter(|&i| cnt[i] > 0 && !(lb[i] == f64::NEG_INFINITY && ub[i] == f64::INFINITY)).count();
+        if m == 0 || m_alive == 0 || (!force && (m_alive < 200 || 2 * m_alive <= 3 * m)) {
+            return None;
+        }
+        let mut b = vec![0.0; m];
+        for j in 0..n0 {
+            if col_var[j] != NONE {
+                b[col_var[j]] = data.c[m0 + j];
+            }
+        }
+        let mut cp = vec![0usize];
+        let mut ri = Vec::new();
+        let mut cv = Vec::new();
+        let mut c = Vec::new();
+        let mut l = Vec::new();
+        let mut u = Vec::new();
+        let mut row_y = vec![(NONE, NONE); m0];
+
+        let mut push_y_col = |entries: &[(usize, f64)], lo: f64, hi: f64, cost: f64| -> usize {
+            let col_id = c.len();
+            for &(r, a) in entries {
+                ri.push(r);
+                cv.push(a);
+            }
+            cp.push(ri.len());
+            l.push(lo);
+            u.push(hi);
+            c.push(cost);
+            col_id
+        };
+
+        let mut entries: Vec<(usize, f64)> = Vec::new();
+        for i in 0..m0 {
+            let free = lb[i] == f64::NEG_INFINITY && ub[i] == f64::INFINITY;
+            if cnt[i] == 0 || free {
+                continue;
+            }
+            entries.clear();
+            for q in data.row_start[i]..data.row_start[i + 1] {
+                let r = col_var[data.col_idx[q]];
+                let a = data.row_vals[q];
+                if r != NONE && a != 0.0 {
+                    entries.push((r, a));
+                }
+            }
+            if entries.is_empty() {
+                continue;
+            }
+            let rl = lb[i] - contrib[i];
+            let ru = ub[i] - contrib[i];
+            if rl == ru {
+                let id = push_y_col(&entries, f64::NEG_INFINITY, f64::INFINITY, -rl);
+                row_y[i] = (id, NONE);
+            } else if rl.is_finite() && !ru.is_finite() {
+                let id = push_y_col(&entries, 0.0, f64::INFINITY, -rl);
+                row_y[i] = (id, NONE);
+            } else if !rl.is_finite() && ru.is_finite() {
+                let id = push_y_col(&entries, f64::NEG_INFINITY, 0.0, -ru);
+                row_y[i] = (id, NONE);
+            } else {
+                let id_pos = push_y_col(&entries, 0.0, f64::INFINITY, -rl);
+                let id_neg = push_y_col(&entries, f64::NEG_INFINITY, 0.0, -ru);
+                row_y[i] = (id_pos, id_neg);
+            }
+        }
+        // Singleton dual-slack columns `zl >= 0` and `zu <= 0` for primal column bounds.
+        for j in 0..n0 {
+            let r = col_var[j];
+            if r == NONE {
+                continue;
+            }
+            let (cl, cu) = (lb[m0 + j], ub[m0 + j]);
+            if cl.is_finite() {
+                ri.push(r);
+                cv.push(1.0);
+                cp.push(ri.len());
+                l.push(0.0);
+                u.push(f64::INFINITY);
+                c.push(-cl);
+            }
+            if cu.is_finite() {
+                ri.push(r);
+                cv.push(1.0);
+                cp.push(ri.len());
+                l.push(f64::NEG_INFINITY);
+                u.push(0.0);
+                c.push(-cu);
+            }
+        }
+        let n = c.len();
+        let (rp, ci, rv) = build_row_major(m, n, &cp, &ri, &cv);
+        Some(Problem { m, n, cp, ri, cv, rp, ci, rv, b, c, l, u, col_var, row_of: Vec::new(), dualized: true, row_y })
     }
 }
 
@@ -188,7 +319,13 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
         ub[m0..].copy_from_slice(u);
     }
     let verbose = std::env::var_os("FEASIBLE_IPM_DEBUG").is_some();
-    let prob = Problem::new(data, &lb, &ub);
+    let prob = Problem::new_dual(data, &lb, &ub, false).or_else(|| Problem::new(data, &lb, &ub));
+    if verbose
+        && let Some(p) = &prob
+        && p.dualized
+    {
+        eprintln!("ipm: dualized tall LP ({m0} x {n0} -> dual {} x {})", p.m, p.n);
+    }
     let run = match &prob {
         Some(p) if p.m > 0 && p.n > 0 && (0..p.n).any(|j| p.l[j].is_finite() || p.u[j].is_finite()) => {
             Some(ipm::run(p, params, verbose))
@@ -228,11 +365,37 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
     }
     // map to the internal space
     let mut x = vec![0.0; m0 + n0];
-    for j in 0..n0 {
-        x[m0 + j] = match p.col_var[j] {
-            NONE => lb[m0 + j],
-            v => res.x[v],
-        };
+    let mut y = vec![0.0; m0];
+    if p.dualized {
+        for j in 0..n0 {
+            x[m0 + j] = match p.col_var[j] {
+                NONE => lb[m0 + j],
+                r => -res.y[r],
+            };
+        }
+        for i in 0..m0 {
+            let (c1, c2) = p.row_y[i];
+            let mut yi = 0.0;
+            if c1 != NONE {
+                yi += res.x[c1];
+            }
+            if c2 != NONE {
+                yi += res.x[c2];
+            }
+            y[i] = yi;
+        }
+    } else {
+        for j in 0..n0 {
+            x[m0 + j] = match p.col_var[j] {
+                NONE => lb[m0 + j],
+                v => res.x[v],
+            };
+        }
+        for i in 0..m0 {
+            if p.row_of[i] != NONE {
+                y[i] = res.y[p.row_of[i]];
+            }
+        }
     }
     for j in 0..n0 {
         let v = x[m0 + j];
@@ -240,12 +403,6 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
             for q in data.col_start[j]..data.col_start[j + 1] {
                 x[data.row_idx[q]] += data.vals[q] * v;
             }
-        }
-    }
-    let mut y = vec![0.0; m0];
-    for i in 0..m0 {
-        if p.row_of[i] != NONE {
-            y[i] = res.y[p.row_of[i]];
         }
     }
     let mut d = vec![0.0; m0 + n0];
@@ -297,4 +454,56 @@ fn simplex(
     let mut r = e.into_result(status);
     r.iterations += extra_iterations;
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Model, Sense};
+
+    #[test]
+    fn dualized_ipm_matches_primal_across_row_and_bound_types() {
+        for sense in [Sense::Minimize, Sense::Maximize] {
+            let mut m = Model::new(sense);
+            let x0 = m.add_var(0.0..=5.0, 2.0); // boxed
+            let x1 = m.add_var(1.0.., -3.0); // lower-bounded
+            let x2 = m.add_var(..=4.0, 1.5); // upper-bounded
+            let x3 = m.add_var(.., 0.5); // free
+            let x4 = m.add_var(2.0..=2.0, 4.0); // fixed
+            m.add_constr(x0 + x1 + x2 + x3 + x4, 5.0..=12.0); // ranged
+            m.add_constr(2.0 * x0 - x1 + x3, ..=6.0); // <=
+            m.add_constr(x0 + 2.0 * x2 - x3, 1.0..); // >=
+            m.add_constr(x0 + x1 - x2 + x4, 4.0); // =
+            m.add_constr(x1 + x2, ..=8.0); // <=
+            m.add_constr(x0 - x2 + x3, -2.0..=7.0); // ranged
+
+            let data = LpData::from_model_scaled(&m.prob);
+            let params = LpParams::default();
+            let p_prim = Problem::new(&data, &data.lb, &data.ub).unwrap();
+            let p_dual = Problem::new_dual(&data, &data.lb, &data.ub, true).unwrap();
+            assert!(p_dual.dualized);
+
+            let r_prim = ipm::run(&p_prim, &params, false);
+            let r_dual = ipm::run(&p_dual, &params, false);
+            assert_eq!(r_prim.status, ipm::Status::Optimal);
+            assert_eq!(r_dual.status, ipm::Status::Optimal);
+
+            // Recover unscaled primal solutions and check objectives agree.
+            let mut xp = vec![0.0; data.n];
+            let mut xd = vec![0.0; data.n];
+            for j in 0..data.n {
+                xp[j] = match p_prim.col_var[j] {
+                    NONE => data.lb[data.m + j],
+                    v => r_prim.x[v],
+                } * data.col_scale[j];
+                xd[j] = match p_dual.col_var[j] {
+                    NONE => data.lb[data.m + j],
+                    r => -r_dual.y[r],
+                } * data.col_scale[j];
+            }
+            let z_prim = m.prob.eval_objective(&xp);
+            let z_dual = m.prob.eval_objective(&xd);
+            assert!((z_prim - z_dual).abs() <= 1e-6 * (1.0 + z_prim.abs()), "sense {sense:?}: primal {z_prim} vs dual {z_dual}");
+        }
+    }
 }
