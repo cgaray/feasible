@@ -4,20 +4,61 @@
 # passing hook means those CI checks pass too. Skip once with --no-verify.
 set -eu
 
+staged=$(git diff --cached --name-only --diff-filter=ACM)
+
+# 1. Stray conflict markers and whitespace errors.
+if ! git diff --cached --check >/dev/null 2>&1; then
+    echo "pre-commit: whitespace or conflict markers detected (run: git diff --cached --check)" >&2
+    exit 1
+fi
+
+# 2. Guard against accidentally staging benchmark data/results or large files (> 500 KB).
+if printf '%s\n' "$staged" | grep -qE '^bench/(data|results)/'; then
+    echo "pre-commit: refusing to commit files under bench/data/ or bench/results/" >&2
+    exit 1
+fi
+for f in $staged; do
+    if [ -f "$f" ] && [ "$(wc -c < "$f")" -gt 512000 ]; then
+        echo "pre-commit: staged file $f exceeds 500 KB (use --no-verify if intentional)" >&2
+        exit 1
+    fi
+done
+
+# 3. Rust formatting.
 if ! cargo fmt --all --check >/dev/null 2>&1; then
     echo "pre-commit: code is not formatted; run: cargo fmt --all" >&2
     exit 1
 fi
 
+# 4. Minimal default dependencies (must remain `gemm` only).
+if printf '%s\n' "$staged" | grep -qx 'Cargo.toml'; then
+    deps=$(cargo tree --edges normal --depth 1 --prefix none | tail -n +2 | awk '{print $1}' | grep -v '^gemm$' || true)
+    if [ -n "$deps" ]; then
+        echo "pre-commit: unexpected default direct dependencies in Cargo.toml: $deps" >&2
+        exit 1
+    fi
+fi
+
+# 5. Spelling.
 if command -v typos >/dev/null 2>&1; then
     typos || { echo "pre-commit: spelling errors (fix them, or run: typos --write-changes)" >&2; exit 1; }
 fi
 
-if git diff --cached --name-only | grep -q '^bench/.*\.py$' && command -v ruff >/dev/null 2>&1; then
+# 6. Python lint (bench/ and python/).
+if printf '%s\n' "$staged" | grep -q '^bench/.*\.py$' && command -v ruff >/dev/null 2>&1; then
     ruff check bench || { echo "pre-commit: ruff found problems in bench/" >&2; exit 1; }
 fi
+if printf '%s\n' "$staged" | grep -q '^python/.*\.py$' && command -v ruff >/dev/null 2>&1; then
+    ruff check python || { echo "pre-commit: ruff found problems in python/" >&2; exit 1; }
+fi
 
-if git diff --cached --name-only | grep -q '^specs/.*\.\(tla\|cfg\)$' && command -v everystate >/dev/null 2>&1; then
+# 7. GitHub Actions workflow lint.
+if printf '%s\n' "$staged" | grep -qE '^\.github/workflows/.*\.ya?ml$' && command -v actionlint >/dev/null 2>&1; then
+    actionlint || { echo "pre-commit: actionlint found problems in .github/workflows/" >&2; exit 1; }
+fi
+
+# 8. TLA+ concurrency specs.
+if printf '%s\n' "$staged" | grep -q '^specs/.*\.\(tla\|cfg\)$' && command -v everystate >/dev/null 2>&1; then
     everystate -workers auto specs/ParallelBnB.tla >/dev/null || { echo "pre-commit: everystate failed on specs/ParallelBnB.tla" >&2; exit 1; }
     everystate -workers auto specs/ConcurrentLP.tla >/dev/null || { echo "pre-commit: everystate failed on specs/ConcurrentLP.tla" >&2; exit 1; }
 fi

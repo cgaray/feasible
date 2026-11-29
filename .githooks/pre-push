@@ -10,8 +10,18 @@ while read -r _local_ref _local_sha remote_ref _remote_sha; do
     fi
 done
 
+cargo check --all-targets --quiet || {
+    echo "pre-push: default-feature build failed (see above)" >&2
+    exit 1
+}
+
 cargo clippy --all-targets --all-features --quiet -- -D warnings || {
     echo "pre-push: clippy found problems (see above)" >&2
+    exit 1
+}
+
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --quiet || {
+    echo "pre-push: rustdoc warnings found (see above)" >&2
     exit 1
 }
 
