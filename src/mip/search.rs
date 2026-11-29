@@ -440,7 +440,7 @@ impl<'a> Worker<'a> {
             self.active = ids;
             return;
         }
-        let rows = ids.iter().map(|c| (&c.idx[..], &c.val[..], c.lo, f64::INFINITY));
+        let rows = ids.iter().map(|c| c.as_row());
         let data = std::sync::Arc::new(LpData::with_rows(self.c.data, rows));
         self.eng = Engine::new_for_mip(data.clone(), self.c.params, LuFactor::new(), seed_w);
         self.cur = data;

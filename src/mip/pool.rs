@@ -41,13 +41,13 @@ impl Drop for Path {
 pub(super) struct PoolCut {
     pub(super) id: u32,
     pub(super) hash: u64,
-    pub(super) idx: Vec<usize>,
-    pub(super) val: Vec<f64>,
-    pub(super) lo: f64,
-    pub(super) norm: f64,
+    idx: Vec<usize>,
+    val: Vec<f64>,
+    lo: f64,
+    norm: f64,
     pub(super) local: bool,
     /// Pool scans since the cut was last violated.
-    pub(super) age: std::sync::atomic::AtomicU32,
+    age: std::sync::atomic::AtomicU32,
 }
 
 impl PoolCut {
@@ -86,6 +86,22 @@ impl PoolCut {
     pub(super) fn efficacy(&self, x: &[f64]) -> f64 {
         let act: f64 = self.idx.iter().zip(&self.val).map(|(&j, &a)| a * x[j]).sum();
         (self.lo - act) / self.norm
+    }
+
+    pub(super) fn as_row(&self) -> (&[usize], &[f64], f64, f64) {
+        (&self.idx[..], &self.val[..], self.lo, f64::INFINITY)
+    }
+
+    pub(super) fn age(&self) -> u32 {
+        self.age.load(AO::Relaxed)
+    }
+
+    pub(super) fn reset_age(&self) {
+        self.age.store(0, AO::Relaxed);
+    }
+
+    pub(super) fn bump_age(&self) {
+        self.age.fetch_add(1, AO::Relaxed);
     }
 }
 
@@ -127,10 +143,10 @@ impl CutPool {
             }
             let e = c.efficacy(x);
             if e > min_efficacy {
-                c.age.store(0, AO::Relaxed);
+                c.reset_age();
                 cands.push((e, c.clone()));
             } else {
-                c.age.fetch_add(1, AO::Relaxed);
+                c.bump_age();
             }
         }
         cands
@@ -154,7 +170,7 @@ impl CutPool {
     /// Remove old cuts: the ones over the age limit, and if the pool is
     /// still full, the older half.
     pub(super) fn purge(&mut self) {
-        let age = |c: &CutRef| c.age.load(AO::Relaxed);
+        let age = |c: &CutRef| c.age();
         let mut limit = POOL_AGE_LIMIT;
         if self.cuts.iter().filter(|c| age(c) < limit).count() > MAX_POOL_CUTS / 2 {
             let mut ages: Vec<u32> = self.cuts.iter().map(age).collect();
