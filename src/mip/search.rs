@@ -721,6 +721,8 @@ impl<'a> Worker<'a> {
         let mut p = self.sh.pool.lock().unwrap();
         loop {
             if p.done || self.sh.stopping.load(AO::Relaxed) {
+                #[cfg(test)]
+                self.sh.trace_event("AcquireExit", self.id, p.len(), p.active, p.done);
                 return None;
             }
             let cutoff = self.z_inc() - self.prune_tol();
@@ -735,20 +737,32 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 p.active += 1;
+                #[cfg(test)]
+                self.sh.trace_event("AcquirePop", self.id, p.len(), p.active, p.done);
                 return Some(n);
             }
             if p.active == 0 {
                 p.done = true;
                 self.sh.finished.store(true, AO::SeqCst);
+                #[cfg(test)]
+                self.sh.trace_event("AcquireFinish", self.id, p.len(), p.active, p.done);
                 self.sh.cv.notify_all();
                 return None;
             }
+            #[cfg(test)]
+            self.sh.trace_event("AcquireWait", self.id, p.len(), p.active, p.done);
             p = self.sh.cv.wait_timeout(p, Duration::from_millis(5)).unwrap().0;
+            #[cfg(test)]
+            self.sh.trace_event("Wakeup", self.id, p.len(), p.active, p.done);
         }
     }
 
     /// This worker no longer holds a node.
     pub(super) fn release(&self, give_back: Option<Node>) {
+        self.release_inner(give_back, false);
+    }
+
+    fn release_inner(&self, give_back: Option<Node>, exiting: bool) {
         let mut p = self.sh.pool.lock().unwrap();
         if let Some(n) = give_back {
             p.push(n);
@@ -758,11 +772,21 @@ impl<'a> Worker<'a> {
             p.done = true;
             self.sh.finished.store(true, AO::SeqCst);
         }
+        #[cfg(test)]
+        {
+            let act = if exiting { "ReleaseExit" } else { "ReleaseIdle" };
+            self.sh.trace_event(act, self.id, p.len(), p.active, p.done);
+        }
+        #[cfg(not(test))]
+        let _ = exiting;
         self.sh.cv.notify_all();
     }
 
     pub(super) fn push(&self, n: Node) {
-        self.sh.pool.lock().unwrap().push(n);
+        let mut p = self.sh.pool.lock().unwrap();
+        p.push(n);
+        #[cfg(test)]
+        self.sh.trace_event("Push", self.id, p.len(), p.active, p.done);
         self.sh.cv.notify_one();
     }
 
@@ -782,7 +806,13 @@ impl<'a> Worker<'a> {
         loop {
             if self.sh.stopping.load(AO::Relaxed) {
                 if let Some(nd) = next.take() {
-                    self.release(Some(nd));
+                    self.release_inner(Some(nd), true);
+                } else {
+                    #[cfg(test)]
+                    {
+                        let p = self.sh.pool.lock().unwrap();
+                        self.sh.trace_event("AcquireExit", self.id, p.len(), p.active, p.done);
+                    }
                 }
                 break;
             }
@@ -820,7 +850,7 @@ impl<'a> Worker<'a> {
                 }
                 Err(e) => {
                     self.sh.set_early(Err(e));
-                    self.release(None);
+                    self.release_inner(None, true);
                     break;
                 }
             }

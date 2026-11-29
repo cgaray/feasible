@@ -301,6 +301,9 @@ struct Shared {
     /// Learned constraints, recorded for validity tests.
     #[cfg(test)]
     learned: Option<Mutex<Vec<Learned>>>,
+    /// Linearized JSONL trace of pool/worker transitions for TLA+ conformance tests.
+    #[cfg(test)]
+    trace: Option<Mutex<Vec<String>>>,
 }
 
 /// The debug solution named by `FEASIBLE_DEBUG_SOLUTION`, in internal space.
@@ -344,9 +347,21 @@ thread_local! {
     /// Set to `Some` to record the learned constraints of the solves on
     /// this thread.
     pub(crate) static LEARNED: std::cell::RefCell<Option<Vec<LearnedRun>>> = const { std::cell::RefCell::new(None) };
+    /// Set to `Some` to record linearized worker/pool traces for `everystate conform`.
+    pub(crate) static TLA_TRACE: std::cell::RefCell<Option<Vec<Vec<String>>>> = const { std::cell::RefCell::new(None) };
 }
 
 impl Shared {
+    #[cfg(test)]
+    pub(super) fn trace_event(&self, action: &str, worker: usize, pool_size: usize, active: usize, done: bool) {
+        if let Some(t) = &self.trace {
+            let line = format!(
+                "{{\"action\":\"{action}\",\"params\":[{worker}],\"state\":{{\"pool_size\":{pool_size},\"active\":{active},\"done\":{done}}}}}"
+            );
+            t.lock().unwrap().push(line);
+        }
+    }
+
     fn set_stop(&self, limit: Limit) {
         let mut s = self.stop.lock().unwrap();
         if s.is_none() {
@@ -941,6 +956,8 @@ fn branch_and_bound(
         cutoff_proofs: cutoff_proofs() || recording(),
         #[cfg(test)]
         learned: LEARNED.with(|l| l.borrow().is_some()).then(Default::default),
+        #[cfg(test)]
+        trace: TLA_TRACE.with(|t| t.borrow().is_some()).then(Default::default),
     };
     std::thread::scope(|scope| {
         for id in 0..threads {
@@ -979,6 +996,11 @@ fn branch_and_bound(
         let items = std::mem::take(&mut *r.lock().unwrap());
         let run = LearnedRun { model: model.clone(), col_scale: data.col_scale.clone(), c: data.c[m..].to_vec(), items };
         LEARNED.with(|l| l.borrow_mut().as_mut().unwrap().push(run));
+    }
+    #[cfg(test)]
+    if let Some(t) = &sh.trace {
+        let lines = std::mem::take(&mut *t.lock().unwrap());
+        TLA_TRACE.with(|tr| tr.borrow_mut().as_mut().unwrap().push(lines));
     }
     if opts.verbose && ctx.sep.is_some() {
         eprintln!(
@@ -1328,4 +1350,58 @@ fn unbounded_or_infeasible(
         Outcome::Unbounded => unreachable!("zero objective cannot be unbounded"),
         Outcome::Stopped { limit, .. } => Outcome::Stopped { limit, best: None },
     })
+}
+
+#[cfg(test)]
+mod tla_tests {
+    use super::TLA_TRACE;
+    use crate::mip::cuts::tests::{Rng, structured_mip};
+    use crate::{Options, Outcome};
+
+    #[test]
+    fn parallel_bnb_trace_conforms_to_tla_spec() {
+        let mut rng = Rng(0x517cc1b727220a95);
+        // Solve a multi-threaded MIP to optimality and another with a tight node limit
+        let m_opt = structured_mip(&mut rng, 0);
+        let m_lim = structured_mip(&mut rng, 1);
+
+        TLA_TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
+        let opts_opt = Options { threads: 4, presolve: false, cuts: false, ..Options::default() };
+        let res_opt = m_opt.solve(&opts_opt).unwrap();
+        assert!(matches!(res_opt, Outcome::Optimal(_) | Outcome::Infeasible));
+
+        let opts_lim = Options { threads: 4, presolve: false, cuts: false, node_limit: Some(5), ..Options::default() };
+        let _ = m_lim.solve(&opts_lim).unwrap();
+
+        let traces = TLA_TRACE.with(|t| t.borrow_mut().take().unwrap());
+        assert!(traces.len() >= 2, "expected at least 2 recorded traces");
+        for lines in &traces {
+            assert!(!lines.is_empty(), "recorded trace should be non-empty");
+        }
+
+        // If `everystate` is installed, verify every recorded trace conforms to
+        // `specs/ParallelBnBTrace.tla` and satisfies all safety invariants.
+        if std::process::Command::new("everystate").arg("--help").output().is_err() {
+            return;
+        }
+        let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("specs/ParallelBnBTrace.tla");
+        for (idx, lines) in traces.iter().enumerate() {
+            let path = std::env::temp_dir().join(format!("feasible-tla-trace-{}-{idx}.jsonl", std::process::id()));
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            let out = std::process::Command::new("everystate")
+                .args(["conform", "-hidden", "1", "-trace"])
+                .arg(&path)
+                .arg(&spec)
+                .output()
+                .expect("failed to run everystate conform");
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                out.status.success(),
+                "trace {idx} failed everystate conform (status {:?}):\nstdout: {}\nstderr: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
 }
