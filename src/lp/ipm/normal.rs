@@ -13,8 +13,13 @@ use std::time::Instant;
 use super::super::params::LpParams;
 use super::Problem;
 use super::chol::{Factor, FactorStats, Symbolic};
-use super::ipm::Status;
 use crate::simd;
+
+/// Why normal-equations setup aborted before IPM iterations began.
+pub(crate) enum NormalError {
+    TimeLimit,
+    Abandoned,
+}
 
 pub(crate) struct Normal {
     m: usize,
@@ -106,7 +111,7 @@ fn apply_normal(delta: f64, p: &Problem, theta: &[f64], v: &[f64], out: &mut [f6
 }
 
 impl Normal {
-    pub fn new(p: &Problem, params: &LpParams) -> Result<Normal, Status> {
+    pub fn new(p: &Problem, params: &LpParams) -> Result<Normal, NormalError> {
         let threads = super::chol::resolve_threads(params.threads);
         let (m, n) = (p.m, p.n);
         // dense columns
@@ -134,7 +139,7 @@ impl Normal {
         let mut mark = vec![usize::MAX; m];
         for i in 0..m {
             if i % 256 == 0 && (params.interrupted() || params.deadline.is_some_and(|d| Instant::now() >= d)) {
-                return Err(Status::TimeLimit);
+                return Err(NormalError::TimeLimit);
             }
             mark[i] = i;
             for t in p.rp[i]..p.rp[i + 1] {
@@ -152,16 +157,16 @@ impl Normal {
             if let Some(cap) = race_nnz_cap
                 && idx.len() / 2 > cap
             {
-                return Err(Status::Abandoned);
+                return Err(NormalError::Abandoned);
             }
             ptr.push(idx.len());
         }
         let stop = || params.interrupted() || params.deadline.is_some_and(|d| Instant::now() >= d);
         if stop() {
-            return Err(Status::TimeLimit);
+            return Err(NormalError::TimeLimit);
         }
         let Some(sym) = Symbolic::analyze_abortable(m, &ptr, &idx, &stop) else {
-            return Err(Status::TimeLimit);
+            return Err(NormalError::TimeLimit);
         };
         let (perm, iperm) = (sym.perm.clone(), sym.iperm.clone());
         let k = dense.len();

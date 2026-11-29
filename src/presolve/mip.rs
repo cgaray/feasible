@@ -1257,6 +1257,41 @@ fn scc_equivalences(
 }
 
 impl Work {
+    /// Apply 2-SAT forced-literal fixings derived from `conflicts`; returns
+    /// the number of newly fixed binaries, or `Err(())` if infeasible.
+    fn apply_scc_fixings(&mut self, conflicts: &[(usize, usize)]) -> Result<usize, ()> {
+        if conflicts.is_empty() {
+            return Ok(0);
+        }
+        let (_, fixings) = scc_equivalences(self.cols.len(), conflicts, &self.lb, &self.ub, &self.is_int)?;
+        let mut fixed = 0usize;
+        for (j, v) in fixings {
+            if self.lb[j] > v || self.ub[j] < v {
+                return Err(());
+            }
+            if self.lb[j] != self.ub[j] {
+                self.lb[j] = v;
+                self.ub[j] = v;
+                fixed += 1;
+            }
+        }
+        Ok(fixed)
+    }
+
+    /// Apply any remaining 2-SAT fixings and return proved binary equivalences.
+    #[allow(clippy::type_complexity)]
+    fn finish_scc(&mut self, conflicts: &[(usize, usize)]) -> Result<Vec<(usize, usize, bool)>, ()> {
+        let (equivs, fixings) = scc_equivalences(self.cols.len(), conflicts, &self.lb, &self.ub, &self.is_int)?;
+        for (j, v) in fixings {
+            if self.lb[j] > v || self.ub[j] < v {
+                return Err(());
+            }
+            self.lb[j] = v;
+            self.ub[j] = v;
+        }
+        Ok(equivs)
+    }
+
     /// Materialize the tightened problem from `Work` and proved binary
     /// equivalences.
     fn apply_to_problem(
@@ -1392,20 +1427,9 @@ pub(crate) fn presolve_with_budget(model: &Problem, deadline: Option<Instant>, p
                     Err(()) => return MipPresolve::Infeasible,
                 }
             }
-            if !probe_conflicts.is_empty() {
-                let Ok((_, fixings)) = scc_equivalences(w.cols.len(), &probe_conflicts, &w.lb, &w.ub, &w.is_int) else {
-                    return MipPresolve::Infeasible;
-                };
-                for (j, v) in fixings {
-                    if w.lb[j] > v || w.ub[j] < v {
-                        return MipPresolve::Infeasible;
-                    }
-                    if w.lb[j] != w.ub[j] {
-                        w.lb[j] = v;
-                        w.ub[j] = v;
-                        scc_fixed += 1;
-                    }
-                }
+            match w.apply_scc_fixings(&probe_conflicts) {
+                Ok(n) => scc_fixed = n,
+                Err(()) => return MipPresolve::Infeasible,
             }
         } else if c + f + set_dropped + set_fixed + clq_dropped + clq_coefs == 0 {
             break;
@@ -1417,16 +1441,9 @@ pub(crate) fn presolve_with_budget(model: &Problem, deadline: Option<Instant>, p
     if w.tighten_all() == Prop::Infeasible {
         return MipPresolve::Infeasible;
     }
-    let Ok((equivs, fixings)) = scc_equivalences(w.cols.len(), &probe_conflicts, &w.lb, &w.ub, &w.is_int) else {
+    let Ok(equivs) = w.finish_scc(&probe_conflicts) else {
         return MipPresolve::Infeasible;
     };
-    for (j, v) in fixings {
-        if w.lb[j] > v || w.ub[j] < v {
-            return MipPresolve::Infeasible;
-        }
-        w.lb[j] = v;
-        w.ub[j] = v;
-    }
     let coefs_changed = stats.coefs > 0 || gcd_scaled > 0;
     w.apply_to_problem(model, &mut stats, equivs, coefs_changed, rhs_changed)
 }

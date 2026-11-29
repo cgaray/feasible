@@ -101,7 +101,12 @@ pub(crate) fn run(p: &Problem, params: &LpParams, verbose: bool) -> IpmResult {
     let t0 = Instant::now();
     let ne = match Normal::new(p, params) {
         Ok(ne) => ne,
-        Err(status) => return IpmResult { status, x: Vec::new(), y: Vec::new(), iterations: 0 },
+        Err(super::normal::NormalError::TimeLimit) => {
+            return IpmResult { status: Status::TimeLimit, x: Vec::new(), y: Vec::new(), iterations: 0 };
+        }
+        Err(super::normal::NormalError::Abandoned) => {
+            return IpmResult { status: Status::Abandoned, x: Vec::new(), y: Vec::new(), iterations: 0 };
+        }
     };
     let fs = ne.factor_stats();
     if verbose {
