@@ -278,7 +278,7 @@ fn run() -> Result<ExitCode, CliError> {
             println!("parse_time: {parse_time:.6}");
         }
         Format::Json => print_json(&outcome, status, solve_time, parse_time),
-        Format::Human => print_human(&outcome, status, solve_time),
+        Format::Human => print_human(&outcome, status, solve_time, model.has_quadratic()),
     }
     if check && let Some(sol) = outcome.solution() {
         report_violations(&model, sol);
@@ -563,7 +563,7 @@ impl Table {
     }
 }
 
-fn print_human(outcome: &Outcome, status: &str, solve_time: f64) {
+fn print_human(outcome: &Outcome, status: &str, solve_time: f64, is_qp: bool) {
     let s = Style::stdout();
     let (icon, label) = match outcome {
         Outcome::Optimal(_) => (s.green("✓"), s.green("optimal")),
@@ -581,7 +581,8 @@ fn print_human(outcome: &Outcome, status: &str, solve_time: f64) {
             if st.nodes > 0 {
                 facts.push(format!("{} nodes", group(st.nodes)));
             }
-            facts.push(format!("{} simplex iterations", group(st.iterations)));
+            let it_label = if is_qp { "iterations" } else { "simplex iterations" };
+            facts.push(format!("{} {it_label}", group(st.iterations)));
             if !matches!(outcome, Outcome::Optimal(_)) && st.best_bound.is_finite() {
                 let z = sol.objective();
                 let gap = (z - st.best_bound).abs() / z.abs().max(st.best_bound.abs()).max(1e-10);

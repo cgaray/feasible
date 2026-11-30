@@ -140,6 +140,13 @@ fn equilibrate(data: &mut QpData) -> (Vec<f64>, Vec<f64>, f64) {
     (dc, dr, gamma)
 }
 
+#[derive(Clone, Copy)]
+enum ElimKind {
+    SingletonEq,
+    MinForcing,
+    MaxForcing,
+}
+
 /// Solve a continuous convex QP.
 pub(crate) fn solve_qp(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     if prob.has_integers() && !opts.relax_integrality {
@@ -153,36 +160,175 @@ pub(crate) fn solve_qp(prob: &Problem, opts: &Options) -> Result<Outcome, Error>
     let n_orig = prob.num_vars();
     let m_orig = prob.num_constrs();
 
-    // Map active (non-fixed) structural columns.
-    let mut col_map = vec![NONE; n_orig];
-    let mut n_act = 0usize;
-    let mut fixed_val = vec![0.0; n_orig];
+    let mut var_lb = vec![0.0; n_orig];
+    let mut var_ub = vec![0.0; n_orig];
     for j in 0..n_orig {
         let col = &prob.cols[j];
         if col.lb > col.ub {
             return Ok(Outcome::Infeasible);
         }
-        if col.lb == col.ub {
-            fixed_val[j] = col.lb;
-        } else {
-            col_map[j] = n_act;
-            n_act += 1;
-        }
+        var_lb[j] = col.lb;
+        var_ub[j] = col.ub;
     }
 
-    // Map active (non-free) rows; inequality/ranged rows receive a slack column.
-    let mut row_map = vec![NONE; m_orig];
-    let mut row_slack = vec![NONE; m_orig];
-    let mut m_act = 0usize;
-    let mut n_slacks = 0usize;
+    // Build row-wise view for lightweight singleton/forcing-row presolve
+    // (eliminates primal-degenerate implied-fixed faces that violate Slater's condition).
+    let mut row_entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m_orig];
+    for j in 0..n_orig {
+        for &(i, a) in &prob.cols[j].coefs {
+            if a != 0.0 {
+                row_entries[i].push((j, a));
+            }
+        }
+    }
+    let mut row_elim = vec![false; m_orig];
+    let mut elim_stack: Vec<(usize, ElimKind, Vec<(usize, f64)>)> = Vec::new();
     for i in 0..m_orig {
         let r = &prob.rows[i];
         if r.lb > r.ub {
             return Ok(Outcome::Infeasible);
         }
         if !r.lb.is_finite() && !r.ub.is_finite() {
+            row_elim[i] = true;
+        }
+    }
+
+    loop {
+        let mut progress = false;
+        for i in 0..m_orig {
+            if row_elim[i] {
+                continue;
+            }
+            let r = &prob.rows[i];
+            let mut fixed_sum = 0.0;
+            let mut unfixed = 0usize;
+            let mut last_unfixed = (0usize, 0.0f64);
+            let mut min_act = 0.0;
+            let mut max_act = 0.0;
+            let mut min_fin = true;
+            let mut max_fin = true;
+            for &(j, a) in &row_entries[i] {
+                if var_lb[j] == var_ub[j] {
+                    fixed_sum += a * var_lb[j];
+                } else {
+                    unfixed += 1;
+                    last_unfixed = (j, a);
+                    if a > 0.0 {
+                        if var_lb[j].is_finite() {
+                            min_act += a * var_lb[j];
+                        } else {
+                            min_fin = false;
+                        }
+                        if var_ub[j].is_finite() {
+                            max_act += a * var_ub[j];
+                        } else {
+                            max_fin = false;
+                        }
+                    } else {
+                        if var_ub[j].is_finite() {
+                            min_act += a * var_ub[j];
+                        } else {
+                            min_fin = false;
+                        }
+                        if var_lb[j].is_finite() {
+                            max_act += a * var_lb[j];
+                        } else {
+                            max_fin = false;
+                        }
+                    }
+                }
+            }
+            if unfixed == 0 {
+                let tol = 1e-7 * (1.0 + fixed_sum.abs());
+                if (r.lb.is_finite() && fixed_sum < r.lb - tol) || (r.ub.is_finite() && fixed_sum > r.ub + tol) {
+                    return Ok(Outcome::Infeasible);
+                }
+                row_elim[i] = true;
+                continue;
+            }
+            if unfixed == 1 && r.lb == r.ub {
+                let (j, a) = last_unfixed;
+                let val = (r.lb - fixed_sum) / a;
+                let tol = 1e-8 * (1.0 + val.abs());
+                if val < var_lb[j] - tol || val > var_ub[j] + tol {
+                    return Ok(Outcome::Infeasible);
+                }
+                let fv = val.clamp(var_lb[j], var_ub[j]);
+                var_lb[j] = fv;
+                var_ub[j] = fv;
+                row_elim[i] = true;
+                elim_stack.push((i, ElimKind::SingletonEq, vec![(j, a)]));
+                progress = true;
+                continue;
+            }
+            let min_tot = fixed_sum + min_act;
+            let max_tot = fixed_sum + max_act;
+            let tol_u = 1e-9 * (1.0 + r.ub.abs());
+            let tol_l = 1e-9 * (1.0 + r.lb.abs());
+            if min_fin && r.ub.is_finite() && min_tot > r.ub + tol_u {
+                return Ok(Outcome::Infeasible);
+            }
+            if max_fin && r.lb.is_finite() && max_tot < r.lb - tol_l {
+                return Ok(Outcome::Infeasible);
+            }
+            let ftol_u = 1e-12 * (1.0 + r.ub.abs());
+            let ftol_l = 1e-12 * (1.0 + r.lb.abs());
+            if min_fin && r.ub.is_finite() && min_tot >= r.ub - ftol_u {
+                let mut newly_fixed = Vec::with_capacity(unfixed);
+                for &(j, a) in &row_entries[i] {
+                    if var_lb[j] != var_ub[j] {
+                        let fv = if a > 0.0 { var_lb[j] } else { var_ub[j] };
+                        var_lb[j] = fv;
+                        var_ub[j] = fv;
+                        newly_fixed.push((j, a));
+                    }
+                }
+                row_elim[i] = true;
+                elim_stack.push((i, ElimKind::MinForcing, newly_fixed));
+                progress = true;
+            } else if max_fin && r.lb.is_finite() && max_tot <= r.lb + ftol_l {
+                let mut newly_fixed = Vec::with_capacity(unfixed);
+                for &(j, a) in &row_entries[i] {
+                    if var_lb[j] != var_ub[j] {
+                        let fv = if a > 0.0 { var_ub[j] } else { var_lb[j] };
+                        var_lb[j] = fv;
+                        var_ub[j] = fv;
+                        newly_fixed.push((j, a));
+                    }
+                }
+                row_elim[i] = true;
+                elim_stack.push((i, ElimKind::MaxForcing, newly_fixed));
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    // Map active (non-fixed) structural columns.
+    let mut col_map = vec![NONE; n_orig];
+    let mut n_act = 0usize;
+    let mut fixed_val = vec![0.0; n_orig];
+    for j in 0..n_orig {
+        if var_lb[j] == var_ub[j] {
+            fixed_val[j] = var_lb[j];
+        } else {
+            col_map[j] = n_act;
+            n_act += 1;
+        }
+    }
+
+    // Map active (non-eliminated) rows; inequality/ranged rows receive a slack column.
+    let mut row_map = vec![NONE; m_orig];
+    let mut row_slack = vec![NONE; m_orig];
+    let mut m_act = 0usize;
+    let mut n_slacks = 0usize;
+    for i in 0..m_orig {
+        if row_elim[i] {
             continue;
         }
+        let r = &prob.rows[i];
         row_map[i] = m_act;
         if r.lb != r.ub {
             row_slack[i] = n_act + n_slacks;
@@ -288,8 +434,26 @@ pub(crate) fn solve_qp(prob: &Problem, opts: &Options) -> Result<Outcome, Error>
         cp.push(ri.len());
     }
 
-    let mut data = QpData { m: m_act, n: n_tot, cp, ri, cv, b, c, q: q_act, lb, ub };
+    // Compute the constant objective term in minimization units (problem offset
+    // plus linear and quadratic contributions of fixed variables) so the IPM
+    // gap criterion measures relative error against the true objective value.
+    let mut fixed_offset = sign * prob.obj_offset;
+    for j in 0..n_orig {
+        if col_map[j] == NONE {
+            fixed_offset += sign * prob.cols[j].obj * fixed_val[j];
+        }
+    }
+    for &(i, j, qv) in &prob.quad {
+        if col_map[i] == NONE && col_map[j] == NONE {
+            let coef = if i == j { 0.5 } else { 1.0 };
+            fixed_offset += coef * sign * qv * fixed_val[i] * fixed_val[j];
+        }
+    }
+
+    let mut data = QpData { m: m_act, n: n_tot, cp, ri, cv, b, c, q: q_act, lb, ub, obj_scale: 1.0, obj_offset: 0.0 };
     let (dc, dr, gamma) = equilibrate(&mut data);
+    data.obj_scale = gamma;
+    data.obj_offset = gamma * fixed_offset;
     let res = ipm::run(&data, opts.time_limit, opts.iteration_limit, opts.interrupt.as_ref(), opts.verbose);
 
     match res.status {
@@ -307,15 +471,45 @@ pub(crate) fn solve_qp(prob: &Problem, opts: &Options) -> Result<Outcome, Error>
                 }
             }
             // Reduced costs: rc_j = (c + Q x - A^T y)_j in user sense.
+            // First postsolve duals of rows eliminated by singleton/forcing presolve
+            // in reverse elimination order so dual feasibility holds on fixed vars too.
             let grad = prob.eval_gradient(&x);
-            let mut reduced_costs = vec![0.0; n_orig];
+            let mut rc_min = vec![0.0; n_orig];
             for j in 0..n_orig {
-                let mut rc = grad[j];
+                let mut rc = sign * grad[j];
                 for &(i, a) in &prob.cols[j].coefs {
-                    rc -= a * duals[i];
+                    rc -= a * (sign * duals[i]);
                 }
-                reduced_costs[j] = rc;
+                rc_min[j] = rc;
             }
+            for (i, kind, newly_fixed) in elim_stack.into_iter().rev() {
+                let r = &prob.rows[i];
+                let y_min = match kind {
+                    ElimKind::SingletonEq => {
+                        let (j, a) = newly_fixed[0];
+                        rc_min[j] / a
+                    }
+                    ElimKind::MinForcing => {
+                        let mut ym = if r.lb == r.ub { f64::INFINITY } else { 0.0 };
+                        for &(j, a) in &newly_fixed {
+                            ym = ym.min(rc_min[j] / a);
+                        }
+                        if ym.is_finite() { ym } else { 0.0 }
+                    }
+                    ElimKind::MaxForcing => {
+                        let mut ym = if r.lb == r.ub { f64::NEG_INFINITY } else { 0.0 };
+                        for &(j, a) in &newly_fixed {
+                            ym = ym.max(rc_min[j] / a);
+                        }
+                        if ym.is_finite() { ym } else { 0.0 }
+                    }
+                };
+                duals[i] = sign * y_min;
+                for &(k, a) in &row_entries[i] {
+                    rc_min[k] -= a * y_min;
+                }
+            }
+            let reduced_costs: Vec<f64> = rc_min.into_iter().map(|v| sign * v).collect();
             let objective = prob.eval_objective(&x);
             let activities = prob.eval_activities(&x);
             let stats = Stats { iterations: res.iterations, nodes: 0, solve_time: start.elapsed(), best_bound: objective };
