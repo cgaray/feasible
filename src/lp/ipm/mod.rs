@@ -506,4 +506,35 @@ mod tests {
             assert!((z_prim - z_dual).abs() <= 1e-6 * (1.0 + z_prim.abs()), "sense {sense:?}: primal {z_prim} vs dual {z_dual}");
         }
     }
+
+    #[test]
+    fn parallel_dense_columns_match_single_threaded() {
+        use crate::{LinExpr, Var};
+        // Build an LP with m > 200 rows and 8 dense linking columns (> 0.05 * m
+        // nonzeros each) so Normal::factor exercises the parallel dense-column
+        // triangular-solve path and verify threads=4 matches threads=1.
+        let mut m = Model::new(Sense::Minimize);
+        let n_rows = 240;
+        let x: Vec<Var> = (0..n_rows).map(|i| m.add_var(0.0..=10.0, 1.0 + (i % 7) as f64)).collect();
+        let d: Vec<Var> = (0..8).map(|k| m.add_var(0.0..=20.0, 0.5 + k as f64)).collect();
+        for i in 0..n_rows {
+            let mut e = LinExpr::from(x[i]);
+            for (k, &dk) in d.iter().enumerate() {
+                if (i + k) % 3 == 0 {
+                    e.add_term(dk, 1.0 + 0.1 * k as f64);
+                }
+            }
+            m.add_constr(e, 2.0 + (i % 5) as f64..);
+        }
+        let data = LpData::from_model_scaled(&m.prob);
+        let prob = Problem::new(&data, &data.lb, &data.ub).unwrap();
+        let p1 = LpParams { threads: 1, ..LpParams::default() };
+        let p4 = LpParams { threads: 4, ..LpParams::default() };
+        let r1 = ipm::run(&prob, &p1, false);
+        let r4 = ipm::run(&prob, &p4, false);
+        assert_eq!(r1.status, ipm::Status::Optimal);
+        assert_eq!(r4.status, ipm::Status::Optimal);
+        let max_diff = r1.x.iter().zip(&r4.x).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(max_diff <= 1e-7, "parallel dense-column IPM diverged from single-threaded: max_diff={max_diff}");
+    }
 }

@@ -202,7 +202,7 @@ impl Normal {
 
     /// Factorize `A Theta A^T + delta I` (sparse part plus dense correction).
     /// Returns `false` if aborted early via `stop`.
-    pub fn factor(&mut self, p: &Problem, theta: &[f64], delta: f64, stop: &dyn Fn() -> bool) -> bool {
+    pub fn factor(&mut self, p: &Problem, theta: &[f64], delta: f64, stop: &(dyn Fn() -> bool + Sync)) -> bool {
         let m = self.m;
         self.delta = delta;
         let perm = &self.perm;
@@ -234,14 +234,39 @@ impl Normal {
         // dense columns
         let k = self.dense.len();
         if k > 0 {
-            self.v.fill(0.0);
-            for (c, &j) in self.dense.iter().enumerate() {
-                let col = &mut self.v[c * m..(c + 1) * m];
-                let sq = theta[j].sqrt();
-                for q in p.cp[j]..p.cp[j + 1] {
-                    col[self.iperm[p.ri[q]]] += sq * p.cv[q];
+            let fac = &self.fac;
+            let dense = &self.dense;
+            let iperm = &self.iperm;
+            let solve_chunk = |v_chunk: &mut [f64], dense_chunk: &[usize]| {
+                for (c, &j) in dense_chunk.iter().enumerate() {
+                    if stop() {
+                        return;
+                    }
+                    let col = &mut v_chunk[c * m..(c + 1) * m];
+                    col.fill(0.0);
+                    let sq = theta[j].sqrt();
+                    for q in p.cp[j]..p.cp[j + 1] {
+                        col[iperm[p.ri[q]]] += sq * p.cv[q];
+                    }
+                    fac.forward(col);
                 }
-                self.fac.forward(col);
+            };
+            let nt = self.threads.min(k);
+            if nt > 1 && k >= 4 {
+                let chunk_cols = k.div_ceil(nt);
+                std::thread::scope(|s| {
+                    for (v_chunk, dense_chunk) in self.v.chunks_mut(chunk_cols * m).zip(dense.chunks(chunk_cols)) {
+                        s.spawn(move || solve_chunk(v_chunk, dense_chunk));
+                    }
+                });
+                if stop() {
+                    return false;
+                }
+            } else {
+                solve_chunk(&mut self.v, dense);
+                if stop() {
+                    return false;
+                }
             }
             let s = &mut self.s;
             let v = &self.v;
