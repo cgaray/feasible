@@ -30,6 +30,109 @@ impl<'a> Worker<'a> {
         self.try_incumbent(&y);
     }
 
+    /// ZI-Round (Wallace 2010): LP-free O(nnz) shifting heuristic that moves
+    /// each fractional integer variable as far toward an integer as row slacks
+    /// allow, reducing fractionality without ever violating a constraint.
+    pub(super) fn zi_round(&mut self, x: &[f64], frac: &[usize], lb: &[f64], ub: &[f64]) {
+        if frac.is_empty() || self.n > 20_000 {
+            return;
+        }
+        let d = self.data;
+        let m = self.m;
+        let mut y = x.to_vec();
+        let mut act = vec![0.0f64; m];
+        for j in 0..self.n {
+            let v = y[j];
+            if v != 0.0 {
+                for p in d.col_start[j]..d.col_start[j + 1] {
+                    act[d.row_idx[p]] += d.vals[p] * v;
+                }
+            }
+        }
+        let tol = self.opts.int_tol;
+        for _sweep in 0..3 {
+            let mut moved = false;
+            let mut remaining = 0usize;
+            for &j in frac {
+                let v = y[j];
+                let fl = v.floor();
+                let ce = v.ceil();
+                let f = v - fl;
+                if f <= tol || 1.0 - f <= tol {
+                    continue;
+                }
+                remaining += 1;
+                let mut max_up = (ub[j] - v).max(0.0);
+                let mut max_dn = (v - lb[j]).max(0.0);
+                for p in d.col_start[j]..d.col_start[j + 1] {
+                    let i = d.row_idx[p];
+                    let a = d.vals[p];
+                    if a > 0.0 {
+                        if d.ub[i].is_finite() {
+                            max_up = max_up.min(((d.ub[i] - act[i]) / a).max(0.0));
+                        }
+                        if d.lb[i].is_finite() {
+                            max_dn = max_dn.min(((act[i] - d.lb[i]) / a).max(0.0));
+                        }
+                    } else if a < 0.0 {
+                        let ma = -a;
+                        if d.lb[i].is_finite() {
+                            max_up = max_up.min(((act[i] - d.lb[i]) / ma).max(0.0));
+                        }
+                        if d.ub[i].is_finite() {
+                            max_dn = max_dn.min(((d.ub[i] - act[i]) / ma).max(0.0));
+                        }
+                    }
+                    if max_up <= tol && max_dn <= tol {
+                        break;
+                    }
+                }
+                let step_up = max_up.min(ce - v);
+                let step_dn = max_dn.min(v - fl);
+                let frac_after = |nv: f64| {
+                    let g = nv - nv.floor();
+                    g.min(1.0 - g)
+                };
+                let cur_f = f.min(1.0 - f);
+                let f_up = if step_up > tol { frac_after(v + step_up) } else { cur_f };
+                let f_dn = if step_dn > tol { frac_after(v - step_dn) } else { cur_f };
+                let cj = d.c[m + j];
+                let delta = if f_up < cur_f - 1e-9 && f_dn < cur_f - 1e-9 {
+                    if (f_up - f_dn).abs() <= 1e-9 {
+                        if cj < 0.0 { step_up } else { -step_dn }
+                    } else if f_up < f_dn {
+                        step_up
+                    } else {
+                        -step_dn
+                    }
+                } else if f_up < cur_f - 1e-9 {
+                    step_up
+                } else if f_dn < cur_f - 1e-9 {
+                    -step_dn
+                } else {
+                    0.0
+                };
+                if delta != 0.0 {
+                    y[j] += delta;
+                    for p in d.col_start[j]..d.col_start[j + 1] {
+                        act[d.row_idx[p]] += d.vals[p] * delta;
+                    }
+                    moved = true;
+                    if frac_after(y[j]) <= tol {
+                        remaining -= 1;
+                    }
+                }
+            }
+            if remaining == 0 {
+                self.try_incumbent(&y);
+                return;
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
     /// Diving heuristic with variable-selection modes, batch fixing on large
     /// fractional sets, and single-step backtracking.
     pub(super) fn dive(&mut self, lb: &[f64], ub: &[f64], basis: &[St], x: &[f64], mode: DiveMode) -> Result<(), Error> {
@@ -194,6 +297,10 @@ impl<'a> Worker<'a> {
             .collect();
         order.sort_by(|a, b| a.1.total_cmp(&b.1));
         let mut prop_ok = self.propagate(&mut rlb, &mut rub);
+        let mut save_lb = Vec::new();
+        let mut save_ub = Vec::new();
+        let mut backtracks = 0u32;
+        const MAX_ROUND_BACKTRACKS: u32 = 8;
         for (step, &(j, _)) in order.iter().enumerate() {
             if !prop_ok || rlb[j] > rub[j] {
                 prop_ok = false;
@@ -201,14 +308,40 @@ impl<'a> Worker<'a> {
                 continue;
             }
             let r = x[j].round().clamp(rlb[j], rub[j]);
+            let can_bt = step < 500 && rlb[j] < rub[j] && backtracks < MAX_ROUND_BACKTRACKS;
+            if can_bt {
+                save_lb.clear();
+                save_lb.extend_from_slice(&rlb);
+                save_ub.clear();
+                save_ub.extend_from_slice(&rub);
+            }
             target[j] = r;
             rlb[j] = r;
             rub[j] = r;
-            if step < 500
-                && ((step.is_multiple_of(32) && (self.timed_out() || Instant::now() >= deadline))
-                    || !self.propagate(&mut rlb, &mut rub))
-            {
-                prop_ok = false;
+            if step < 500 {
+                if step.is_multiple_of(32) && (self.timed_out() || Instant::now() >= deadline) {
+                    prop_ok = false;
+                } else if !self.propagate(&mut rlb, &mut rub) {
+                    if can_bt {
+                        // Single-step backtrack: try the opposite integer direction before giving up.
+                        backtracks += 1;
+                        rlb.copy_from_slice(&save_lb);
+                        rub.copy_from_slice(&save_ub);
+                        let alt = if r > x[j] { (r - 1.0).max(rlb[j]) } else { (r + 1.0).min(rub[j]) };
+                        if alt != r {
+                            target[j] = alt;
+                            rlb[j] = alt;
+                            rub[j] = alt;
+                            if !self.propagate(&mut rlb, &mut rub) {
+                                prop_ok = false;
+                            }
+                        } else {
+                            prop_ok = false;
+                        }
+                    } else {
+                        prop_ok = false;
+                    }
+                }
             }
         }
         prop_ok
@@ -218,10 +351,18 @@ impl<'a> Worker<'a> {
     /// Salvagnin 2009): alternates propagated rounding with solving an LP that
     /// minimizes a decaying blend of the original objective and the L1 distance
     /// to the rounded point, with hash-based cycle detection and perturbation.
-    pub(super) fn feasibility_pump(&mut self, lb: &[f64], ub: &[f64], basis: &[St], x: &[f64]) -> Result<(), Error> {
+    pub(super) fn feasibility_pump(
+        &mut self,
+        lb: &[f64],
+        ub: &[f64],
+        basis: &[St],
+        x: &[f64],
+        max_secs: f64,
+        max_iters: usize,
+    ) -> Result<(), Error> {
         let m = self.cur.m;
         let fp_start = Instant::now();
-        let mut fp_limit = 2.0f64;
+        let mut fp_limit = max_secs;
         if let Some(d) = self.params.deadline {
             fp_limit = fp_limit.min(0.2 * d.saturating_duration_since(Instant::now()).as_secs_f64());
         }
@@ -243,7 +384,7 @@ impl<'a> Worker<'a> {
         let mut best_nfrac = usize::MAX;
         let has_cont = self.int_cols.len() < self.n;
         let mut lp_completions = 0u32;
-        for it in 0..80 {
+        for it in 0..max_iters {
             if self.timed_out() || Instant::now() >= fp_deadline {
                 break;
             }
