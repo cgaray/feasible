@@ -386,12 +386,26 @@ pub(crate) fn select(
     let obj_norm = crate::simd::norm_sq(obj).sqrt();
     let dir_norm = inc_dir.map_or(0.0, |d| crate::simd::norm_sq(d).sqrt());
     // numerical safety: a cut whose coefficients are all negligible is
-    // round-off (after row scaling it would read as a real constraint), and
+    // round-off (after row scaling it would read as a real constraint), a cut
+    // with extreme coefficient dynamism destabilizes the simplex basis, and
     // every cut is relaxed by a hair so that round-off in its derivation
     // cannot cut off a feasible point.
     let mut scored: Vec<(f64, Cut)> = cuts
         .into_iter()
-        .filter(|c| c.coefs.len() <= dense_limit && c.coefs.iter().any(|&(_, a)| a.abs() >= 1e-6))
+        .filter(|c| {
+            if c.coefs.is_empty() || c.coefs.len() > dense_limit {
+                return false;
+            }
+            let (mut cmin, mut cmax) = (f64::INFINITY, 0.0f64);
+            for &(_, a) in &c.coefs {
+                let aa = a.abs();
+                if aa > 0.0 {
+                    cmin = cmin.min(aa);
+                    cmax = cmax.max(aa);
+                }
+            }
+            cmax >= 1e-6 && cmax / cmin <= 1e7
+        })
         .map(|mut c| {
             c.rhs -= 1e-9 * c.rhs.abs().max(1.0);
             let mut norm_sq = 0.0;
@@ -423,28 +437,22 @@ pub(crate) fn select(
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     let cuts: Vec<Cut> = scored.into_iter().map(|(_, c)| c).collect();
-    let cuts = filter_parallel(cuts, n, max_cos);
-    let mut budget = (3 * nnz).max(1000);
-    let mut out = Vec::new();
-    for c in cuts {
-        if out.len() >= max_cuts {
-            break;
-        }
-        if c.coefs.len() > budget {
-            continue;
-        }
-        budget -= c.coefs.len();
-        out.push(c);
-    }
-    out
+    let budget = (3 * nnz).max(1000);
+    filter_parallel_budget(cuts, n, max_cos, max_cuts, budget)
 }
 
 /// Remove cuts that are nearly parallel to a better one (cuts sorted by
-/// decreasing score).
-pub(crate) fn filter_parallel(cuts: Vec<Cut>, n: usize, max_cos: f64) -> Vec<Cut> {
-    let mut kept: Vec<(Cut, f64)> = Vec::new();
+/// decreasing score), stopping once `max_cuts` or `nnz_budget` is reached.
+fn filter_parallel_budget(cuts: Vec<Cut>, n: usize, max_cos: f64, max_cuts: usize, mut nnz_budget: usize) -> Vec<Cut> {
+    let mut kept: Vec<(Cut, f64)> = Vec::with_capacity(max_cuts.min(cuts.len()));
     let mut dense = vec![0.0; n];
     'outer: for c in cuts {
+        if kept.len() >= max_cuts || nnz_budget == 0 {
+            break;
+        }
+        if c.coefs.len() > nnz_budget {
+            continue;
+        }
         let nc = c.coefs.iter().map(|&(_, v)| v * v).sum::<f64>().sqrt();
         for &(j, v) in &c.coefs {
             dense[j] = v;
@@ -461,6 +469,7 @@ pub(crate) fn filter_parallel(cuts: Vec<Cut>, n: usize, max_cos: f64) -> Vec<Cut
         for &(j, _) in &c.coefs {
             dense[j] = 0.0;
         }
+        nnz_budget -= c.coefs.len();
         kept.push((c, nc));
     }
     kept.into_iter().map(|(c, _)| c).collect()
