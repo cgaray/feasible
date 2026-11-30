@@ -30,7 +30,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
-mod amd;
+pub(crate) mod amd;
 mod chol;
 #[allow(clippy::module_inception)] // the IPM iteration itself; mod.rs is the driver
 mod ipm;

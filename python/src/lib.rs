@@ -409,6 +409,39 @@ impl PyModel {
         Ok(())
     }
 
+    fn add_quad_term(&mut self, u: usize, v: usize, coef: f64) -> PyResult<()> {
+        let n = self.inner.num_vars();
+        if u >= n || v >= n {
+            return Err(PyIndexError::new_err("variable index out of range"));
+        }
+        if !coef.is_finite() {
+            return Err(PyValueError::new_err("quadratic objective coefficient must be finite"));
+        }
+        self.inner.add_quad_term(RsVar::from_index(u), RsVar::from_index(v), coef);
+        Ok(())
+    }
+
+    fn add_hessian_entry(&mut self, u: usize, v: usize, q: f64) -> PyResult<()> {
+        let n = self.inner.num_vars();
+        if u >= n || v >= n {
+            return Err(PyIndexError::new_err("variable index out of range"));
+        }
+        if !q.is_finite() {
+            return Err(PyValueError::new_err("quadratic objective coefficient must be finite"));
+        }
+        self.inner.add_hessian_entry(RsVar::from_index(u), RsVar::from_index(v), q);
+        Ok(())
+    }
+
+    fn clear_quadratic(&mut self) {
+        self.inner.clear_quadratic();
+    }
+
+    #[getter]
+    fn has_quadratic(&self) -> bool {
+        self.inner.has_quadratic()
+    }
+
     fn set_constr_bounds(&mut self, constr: usize, lb: f64, ub: f64) -> PyResult<()> {
         if constr >= self.inner.num_constrs() {
             return Err(PyIndexError::new_err("constraint index out of range"));

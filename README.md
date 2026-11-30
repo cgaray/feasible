@@ -96,6 +96,15 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
 - Concurrent LP: dual simplex, barrier + crossover and further simplex
   variants race in parallel threads; the first result wins.
 
+**QP**
+- General sparse convex quadratic programming (`min / max c^T x + 0.5 * x^T Q x`
+  with symmetric PSD `Q`, `Model::add_quad_term` / `Model::add_hessian_entry`,
+  CPLEX LP `[ ... ] / 2`, and MPS `QUADOBJ` / `QMATRIX`): Mehrotra
+  predictor–corrector interior-point method on the regularized symmetric
+  quasi-definite KKT system factored with sparse `L D L^T` (Davis 2005;
+  Vanderbei 1995; Altman & Gondzio 1999) + iterative refinement and automatic
+  non-convexity detection.
+
 **MIP**
 - Parallel branch-and-bound (all cores): shared best-bound node heap with
   plunging, shared incumbent, global bounds, pseudocosts and conflicts; one LP

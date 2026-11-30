@@ -245,15 +245,20 @@ class Model:
         lb: Optional[Sequence[float]] = None,
         ub: Optional[Sequence[float]] = None,
         integer: Optional[Sequence[bool]] = None,
+        Q: Any = None,
     ) -> Model:
-        """Build a model from a SciPy sparse matrix (`csc`, `csr`, `coo`, etc.) or dense array."""
+        """Build a model from a SciPy sparse matrix (`csc`, `csr`, `coo`, etc.) or dense array.
+
+        Optional `Q` supplies the symmetric Hessian of `0.5 * x^T Q x` (upper
+        triangle is read; entries with `i <= j` are added).
+        """
         c_list = [float(v) for v in (c.tolist() if hasattr(c, "tolist") else c)]
         n = len(c_list)
         lb_list = _to_float_list(lb, n, 0.0)
         ub_list = _to_float_list(ub, n, INF)
         if hasattr(A, "tocsc"):
             csc = A.tocsc()
-            return cls.from_csc(
+            model = cls.from_csc(
                 sense,
                 c_list,
                 lb_list,
@@ -265,7 +270,11 @@ class Model:
                 row_ub,
                 integer=integer,
             )
-        return cls.from_dense(sense, c_list, A, row_lb, row_ub, lb=lb_list, ub=ub_list, integer=integer)
+        else:
+            model = cls.from_dense(sense, c_list, A, row_lb, row_ub, lb=lb_list, ub=ub_list, integer=integer)
+        if Q is not None:
+            model._add_hessian_matrix(Q)
+        return model
 
     @classmethod
     def from_dense(
@@ -380,6 +389,41 @@ class Model:
 
     def set_obj_offset(self, offset: float) -> None:
         self._m.set_obj_offset(offset)
+
+    def add_quad_term(self, u: Union[Var, int], v: Union[Var, int], coef: float) -> None:
+        """Add `coef * u * v` to the quadratic objective."""
+        iu = u.index if isinstance(u, Var) else int(u)
+        iv = v.index if isinstance(v, Var) else int(v)
+        self._m.add_quad_term(iu, iv, float(coef))
+
+    def add_hessian_entry(self, u: Union[Var, int], v: Union[Var, int], q: float) -> None:
+        """Add `q` to the symmetric Hessian entry `Q[u, v] = Q[v, u]` of `0.5 * x^T Q x`."""
+        iu = u.index if isinstance(u, Var) else int(u)
+        iv = v.index if isinstance(v, Var) else int(v)
+        self._m.add_hessian_entry(iu, iv, float(q))
+
+    def clear_quadratic(self) -> None:
+        """Remove all quadratic objective terms."""
+        self._m.clear_quadratic()
+
+    @property
+    def has_quadratic(self) -> bool:
+        return self._m.has_quadratic
+
+    def _add_hessian_matrix(self, Q: Any) -> None:
+        if hasattr(Q, "tocoo"):
+            coo = Q.tocoo()
+            for i, j, v in zip(coo.row, coo.col, coo.data):
+                ii, jj, fv = int(i), int(j), float(v)
+                if ii <= jj and fv != 0.0:
+                    self._m.add_hessian_entry(ii, jj, fv)
+        else:
+            rows = Q.tolist() if hasattr(Q, "tolist") else [list(r) for r in Q]
+            for i, row in enumerate(rows):
+                for j in range(i, len(row)):
+                    fv = float(row[j])
+                    if fv != 0.0:
+                        self._m.add_hessian_entry(i, j, fv)
 
     def set_constr_bounds(self, constr: Union[Constr, int], lb: float, ub: float) -> None:
         self._m.set_constr_bounds(constr.index if isinstance(constr, Constr) else int(constr), lb, ub)

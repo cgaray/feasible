@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use super::{Bnd, classify};
 use super::{Error, fmt_num, parse_err};
 use crate::model::Model;
-use crate::problem::{LinExpr, Names, Problem, Sense};
+use crate::problem::{LinExpr, Names, Problem, Sense, Var};
 
 /// MPS dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,6 +34,8 @@ enum Section {
     Rhs,
     Ranges,
     Bounds,
+    QuadObj,
+    QMatrix,
 }
 
 struct RowInfo {
@@ -88,6 +90,8 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
     let mut rhs_set: Option<String> = None;
     let mut rng_set: Option<String> = None;
     let mut bnd_set: Option<String> = None;
+    let mut quad_entries: Vec<(usize, usize, f64)> = Vec::new();
+    let mut qmatrix_seen: HashSet<(usize, usize)> = HashSet::new();
     let mut section = Section::None;
     let mut ended = false;
 
@@ -140,6 +144,8 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                 "RHS" => Section::Rhs,
                 "RANGES" => Section::Ranges,
                 "BOUNDS" => Section::Bounds,
+                "QUADOBJ" => Section::QuadObj,
+                "QMATRIX" => Section::QMatrix,
                 "ENDATA" => {
                     ended = true;
                     break;
@@ -362,6 +368,39 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                     other => return parse_err(ln, format!("unsupported bound type '{other}'")),
                 }
             }
+            Section::QuadObj | Section::QMatrix => {
+                let fs: &[&str] = match format {
+                    MpsFormat::Fixed => &f[1..6],
+                    MpsFormat::Free => &f,
+                };
+                let c1 = fs.first().copied().unwrap_or("");
+                if c1.is_empty() {
+                    return parse_err(ln, "missing column name in quadratic section");
+                }
+                let Some(&i) = col_ix.get(c1) else {
+                    return parse_err(ln, format!("unknown column '{c1}'"));
+                };
+                for pair in fs[1..].chunks(2) {
+                    if pair.iter().all(|s| s.is_empty()) {
+                        continue;
+                    }
+                    if pair.len() != 2 || pair[1].is_empty() {
+                        return parse_err(ln, "column name without value in quadratic section");
+                    }
+                    let Some(&j) = col_ix.get(pair[0]) else {
+                        return parse_err(ln, format!("unknown column '{}'", pair[0]));
+                    };
+                    let v = num(pair[1], ln)?;
+                    if v == 0.0 {
+                        continue;
+                    }
+                    let (a, b) = if i <= j { (i, j) } else { (j, i) };
+                    if section == Section::QMatrix && !qmatrix_seen.insert((a, b)) {
+                        continue;
+                    }
+                    quad_entries.push((a, b, v));
+                }
+            }
         }
     }
     if !ended {
@@ -410,6 +449,9 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
         let v = if c.int { p.add_int_var((c.lb, c.ub), c.obj) } else { p.add_var((c.lb, c.ub), c.obj) };
         p.cols[v.0].coefs = coefs;
         nm.var_names.insert(v.0, c.name);
+    }
+    for (i, j, q) in quad_entries {
+        p.add_hessian_entry(Var(i), Var(j), q);
     }
     Ok((p, nm))
 }
@@ -630,6 +672,13 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
         w.out.push_str("BOUNDS\n");
         w.out.push_str(&body);
     }
+    if p.has_quadratic() {
+        w.out.push_str("QUADOBJ\n");
+        for &(i, j, q) in &p.quad {
+            let v = w.num(q);
+            w.line(&["", &cnames[i], &cnames[j], &v]);
+        }
+    }
     w.out.push_str("ENDATA\n");
     w.out
 }
@@ -755,6 +804,41 @@ ENDATA
             assert_eq!(q.bounds(Var(3)), (0.0, 1.0));
             assert_eq!(q.bounds(Var(4)), (0.0, inf));
             assert_eq!(q.bounds(Var(5)), (2.0, inf));
+        }
+    }
+
+    #[test]
+    fn quadobj_and_qmatrix_round_trip() {
+        let qobj = "\
+NAME          QP1
+ROWS
+ N  OBJ
+ G  C1
+COLUMNS
+    X1        OBJ                2.0   C1                 1.0
+    X2        OBJ               -3.0   C1                 1.0
+RHS
+    RHS       C1                 1.0
+QUADOBJ
+    X1        X1                 4.0
+    X1        X2                 6.0
+    X2        X2                10.0
+ENDATA
+";
+        // QMATRIX lists both symmetric off-diagonal entries (X1, X2) and (X2, X1).
+        let qmat = qobj.replace("QUADOBJ\n    X1        X1                 4.0\n    X1        X2                 6.0\n    X2        X2                10.0", "QMATRIX\n    X1        X1                 4.0\n    X1        X2                 6.0\n    X2        X1                 6.0\n    X2        X2                10.0");
+        let pt = [3.0, -2.0];
+        let expected = 2.0 * 3.0 - 3.0 * (-2.0) + 2.0 * 9.0 + 6.0 * 3.0 * (-2.0) + 5.0 * 4.0;
+        let m1 = parse(qobj, MpsFormat::Free).unwrap();
+        let m2 = parse(&qmat, MpsFormat::Free).unwrap();
+        assert!((m1.eval_objective(&pt) - expected).abs() < 1e-12);
+        assert!((m2.eval_objective(&pt) - expected).abs() < 1e-12);
+        assert_eq!(m1.hessian_entries().collect::<Vec<_>>(), m2.hessian_entries().collect::<Vec<_>>());
+        for fmt in [MpsFormat::Free, MpsFormat::Fixed] {
+            let s = to_string(&m1, fmt);
+            let m3 = parse(&s, fmt).unwrap_or_else(|e| panic!("{e}\n{s}"));
+            assert!((m3.eval_objective(&pt) - expected).abs() < 1e-12);
+            assert_eq!(m1.hessian_entries().collect::<Vec<_>>(), m3.hessian_entries().collect::<Vec<_>>());
         }
     }
 }

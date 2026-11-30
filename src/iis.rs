@@ -80,6 +80,9 @@ impl Model {
 }
 
 fn compute_iis_problem(prob: &Problem, opts: &Options) -> Result<Option<Iis>, Error> {
+    if prob.has_quadratic() {
+        return Err(Error::Unsupported("iis does not support quadratic objectives".into()));
+    }
     let start = Instant::now();
     let deadline = opts.time_limit.map(|t| start + t);
     let all = all_members(prob);

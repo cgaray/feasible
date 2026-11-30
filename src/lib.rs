@@ -40,6 +40,7 @@ mod mip;
 mod model;
 mod presolve;
 mod problem;
+mod qp;
 mod simd;
 mod solution;
 mod solve;

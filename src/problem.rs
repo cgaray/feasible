@@ -304,13 +304,17 @@ pub(crate) struct Names {
     pub constr_names: HashMap<usize, String>,
 }
 
-/// Internal mathematical LP/MIP data (no names, no solver/I/O methods).
+/// Internal mathematical LP/QP/MIP data (no names, no solver/I/O methods).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Problem {
     pub sense: Sense,
     pub obj_offset: f64,
     pub cols: Vec<Column>,
     pub rows: Vec<Row>,
+    /// Sparse upper-triangular symmetric Hessian `Q` of the quadratic
+    /// objective `0.5 * x^T Q x`: sorted `(i, j, q_ij)` with `i <= j` and
+    /// `q_ij != 0.0`.
+    pub quad: Vec<(usize, usize, f64)>,
 }
 
 impl Problem {
@@ -461,6 +465,49 @@ impl Problem {
         self.obj_offset = offset;
     }
 
+    /// Add `q` to the symmetric Hessian entry `Q[u, v] = Q[v, u]` of the
+    /// quadratic objective `0.5 * x^T Q x`.
+    pub fn add_hessian_entry(&mut self, u: Var, v: Var, q: f64) {
+        assert!(u.0 < self.cols.len() && v.0 < self.cols.len(), "variable does not belong to this model");
+        assert!(q.is_finite(), "quadratic objective coefficient must be finite");
+        if q == 0.0 {
+            return;
+        }
+        let (i, j) = if u.0 <= v.0 { (u.0, v.0) } else { (v.0, u.0) };
+        match self.quad.binary_search_by_key(&(i, j), |&(a, b, _)| (a, b)) {
+            Ok(p) => {
+                let sum = self.quad[p].2 + q;
+                assert!(sum.is_finite(), "quadratic objective coefficient must be finite");
+                if sum == 0.0 {
+                    self.quad.remove(p);
+                } else {
+                    self.quad[p].2 = sum;
+                }
+            }
+            Err(p) => self.quad.insert(p, (i, j, q)),
+        }
+    }
+
+    /// Add `coef * u * v` to the objective (for `u == v`, adds `2 * coef` to
+    /// the diagonal Hessian entry `Q[u, u]`; for `u != v`, adds `coef` to
+    /// `Q[u, v] = Q[v, u]`).
+    pub fn add_quad_term(&mut self, u: Var, v: Var, coef: f64) {
+        let q = if u == v { 2.0 * coef } else { coef };
+        self.add_hessian_entry(u, v, q);
+    }
+
+    pub fn clear_quadratic(&mut self) {
+        self.quad.clear();
+    }
+
+    pub fn has_quadratic(&self) -> bool {
+        !self.quad.is_empty()
+    }
+
+    pub fn hessian_entries(&self) -> impl Iterator<Item = (Var, Var, f64)> + '_ {
+        self.quad.iter().map(|&(i, j, q)| (Var(i), Var(j), q))
+    }
+
     pub fn num_nonzeros(&self) -> usize {
         self.cols.iter().map(|c| c.coefs.len()).sum()
     }
@@ -470,7 +517,24 @@ impl Problem {
     }
 
     pub fn eval_objective(&self, x: &[f64]) -> f64 {
-        self.obj_offset + self.cols.iter().zip(x).map(|(c, &v)| c.obj * v).sum::<f64>()
+        let mut z = self.obj_offset + self.cols.iter().zip(x).map(|(c, &v)| c.obj * v).sum::<f64>();
+        for &(i, j, q) in &self.quad {
+            z += if i == j { 0.5 * q * x[i] * x[i] } else { q * x[i] * x[j] };
+        }
+        z
+    }
+
+    /// Objective gradient `c + Q x` at `x`.
+    #[allow(dead_code)]
+    pub fn eval_gradient(&self, x: &[f64]) -> Vec<f64> {
+        let mut g: Vec<f64> = self.cols.iter().map(|c| c.obj).collect();
+        for &(i, j, q) in &self.quad {
+            g[i] += q * x[j];
+            if i != j {
+                g[j] += q * x[i];
+            }
+        }
+        g
     }
 
     pub fn eval_activities(&self, x: &[f64]) -> Vec<f64> {

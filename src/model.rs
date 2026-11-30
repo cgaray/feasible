@@ -170,6 +170,37 @@ impl Model {
         self.prob.set_obj_offset(offset);
     }
 
+    /// Add `coef * u * v` to the quadratic objective.
+    ///
+    /// Under the canonical objective `c^T x + 0.5 * x^T Q x + offset`, this
+    /// adds `2 * coef` to `Q[u, u]` when `u == v`, or `coef` to `Q[u, v] = Q[v, u]`
+    /// when `u != v`.
+    pub fn add_quad_term(&mut self, u: Var, v: Var, coef: f64) {
+        self.prob.add_quad_term(u, v, coef);
+    }
+
+    /// Add `q` to the symmetric Hessian entry `Q[u, v] = Q[v, u]` of the
+    /// quadratic objective `0.5 * x^T Q x`.
+    pub fn add_hessian_entry(&mut self, u: Var, v: Var, q: f64) {
+        self.prob.add_hessian_entry(u, v, q);
+    }
+
+    /// Remove all quadratic objective terms.
+    pub fn clear_quadratic(&mut self) {
+        self.prob.clear_quadratic();
+    }
+
+    /// Whether the model has any quadratic objective terms.
+    pub fn has_quadratic(&self) -> bool {
+        self.prob.has_quadratic()
+    }
+
+    /// Upper-triangular entries `(u, v, Q[u, v])` (`u <= v`) of the symmetric
+    /// Hessian `Q` in `0.5 * x^T Q x`.
+    pub fn hessian_entries(&self) -> impl Iterator<Item = (Var, Var, f64)> + '_ {
+        self.prob.hessian_entries()
+    }
+
     pub fn name(&self) -> Option<&str> {
         self.names.name.as_deref()
     }
