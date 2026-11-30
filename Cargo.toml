@@ -10,6 +10,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/cgaray/feasible"
 readme = "README.md"
 exclude = [
+    "/.agents",
+    "/.claude",
     "/bench",
     "/book",
     "/.github",
@@ -17,6 +19,7 @@ exclude = [
     "/fuzz",
     "/integrations",
     "/python",
+    "/specs",
     "/target-dev",
     "Highs.log",
     "/_typos.toml",
