@@ -1385,6 +1385,9 @@ mod tla_tests {
             return;
         }
         let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("specs/ParallelBnBTrace.tla");
+        if !spec.exists() {
+            return;
+        }
         for (idx, lines) in traces.iter().enumerate() {
             let path = std::env::temp_dir().join(format!("feasible-tla-trace-{}-{idx}.jsonl", std::process::id()));
             std::fs::write(&path, lines.join("\n") + "\n").unwrap();

@@ -14,8 +14,8 @@ C/FFI in the library), MIT OR Apache-2.0.
   the 19 solved small-set MIPLIB instances certify within 30 minutes).
 - **Easy to drive**: a Rust API with progress callbacks and interrupts, a
   command line with a live progress table, a built-in **MCP server**
-  (`feasible mcp`) for AI agents, and [PuLP](integrations/pulp) for Python
-  models.
+  (`feasible mcp`) for AI agents, native [Python bindings](python/README.md),
+  and [PuLP](integrations/pulp).
 
 It is a clean-room implementation built from the published literature
 (references below), and contains no code from other solvers.
@@ -82,12 +82,13 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
   1972; Gilbert & Peierls 1988; Hall & McKinnon 2005).
 - Power-of-two geometric/equilibration scaling; dual tolerances held in unscaled units.
 - Interior point (barrier): Mehrotra predictor–corrector with Gondzio
-  correctors on the bounded formulation, regularized normal equations with an
-  AMD ordering and a supernodal left-looking Cholesky (register-blocked
-  kernel, threaded dense updates), dense-column handling via
-  Sherman–Morrison–Woodbury + PCG, and crossover (Megiddo; Bixby & Saltzman)
-  to an optimal basis (Mehrotra 1992; Gondzio 1996; Altman & Gondzio 1999;
-  Amestoy, Davis & Duff 1996; Ng & Peyton 1993; Andersen & Ye 1996).
+  correctors on the bounded formulation (with automatic dualization for tall
+  LPs), regularized normal equations with an AMD ordering and a supernodal
+  left-looking Cholesky (register-blocked kernel, threaded dense updates),
+  dense-column handling via Sherman–Morrison–Woodbury + PCG, and crossover
+  (Megiddo; Bixby & Saltzman) to an optimal basis (Mehrotra 1992; Gondzio 1996;
+  Altman & Gondzio 1999; Amestoy, Davis & Duff 1996; Ng & Peyton 1993;
+  Andersen & Ye 1996).
 - Presolve with full primal, dual and basis postsolve: empty/redundant/forcing
   rows, singleton rows, fixed/empty/dominated columns (incl. domination via
   implied dual bounds), implied-free column singletons, doubleton equations,
@@ -102,8 +103,10 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
 - Pseudocost branching initialized by strong branching; domain propagation;
   reduced-cost fixing; conflict analysis by dual proofs (Witzig, Berthold &
   Heinz 2017).
-- MIP presolve: activity-based bound tightening, coefficient tightening,
-  dual fixing and probing on binaries (Savelsbergh 1994).
+- MIP presolve: alternating MIP and LP presolve rounds with activity-based
+  bound tightening, GCD row normalization, set-row subsumption, 2-SAT binary
+  conflict probing, clique tightening, coefficient tightening, primal implied
+  integers, dual fixing, and binary probing (Savelsbergh 1994).
 - Root cutting planes: Gomory mixed-integer, complemented MIR with row
   aggregation and variable-bound substitution (Marchand & Wolsey 2001),
   lifted knapsack covers (Gu, Nemhauser & Savelsbergh 1998), clique cuts from
@@ -112,9 +115,9 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
   cuts (kept for propagation).
 - MIP starts (`Options::mip_start`): a known solution is completed by an LP
   and used as the initial incumbent / cutoff.
-- Primal heuristics: simple rounding, fractional diving, feasibility pump
-  (Fischetti, Glover & Lodi 2005), RINS (Danna, Rothberg & Le Pape 2005),
-  RENS (Berthold 2014).
+- Primal heuristics: simple rounding, ZI-Round, fractional diving, Feasibility
+  Pump 2.0 with constraint propagation and backtracking (Fischetti, Glover &
+  Lodi 2005), RINS (Danna, Rothberg & Le Pape 2005), RENS (Berthold 2014).
 
 ## Benchmarks
 
@@ -138,10 +141,12 @@ instances count as the time limit).
 
 ## Correctness testing
 
-`cargo test --release` runs, among others: KKT optimality certificates on
-random LPs (also badly scaled ones), brute-force enumeration of random MIPs
-(serial and parallel search), and presolve on/off equivalence with dual and
-basis checks over thousands of random models with planted reducible structure.
+`cargo test --release --features exact` runs, among others: KKT optimality
+certificates on random LPs (also badly scaled ones), brute-force enumeration of
+random MIPs (serial and parallel search), presolve on/off equivalence with dual
+and basis checks over thousands of random models with planted reducible
+structure, independent VIPR certificate verification (`tools/vipr_check.py`),
+and TLA+ trace conformance for parallel branch-and-bound (`specs/`).
 
 ## Development
 
