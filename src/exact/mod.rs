@@ -414,6 +414,9 @@ impl Model {
 }
 
 pub(crate) fn solve_exact_problem(prob: &Problem, opts: &Options) -> Result<ExactOutcome, Error> {
+    if prob.has_quadratic() {
+        return Err(Error::Unsupported("exact solver does not support quadratic objectives".into()));
+    }
     if prob.has_integers() && !opts.relax_integrality {
         return Err(Error::Unsupported(
             "exact MIP is not yet supported (set relax_integrality to solve the LP relaxation exactly)".into(),

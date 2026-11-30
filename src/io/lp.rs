@@ -25,6 +25,10 @@ enum Tok {
     Plus,
     Minus,
     Colon,
+    LBracket,
+    RBracket,
+    Star,
+    Caret,
     Cmp(Cmp),
 }
 
@@ -124,7 +128,10 @@ fn tokenize(text: &str) -> Result<Vec<Token>, Error> {
                     ('<', _) => Tok::Cmp(Cmp::Le),
                     ('>', _) => Tok::Cmp(Cmp::Ge),
                     ('=', _) => Tok::Cmp(Cmp::Eq),
-                    ('[', _) => return parse_err(line, "quadratic terms are not supported"),
+                    ('[', _) => Tok::LBracket,
+                    (']', _) => Tok::RBracket,
+                    ('*', _) => Tok::Star,
+                    ('^', _) => Tok::Caret,
                     _ => return parse_err(line, format!("unexpected character '{c}'")),
                 }
             };
@@ -285,6 +292,10 @@ impl Parser {
                     terms.push((j, coef));
                 }
                 None if saw_num => constant += coef,
+                None if matches!(self.peek(), Some(Tok::LBracket)) => {
+                    self.pos = save;
+                    break;
+                }
                 None if saw_sign => return parse_err(self.line(), "term expected after sign"),
                 None => {
                     self.pos = save;
@@ -305,23 +316,132 @@ impl Parser {
         }
     }
 
+    /// Parse a CPLEX LP quadratic objective block `[ ... ] [/ divisor]`.
+    fn quad_block(&mut self, block_sign: f64) -> Result<(), Error> {
+        let open_line = self.line();
+        if !matches!(self.peek(), Some(Tok::LBracket)) {
+            return parse_err(open_line, "'[' expected");
+        }
+        self.pos += 1;
+        let mut qterms: Vec<(usize, usize, f64)> = Vec::new();
+        while !matches!(self.peek(), Some(Tok::RBracket)) {
+            if self.pos >= self.toks.len() {
+                return parse_err(open_line, "unclosed '[' in quadratic objective");
+            }
+            let line = self.line();
+            let mut sign = 1.0;
+            while let Some(t) = self.peek() {
+                match t {
+                    Tok::Plus => {}
+                    Tok::Minus => sign = -sign,
+                    _ => break,
+                }
+                self.pos += 1;
+            }
+            let mut coef = sign;
+            if let Some(Tok::Num(v)) = self.peek() {
+                coef *= *v;
+                self.pos += 1;
+            }
+            let Some(Tok::Name(n1)) = self.peek().cloned() else {
+                return parse_err(line, "variable name expected in quadratic term");
+            };
+            self.pos += 1;
+            let j1 = self.col(&n1);
+            let j2 = match self.peek() {
+                Some(Tok::Caret) => {
+                    self.pos += 1;
+                    match self.peek() {
+                        Some(Tok::Num(exp)) if (*exp - 2.0).abs() == 0.0 => {
+                            self.pos += 1;
+                            j1
+                        }
+                        _ => return parse_err(self.line(), "only exponent '^ 2' is supported in quadratic objective"),
+                    }
+                }
+                Some(Tok::Star) => {
+                    self.pos += 1;
+                    let Some(Tok::Name(n2)) = self.peek().cloned() else {
+                        return parse_err(self.line(), "variable name expected after '*'");
+                    };
+                    self.pos += 1;
+                    self.col(&n2)
+                }
+                _ => return parse_err(self.line(), "'^ 2' or '* var' expected in quadratic term"),
+            };
+            if !coef.is_finite() {
+                return parse_err(line, "non-finite quadratic objective coefficient");
+            }
+            qterms.push((j1, j2, coef));
+        }
+        self.pos += 1; // consume ']'
+        // Optional `/ divisor` (standard CPLEX LP writes `] / 2` or `]/2`).
+        let mut divisor = 1.0;
+        if let Some(Tok::Name(s)) = self.peek().cloned()
+            && let Some(rest) = s.strip_prefix('/')
+        {
+            self.pos += 1;
+            let d = if rest.is_empty() {
+                self.number()?
+            } else {
+                match rest.parse::<f64>() {
+                    Ok(v) if v.is_finite() => v,
+                    _ => return parse_err(self.line(), format!("invalid quadratic divisor '{rest}'")),
+                }
+            };
+            if !d.is_finite() || d == 0.0 {
+                return parse_err(self.line(), "invalid quadratic divisor");
+            }
+            divisor = d;
+        }
+        for (j1, j2, c) in qterms {
+            let scaled = block_sign * c / divisor;
+            if !scaled.is_finite() {
+                return parse_err(open_line, "non-finite quadratic objective coefficient");
+            }
+            self.p.add_quad_term(Var(j1), Var(j2), scaled);
+        }
+        Ok(())
+    }
+
     fn objective(&mut self) -> Result<(), Error> {
         let line = self.line();
         if let Some(name) = self.label() {
             self.names.obj_name = Some(name);
         }
-        let (terms, constant) = self.expr()?;
-        if !constant.is_finite() {
-            return parse_err(line, "non-finite objective constant");
-        }
-        for (j, c) in terms {
-            if !c.is_finite() {
-                return parse_err(line, "non-finite objective coefficient");
+        let mut constant = 0.0;
+        loop {
+            let (terms, c_part) = self.expr()?;
+            constant += c_part;
+            if !constant.is_finite() {
+                return parse_err(line, "non-finite objective constant");
             }
-            self.p.cols[j].obj += c;
-            if !self.p.cols[j].obj.is_finite() {
-                return parse_err(line, "non-finite objective coefficient");
+            for (j, c) in terms {
+                if !c.is_finite() {
+                    return parse_err(line, "non-finite objective coefficient");
+                }
+                self.p.cols[j].obj += c;
+                if !self.p.cols[j].obj.is_finite() {
+                    return parse_err(line, "non-finite objective coefficient");
+                }
             }
+            // Check for an optional `[ ... ] / 2` quadratic block (possibly preceded by +/-).
+            let save = self.pos;
+            let mut block_sign = 1.0;
+            while let Some(t) = self.peek() {
+                match t {
+                    Tok::Plus => {}
+                    Tok::Minus => block_sign = -block_sign,
+                    _ => break,
+                }
+                self.pos += 1;
+            }
+            if matches!(self.peek(), Some(Tok::LBracket)) {
+                self.quad_block(block_sign)?;
+                continue;
+            }
+            self.pos = save;
+            break;
         }
         self.p.set_obj_offset(constant);
         Ok(())
@@ -343,6 +463,11 @@ impl Parser {
                 }
             };
             let (terms, constant) = self.expr()?;
+            if matches!(self.peek(), Some(Tok::LBracket))
+                || (matches!(self.peek(), Some(Tok::Plus | Tok::Minus)) && matches!(self.peek_at(1), Some(Tok::LBracket)))
+            {
+                return parse_err(self.line(), "quadratic constraints are not supported");
+            }
             if !constant.is_finite() {
                 return parse_err(line, "non-finite constraint constant");
             }
@@ -612,6 +737,27 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
     if p.obj_offset() != 0.0 {
         push_piece(&mut out, &mut line, &signed(p.obj_offset()));
     }
+    if p.has_quadratic() {
+        push_piece(&mut out, &mut line, "+ [");
+        for (k, &(i, j, q)) in p.quad.iter().enumerate() {
+            // Inside `[ ... ] / 2`: diagonal `q x_i ^ 2` contributes `0.5 * q * x_i^2`,
+            // off-diagonal `(2*q) x_i * x_j` contributes `q * x_i * x_j`.
+            let val = if i == j { q } else { 2.0 * q };
+            let sign = if val < 0.0 {
+                "- "
+            } else if k == 0 {
+                ""
+            } else {
+                "+ "
+            };
+            let mag = val.abs();
+            let coef_str = if mag == 1.0 { String::new() } else { format!("{} ", fmt_num(mag)) };
+            let piece =
+                if i == j { format!("{sign}{coef_str}{} ^ 2", cn[i]) } else { format!("{sign}{coef_str}{} * {}", cn[i], cn[j]) };
+            push_piece(&mut out, &mut line, &piece);
+        }
+        push_piece(&mut out, &mut line, "] / 2");
+    }
     out.push_str(&line);
     out.push_str("\n\nSubject To\n");
 
@@ -779,5 +925,31 @@ End
         assert!(parse("Minimize\n obj: x +\nEnd\n").is_err());
         assert!(parse("Subject To\n c: x <= 1\nEnd\n").is_err());
         assert!(parse("Minimize\n obj: x\nSubject To\n c: x 1\nEnd\n").is_err());
+        assert!(parse("Minimize\n obj: x\nSubject To\n c: [ x ^ 2 ] <= 1\nEnd\n").is_err());
+    }
+
+    #[test]
+    fn quadratic_objective_round_trip() {
+        // min 2 x - 3 y + 5 + 0.5 * (4 x^2 + 6 x y + 6 y x + 10 y^2)
+        //   = 2 x - 3 y + 5 + 2 x^2 + 6 x y + 5 y^2
+        let doc = "\
+Minimize
+ obj: 2 x - 3 y + 5 + [ 4 x ^ 2 + 12 x * y + 10 y ^ 2 ] / 2
+Subject To
+ c1: x + y >= 1
+End
+";
+        let m = parse(doc).unwrap();
+        assert!(m.has_quadratic());
+        let pt = [3.0, -2.0];
+        let expected = 2.0 * 3.0 - 3.0 * (-2.0) + 5.0 + 2.0 * 9.0 + 6.0 * 3.0 * (-2.0) + 5.0 * 4.0;
+        assert!((m.eval_objective(&pt) - expected).abs() < 1e-12);
+        let written = to_string(&m);
+        let m2 = parse(&written).unwrap_or_else(|e| panic!("{e}\n{written}"));
+        assert!((m2.eval_objective(&pt) - expected).abs() < 1e-12);
+        let h1: Vec<_> = m.hessian_entries().collect();
+        let h2: Vec<_> = m2.hessian_entries().collect();
+        assert_eq!(h1, h2);
+        assert!(matches!(m.solve(&crate::Options::default()), Err(crate::Error::Unsupported(_))));
     }
 }
