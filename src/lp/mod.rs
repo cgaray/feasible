@@ -15,6 +15,7 @@ mod primal;
 
 pub(crate) use data::LpData;
 pub(crate) use engine::{Engine, Stop};
+pub(crate) use ipm::amd::amd_abortable;
 pub(crate) use lu::LuFactor;
 pub(crate) use params::{LpParams, LpResult, LpStatus};
 

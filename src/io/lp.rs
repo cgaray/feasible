@@ -950,6 +950,9 @@ End
         let h1: Vec<_> = m.hessian_entries().collect();
         let h2: Vec<_> = m2.hessian_entries().collect();
         assert_eq!(h1, h2);
-        assert!(matches!(m.solve(&crate::Options::default()), Err(crate::Error::Unsupported(_))));
+        let opts = crate::Options::default();
+        let z1 = m.solve(&opts).unwrap().into_optimal().unwrap().objective();
+        let z2 = m2.solve(&opts).unwrap().into_optimal().unwrap().objective();
+        assert!((z1 - z2).abs() < 1e-6 * (1.0 + z1.abs()), "{z1} vs {z2}");
     }
 }

@@ -59,7 +59,7 @@ pub(crate) fn solve_problem(prob: &Problem, opts: &Options) -> Result<Outcome, E
 
 fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     if prob.has_quadratic() {
-        return Err(Error::Unsupported("quadratic objectives are not yet supported".into()));
+        return crate::qp::solve_qp(prob, opts);
     }
     // the relaxation of a MIP is an LP: without the integer flags, which
     // presolve would otherwise use to round bounds
