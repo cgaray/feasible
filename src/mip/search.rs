@@ -357,9 +357,14 @@ impl<'a> Worker<'a> {
                 } else {
                     0.0
                 };
-                let dist = if up { 1.0 - f } else { f };
-                if gains[k].is_finite() {
-                    self.record_pc(j, up, dist, gains[k]);
+            }
+            if gains[0].is_finite() || gains[1].is_finite() {
+                let mut pc = self.sh.pc.lock().unwrap();
+                if gains[0].is_finite() {
+                    pc.record(j, false, f, gains[0]);
+                }
+                if gains[1].is_finite() {
+                    pc.record(j, true, 1.0 - f, gains[1]);
                 }
             }
             // a direction that is infeasible or cut off can be excluded at once
@@ -783,6 +788,10 @@ impl<'a> Worker<'a> {
     }
 
     pub(super) fn push(&self, n: Node) {
+        if self.opts.internal.tree.is_none() && n.bound >= self.z_inc() - self.prune_tol() {
+            self.ev(Ev::PruneBound);
+            return;
+        }
         let mut p = self.sh.pool.lock().unwrap();
         p.push(n);
         #[cfg(test)]
@@ -1193,7 +1202,15 @@ impl<'a> Worker<'a> {
             return Ok(None);
         }
         let rc_fixed = (0..self.n).any(|k| lb[k] > self.lb0[k] || ub[k] < self.ub0[k]);
-        let (j, sb_gains, sb_decisions) = self.select_branch(&frac, x, lb, ub, &r.stat, z, &branch_path, rc_fixed)?;
+        if rc_fixed && !self.propagate(lb, ub) {
+            self.ev(Ev::PruneProp);
+            return Ok(None);
+        }
+        // If reduced-cost fixing + propagation already tightened some fractional
+        // variables, prefer branching on a variable that is still unfixed.
+        let unfixed_frac: Vec<usize> = frac.iter().copied().filter(|&k| lb[k] < ub[k]).collect();
+        let branch_cands = if unfixed_frac.is_empty() { &frac[..] } else { &unfixed_frac[..] };
+        let (j, sb_gains, sb_decisions) = self.select_branch(branch_cands, x, lb, ub, &r.stat, z, &branch_path, rc_fixed)?;
         if z >= self.z_inc() - self.prune_tol() {
             return Ok(None);
         }
@@ -1218,6 +1235,14 @@ impl<'a> Worker<'a> {
                     self.ev(Ev::NodeFixings);
                 }
             }
+        }
+        // When strong branching already proved both children infeasible/cut off
+        // (and we are not recording a VIPR proof tree), prune immediately.
+        let down_dead = sb_gains[0].is_infinite();
+        let up_dead = sb_gains[1].is_infinite();
+        if self.opts.internal.tree.is_none() && down_dead && up_dead {
+            self.ev(Ev::PruneBound);
+            return Ok(None);
         }
         self.ev(Ev::Branched);
         let v = x[j];
@@ -1258,9 +1283,12 @@ impl<'a> Worker<'a> {
         // ... or the branching that created this node did not move it
         let flat_parent = node.branch.is_some_and(|(_, _, _, parent)| r.obj - parent <= tiny);
         let plateau = flat_sb || flat_parent;
-        let gub =
-            if plateau && self.opts.internal.tree.is_none() { self.plateau_split(j, x, lb, ub, *GUB_BRANCHING) } else { None };
-        let (first, second) = match gub {
+        let gub = if plateau && !down_dead && !up_dead && self.opts.internal.tree.is_none() {
+            self.plateau_split(j, x, lb, ub, *GUB_BRANCHING)
+        } else {
+            None
+        };
+        let (first, second): (Node, Option<Node>) = match gub {
             Some((left, right)) => {
                 self.ev(Ev::GubBranched);
                 // each child sets one half of the row's free columns to zero
@@ -1280,14 +1308,23 @@ impl<'a> Worker<'a> {
                         ntight,
                     }
                 };
-                (side(&left), side(&right))
+                (side(&left), Some(side(&right)))
+            }
+            None if self.opts.internal.tree.is_none() && (down_dead || up_dead) => {
+                // Strong branching proved one child infeasible/cut off: emit only the live child.
+                let live = if down_dead {
+                    child((j, v.ceil(), f64::INFINITY), true, self.new_id())
+                } else {
+                    child((j, f64::NEG_INFINITY, v.floor()), false, self.new_id())
+                };
+                (live, None)
             }
             None => {
                 let ids = (self.new_id(), self.new_id());
                 self.record_split(TreeSplit { node: node.id, col: j, k: v.floor(), down: ids.0, up: ids.1 });
                 let down = child((j, f64::NEG_INFINITY, v.floor()), false, ids.0);
                 let up = child((j, v.ceil(), f64::INFINITY), true, ids.1);
-                if f > 0.5 { (up, down) } else { (down, up) }
+                if f > 0.5 { (up, Some(down)) } else { (down, Some(up)) }
             }
         };
         if self.opts.verbose && nodes.is_multiple_of(1000) {
@@ -1311,15 +1348,21 @@ impl<'a> Worker<'a> {
         Ok(match self.opts.node_selection {
             NodeSelection::BestBound => {
                 self.push(first);
-                self.push(second);
+                if let Some(sec) = second {
+                    self.push(sec);
+                }
                 None
             }
             NodeSelection::DepthFirst => {
-                self.push(second);
+                if let Some(sec) = second {
+                    self.push(sec);
+                }
                 Some(first)
             }
             NodeSelection::Hybrid => {
-                self.push(second);
+                if let Some(sec) = second {
+                    self.push(sec);
+                }
                 let q = *PLUNGE_Q;
                 let zi = self.z_inc();
                 if q.is_finite() && zi.is_finite() {
