@@ -523,6 +523,8 @@ fn root_cuts(
     let m0 = model.num_constrs();
     let n = model.num_vars();
     let mut cuts: Vec<self::cuts::Cut> = Vec::new();
+    let mut cut_age: Vec<u8> = Vec::new();
+    let mut purged_pool: Vec<self::cuts::Cut> = Vec::new();
     let append_cuts = |w: &mut Problem, added: &[self::cuts::Cut]| {
         for cut in added {
             let mut e = crate::LinExpr::new();
@@ -693,13 +695,63 @@ fn root_cuts(
         if opts.verbose {
             eprintln!("cuts round {round}: bound {obj:+.10e}, +{} cuts (lp {lp_time:.1?}, sep {sep_time:.1?})", new.len());
         }
-        let mut nb = res.stat[..m].to_vec();
+        // Age and purge cuts that have been basic (inactive) for 3 consecutive
+        // root LP rounds so the LP and `work` stay compact across rounds; purged
+        // cuts are moved to `purged_pool` for post-root propagation/pooling.
+        let n_active = cuts.len();
+        for k in 0..n_active {
+            if res.stat[m0 + k] == St::Basic {
+                cut_age[k] = cut_age[k].saturating_add(1);
+            } else {
+                cut_age[k] = 0;
+            }
+        }
+        let any_purge = cut_age.iter().any(|&a| a >= 3);
+        let mut nb = Vec::with_capacity(m + new.len() + n);
+        nb.extend_from_slice(&res.stat[..m0]);
+        if any_purge {
+            let mut next_cuts = Vec::with_capacity(n_active);
+            let mut next_scaled = Vec::with_capacity(n_active);
+            let mut next_age = Vec::with_capacity(n_active);
+            let mut next_w = prev_weights.as_ref().map(|w| {
+                let mut v = Vec::with_capacity(w.len() + new.len());
+                v.extend_from_slice(&w[..m0]);
+                v
+            });
+            for (k, ((cut, sc), age)) in cuts.into_iter().zip(scaled_cuts).zip(cut_age).enumerate() {
+                if age >= 3 {
+                    purged_pool.push(cut);
+                } else {
+                    nb.push(res.stat[m0 + k]);
+                    if let (Some(nw), Some(pw)) = (next_w.as_mut(), prev_weights.as_ref()) {
+                        nw.push(pw[m0 + k]);
+                    }
+                    next_cuts.push(cut);
+                    next_scaled.push(sc);
+                    next_age.push(age);
+                }
+            }
+            cuts = next_cuts;
+            scaled_cuts = next_scaled;
+            cut_age = next_age;
+            if let (Some(mut nw), Some(pw)) = (next_w, prev_weights.as_ref()) {
+                nw.extend(std::iter::repeat_n(1.0, new.len()));
+                nw.extend_from_slice(&pw[m..]);
+                prev_weights = Some(nw);
+            }
+            let mut kept_stat = nb.clone();
+            kept_stat.extend_from_slice(&res.stat[m..]);
+            final_res = Some((kept_stat, m0 + cuts.len(), ()));
+            work = build(&cuts);
+        } else {
+            nb.extend_from_slice(&res.stat[m0..m]);
+            if let Some(w) = prev_weights.as_mut() {
+                w.splice(m..m, std::iter::repeat_n(1.0, new.len()));
+            }
+        }
         nb.extend(std::iter::repeat_n(St::Basic, new.len()));
         nb.extend_from_slice(&res.stat[m..]);
         basis = Some(nb);
-        if let Some(w) = prev_weights.as_mut() {
-            w.splice(m..m, std::iter::repeat_n(1.0, new.len()));
-        }
         for cut in &new {
             let mut idx = Vec::with_capacity(cut.coefs.len());
             let mut val = Vec::with_capacity(cut.coefs.len());
@@ -717,6 +769,7 @@ fn root_cuts(
             scaled_cuts.push((idx, val, cut.rhs * scale));
         }
         append_cuts(&mut work, &new);
+        cut_age.extend(std::iter::repeat_n(0u8, new.len()));
         cuts.extend(new);
     }
     // Keep only the cuts that are tight (non-basic) at the final root LP;
@@ -732,7 +785,8 @@ fn root_cuts(
         return Ok(None);
     }
     let kept: Vec<self::cuts::Cut> = tight.iter().map(|&k| cuts[k].clone()).collect();
-    let pool: Vec<self::cuts::Cut> = (0..ncut_rows).filter(|&k| stat[m0 + k] == St::Basic).map(|k| cuts[k].clone()).collect();
+    let mut pool: Vec<self::cuts::Cut> = (0..ncut_rows).filter(|&k| stat[m0 + k] == St::Basic).map(|k| cuts[k].clone()).collect();
+    pool.extend(purged_pool);
     let mut nb = stat[..m0].to_vec();
     nb.extend(tight.iter().map(|&k| stat[m0 + k]));
     nb.extend_from_slice(&stat[m..]);
