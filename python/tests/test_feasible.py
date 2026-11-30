@@ -142,3 +142,47 @@ def test_scipy_sparse_if_installed():
     x = m2.add_var(lb=0.0, obj=1.0)
     with pytest.raises(TypeError):
         bool(x <= 1.0)
+
+
+def test_convex_qp_and_scipy_hessian():
+    # min 0.5*(x^2 + y^2) s.t. x + y = 2  =>  x = y = 1, obj = 1
+    m = feasible.Model("minimize")
+    x = m.add_var(lb=-math.inf, ub=math.inf, obj=0.0)
+    y = m.add_var(lb=-math.inf, ub=math.inf, obj=0.0)
+    m.add_quad_term(x, x, 0.5)
+    m.add_quad_term(y, y, 0.5)
+    m.add_constr(x + y == 2.0)
+    assert m.has_quadratic
+    res = m.solve()
+    assert res.is_optimal
+    assert res.objective == pytest.approx(1.0, abs=1e-6)
+    assert res.value(x.index) == pytest.approx(1.0, abs=1e-6)
+    assert res.value(y.index) == pytest.approx(1.0, abs=1e-6)
+
+    # Non-convex QP rejected cleanly
+    nc = feasible.Model("minimize")
+    u = nc.add_var(lb=0.0, ub=5.0)
+    v = nc.add_var(lb=0.0, ub=5.0)
+    nc.add_hessian_entry(u, u, 1.0)
+    nc.add_hessian_entry(v, v, 1.0)
+    nc.add_hessian_entry(u, v, 2.0)
+    with pytest.raises(RuntimeError):
+        nc.solve()
+
+    # SciPy sparse Hessian Q
+    sp = pytest.importorskip("scipy.sparse")
+    Q = sp.csc_matrix([[2.0, 1.0], [1.0, 4.0]])
+    A = sp.csc_matrix([[1.0, 1.0]])
+    mq = feasible.Model.from_scipy(
+        "minimize",
+        c=[-4.0, -2.0],
+        A=A,
+        row_lb=[1.0],
+        row_ub=[4.0],
+        lb=[0.0, 0.0],
+        ub=[10.0, 10.0],
+        Q=Q,
+    )
+    res_q = mq.solve()
+    assert res_q.is_optimal
+    assert res_q.objective < 0.0
