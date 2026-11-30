@@ -125,13 +125,14 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
 `python3 -I bench/run.py --set lp|mip`) for the 93 Netlib LPs and 20 easy
 MIPLIB 2017 instances, checked against known optima.
 
-Status (Apple Silicon `arm64`, wall time incl. process start, default all-core settings, 2026-11-22):
+Status (Apple Silicon `arm64`, wall time incl. process start, default all-core settings, 2026-11-29):
 
 | set | solved | wrong | SGM |
 |---|---|---|---|
-| Netlib LP (93, 15 s) | **93/93** | 0 | **0.049 s** |
-| MIPLIB 2017 subset (20, 30 s) | **19/20** | 0 | **1.86 s** |
-| MIPLIB 2017 holdout (30, 15 s) | **5 opt + 1 INF** | 0 | **13.15 s** |
+| Netlib LP (93, 15 s) | **93/93** | 0 | **0.045 s** |
+| LP-large (29, 60 s) | **28/29** | 0 | **2.11 s** |
+| MIPLIB 2017 subset (20, 30 s) | **19/20** | 0 | **1.91 s** |
+| MIPLIB 2017 holdout (30, 15 s) | **3 opt + 1 INF** | 0 | **13.74 s** |
 
 `bench/run.py --seeds K` repeats the runs with different random seeds to show
 run-to-run variability.
