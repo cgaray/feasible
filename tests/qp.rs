@@ -47,22 +47,24 @@ fn check_qp_kkt(model: &Model, sol: &feasible::Solution, tol: f64) {
     }
 
     // Dual feasibility & complementary slackness.
-    let sign_ok = |val: f64, l: f64, u: f64, d: f64, what: String| {
+    let sign_ok = |val: f64, l: f64, u: f64, d: f64, scale: f64, what: String| {
         let d = sgn * d;
         let at_l = l.is_finite() && (val - l).abs() <= tol * 10.0 * (1.0 + l.abs());
         let at_u = u.is_finite() && (val - u).abs() <= tol * 10.0 * (1.0 + u.abs());
+        let dtol = tol * 100.0 * (1.0 + scale);
         let ok = match (at_l, at_u) {
             (true, true) => true,
-            (true, false) => d >= -tol * 100.0,
-            (false, true) => d <= tol * 100.0,
-            (false, false) => d.abs() <= tol * 100.0,
+            (true, false) => d >= -dtol,
+            (false, true) => d <= dtol,
+            (false, false) => d.abs() <= dtol,
         };
-        assert!(ok, "{what}: value {val} in [{l},{u}] with dual/rc {d}");
+        assert!(ok, "{what}: value {val} in [{l},{u}] with dual/rc {d} (scale {scale})");
     };
 
+    let y_scale = model.constrs().map(|c| sol.dual(c).unwrap().abs()).fold(0.0f64, f64::max);
     for c in model.constrs() {
         let (l, u) = model.constr_bounds(c);
-        sign_ok(act[c.index()], l, u, sol.dual(c).unwrap(), format!("row {}", c.index()));
+        sign_ok(act[c.index()], l, u, sol.dual(c).unwrap(), y_scale, format!("row {}", c.index()));
     }
 
     // Gradient g = c + Q x.
@@ -73,6 +75,7 @@ fn check_qp_kkt(model: &Model, sol: &feasible::Solution, tol: f64) {
             grad[v.index()] += q * x[u.index()];
         }
     }
+    let g_scale = grad.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
     for v in model.vars() {
         let (l, u) = model.bounds(v);
         let mut d = grad[v.index()];
@@ -81,7 +84,7 @@ fn check_qp_kkt(model: &Model, sol: &feasible::Solution, tol: f64) {
         }
         let rc = sol.reduced_cost(v).unwrap();
         assert!((d - rc).abs() <= tol * 10.0 * (1.0 + d.abs()), "stationarity mismatch for {v:?}: {d} vs {rc}");
-        sign_ok(sol[v], l, u, rc, format!("var {}", v.index()));
+        sign_ok(sol[v], l, u, rc, g_scale, format!("var {}", v.index()));
     }
 }
 
@@ -298,4 +301,120 @@ fn lp_and_mps_qp_round_trip_solves_identically() {
         check_qp_kkt(&m_mps, &sol_mps, 1e-5);
         assert!((base.objective() - sol_mps.objective()).abs() < 1e-6);
     }
+}
+
+#[test]
+fn ill_scaled_qps_satisfy_kkt() {
+    // 40 convex QPs with columns, rows, and Hessian scaled across 10^-5..10^5
+    // to exercise Ruiz power-of-two equilibration and Gondzio correctors.
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let opts = Options::default();
+    for trial in 0..40 {
+        let mut m = Model::new(Sense::Minimize);
+        let n = rng.int(4, 10) as usize;
+        let n_rows = rng.int(2, 6) as usize;
+        let col_scale: Vec<f64> = (0..n).map(|_| 10.0_f64.powi(rng.int(-4, 4) as i32)).collect();
+        let x0: Vec<f64> = (0..n).map(|j| (rng.int(1, 3) as f64) * col_scale[j]).collect();
+        let vars: Vec<Var> = (0..n)
+            .map(|j| {
+                let c = (rng.int(-5, 5) as f64) / col_scale[j];
+                m.add_var((0.0, 5.0 * col_scale[j]), c)
+            })
+            .collect();
+        let r = rng.int(2, n as i64) as usize;
+        let mut bmat = vec![vec![0.0; n]; r];
+        for row in &mut bmat {
+            for j in 0..n {
+                if rng.chance(0.45) {
+                    row[j] = (rng.int(-3, 3) as f64) / col_scale[j];
+                }
+            }
+        }
+        let obj_mult = 10.0_f64.powi(rng.int(-3, 3) as i32);
+        for i in 0..n {
+            for j in i..n {
+                let mut qij: f64 = bmat.iter().map(|row| row[i] * row[j]).sum();
+                if i == j {
+                    qij += 0.5 / (col_scale[i] * col_scale[i]);
+                }
+                if qij.abs() > 0.0 {
+                    m.add_hessian_entry(vars[i], vars[j], obj_mult * qij);
+                }
+            }
+        }
+        for _ in 0..n_rows {
+            let row_scale = 10.0_f64.powi(rng.int(-4, 4) as i32);
+            let mut e = LinExpr::new();
+            let mut ax0 = 0.0;
+            for j in 0..n {
+                if rng.chance(0.5) {
+                    let a = (rng.int(-3, 3) as f64) * row_scale / col_scale[j];
+                    if a != 0.0 {
+                        e.add_term(vars[j], a);
+                        ax0 += a * x0[j];
+                    }
+                }
+            }
+            if e.terms().is_empty() {
+                continue;
+            }
+            match rng.int(0, 2) {
+                0 => m.add_constr(e, ..=ax0 + row_scale),
+                1 => m.add_constr(e, ax0 - row_scale..),
+                _ => m.add_constr(e, ax0),
+            };
+        }
+        let sol = m
+            .solve(&opts)
+            .unwrap_or_else(|e| panic!("ill-scaled trial {trial} failed: {e}"))
+            .into_optimal()
+            .unwrap_or_else(|| panic!("ill-scaled trial {trial}: expected Optimal"));
+        check_qp_kkt(&m, &sol, 1e-3);
+    }
+}
+
+#[test]
+fn large_sparse_factor_model_qp() {
+    // Portfolio-style sparse factor-model QP: 150 assets + 10 factors,
+    // budget sum(x) = 1, sector caps, diagonal idiosyncratic + factor risk.
+    let mut rng = Rng(0x5eed_1234_5678_9abc);
+    let mut m = Model::new(Sense::Minimize);
+    let n_assets = 150;
+    let n_factors = 10;
+    let x: Vec<Var> = (0..n_assets).map(|_| m.add_var(0.0..=0.05, -(rng.int(1, 20) as f64) / 100.0)).collect();
+    let f: Vec<Var> = (0..n_factors).map(|_| m.add_var(.., 0.0)).collect();
+
+    // Idiosyncratic diagonal variance + factor variance.
+    for &xj in &x {
+        m.add_quad_term(xj, xj, 0.5 + (rng.int(1, 10) as f64) / 10.0);
+    }
+    for &fk in &f {
+        m.add_quad_term(fk, fk, 1.0);
+    }
+    // Budget constraint sum x_j = 1.
+    let mut budget = LinExpr::new();
+    for &xj in &x {
+        budget.add_term(xj, 1.0);
+    }
+    m.add_constr(budget, 1.0);
+    // Factor definitions: f_k - sum_j B_{kj} x_j = 0.
+    for &fk in &f {
+        let mut e = LinExpr::from(fk);
+        for &xj in &x {
+            if rng.chance(0.2) {
+                e.add_term(xj, -(rng.int(-3, 3) as f64) / 10.0);
+            }
+        }
+        m.add_constr(e, 0.0);
+    }
+    // 5 sector caps <= 0.35.
+    for sec in 0..5 {
+        let mut e = LinExpr::new();
+        for &xj in &x[sec * 30..(sec + 1) * 30] {
+            e.add_term(xj, 1.0);
+        }
+        m.add_constr(e, ..=0.35);
+    }
+    let sol = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    check_qp_kkt(&m, &sol, 1e-4);
 }
