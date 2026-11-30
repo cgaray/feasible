@@ -47,6 +47,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked --features exact --bin feasible --target ${{ matrix.target }}
       - name: Smoke test
         shell: bash

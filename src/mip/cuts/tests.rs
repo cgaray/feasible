@@ -356,25 +356,264 @@ pub(crate) fn assert_valid(model: &Problem, cut: &Cut, what: &str) {
     }
 }
 
+/// Check a batch of cuts against every feasible point of `model` in a single
+/// enumeration of the integer columns.
+fn assert_all_valid(model: &Problem, cuts: &[(Cut, String)]) {
+    if cuts.is_empty() {
+        return;
+    }
+    let n = model.num_vars();
+    let m = model.rows.len();
+    let ints: Vec<usize> = (0..n).filter(|&j| model.cols[j].integer).collect();
+    if ints.iter().any(|&j| model.cols[j].lb > model.cols[j].ub) {
+        return;
+    }
+    let cont = ints.len() < n;
+    let mut x: Vec<f64> = ints.iter().map(|&j| model.cols[j].lb).collect();
+
+    if !cont {
+        let mut act = vec![0.0; m];
+        let mut xf = vec![0.0; n];
+        loop {
+            act.fill(0.0);
+            for (k, &j) in ints.iter().enumerate() {
+                let v = x[k];
+                xf[j] = v;
+                if v != 0.0 {
+                    for &(i, a) in &model.cols[j].coefs {
+                        act[i] += a * v;
+                    }
+                }
+            }
+            if model.rows.iter().zip(&act).all(|(r, &a)| a >= r.lb - 1e-9 && a <= r.ub + 1e-9) {
+                for (cut, what) in cuts {
+                    let l: f64 = cut.coefs.iter().map(|&(j, c)| c * xf[j]).sum();
+                    assert!(l >= cut.rhs - 1e-6 * (1.0 + cut.rhs.abs()), "{what}: invalid cut {cut:?} at {x:?}: lhs {l}");
+                }
+            }
+            let mut k = 0;
+            loop {
+                if k == ints.len() {
+                    return;
+                }
+                if x[k] < model.cols[ints[k]].ub {
+                    x[k] += 1.0;
+                    break;
+                }
+                x[k] = model.cols[ints[k]].lb;
+                k += 1;
+            }
+        }
+    }
+
+    // Mixed-integer model: pre-identify rows with no continuous columns so we
+    // can skip obviously infeasible integer assignments without an LP solve,
+    // and separate pure-integer cuts (constant over continuous columns) from
+    // cuts that depend on continuous columns.
+    let mut row_has_cont = vec![false; m];
+    for col in &model.cols {
+        if !col.integer {
+            for &(i, a) in &col.coefs {
+                if a != 0.0 {
+                    row_has_cont[i] = true;
+                }
+            }
+        }
+    }
+    let pure_int_rows: Vec<usize> = (0..m).filter(|&i| !row_has_cont[i]).collect();
+    let mut pure_cuts: Vec<usize> = Vec::new();
+    let mut mixed_cuts: Vec<usize> = Vec::new();
+    for (idx, (cut, _)) in cuts.iter().enumerate() {
+        if cut.coefs.iter().all(|&(j, _)| model.cols[j].integer) {
+            pure_cuts.push(idx);
+        } else {
+            mixed_cuts.push(idx);
+        }
+    }
+    let mut fixed = model.clone();
+    fixed.set_sense(Sense::Minimize);
+    for &j in &ints {
+        fixed.cols[j].integer = false;
+    }
+    let opts = Options { presolve: false, ..Options::default() };
+    let mut act = vec![0.0; m];
+    let mut xf = vec![0.0; n];
+    loop {
+        for (k, &j) in ints.iter().enumerate() {
+            xf[j] = x[k];
+        }
+        let mut int_rows_ok = true;
+        if !pure_int_rows.is_empty() {
+            act.fill(0.0);
+            for (k, &j) in ints.iter().enumerate() {
+                let v = x[k];
+                if v != 0.0 {
+                    for &(i, a) in &model.cols[j].coefs {
+                        if !row_has_cont[i] {
+                            act[i] += a * v;
+                        }
+                    }
+                }
+            }
+            int_rows_ok = pure_int_rows.iter().all(|&i| {
+                let r = &model.rows[i];
+                act[i] >= r.lb - 1e-9 && act[i] <= r.ub + 1e-9
+            });
+        }
+        if int_rows_ok {
+            for (k, &j) in ints.iter().enumerate() {
+                fixed.set_bounds(Var(j), (x[k], x[k]));
+            }
+            let mut feasible = true;
+            if let Some(&first_idx) = mixed_cuts.first() {
+                for &idx in &mixed_cuts {
+                    let (cut, what) = &cuts[idx];
+                    for c in &mut fixed.cols {
+                        c.obj = 0.0;
+                    }
+                    for &(j, c) in &cut.coefs {
+                        fixed.cols[j].obj += c;
+                    }
+                    match crate::solve::solve_problem(&fixed, &opts).unwrap() {
+                        Outcome::Optimal(s) => {
+                            let l = s.objective();
+                            assert!(l >= cut.rhs - 1e-6 * (1.0 + cut.rhs.abs()), "{what}: invalid cut {cut:?} at {x:?}: lhs {l}");
+                        }
+                        Outcome::Infeasible => {
+                            feasible = false;
+                            if idx == first_idx {
+                                break;
+                            }
+                        }
+                        o => panic!("{what}: unexpected {o:?}"),
+                    }
+                }
+            } else {
+                for c in &mut fixed.cols {
+                    c.obj = 0.0;
+                }
+                match crate::solve::solve_problem(&fixed, &opts).unwrap() {
+                    Outcome::Optimal(_) => {}
+                    Outcome::Infeasible => feasible = false,
+                    o => panic!("unexpected {o:?}"),
+                }
+            }
+            if feasible {
+                for &idx in &pure_cuts {
+                    let (cut, what) = &cuts[idx];
+                    let l: f64 = cut.coefs.iter().map(|&(j, c)| c * xf[j]).sum();
+                    assert!(l >= cut.rhs - 1e-6 * (1.0 + cut.rhs.abs()), "{what}: invalid cut {cut:?} at {x:?}: lhs {l}");
+                }
+            }
+        }
+        let mut k = 0;
+        loop {
+            if k == ints.len() {
+                return;
+            }
+            if x[k] < model.cols[ints[k]].ub {
+                x[k] += 1.0;
+                break;
+            }
+            x[k] = model.cols[ints[k]].lb;
+            k += 1;
+        }
+    }
+}
+
 /// Optimum and an optimal point by enumerating the integer columns (LP
 /// over the continuous ones).
 pub(crate) fn brute_force(model: &Problem) -> Option<(f64, Vec<f64>)> {
     let n = model.num_vars();
+    let m = model.rows.len();
     let ints: Vec<usize> = (0..n).filter(|&j| model.cols[j].integer).collect();
+    if ints.iter().any(|&j| model.cols[j].lb > model.cols[j].ub) {
+        return None;
+    }
     let max = model.sense == Sense::Maximize;
     let mut x: Vec<f64> = ints.iter().map(|&j| model.cols[j].lb).collect();
     let mut best: Option<(f64, Vec<f64>)> = None;
-    loop {
-        let mut fixed = model.clone();
-        for (k, &j) in ints.iter().enumerate() {
-            fixed.set_bounds(Var(j), (x[k], x[k]));
-            fixed.cols[j].integer = false;
+
+    if ints.len() == n {
+        let mut act = vec![0.0; m];
+        let mut xf = vec![0.0; n];
+        loop {
+            act.fill(0.0);
+            for (k, &j) in ints.iter().enumerate() {
+                let v = x[k];
+                xf[j] = v;
+                if v != 0.0 {
+                    for &(i, a) in &model.cols[j].coefs {
+                        act[i] += a * v;
+                    }
+                }
+            }
+            if model.rows.iter().zip(&act).all(|(r, &a)| a >= r.lb - 1e-9 && a <= r.ub + 1e-9) {
+                let z = model.obj_offset + model.cols.iter().enumerate().map(|(j, c)| c.obj * xf[j]).sum::<f64>();
+                if best.as_ref().is_none_or(|(b, _)| if max { z > *b } else { z < *b }) {
+                    best = Some((z, xf.clone()));
+                }
+            }
+            let mut k = 0;
+            loop {
+                if k == ints.len() {
+                    return best;
+                }
+                if x[k] < model.cols[ints[k]].ub {
+                    x[k] += 1.0;
+                    break;
+                }
+                x[k] = model.cols[ints[k]].lb;
+                k += 1;
+            }
         }
-        let opts = Options { presolve: false, ..Options::default() };
-        if let Outcome::Optimal(s) = crate::solve::solve_problem(&fixed, &opts).unwrap() {
-            let z = s.objective();
-            if best.as_ref().is_none_or(|(b, _)| if max { z > *b } else { z < *b }) {
-                best = Some((z, s.x.clone()));
+    }
+
+    let mut row_has_cont = vec![false; m];
+    for col in &model.cols {
+        if !col.integer {
+            for &(i, a) in &col.coefs {
+                if a != 0.0 {
+                    row_has_cont[i] = true;
+                }
+            }
+        }
+    }
+    let pure_int_rows: Vec<usize> = (0..m).filter(|&i| !row_has_cont[i]).collect();
+    let mut fixed = model.clone();
+    for &j in &ints {
+        fixed.cols[j].integer = false;
+    }
+    let opts = Options { presolve: false, ..Options::default() };
+    let mut act = vec![0.0; m];
+    loop {
+        let mut int_rows_ok = true;
+        if !pure_int_rows.is_empty() {
+            act.fill(0.0);
+            for (k, &j) in ints.iter().enumerate() {
+                let v = x[k];
+                if v != 0.0 {
+                    for &(i, a) in &model.cols[j].coefs {
+                        if !row_has_cont[i] {
+                            act[i] += a * v;
+                        }
+                    }
+                }
+            }
+            int_rows_ok = pure_int_rows.iter().all(|&i| {
+                let r = &model.rows[i];
+                act[i] >= r.lb - 1e-9 && act[i] <= r.ub + 1e-9
+            });
+        }
+        if int_rows_ok {
+            for (k, &j) in ints.iter().enumerate() {
+                fixed.set_bounds(Var(j), (x[k], x[k]));
+            }
+            if let Outcome::Optimal(s) = crate::solve::solve_problem(&fixed, &opts).unwrap() {
+                let z = s.objective();
+                if best.as_ref().is_none_or(|(b, _)| if max { z > *b } else { z < *b }) {
+                    best = Some((z, s.x.clone()));
+                }
             }
         }
         let mut k = 0;
@@ -421,47 +660,49 @@ fn separated_cuts_are_valid() {
         let net = FlowNetwork::from_model(&model, &lb, &ub);
         let multi = MultiNetwork::from_model(&model, &lb);
         let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
+        let mut cuts: Vec<(Cut, String)> = Vec::new();
         for x in lp_points(&model, &mut rng) {
             for cut in knapsack_cover_cuts(&model, model.num_constrs(), &x, &lb, &ub, 50) {
                 assert!(cut.coefs.iter().map(|&(j, c)| c * x[j]).sum::<f64>() < cut.rhs);
-                assert_valid(&model, &cut, &format!("cover trial {trial}"));
+                cuts.push((cut, format!("cover trial {trial}")));
                 counts[0] += 1;
             }
             for cut in mir_cuts(&model, &x, &lb, &ub, 50) {
-                assert_valid(&model, &cut, &format!("mir trial {trial}"));
+                cuts.push((cut, format!("mir trial {trial}")));
                 counts[1] += 1;
             }
             for cut in ct.clique_cuts(&x, 50) {
-                assert_valid(&model, &cut, &format!("clique trial {trial}"));
+                cuts.push((cut, format!("clique trial {trial}")));
                 counts[2] += 1;
             }
             for cut in zerohalf_cuts(&model, model.num_constrs(), &x, &lb, &ub, 50) {
-                assert_valid(&model, &cut, &format!("zerohalf trial {trial}"));
+                cuts.push((cut, format!("zerohalf trial {trial}")));
                 counts[3] += 1;
             }
             for cut in mixed_cover_cuts(&model, model.num_constrs(), &x, &lb, &ub, 50) {
-                assert_valid(&model, &cut, &format!("mixed cover trial {trial}"));
+                cuts.push((cut, format!("mixed cover trial {trial}")));
                 counts[6] += 1;
             }
             for cut in flow_cover_cuts(&model, model.num_constrs(), &x, &lb, &ub, 50) {
-                assert_valid(&model, &cut, &format!("flow cover trial {trial}"));
+                cuts.push((cut, format!("flow cover trial {trial}")));
                 counts[7] += 1;
             }
             if let Some(mn) = &multi {
                 for cut in cutset_mir_cuts(mn, &x, &lb, &ub, &is_int, 8) {
-                    assert_valid(&model, &cut, &format!("cutset trial {trial}"));
+                    cuts.push((cut, format!("cutset trial {trial}")));
                     counts[5] += 1;
                 }
             }
             if let Some(net) = &net {
                 for round in 0..2 {
                     for cut in dicut_cuts(net, &x, round, 50) {
-                        assert_valid(&model, &cut, &format!("dicut trial {trial}"));
+                        cuts.push((cut, format!("dicut trial {trial}")));
                         counts[4] += 1;
                     }
                 }
             }
         }
+        assert_all_valid(&model, &cuts);
     }
     eprintln!("cuts checked per family (cover, mir, clique, zerohalf, dicut, cutset, mixed cover, flow cover): {counts:?}");
     // the generators must actually exercise every family

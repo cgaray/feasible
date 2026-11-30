@@ -82,6 +82,11 @@ fn random_certificates_pass_the_checker() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut rng = Rng(0x5eed_cafe_f00d_d00d);
     let (mut optimal, mut infeasible, mut through_row, mut general) = (0, 0, 0, 0);
+    // Batch all valid and strengthened-claim checks into one python3 process
+    // to avoid ~200 interpreter startups while still running tools/vipr_check.py
+    // on every single certificate.
+    let mut manifest = String::new();
+    let mut models: Vec<(usize, String)> = Vec::new();
     for trial in 0..120 {
         let model = random_model(&mut rng);
         let path = dir.join(format!("t{trial}.vipr"));
@@ -96,20 +101,19 @@ fn random_certificates_pass_the_checker() {
             Outcome::Infeasible => infeasible += 1,
             _ => unreachable!(),
         }
+        let text = std::fs::read_to_string(&path).unwrap();
         // a cut certified on a split over several columns (MIR)
-        general += usize::from(std::fs::read_to_string(&path).unwrap().lines().any(|l| {
+        general += usize::from(text.lines().any(|l| {
             let t: Vec<&str> = l.split_whitespace().collect();
             t.len() > 4
                 && t[0].starts_with('s')
                 && t[0][1..].parse::<usize>().is_ok()
                 && t[3].parse::<usize>().is_ok_and(|k| k > 1)
         }));
-        let out = Command::new("python3").arg("tools/vipr_check.py").arg(&path).output().unwrap();
-        let msg = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "trial {trial}: {msg}\n{}", feasible::io::lp::to_string(&model));
+        manifest.push_str(&format!("valid\t{trial}\t{}\n", path.display()));
+        models.push((trial, feasible::io::lp::to_string(&model)));
         // a claim one unit stronger than proven must be rejected
         if let Outcome::Optimal(_) = outcome {
-            let text = std::fs::read_to_string(&path).unwrap();
             // rounding through the equality that defines the objective
             through_row += usize::from(text.contains("{ rnd 2 "));
             let line = text.lines().find(|l| l.starts_with("RTP range")).unwrap().to_string();
@@ -125,9 +129,44 @@ fn random_certificates_pass_the_checker() {
             };
             let bad = dir.join(format!("t{trial}-bad.vipr"));
             std::fs::write(&bad, text.replace(&line, &bad_line)).unwrap();
-            let out = Command::new("python3").arg("tools/vipr_check.py").arg(&bad).output().unwrap();
-            assert!(!out.status.success(), "trial {trial}: a stronger claim passed: {}", String::from_utf8_lossy(&out.stdout));
+            manifest.push_str(&format!("invalid\t{trial}\t{}\n", bad.display()));
         }
+    }
+    let manifest_path = dir.join("manifest.tsv");
+    std::fs::write(&manifest_path, &manifest).unwrap();
+    let py = r#"
+import sys
+sys.path.insert(0, "tools")
+import vipr_check
+
+with open(sys.argv[1]) as mf:
+    for raw in mf:
+        kind, trial, path = raw.rstrip("\n").split("\t", 2)
+        try:
+            with open(path) as f:
+                vipr_check.check(f)
+            ok, msg = True, "VALID"
+        except (vipr_check.Invalid, ValueError, ZeroDivisionError) as e:
+            ok, msg = False, f"INVALID: {e}"
+        if kind == "valid" and not ok:
+            print(f"FAIL\tvalid\t{trial}\t{msg}")
+            sys.exit(1)
+        if kind == "invalid" and ok:
+            print(f"FAIL\tinvalid\t{trial}\tstronger claim passed")
+            sys.exit(1)
+"#;
+    let out = Command::new("python3").arg("-c").arg(py).arg(&manifest_path).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        let lp = stdout
+            .strip_prefix("FAIL\t")
+            .and_then(|s| s.split('\t').nth(1))
+            .and_then(|t| t.parse::<usize>().ok())
+            .and_then(|t| models.iter().find(|&&(id, _)| id == t))
+            .map(|(_, lp)| lp.as_str())
+            .unwrap_or("");
+        panic!("vipr_check failed:\n{stdout}{stderr}\n{lp}");
     }
     std::fs::remove_dir_all(&dir).ok();
     eprintln!(
