@@ -287,6 +287,13 @@ pub(crate) fn run(
     let mut dzu_aff = vec![0.0; n];
     let mut dzl = vec![0.0; n];
     let mut dzu = vec![0.0; n];
+    let mut dx_cur = vec![0.0; n];
+    let mut dy_cur = vec![0.0; m];
+    let mut dzl_try = vec![0.0; n];
+    let mut dzu_try = vec![0.0; n];
+    let mut dx_try = vec![0.0; n];
+    let mut corr_l = vec![0.0; n];
+    let mut corr_u = vec![0.0; n];
 
     let max_it = iter_limit.map_or(MAX_ITER, |l| (l as usize).min(MAX_ITER));
     let mut it = 0usize;
@@ -354,23 +361,24 @@ pub(crate) fn run(
         let p_rel = p_res / (1.0 + b_norm + x_norm);
         let d_rel = d_res / (1.0 + c_norm + q_norm + y_norm);
         let gap_rel = (pobj - dobj).abs() / (1.0 + pobj.abs() + dobj.abs());
+        let mu_rel = mu / (1.0 + c_norm + q_norm);
 
         if verbose && it.is_multiple_of(10) {
             eprintln!("qp-ipm {it:>3}: pobj={pobj:+.8e} dobj={dobj:+.8e} p_rel={p_rel:.2e} d_rel={d_rel:.2e} mu={mu:.2e}");
         }
 
-        if p_rel <= TOL_FEAS && d_rel <= TOL_FEAS && (gap_rel <= TOL_GAP || mu <= TOL_GAP) {
+        if p_rel <= TOL_FEAS && d_rel <= TOL_FEAS && gap_rel <= TOL_GAP && mu_rel <= TOL_GAP {
             return QpResult { status: QpStatus::Optimal, x, y, iterations: it as u64 };
         }
 
         // Unboundedness / infeasibility detection on diverging iterates.
-        if it >= 10 {
-            if x_norm > 1e12 && p_rel < 1e-4 && pobj < -1e10 * (1.0 + c_norm) {
+        if it >= 8 {
+            if x_norm > 1e9 && p_rel < 1e-4 && pobj < -1e8 * (1.0 + c_norm) {
                 return QpResult { status: QpStatus::Unbounded, x, y, iterations: it as u64 };
             }
             let z_norm = simd::inf_norm(&zl).max(simd::inf_norm(&zu));
             let dual_scale = y_norm.max(z_norm);
-            if dual_scale > 1e12 && p_res > 1e-5 * (1.0 + b_norm) {
+            if dual_scale > 1e9 && p_res > 1e-5 * (1.0 + b_norm) {
                 let mut farkas = simd::dot(&p.b, &y);
                 for j in 0..n {
                     if has_l[j] {
@@ -391,7 +399,7 @@ pub(crate) fn run(
             stall = 0;
         } else {
             stall += 1;
-            if stall >= 20 && p_rel <= 1e-5 && d_rel <= 1e-5 && (gap_rel <= 1e-5 || mu <= 1e-5) {
+            if stall >= 15 && p_rel <= 1e-4 && d_rel <= 1e-4 && gap_rel <= 1e-4 && mu_rel <= 1e-4 {
                 return QpResult { status: QpStatus::Optimal, x, y, iterations: it as u64 };
             }
             if stall >= 35 {
@@ -400,15 +408,16 @@ pub(crate) fn run(
         }
 
         // Assemble and factorize the regularized KKT matrix.
-        let rho_p = (1e-10 * mu.max(1e-4)).clamp(1e-12, 1e-8);
-        let rho_d = (1e-10 * mu.max(1e-4)).clamp(1e-12, 1e-8);
+        let reg_floor = if stall >= 5 { 1e-10 } else { 1e-12 };
+        let rho_p = (1e-10 * mu.max(1e-4)).clamp(reg_floor, 1e-8);
+        let rho_d = (1e-10 * mu.max(1e-4)).clamp(reg_floor, 1e-8);
         for j in 0..n {
             let mut dj = rho_p;
             if has_l[j] {
-                dj += (zl[j] / sl[j]).min(1e16);
+                dj += (zl[j] / sl[j]).min(1e20);
             }
             if has_u[j] {
-                dj += (zu[j] / su[j]).min(1e16);
+                dj += (zu[j] / su[j]).min(1e20);
             }
             d_primal[j] = dj;
         }
@@ -446,17 +455,20 @@ pub(crate) fn run(
             continue;
         }
 
-        let ap_aff = max_step(&sl, &dx_aff, &has_l, false).min(max_step(&su, &dx_aff, &has_u, true));
-        let ad_aff = max_step(&zl, &dzl_aff, &has_l, false).min(max_step(&zu, &dzu_aff, &has_u, false));
+        let a_aff = max_step(&sl, &dx_aff, &has_l, false)
+            .min(max_step(&su, &dx_aff, &has_u, true))
+            .min(max_step(&zl, &dzl_aff, &has_l, false))
+            .min(max_step(&zu, &dzu_aff, &has_u, false));
 
-        // Mehrotra centering parameter sigma = (mu_aff / mu)^3.
+        // Mehrotra centering parameter sigma = (mu_aff / mu)^3 using the
+        // common QP affine step length.
         let mut comp_aff = 0.0;
         for j in 0..n {
             if has_l[j] {
-                comp_aff += (sl[j] + ap_aff * dx_aff[j]).max(0.0) * (zl[j] + ad_aff * dzl_aff[j]).max(0.0);
+                comp_aff += (sl[j] + a_aff * dx_aff[j]).max(0.0) * (zl[j] + a_aff * dzl_aff[j]).max(0.0);
             }
             if has_u[j] {
-                comp_aff += (su[j] - ap_aff * dx_aff[j]).max(0.0) * (zu[j] + ad_aff * dzu_aff[j]).max(0.0);
+                comp_aff += (su[j] - a_aff * dx_aff[j]).max(0.0) * (zu[j] + a_aff * dzu_aff[j]).max(0.0);
             }
         }
         let mu_aff = comp_aff / n_bounds as f64;
@@ -478,28 +490,104 @@ pub(crate) fn run(
         }
         rhs[n..].copy_from_slice(&rb);
         solve_kkt(&mut ldl, p, &d_primal, rho_d, &rhs, &mut u_sol, &mut res, &mut du);
-        let dx = &u_sol[..n];
-        let dy = &u_sol[n..];
+        dx_cur.copy_from_slice(&u_sol[..n]);
+        dy_cur.copy_from_slice(&u_sol[n..]);
         for j in 0..n {
-            dzl[j] = if has_l[j] { (target - sl[j] * zl[j] - dx_aff[j] * dzl_aff[j] - zl[j] * dx[j]) / sl[j] } else { 0.0 };
-            dzu[j] = if has_u[j] { (target - su[j] * zu[j] + dx_aff[j] * dzu_aff[j] + zu[j] * dx[j]) / su[j] } else { 0.0 };
+            dzl[j] = if has_l[j] { (target - sl[j] * zl[j] - dx_aff[j] * dzl_aff[j] - zl[j] * dx_cur[j]) / sl[j] } else { 0.0 };
+            dzu[j] = if has_u[j] { (target - su[j] * zu[j] + dx_aff[j] * dzu_aff[j] + zu[j] * dx_cur[j]) / su[j] } else { 0.0 };
         }
 
-        let tau = 0.9995;
-        let ap = (tau * max_step(&sl, dx, &has_l, false).min(max_step(&su, dx, &has_u, true))).min(1.0);
-        let ad = (tau * max_step(&zl, &dzl, &has_l, false).min(max_step(&zu, &dzu, &has_u, false))).min(1.0);
+        let tau = 0.995;
+        // For QP (Q != 0), primal and dual residuals are coupled via Q x, so a
+        // common step length alpha = min(ap, ad) guarantees exact linear
+        // reduction of both primal and dual residuals without injecting
+        // (ad - ap) Q dx into the dual residual.
+        let mut alpha = (tau
+            * max_step(&sl, &dx_cur, &has_l, false)
+                .min(max_step(&su, &dx_cur, &has_u, true))
+                .min(max_step(&zl, &dzl, &has_l, false))
+                .min(max_step(&zu, &dzu, &has_u, false)))
+        .min(1.0);
+
+        // 3. Gondzio multiple centrality correctors (Gondzio 1996): when the
+        //    Mehrotra step is blocked by outlier complementarity pairs, solve
+        //    up to 2 cheap triangular solves reusing the same LDL^T factor.
+        if alpha < 0.99 && target > 0.0 {
+            let (blo, bhi) = (0.1 * target, 10.0 * target);
+            for _ in 0..2 {
+                if alpha >= 0.99 {
+                    break;
+                }
+                let a_t = (alpha + 0.08).min(1.0);
+                let mut any_out = false;
+                for j in 0..n {
+                    let mut rx = 0.0;
+                    if has_l[j] {
+                        let vt = (sl[j] + a_t * dx_cur[j]) * (zl[j] + a_t * dzl[j]);
+                        let dv = (vt.clamp(blo, bhi) - vt).clamp(-bhi, bhi);
+                        corr_l[j] = dv;
+                        if dv != 0.0 {
+                            any_out = true;
+                            rx -= dv / sl[j];
+                        }
+                    } else {
+                        corr_l[j] = 0.0;
+                    }
+                    if has_u[j] {
+                        let vt = (su[j] - a_t * dx_cur[j]) * (zu[j] + a_t * dzu[j]);
+                        let dv = (vt.clamp(blo, bhi) - vt).clamp(-bhi, bhi);
+                        corr_u[j] = dv;
+                        if dv != 0.0 {
+                            any_out = true;
+                            rx += dv / su[j];
+                        }
+                    } else {
+                        corr_u[j] = 0.0;
+                    }
+                    rhs[j] = rx;
+                }
+                if !any_out {
+                    break;
+                }
+                rhs[n..].fill(0.0);
+                solve_kkt(&mut ldl, p, &d_primal, rho_d, &rhs, &mut u_sol, &mut res, &mut du);
+                for j in 0..n {
+                    let dxc = u_sol[j];
+                    dx_try[j] = dx_cur[j] + dxc;
+                    dzl_try[j] = if has_l[j] { dzl[j] + (corr_l[j] - zl[j] * dxc) / sl[j] } else { 0.0 };
+                    dzu_try[j] = if has_u[j] { dzu[j] + (corr_u[j] + zu[j] * dxc) / su[j] } else { 0.0 };
+                }
+                let a_new = (tau
+                    * max_step(&sl, &dx_try, &has_l, false)
+                        .min(max_step(&su, &dx_try, &has_u, true))
+                        .min(max_step(&zl, &dzl_try, &has_l, false))
+                        .min(max_step(&zu, &dzu_try, &has_u, false)))
+                .min(1.0);
+                if a_new > alpha + 0.02 {
+                    dx_cur.copy_from_slice(&dx_try);
+                    for i in 0..m {
+                        dy_cur[i] += u_sol[n + i];
+                    }
+                    dzl.copy_from_slice(&dzl_try);
+                    dzu.copy_from_slice(&dzu_try);
+                    alpha = a_new;
+                } else {
+                    break;
+                }
+            }
+        }
 
         for j in 0..n {
-            x[j] += ap * dx[j];
+            x[j] += alpha * dx_cur[j];
             if has_l[j] {
-                zl[j] = (zl[j] + ad * dzl[j]).max(1e-30);
+                zl[j] = (zl[j] + alpha * dzl[j]).max(1e-30);
             }
             if has_u[j] {
-                zu[j] = (zu[j] + ad * dzu[j]).max(1e-30);
+                zu[j] = (zu[j] + alpha * dzu[j]).max(1e-30);
             }
         }
         for i in 0..m {
-            y[i] += ad * dy[i];
+            y[i] += alpha * dy_cur[i];
         }
         it += 1;
     }

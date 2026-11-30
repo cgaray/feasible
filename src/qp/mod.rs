@@ -23,6 +23,123 @@ use crate::solution::{Error, Options, Outcome, Solution, Stats};
 
 const NONE: usize = usize::MAX;
 
+/// Round a positive scale factor to the nearest power of two (clamped to
+/// avoid overflow/underflow) so scaling introduces zero mantissa round-off.
+fn pow2_scale(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        return 1.0;
+    }
+    let exp = v.log2().round().clamp(-30.0, 30.0) as i32;
+    2.0_f64.powi(exp)
+}
+
+/// Ruiz power-of-two equilibration on `(A, b, c, Q, lb, ub)`:
+///
+/// Transforms `x = D_c x_hat`, `y = (D_r / gamma) y_hat` so that every row of
+/// `A_hat = D_r A D_c`, every column of `[A_hat; Q_hat]`, and the objective
+/// `[c_hat, Q_hat]` have infinity-norm near 1 while preserving `Q_hat >= 0`.
+/// Returns `(dc, dr, gamma)`.
+fn equilibrate(data: &mut QpData) -> (Vec<f64>, Vec<f64>, f64) {
+    let (m, n) = (data.m, data.n);
+    let mut dc = vec![1.0; n];
+    let mut dr = vec![1.0; m];
+    if n == 0 {
+        return (dc, dr, 1.0);
+    }
+    let mut r_inf = vec![0.0f64; m];
+    let mut c_inf = vec![0.0f64; n];
+    for _ in 0..10 {
+        r_inf.fill(0.0);
+        c_inf.fill(0.0);
+        for j in 0..n {
+            for k in data.cp[j]..data.cp[j + 1] {
+                let a = data.cv[k].abs();
+                let i = data.ri[k];
+                if a > r_inf[i] {
+                    r_inf[i] = a;
+                }
+                if a > c_inf[j] {
+                    c_inf[j] = a;
+                }
+            }
+        }
+        // Q scales quadratically with column scales (s_i * s_j * Q_ij), so its
+        // linear-equivalent column norm is sqrt(|Q_ij|).
+        for &(i, j, q) in &data.q {
+            let qa = q.abs().sqrt();
+            if qa > c_inf[i] {
+                c_inf[i] = qa;
+            }
+            if qa > c_inf[j] {
+                c_inf[j] = qa;
+            }
+        }
+        let mut changed = false;
+        for i in 0..m {
+            if r_inf[i] > 0.0 {
+                let s = pow2_scale(1.0 / r_inf[i].sqrt());
+                if s != 1.0 {
+                    dr[i] *= s;
+                    data.b[i] *= s;
+                    changed = true;
+                }
+                r_inf[i] = s;
+            } else {
+                r_inf[i] = 1.0;
+            }
+        }
+        for j in 0..n {
+            if c_inf[j] > 0.0 {
+                let s = pow2_scale(1.0 / c_inf[j].sqrt());
+                if s != 1.0 {
+                    dc[j] *= s;
+                    data.c[j] *= s;
+                    if data.lb[j].is_finite() {
+                        data.lb[j] /= s;
+                    }
+                    if data.ub[j].is_finite() {
+                        data.ub[j] /= s;
+                    }
+                    changed = true;
+                }
+                c_inf[j] = s;
+            } else {
+                c_inf[j] = 1.0;
+            }
+        }
+        if !changed {
+            break;
+        }
+        for j in 0..n {
+            let sj = c_inf[j];
+            for k in data.cp[j]..data.cp[j + 1] {
+                data.cv[k] *= r_inf[data.ri[k]] * sj;
+            }
+        }
+        for &mut (i, j, ref mut q) in &mut data.q {
+            *q *= c_inf[i] * c_inf[j];
+        }
+    }
+    // Objective scaling `gamma`: bring max(|c|_inf, |Q|_inf) near 1 after equilibration.
+    let mut obj_inf = 0.0f64;
+    for &cj in &data.c {
+        obj_inf = obj_inf.max(cj.abs());
+    }
+    for &(_, _, q) in &data.q {
+        obj_inf = obj_inf.max(q.abs());
+    }
+    let gamma = if obj_inf > 0.0 { pow2_scale(1.0 / obj_inf) } else { 1.0 };
+    if gamma != 1.0 {
+        for cj in &mut data.c {
+            *cj *= gamma;
+        }
+        for &mut (_, _, ref mut q) in &mut data.q {
+            *q *= gamma;
+        }
+    }
+    (dc, dr, gamma)
+}
+
 /// Solve a continuous convex QP.
 pub(crate) fn solve_qp(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     if prob.has_integers() && !opts.relax_integrality {
@@ -171,7 +288,8 @@ pub(crate) fn solve_qp(prob: &Problem, opts: &Options) -> Result<Outcome, Error>
         cp.push(ri.len());
     }
 
-    let data = QpData { m: m_act, n: n_tot, cp, ri, cv, b, c, q: q_act, lb, ub };
+    let mut data = QpData { m: m_act, n: n_tot, cp, ri, cv, b, c, q: q_act, lb, ub };
+    let (dc, dr, gamma) = equilibrate(&mut data);
     let res = ipm::run(&data, opts.time_limit, opts.iteration_limit, opts.interrupt.as_ref(), opts.verbose);
 
     match res.status {
@@ -179,13 +297,13 @@ pub(crate) fn solve_qp(prob: &Problem, opts: &Options) -> Result<Outcome, Error>
             let mut x = vec![0.0; n_orig];
             for j in 0..n_orig {
                 let mj = col_map[j];
-                x[j] = if mj == NONE { fixed_val[j] } else { res.x[mj].clamp(prob.cols[j].lb, prob.cols[j].ub) };
+                x[j] = if mj == NONE { fixed_val[j] } else { (dc[mj] * res.x[mj]).clamp(prob.cols[j].lb, prob.cols[j].ub) };
             }
             let mut duals = vec![0.0; m_orig];
             for i in 0..m_orig {
                 let ri = row_map[i];
                 if ri != NONE {
-                    duals[i] = sign * res.y[ri];
+                    duals[i] = sign * (dr[ri] / gamma) * res.y[ri];
                 }
             }
             // Reduced costs: rc_j = (c + Q x - A^T y)_j in user sense.

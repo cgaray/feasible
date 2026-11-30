@@ -442,6 +442,7 @@ struct ModelSummary {
     rows: usize,
     cols: usize,
     nnz: usize,
+    qnnz: usize,
     ints: usize,
     bins: usize,
 }
@@ -456,10 +457,16 @@ impl ModelSummary {
                 m.is_integer(v) && l >= 0.0 && u <= 1.0
             })
             .count();
-        ModelSummary { rows: m.num_constrs(), cols: m.num_vars(), nnz: m.num_nonzeros(), ints, bins }
+        let qnnz = m.hessian_entries().count();
+        ModelSummary { rows: m.num_constrs(), cols: m.num_vars(), nnz: m.num_nonzeros(), qnnz, ints, bins }
     }
     fn line(&self, s: &Style) -> String {
-        let kind = if self.ints > 0 { "MIP" } else { "LP" };
+        let kind = match (self.ints > 0, self.qnnz > 0) {
+            (true, true) => "MIQP",
+            (true, false) => "MIP",
+            (false, true) => "QP",
+            (false, false) => "LP",
+        };
         let ints = if self.ints > 0 {
             let general = self.ints - self.bins;
             match (self.bins, general) {
@@ -470,8 +477,9 @@ impl ModelSummary {
         } else {
             String::new()
         };
+        let quad = if self.qnnz > 0 { format!(" · {} quadratic", group(self.qnnz as u64)) } else { String::new() };
         format!(
-            "{}  {} rows · {} columns{ints} · {} non-zeros",
+            "{}  {} rows · {} columns{ints} · {} non-zeros{quad}",
             s.bold(kind),
             group(self.rows as u64),
             group(self.cols as u64),
@@ -968,12 +976,19 @@ fn report_violations(model: &feasible::Model, sol: &feasible::Solution) {
     println!("check_bound_viol: {bv:.3e} (rel {bvr:.3e})");
     println!("check_row_viol: {rv:.3e} (rel {rvr:.3e})");
     if sol.dual(feasible::Constr::from_index(0)).is_some() || model.num_constrs() == 0 {
-        // dual: d_j = c_j - sum a_ij y_i must have the right sign at bounds
+        // dual: d_j = (c + Q x)_j - sum a_ij y_i must have the right sign at bounds
         let sgn = if model.sense() == feasible::Sense::Minimize { 1.0 } else { -1.0 };
+        let mut grad: Vec<f64> = model.vars().map(|v| model.obj(v)).collect();
+        for (u, v, q) in model.hessian_entries() {
+            grad[u.index()] += q * x[v.index()];
+            if u != v {
+                grad[v.index()] += q * x[u.index()];
+            }
+        }
         let mut dv = 0.0f64;
         let mut gap_terms = 0.0f64;
         for v in model.vars() {
-            let mut d = model.obj(v);
+            let mut d = grad[v.index()];
             for (c, a) in model.column(v) {
                 d -= a * sol.dual(c).unwrap();
             }
