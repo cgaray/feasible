@@ -68,11 +68,11 @@ const RELIABILITY: u32 = 4;
 const SB_CANDIDATES: usize = 8;
 /// Strong-branching iterations may reach this multiple of the other LP
 /// iterations, plus an offset scaled with problem size.
-const SB_WORK_QUOT: f64 = 1.0;
-const SB_WORK_OFFSET: f64 = 20_000.0;
+const SB_WORK_QUOT: f64 = 0.5;
+const SB_WORK_OFFSET: f64 = 10_000.0;
 /// Look-ahead: stop strong branching after this many consecutive candidates
 /// without improving the best score (Achterberg, Koch & Martin 2005).
-const SB_LOOKAHEAD: usize = 8;
+const SB_LOOKAHEAD: usize = 4;
 
 /// Whether an equality row over integer columns with integral coefficients
 /// has a right-hand side that is not a multiple of the coefficients' gcd
@@ -503,7 +503,7 @@ pub(crate) fn solve(
 /// Consecutive weak root cut rounds before the loop stops. Cutting-plane
 /// progress is often lumpy (several near-flat rounds before a bound jump),
 /// so a short patience window avoids stopping prematurely.
-const CUT_STALL_ROUNDS: usize = 6;
+const CUT_STALL_ROUNDS: usize = 4;
 
 /// Root cutting-plane rounds. Returns the model with the cuts that are tight
 /// at the final root LP, a warm-start basis, and the sparse non-binding cuts
@@ -622,7 +622,7 @@ fn root_cuts(
             eprintln!("root lp bound {:+.10e} -> {:+.10e}", user(first_obj), user(obj));
         }
         // stop when the last few rounds contributed little to the total progress
-        let weak = gain <= 0.001 * total.max(1e-9 * (1.0 + obj.abs()));
+        let weak = gain <= 0.002 * total.max(1e-9 * (1.0 + obj.abs()));
         // With no progress at all yet (degenerate or zero-objective root LPs),
         // keep separating for a short patience window.
         let patience = if zero_obj { 4 } else { 10 };

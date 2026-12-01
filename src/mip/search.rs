@@ -201,7 +201,7 @@ impl<'a> Worker<'a> {
         // offset (iteration-quotient budget): over budget, pseudocosts decide alone.
         let sb_total = self.sh.sb_iters.load(AO::Relaxed) as f64;
         let lp_total = (self.sh.iterations.load(AO::Relaxed) as f64 - sb_total).max(0.0);
-        let sb_offset = if self.zero_obj { SB_WORK_OFFSET } else { SB_WORK_OFFSET.max(50.0 * self.m as f64) };
+        let sb_offset = if self.zero_obj { SB_WORK_OFFSET } else { SB_WORK_OFFSET.max(20.0 * self.m as f64) };
         let over_budget = sb_total > SB_WORK_QUOT * lp_total + sb_offset;
         if over_budget {
             return Ok((scored[0].0, none, Vec::new()));
@@ -217,7 +217,7 @@ impl<'a> Worker<'a> {
         let nodes = self.sh.nodes.load(AO::Relaxed).max(1);
         let node_lp_iters = (lp_total as u64).saturating_sub(self.root_iterations);
         let avg = node_lp_iters / nodes;
-        let sb_iters = if self.zero_obj { (2 * avg).clamp(15, 50) } else { (2 * avg).clamp(15, 300) };
+        let sb_iters = if self.zero_obj { (2 * avg).clamp(15, 50) } else { (2 * avg).clamp(15, 200) };
         let cutoff_val = self.z_inc() - self.prune_tol();
         let orb_keys = self.sym.filter(|s| s.has_dynamic() && !self.free_worker()).map(|s| s.dyn_orbit_keys(branch_path));
         let mut seen_orbits: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
