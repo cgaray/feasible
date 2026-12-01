@@ -14,3 +14,8 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+    # num-rational 0.4.x still depends on num-bigint 0.4; bumping num-bigint to
+    # 0.5 pulls two incompatible BigInt types into the dependency graph.
+    ignore:
+      - dependency-name: "num-bigint"
+        versions: [">= 0.5.0"]
