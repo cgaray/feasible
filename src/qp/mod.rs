@@ -148,10 +148,13 @@ enum ElimKind {
     MaxForcing,
 }
 
+/// Callback for solving linear MILP master subproblems during MIQP outer approximation.
+pub(crate) type MipSolver<'a> = &'a dyn Fn(&Problem, &Options) -> Result<Outcome, Error>;
+
 /// Solve a continuous convex QP or mixed-integer convex QP (MIQP).
-pub(crate) fn solve_qp(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
+pub(crate) fn solve_qp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'_>) -> Result<Outcome, Error> {
     if prob.has_integers() && !opts.relax_integrality {
-        return miqp::solve_miqp(prob, opts);
+        return miqp::solve_miqp(prob, opts, mip_solver);
     }
     let lb: Vec<f64> = prob.cols.iter().map(|c| c.lb).collect();
     let ub: Vec<f64> = prob.cols.iter().map(|c| c.ub).collect();

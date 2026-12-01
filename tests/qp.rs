@@ -638,4 +638,62 @@ fn cardinality_constrained_portfolio_miqp() {
         assert!((sol[z[i]] - zi).abs() < 1e-6);
         assert!(sol[x[i]] >= 0.1 * zi - 1e-6 && sol[x[i]] <= 0.6 * zi + 1e-6);
     }
+
+    // Outer Approximation (default) and pure QP branch-and-bound (MostFractional)
+    // must agree on the global optimum.
+    let bnb_sol = m.solve(&Options::default().branching(feasible::Branching::MostFractional)).unwrap().into_optimal().unwrap();
+    assert!((sol.objective() - bnb_sol.objective()).abs() < 1e-5, "OA={} vs BnB={}", sol.objective(), bnb_sol.objective());
+}
+
+#[test]
+fn large_cardinality_portfolio_miqp_via_outer_approximation() {
+    // 50-asset cardinality-constrained Markowitz portfolio MIQP (100 variables:
+    // 50 continuous weights + 50 binaries, at most 8 assets chosen, 5-factor
+    // covariance model) — exercises Outer Approximation scaling.
+    let mut rng = Rng(0x7777_aaaa_3333_cccc);
+    let mut m = Model::new(Sense::Minimize);
+    let n = 50usize;
+    let nf = 5usize;
+    let x: Vec<Var> = (0..n).map(|_| m.add_var(0.0..=0.25, -(rng.int(5, 25) as f64) / 100.0)).collect();
+    let z: Vec<Var> = (0..n).map(|_| m.add_bin_var(0.0)).collect();
+    let f: Vec<Var> = (0..nf).map(|_| m.add_var(-5.0..=5.0, 0.0)).collect();
+
+    for &xj in &x {
+        m.add_quad_term(xj, xj, 0.2 + (rng.int(1, 10) as f64) / 20.0);
+    }
+    for &fk in &f {
+        m.add_quad_term(fk, fk, 0.5);
+    }
+    for i in 0..n {
+        m.add_constr(x[i] - 0.05 * z[i], 0.0..);
+        m.add_constr(x[i] - 0.25 * z[i], ..=0.0);
+    }
+    for &fk in &f {
+        let mut e = LinExpr::from(fk);
+        for &xj in &x {
+            if rng.chance(0.3) {
+                e.add_term(xj, -(rng.int(-3, 3) as f64) / 10.0);
+            }
+        }
+        m.add_constr(e, 0.0);
+    }
+    let mut budget = LinExpr::new();
+    let mut card = LinExpr::new();
+    for i in 0..n {
+        budget.add_term(x[i], 1.0);
+        card.add_term(z[i], 1.0);
+    }
+    m.add_constr(budget, 1.0);
+    m.add_constr(card, ..=8.0);
+
+    let sol = m.solve(&Options::default().mip_gap(1e-4)).unwrap().into_optimal().unwrap();
+    let chosen: usize = z.iter().filter(|&&zi| sol[zi] > 0.5).count();
+    assert!(chosen <= 8, "cardinality violated: {chosen}");
+    let sum_x: f64 = x.iter().map(|&xi| sol[xi]).sum();
+    assert!((sum_x - 1.0).abs() < 1e-5);
+    for i in 0..n {
+        let zi = sol[z[i]].round();
+        assert!((sol[z[i]] - zi).abs() < 1e-5);
+        assert!(sol[x[i]] >= 0.05 * zi - 1e-5 && sol[x[i]] <= 0.25 * zi + 1e-5);
+    }
 }
