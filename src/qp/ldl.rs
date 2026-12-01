@@ -1,42 +1,38 @@
-//! Sparse quasi-definite `L D L^T` factorization (Davis 2005, Algorithm 849)
-//! with AMD fill-reducing ordering and Altman–Gondzio (1999) sign-preserving
-//! dynamic regularization.
+//! Supernodal sparse quasi-definite `L D L^T` factorization with AMD
+//! fill-reducing ordering, elimination-tree postorder, relaxed supernode
+//! amalgamation ([`crate::lp::Symbolic`]), `gemm`-accelerated BLAS-3 updates,
+//! and Altman–Gondzio (1999) sign-preserving dynamic regularization.
 
-use crate::lp::amd_abortable;
+use crate::lp::{Symbolic, resolve_threads};
 
 const NONE: usize = usize::MAX;
+/// Panel width for blocked dense `L D L^T` inside each supernode.
+const PANEL: usize = 48;
 
-/// Sparse `L D L^T` factorizer for a fixed symmetric sparsity pattern.
+/// Supernodal sparse `L D L^T` factorizer for a fixed symmetric sparsity pattern.
 pub(crate) struct Ldl {
-    dim: usize,
-    /// `perm[k]` = original index of permuted node `k`.
-    perm: Vec<usize>,
-    /// Inverse permutation: `iperm[orig] = k`.
-    iperm: Vec<usize>,
-    /// Elimination tree parent (`NONE` for roots).
-    parent: Vec<usize>,
+    sym: Symbolic,
     /// Expected pivot sign (`-1.0` primal, `+1.0` dual) in permuted order.
     sign: Vec<f64>,
-    /// Permuted upper-triangular CSC structure of `P M P^T`.
+    /// Permuted lower-triangular CSC of `P M P^T` (rows `r >= c` in column `c`).
     ap: Vec<usize>,
     ai: Vec<usize>,
     ax: Vec<f64>,
-    /// Mapping from original symmetric triplet index to position in `ax`.
-    /// Entries are stored as `(orig_row, orig_col)` -> `ax_pos`.
-    /// Column pointers and row indices of unit lower-triangular `L`.
-    lp: Vec<usize>,
-    li: Vec<usize>,
-    lx: Vec<f64>,
-    /// Diagonal `D` of `L D L^T`.
-    d: Vec<f64>,
-    // Numeric factorization workspace (reused across IPM iterations).
-    lnz: Vec<usize>,
-    flag: Vec<usize>,
-    pattern: Vec<usize>,
-    y: Vec<f64>,
-    w: Vec<f64>,
     /// Diagonal positions in `ax` (one per permuted index `k`).
     diag_pos: Vec<usize>,
+    /// Supernodal unit lower-triangular factor `L` (column-major blocks).
+    val: Vec<f64>,
+    /// Diagonal `D` of `L D L^T` (in permuted order).
+    d: Vec<f64>,
+    /// Reusable workspaces across IPM iterations.
+    link_head: Vec<usize>,
+    link_next: Vec<usize>,
+    next_pos: Vec<usize>,
+    relpos: Vec<usize>,
+    tmp: Vec<f64>,
+    scaled: Vec<f64>,
+    w: Vec<f64>,
+    threads: usize,
 }
 
 impl Ldl {
@@ -53,32 +49,31 @@ impl Ldl {
         stop: &dyn Fn() -> bool,
     ) -> Option<(Ldl, Vec<usize>)> {
         if dim == 0 {
+            let sym = Symbolic::analyze_with_order(0, &[0], &[], Vec::new());
             return Some((
                 Ldl {
-                    dim: 0,
-                    perm: Vec::new(),
-                    iperm: Vec::new(),
-                    parent: Vec::new(),
+                    sym,
                     sign: Vec::new(),
                     ap: vec![0],
                     ai: Vec::new(),
                     ax: Vec::new(),
-                    lp: vec![0],
-                    li: Vec::new(),
-                    lx: Vec::new(),
-                    d: Vec::new(),
-                    lnz: Vec::new(),
-                    flag: Vec::new(),
-                    pattern: Vec::new(),
-                    y: Vec::new(),
-                    w: Vec::new(),
                     diag_pos: Vec::new(),
+                    val: Vec::new(),
+                    d: Vec::new(),
+                    link_head: Vec::new(),
+                    link_next: Vec::new(),
+                    next_pos: Vec::new(),
+                    relpos: Vec::new(),
+                    tmp: Vec::new(),
+                    scaled: Vec::new(),
+                    w: Vec::new(),
+                    threads: 1,
                 },
                 Vec::new(),
             ));
         }
 
-        // Build full symmetric adjacency list for AMD (off-diagonals only).
+        // Build full symmetric adjacency list for AMD + supernodal symbolic analysis.
         let mut deg = vec![0usize; dim + 1];
         for &(i, j) in pairs {
             if i != j {
@@ -99,18 +94,15 @@ impl Ldl {
                 pos[j] += 1;
             }
         }
-        let perm = amd_abortable(dim, &deg, &adj, stop)?;
-        let mut iperm = vec![0usize; dim];
-        for (k, &orig) in perm.iter().enumerate() {
-            iperm[orig] = k;
-        }
-        let sign: Vec<f64> = perm.iter().map(|&orig| orig_sign[orig]).collect();
+        let sym = Symbolic::analyze_abortable(dim, &deg, &adj, stop)?;
+        let sign: Vec<f64> = sym.perm.iter().map(|&orig| orig_sign[orig]).collect();
 
-        // Build permuted upper-triangular CSC (including every diagonal entry).
+        // Build permuted lower-triangular CSC (column `c` stores rows `r >= c`,
+        // including every diagonal entry `(c, c)`).
         let mut col_rows: Vec<Vec<usize>> = (0..dim).map(|k| vec![k]).collect();
         for &(i, j) in pairs {
-            let (pi, pj) = (iperm[i], iperm[j]);
-            let (r, c) = if pi <= pj { (pi, pj) } else { (pj, pi) };
+            let (pi, pj) = (sym.iperm[i], sym.iperm[j]);
+            let (c, r) = if pi <= pj { (pi, pj) } else { (pj, pi) };
             col_rows[c].push(r);
         }
         let mut ap = Vec::with_capacity(dim + 1);
@@ -120,73 +112,42 @@ impl Ldl {
         for (c, rows) in col_rows.iter_mut().enumerate() {
             rows.sort_unstable();
             rows.dedup();
-            for &r in rows.iter() {
-                if r == c {
-                    diag_pos[c] = ai.len();
-                }
-                ai.push(r);
-            }
+            diag_pos[c] = ai.len();
+            ai.extend_from_slice(rows);
             ap.push(ai.len());
         }
+        let ax = vec![0.0; ai.len()];
 
-        // Map each input pair to its slot in `ax`.
+        // Map each original triplet `(i, j)` to its slot in `ax`.
         let mut map = Vec::with_capacity(pairs.len());
         for &(i, j) in pairs {
-            let (pi, pj) = (iperm[i], iperm[j]);
-            let (r, c) = if pi <= pj { (pi, pj) } else { (pj, pi) };
-            let slice = &ai[ap[c]..ap[c + 1]];
-            let off = slice.binary_search(&r).expect("missing pattern entry");
+            let (pi, pj) = (sym.iperm[i], sym.iperm[j]);
+            let (c, r) = if pi <= pj { (pi, pj) } else { (pj, pi) };
+            let col_slice = &ai[ap[c]..ap[c + 1]];
+            let off = col_slice.binary_search(&r).expect("triplet present in CSC");
             map.push(ap[c] + off);
         }
 
-        // Davis's `ldl_symbolic`: elimination tree and column counts of L.
-        let mut parent = vec![NONE; dim];
-        let mut lnz = vec![0usize; dim];
-        let mut flag = vec![NONE; dim];
-        for k in 0..dim {
-            flag[k] = k;
-            for &row in &ai[ap[k]..ap[k + 1]] {
-                if row >= k {
-                    continue;
-                }
-                let mut i = row;
-                while flag[i] != k {
-                    if parent[i] == NONE {
-                        parent[i] = k;
-                    }
-                    lnz[i] += 1;
-                    flag[i] = k;
-                    i = parent[i];
-                }
-            }
-        }
-        let mut lp = Vec::with_capacity(dim + 1);
-        lp.push(0);
-        for &c in &lnz {
-            lp.push(lp.last().unwrap() + c);
-        }
-        let total_l = *lp.last().unwrap();
-        let ax = vec![0.0; ai.len()];
+        let ns = sym.sn_start.len() - 1;
+        let nv = *sym.val_ptr.last().unwrap_or(&0);
         Some((
             Ldl {
-                dim,
-                perm,
-                iperm,
-                parent,
+                sym,
                 sign,
                 ap,
                 ai,
                 ax,
-                lp,
-                li: vec![0; total_l],
-                lx: vec![0.0; total_l],
-                d: vec![0.0; dim],
-                lnz,
-                flag,
-                pattern: vec![0; dim],
-                y: vec![0.0; dim],
-                w: vec![0.0; dim],
                 diag_pos,
+                val: vec![0.0; nv],
+                d: vec![0.0; dim],
+                link_head: vec![NONE; ns],
+                link_next: vec![NONE; ns],
+                next_pos: vec![0; ns],
+                relpos: vec![0; dim],
+                tmp: Vec::new(),
+                scaled: Vec::new(),
+                w: vec![0.0; dim],
+                threads: resolve_threads(0),
             },
             map,
         ))
@@ -206,7 +167,7 @@ impl Ldl {
     /// Add `val` to the diagonal entry of original index `orig`.
     #[inline]
     pub(crate) fn add_diag(&mut self, orig: usize, val: f64) {
-        let k = self.iperm[orig];
+        let k = self.sym.iperm[orig];
         self.ax[self.diag_pos[k]] += val;
     }
 
@@ -214,7 +175,7 @@ impl Ldl {
     /// regularization (`reg_tol` pivot threshold, `reg_piv` replacement).
     /// Returns the number of dynamically regularized pivots.
     pub(crate) fn factorize(&mut self, reg_tol: f64, reg_piv: f64) -> usize {
-        self.factorize_inner(reg_tol, reg_piv, false).unwrap_or(self.dim)
+        self.factorize_inner(reg_tol, reg_piv, false).unwrap_or(self.sym.n)
     }
 
     /// Strict numeric `L D L^T` factorization (no dynamic clamping): returns
@@ -224,53 +185,278 @@ impl Ldl {
     }
 
     fn factorize_inner(&mut self, reg_tol: f64, reg_piv: f64, strict: bool) -> Result<usize, ()> {
-        let dim = self.dim;
+        let sym = &self.sym;
+        let ns = sym.sn_start.len().saturating_sub(1);
+        if ns == 0 {
+            return Ok(0);
+        }
+        self.link_head.fill(NONE);
         let mut reg_count = 0usize;
-        self.flag.fill(NONE);
+
+        for s in 0..ns {
+            let (f, l) = (sym.sn_start[s], sym.sn_start[s + 1]);
+            let nc = l - f;
+            let rows = &sym.rows[sym.rows_ptr[s]..sym.rows_ptr[s + 1]];
+            let nr = rows.len();
+            for (r, &i) in rows.iter().enumerate() {
+                self.relpos[i] = r;
+            }
+
+            let (done, rest) = self.val.split_at_mut(sym.val_ptr[s]);
+            let block = &mut rest[..nr * nc];
+            block.fill(0.0);
+
+            // Assemble lower-triangular entries of columns `f..l` into `block`.
+            for c in 0..nc {
+                let col_idx = f + c;
+                let dst = &mut block[c * nr..(c + 1) * nr];
+                for p in self.ap[col_idx]..self.ap[col_idx + 1] {
+                    dst[self.relpos[self.ai[p]]] = self.ax[p];
+                }
+            }
+
+            // Left-looking updates from descendant supernodes `k`.
+            let mut k = self.link_head[s];
+            self.link_head[s] = NONE;
+            while k != NONE {
+                let knext = self.link_next[k];
+                let fk = sym.sn_start[k];
+                let nck = sym.sn_start[k + 1] - fk;
+                let rk = &sym.rows[sym.rows_ptr[k]..sym.rows_ptr[k + 1]];
+                let nrk = rk.len();
+                let p = self.next_pos[k];
+                let mut q = 0usize;
+                while p + q < nrk && rk[p + q] < l {
+                    q += 1;
+                }
+                let mr = nrk - p;
+                let lk = &done[sym.val_ptr[k]..sym.val_ptr[k] + nrk * nck];
+                let dk = &self.d[fk..fk + nck];
+
+                if mr > 0 && q > 0 {
+                    // Build `scaled[r + c * q] = L_k[p + r, c] * D_k[c]` (`q x nck`, col-major).
+                    self.scaled.clear();
+                    self.scaled.resize(q * nck, 0.0);
+                    for j in 0..nck {
+                        let dj = dk[j];
+                        let src = &lk[j * nrk + p..j * nrk + p + q];
+                        let dst = &mut self.scaled[j * q..(j + 1) * q];
+                        for r in 0..q {
+                            dst[r] = src[r] * dj;
+                        }
+                    }
+
+                    let r0 = self.relpos[rk[p]];
+                    let tc0 = rk[p] - f;
+                    if self.relpos[rk[p + mr - 1]] - r0 == mr - 1 && rk[p + q - 1] - rk[p] == q - 1 {
+                        // Contiguous target: subtract `L_k * scaled^T` directly into `block`.
+                        gemm_nt_sub(lk, nrk, p, &self.scaled, q, mr, q, nck, &mut block[tc0 * nr + r0..], nr, self.threads);
+                    } else {
+                        self.tmp.clear();
+                        self.tmp.resize(mr * q, 0.0);
+                        gemm_nt_sub(lk, nrk, p, &self.scaled, q, mr, q, nck, &mut self.tmp, mr, self.threads);
+                        for c in 0..q {
+                            let tc = rk[p + c] - f;
+                            let dst = &mut block[tc * nr..(tc + 1) * nr];
+                            let src = &self.tmp[c * mr..(c + 1) * mr];
+                            for r in c..mr {
+                                dst[self.relpos[rk[p + r]]] += src[r];
+                            }
+                        }
+                    }
+                }
+
+                self.next_pos[k] = p + q;
+                if p + q < nrk {
+                    let t = sym.col_sn[rk[p + q]];
+                    self.link_next[k] = self.link_head[t];
+                    self.link_head[t] = k;
+                }
+                k = knext;
+            }
+
+            // Dense blocked `L D L^T` factorization of supernode `s`.
+            reg_count += factor_block_ldl(
+                block,
+                nr,
+                nc,
+                &self.sign[f..l],
+                &mut self.d[f..l],
+                &mut self.scaled,
+                reg_tol,
+                reg_piv,
+                strict,
+                self.threads,
+            )?;
+
+            if nr > nc {
+                self.next_pos[s] = nc;
+                let t = sym.col_sn[rows[nc]];
+                self.link_next[s] = self.link_head[t];
+                self.link_head[t] = s;
+            }
+        }
+        Ok(reg_count)
+    }
+
+    /// Solve `M x = rhs` using the computed `L D L^T` factorization.
+    pub(crate) fn solve(&mut self, rhs: &[f64], x: &mut [f64]) {
+        let sym = &self.sym;
+        let dim = sym.n;
+        let ns = sym.sn_start.len().saturating_sub(1);
         for k in 0..dim {
-            self.y[k] = 0.0;
-            let mut top = dim;
-            self.flag[k] = k;
-            self.lnz[k] = 0;
-
-            for p in self.ap[k]..self.ap[k + 1] {
-                let i = self.ai[p];
-                if i <= k {
-                    self.y[i] += self.ax[p];
-                    let mut len = 0usize;
-                    let mut cur = i;
-                    while self.flag[cur] != k {
-                        self.pattern[len] = cur;
-                        len += 1;
-                        self.flag[cur] = k;
-                        cur = self.parent[cur];
-                    }
-                    while len > 0 {
-                        len -= 1;
-                        top -= 1;
-                        self.pattern[top] = self.pattern[len];
+            self.w[k] = rhs[sym.perm[k]];
+        }
+        // Forward solve: unit lower-triangular `L w = w`.
+        for s in 0..ns {
+            let (f, l) = (sym.sn_start[s], sym.sn_start[s + 1]);
+            let nc = l - f;
+            let rows = &sym.rows[sym.rows_ptr[s]..sym.rows_ptr[s + 1]];
+            let nr = rows.len();
+            let block = &self.val[sym.val_ptr[s]..sym.val_ptr[s] + nr * nc];
+            for c in 0..nc {
+                let v = self.w[f + c];
+                if v != 0.0 {
+                    let col = &block[c * nr..(c + 1) * nr];
+                    crate::simd::axpy_sub(&mut self.w[f + c + 1..f + nc], v, &col[c + 1..nc]);
+                    for r in nc..nr {
+                        self.w[rows[r]] -= col[r] * v;
                     }
                 }
             }
-
-            let mut dk = self.y[k];
-            self.y[k] = 0.0;
-            for idx in top..dim {
-                let i = self.pattern[idx];
-                let yi = self.y[i];
-                self.y[i] = 0.0;
-                let p2 = self.lp[i] + self.lnz[i];
-                for p in self.lp[i]..p2 {
-                    self.y[self.li[p]] -= self.lx[p] * yi;
-                }
-                let l_ki = yi / self.d[i];
-                dk -= l_ki * yi;
-                self.li[p2] = k;
-                self.lx[p2] = l_ki;
-                self.lnz[i] += 1;
+        }
+        // Diagonal solve: `D w = w`.
+        for j in 0..dim {
+            self.w[j] /= self.d[j];
+        }
+        // Backward solve: unit upper-triangular `L^T w = w`.
+        for s in (0..ns).rev() {
+            let (f, l) = (sym.sn_start[s], sym.sn_start[s + 1]);
+            let nc = l - f;
+            let rows = &sym.rows[sym.rows_ptr[s]..sym.rows_ptr[s + 1]];
+            let nr = rows.len();
+            let block = &self.val[sym.val_ptr[s]..sym.val_ptr[s] + nr * nc];
+            for c in (0..nc).rev() {
+                let col = &block[c * nr..(c + 1) * nr];
+                let mut v = self.w[f + c] - crate::simd::dot(&col[c + 1..nc], &self.w[f + c + 1..f + nc]);
+                v -= crate::simd::sparse_dot_usize(&col[nc..nr], &rows[nc..nr], &self.w);
+                self.w[f + c] = v;
             }
+        }
+        for k in 0..dim {
+            x[sym.perm[k]] = self.w[k];
+        }
+    }
+}
 
-            let s = self.sign[k];
+/// Subtract `A[ar..ar+m, 0..k] * B[0..n, 0..k]^T` from `C[0..m, 0..n]`
+/// (all column-major, leading dimensions `lda`, `ldb`, `ldc`).
+#[allow(clippy::too_many_arguments)]
+fn gemm_nt_sub(
+    a: &[f64],
+    lda: usize,
+    ar: usize,
+    b: &[f64],
+    ldb: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    c: &mut [f64],
+    ldc: usize,
+    nt: usize,
+) {
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    if m * n * k < 128 {
+        for j in 0..n {
+            let dst = &mut c[j * ldc..j * ldc + m];
+            for p in 0..k {
+                let s = b[p * ldb + j];
+                if s != 0.0 {
+                    let src = &a[p * lda + ar..p * lda + ar + m];
+                    crate::simd::axpy_sub(dst, s, src);
+                }
+            }
+        }
+        return;
+    }
+    let par = if nt > 1 && m * n * k >= 128_000 { gemm::Parallelism::Rayon(nt) } else { gemm::Parallelism::None };
+    unsafe {
+        gemm::gemm(
+            m,
+            n,
+            k,
+            c.as_mut_ptr(),
+            ldc as isize,
+            1,
+            true,
+            a.as_ptr().add(ar),
+            lda as isize,
+            1,
+            b.as_ptr(),
+            1,
+            ldb as isize,
+            1.0f64,
+            -1.0f64,
+            false,
+            false,
+            false,
+            par,
+        );
+    }
+}
+
+/// Blocked dense `L D L^T` factorization of a supernode (`nr x nc`, col-major).
+#[allow(clippy::too_many_arguments)]
+fn factor_block_ldl(
+    block: &mut [f64],
+    nr: usize,
+    nc: usize,
+    sign: &[f64],
+    d: &mut [f64],
+    scaled: &mut Vec<f64>,
+    reg_tol: f64,
+    reg_piv: f64,
+    strict: bool,
+    nt: usize,
+) -> Result<usize, ()> {
+    let mut reg_count = 0usize;
+    let mut c0 = 0usize;
+    while c0 < nc {
+        let c1 = (c0 + PANEL).min(nc);
+        let w = c1 - c0;
+        if c0 > 0 {
+            // Update panel `c0..c1` from previously factored columns `0..c0`:
+            // `block[c0..nr, c0..c1] -= L[c0..nr, 0..c0] * (L[c0..c1, 0..c0] * diag(D[0..c0]))^T`.
+            scaled.clear();
+            scaled.resize(w * c0, 0.0);
+            for j in 0..c0 {
+                let dj = d[j];
+                let src = &block[j * nr + c0..j * nr + c1];
+                let dst = &mut scaled[j * w..(j + 1) * w];
+                for r in 0..w {
+                    dst[r] = src[r] * dj;
+                }
+            }
+            let (left, right) = block.split_at_mut(c0 * nr);
+            gemm_nt_sub(left, nr, c0, scaled, w, nr - c0, w, c0, &mut right[c0..], nr, nt);
+        }
+
+        // Factor columns `c0..c1` in-place.
+        for c in c0..c1 {
+            // Apply updates from earlier columns `j in c0..c` in this panel.
+            for j in c0..c {
+                let l_cj = block[j * nr + c];
+                if l_cj != 0.0 {
+                    let s = l_cj * d[j];
+                    let (left, right) = block.split_at_mut(c * nr);
+                    crate::simd::axpy_sub(&mut right[c..nr], s, &left[j * nr + c..j * nr + nr]);
+                }
+            }
+            let col = &mut block[c * nr..(c + 1) * nr];
+            let mut dk = col[c];
+            let s = sign[c];
             if !dk.is_finite() {
                 if strict {
                     return Err(());
@@ -288,42 +474,16 @@ impl Ldl {
                 dk = s * reg_piv;
                 reg_count += 1;
             }
-            self.d[k] = dk;
-        }
-        Ok(reg_count)
-    }
-
-    /// Solve `M x = rhs` using the computed `L D L^T` factorization.
-    pub(crate) fn solve(&mut self, rhs: &[f64], x: &mut [f64]) {
-        let dim = self.dim;
-        for k in 0..dim {
-            self.w[k] = rhs[self.perm[k]];
-        }
-        // Forward solve: L w = w
-        for j in 0..dim {
-            let wj = self.w[j];
-            if wj != 0.0 {
-                for p in self.lp[j]..self.lp[j + 1] {
-                    self.w[self.li[p]] -= self.lx[p] * wj;
-                }
+            d[c] = dk;
+            col[c] = 1.0;
+            let inv_d = 1.0 / dk;
+            for v in &mut col[c + 1..nr] {
+                *v *= inv_d;
             }
         }
-        // Diagonal solve: D w = w
-        for j in 0..dim {
-            self.w[j] /= self.d[j];
-        }
-        // Backward solve: L^T w = w
-        for j in (0..dim).rev() {
-            let mut wj = self.w[j];
-            for p in self.lp[j]..self.lp[j + 1] {
-                wj -= self.lx[p] * self.w[self.li[p]];
-            }
-            self.w[j] = wj;
-        }
-        for k in 0..dim {
-            x[self.perm[k]] = self.w[k];
-        }
+        c0 = c1;
     }
+    Ok(reg_count)
 }
 
 /// Check whether a sparse symmetric matrix `Q` (given as upper-triangular
@@ -333,7 +493,6 @@ pub(crate) fn is_psd(n: usize, quad: &[(usize, usize, f64)], sign: f64) -> bool 
     if quad.is_empty() {
         return true;
     }
-    // Quick check: any significantly negative diagonal entry immediately fails PSD.
     let mut qmax = 0.0f64;
     for &(i, j, q) in quad {
         let v = sign * q;
@@ -345,7 +504,6 @@ pub(crate) fn is_psd(n: usize, quad: &[(usize, usize, f64)], sign: f64) -> bool 
     if qmax == 0.0 {
         return true;
     }
-    // Compact to only the columns appearing in `Q`.
     let mut col_id = vec![NONE; n];
     let mut nq = 0usize;
     let mut pairs = Vec::with_capacity(quad.len());
