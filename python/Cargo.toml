@@ -1,9 +1,9 @@
 [package]
 name = "feasible-py"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Python bindings for the feasible LP/MIP solver"
+description = "Python bindings for the feasible LP/QP/MIP/MIQP solver"
 license = "MIT OR Apache-2.0"
 
 [lib]

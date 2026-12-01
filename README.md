@@ -1,7 +1,7 @@
 # feasible
 
-A fast, pure-Rust linear and mixed-integer programming solver. Pure Rust (no
-C/FFI in the library), MIT OR Apache-2.0.
+A fast, pure-Rust linear, quadratic, and mixed-integer programming solver (LP,
+QP, MIP, MIQP). Pure Rust (no C/FFI in the library), MIT OR Apache-2.0.
 
 - **One binary, nothing to install around it**: no license server, no per-core
   fees, no native libraries to build; it runs the same in a container, on CI
@@ -96,14 +96,19 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
 - Concurrent LP: dual simplex, barrier + crossover and further simplex
   variants race in parallel threads; the first result wins.
 
-**QP**
+**QP & MIQP**
 - General sparse convex quadratic programming (`min / max c^T x + 0.5 * x^T Q x`
   with symmetric PSD `Q`, `Model::add_quad_term` / `Model::add_hessian_entry`,
   CPLEX LP `[ ... ] / 2`, and MPS `QUADOBJ` / `QMATRIX`): Mehrotra
-  predictor–corrector interior-point method on the regularized symmetric
-  quasi-definite KKT system factored with sparse `L D L^T` (Davis 2005;
-  Vanderbei 1995; Altman & Gondzio 1999) + iterative refinement and automatic
-  non-convexity detection.
+  predictor–corrector interior-point method with Gondzio multiple centrality
+  correctors, Ruiz power-of-two equilibration, singleton/forcing-row presolve
+  with dual postsolve, supernodal `gemm`-accelerated quasi-definite `L D L^T`
+  factorization (Vanderbei 1995; Altman & Gondzio 1999; Davis 2005) with
+  unregularized iterative refinement, and automatic non-convexity detection.
+- Convex mixed-integer quadratic programming (MIQP): branch-and-bound over
+  continuous convex QP relaxations with node-level bound propagation,
+  pseudocost branching with diagonal Hessian curvature tie-breaking, and
+  rounding + fixed-integer QP polishing heuristics.
 
 **MIP**
 - Parallel branch-and-bound (all cores): shared best-bound node heap with
@@ -131,22 +136,25 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
 ## Benchmarks
 
 `bench/` contains a reproducible harness (`python3 -I bench/fetch.py`, then
-`python3 -I bench/run.py --set lp|mip`) for the 93 Netlib LPs and 20 easy
-MIPLIB 2017 instances, checked against known optima.
+`python3 -I bench/run.py --set lp|lp-large|qp|qp-large|mip`) for Netlib LPs,
+Kennington/MIPLIB LP relaxations, Maros–Mészáros convex QPs, and MIPLIB 2017
+instances, checked against known optima.
 
-Status (Apple Silicon `arm64`, wall time incl. process start, default all-core settings, 2026-11-29):
+Status (Apple Silicon `arm64`, wall time incl. process start, default all-core settings, 2026-12-01):
 
 | set | solved | wrong | SGM |
 |---|---|---|---|
 | Netlib LP (93, 15 s) | **93/93** | 0 | **0.045 s** |
 | LP-large (29, 60 s) | **28/29** | 0 | **2.11 s** |
-| MIPLIB 2017 subset (20, 30 s) | **19/20** | 0 | **1.91 s** |
+| Maros–Mészáros QP (55, 20 s) | **55/55** | 0 | **0.009 s** |
+| Maros–Mészáros QP-large (15, 30 s) | **15/15** | 0 | **0.317 s** |
+| MIPLIB 2017 subset (20, 30 s) | **19/20** | 0 | **1.743 s** |
 | MIPLIB 2017 holdout (30, 15 s) | **3 opt + 1 INF** | 0 | **13.74 s** |
 
 `bench/run.py --seeds K` repeats the runs with different random seeds to show
 run-to-run variability.
 
-SGM = shifted geometric mean (shift 1 s for LP, 10 s for MIP; unsolved
+SGM = shifted geometric mean (shift 1 s for LP/QP, 10 s for MIP; unsolved
 instances count as the time limit).
 
 ## Correctness testing
