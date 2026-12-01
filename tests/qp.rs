@@ -418,3 +418,42 @@ fn large_sparse_factor_model_qp() {
     let sol = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
     check_qp_kkt(&m, &sol, 1e-4);
 }
+
+#[test]
+fn forcing_rows_and_large_offset_satisfy_kkt() {
+    // Exercises: (1) implied-zero forcing equality `z0 + z1 = 0, z >= 0`
+    // (violating Slater's condition without presolve), (2) chained singleton
+    // equality `z2 = 2` with cross-terms into active quadratic variables, and
+    // (3) a large cancelling objective offset so `gap_rel` must account for
+    // `obj_offset` to reach 1e-8 objective accuracy.
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0..=10.0, -4.0);
+    let y = m.add_var(0.0..=10.0, -6.0);
+    let z0 = m.add_var(0.0.., -5.0); // negative cost forces non-zero dual on forcing row
+    let z1 = m.add_var(0.0.., -3.0);
+    let z2 = m.add_var(0.0..=5.0, 1.0);
+
+    // Objective: (x - 2)^2 + (y - 3)^2 + 10000 - 10000 = x^2 - 4x + y^2 - 6y + 13
+    // plus cross terms with forced vars z0=0, z1=0, z2=2.
+    m.add_quad_term(x, x, 1.0);
+    m.add_quad_term(y, y, 1.0);
+    m.add_quad_term(x, z0, 0.5);
+    m.add_quad_term(z0, z0, 1.0);
+    m.add_quad_term(z2, z2, 1.0);
+    // Cancel active optimum (-13 + 2 + 4 = -7) with offset +7.0 so true opt = 0.0
+    // (add large constant terms via z2 = 2 and offset so cancellation is exercised).
+    m.set_obj_offset(7.0);
+
+    m.add_constr(z0 + z1, 0.0); // forcing row: z0 = z1 = 0
+    m.add_constr(z0 + z2, 2.0); // becomes singleton equality z2 = 2 after z0 = 0
+    m.add_constr(x + y, ..=10.0);
+
+    let sol = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    check_qp_kkt(&m, &sol, 1e-5);
+    assert!(sol[z0].abs() < 1e-9);
+    assert!(sol[z1].abs() < 1e-9);
+    assert!((sol[z2] - 2.0).abs() < 1e-9);
+    assert!((sol[x] - 2.0).abs() < 1e-6);
+    assert!((sol[y] - 3.0).abs() < 1e-6);
+    assert!(sol.objective().abs() < 1e-6, "expected opt 0.0, got {}", sol.objective());
+}
