@@ -267,11 +267,22 @@ fn infeasible_unbounded_nonconvex_and_miqp_guard() {
     nc.add_hessian_entry(x, y, 2.0);
     assert!(matches!(nc.solve(&opts), Err(Error::Unsupported(_))));
 
-    // MIQP rejected unless relax_integrality is set.
+    // Non-convex MIQP is still rejected, while convex MIQP solves to integer optimality
+    // (and `relax_integrality(true)` solves its continuous QP relaxation).
+    let mut nc_miqp = Model::new(Sense::Minimize);
+    let a = nc_miqp.add_int_var(0.0..=3.0, 0.0);
+    let b = nc_miqp.add_int_var(0.0..=3.0, 0.0);
+    nc_miqp.add_hessian_entry(a, a, 1.0);
+    nc_miqp.add_hessian_entry(b, b, 1.0);
+    nc_miqp.add_hessian_entry(a, b, 2.0);
+    assert!(matches!(nc_miqp.solve(&opts), Err(Error::Unsupported(_))));
+
     let mut miqp = Model::new(Sense::Minimize);
     let x = miqp.add_int_var(0.0..=5.0, -3.0);
     miqp.add_quad_term(x, x, 1.0);
-    assert!(matches!(miqp.solve(&opts), Err(Error::Unsupported(_))));
+    let int_sol = miqp.solve(&opts).unwrap().into_optimal().unwrap();
+    assert!((int_sol[x] - 1.0).abs() < 1e-6 || (int_sol[x] - 2.0).abs() < 1e-6);
+    assert!((int_sol.objective() - (-2.0)).abs() < 1e-6);
     let relaxed = miqp.solve(&Options::default().relax_integrality(true)).unwrap().into_optimal().unwrap();
     assert!((relaxed[x] - 1.5).abs() < 1e-6);
 }
@@ -456,4 +467,175 @@ fn forcing_rows_and_large_offset_satisfy_kkt() {
     assert!((sol[x] - 2.0).abs() < 1e-6);
     assert!((sol[y] - 3.0).abs() < 1e-6);
     assert!(sol.objective().abs() < 1e-6, "expected opt 0.0, got {}", sol.objective());
+}
+
+#[test]
+fn random_miqps_match_brute_force() {
+    // 30 random convex pure-integer and mixed-integer QPs (Minimize & Maximize,
+    // with nonzero offset) checked against exhaustive integer enumeration.
+    let mut rng = Rng(0x91a7_3c55_d201_44ef);
+    let opts = Options::default();
+    for trial in 0..30 {
+        let sense = if trial % 2 == 0 { Sense::Minimize } else { Sense::Maximize };
+        let sign = if sense == Sense::Maximize { -1.0 } else { 1.0 };
+        let n_int = rng.int(2, 4) as usize;
+        let n_cont = if trial % 3 == 0 { 0 } else { 2 };
+        let n = n_int + n_cont;
+
+        // Build PSD Hessian Q = sign * (L^T L + 0.5 I).
+        let mut l = vec![vec![0.0; n]; n];
+        for row in &mut l {
+            for cell in row {
+                *cell = (rng.int(-2, 2) as f64) * 0.5;
+            }
+        }
+        let mut q = vec![vec![0.0; n]; n];
+        for i in 0..n {
+            for j in i..n {
+                let mut s = if i == j { 0.5 } else { 0.0 };
+                for row in &l {
+                    s += row[i] * row[j];
+                }
+                q[i][j] = sign * s;
+                q[j][i] = sign * s;
+            }
+        }
+
+        let ubs: Vec<i64> = (0..n_int).map(|_| rng.int(1, 3)).collect();
+        let cs: Vec<f64> = (0..n).map(|_| rng.int(-5, 5) as f64).collect();
+        let offset = (rng.int(-10, 10) as f64) * 1.5;
+
+        let mut m = Model::new(sense);
+        m.set_obj_offset(offset);
+        let mut vars = Vec::with_capacity(n);
+        for j in 0..n_int {
+            vars.push(m.add_int_var(0.0..=ubs[j] as f64, cs[j]));
+        }
+        for &cj in &cs[n_int..n] {
+            vars.push(m.add_var(0.0..=3.0, cj));
+        }
+        for i in 0..n {
+            for j in i..n {
+                if q[i][j] != 0.0 {
+                    m.add_hessian_entry(vars[i], vars[j], q[i][j]);
+                }
+            }
+        }
+
+        // Add 2 linear constraints.
+        let mut row_coefs = Vec::new();
+        let mut row_rhs = Vec::new();
+        for _ in 0..2 {
+            let coefs: Vec<f64> = (0..n).map(|_| rng.int(-2, 3) as f64).collect();
+            let rhs = rng.int(1, 6) as f64;
+            let mut e = LinExpr::new();
+            for j in 0..n {
+                if coefs[j] != 0.0 {
+                    e.add_term(vars[j], coefs[j]);
+                }
+            }
+            m.add_constr(e, ..=rhs);
+            row_coefs.push(coefs);
+            row_rhs.push(rhs);
+        }
+
+        // Brute-force oracle over all integer assignments.
+        let total_assign: usize = ubs.iter().map(|&u| (u + 1) as usize).product();
+        let mut best_bf = if sense == Sense::Minimize { f64::INFINITY } else { f64::NEG_INFINITY };
+        for mut idx in 0..total_assign {
+            let mut ivals = vec![0.0; n_int];
+            for j in 0..n_int {
+                let base = (ubs[j] + 1) as usize;
+                ivals[j] = (idx % base) as f64;
+                idx /= base;
+            }
+            let cand_obj = if n_cont == 0 {
+                let feas = row_coefs.iter().zip(&row_rhs).all(|(a, &b)| {
+                    let s: f64 = a.iter().zip(&ivals).map(|(ai, xi)| ai * xi).sum();
+                    s <= b + 1e-9
+                });
+                if !feas {
+                    continue;
+                }
+                let mut val = offset;
+                for i in 0..n {
+                    val += cs[i] * ivals[i];
+                    for j in 0..n {
+                        val += 0.5 * q[i][j] * ivals[i] * ivals[j];
+                    }
+                }
+                val
+            } else {
+                // Fix integer vars in a continuous QP to get exact continuous completion.
+                let mut sub = m.clone();
+                for j in 0..n_int {
+                    sub.set_bounds(vars[j], ivals[j]..=ivals[j]);
+                }
+                match sub.solve(&Options::default().relax_integrality(true)).unwrap() {
+                    Outcome::Optimal(s) => s.objective(),
+                    _ => continue,
+                }
+            };
+            let better = if sense == Sense::Minimize { cand_obj < best_bf } else { cand_obj > best_bf };
+            if better {
+                best_bf = cand_obj;
+            }
+        }
+
+        match m.solve(&opts).unwrap() {
+            Outcome::Optimal(sol) => {
+                assert!(best_bf.is_finite(), "trial {trial}: solver found optimal but brute force infeasible");
+                for &v in &vars[..n_int] {
+                    assert!((sol[v] - sol[v].round()).abs() < 1e-5, "trial {trial}: non-integral value {}", sol[v]);
+                }
+                let err = (sol.objective() - best_bf).abs() / best_bf.abs().max(1.0);
+                assert!(err < 1e-4, "trial {trial} ({sense:?}): solver={} vs brute_force={}", sol.objective(), best_bf);
+            }
+            Outcome::Infeasible => {
+                assert!(!best_bf.is_finite(), "trial {trial}: solver claimed infeasible but brute force found {best_bf}");
+            }
+            other => panic!("trial {trial}: unexpected outcome {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn cardinality_constrained_portfolio_miqp() {
+    // Classic cardinality-constrained Markowitz portfolio MIQP:
+    // select at most K = 3 of 8 assets with min-buy-in 0.1 * z_i <= x_i <= 0.6 * z_i,
+    // sum x_i = 1, sum z_i <= 3, min 0.5 x^T Q x - r^T x.
+    let mut m = Model::new(Sense::Minimize);
+    let n = 8usize;
+    let ret = [0.12, 0.10, 0.14, 0.08, 0.11, 0.13, 0.09, 0.15];
+    let diag = [0.20, 0.15, 0.30, 0.10, 0.18, 0.25, 0.12, 0.35];
+    let x: Vec<Var> = (0..n).map(|i| m.add_var(0.0..=0.6, -ret[i])).collect();
+    let z: Vec<Var> = (0..n).map(|_| m.add_bin_var(0.0)).collect();
+
+    for i in 0..n {
+        m.add_quad_term(x[i], x[i], 0.5 * diag[i]);
+        if i + 1 < n {
+            m.add_quad_term(x[i], x[i + 1], 0.04);
+        }
+        m.add_constr(x[i] - 0.1 * z[i], 0.0..);
+        m.add_constr(x[i] - 0.6 * z[i], ..=0.0);
+    }
+    let mut budget = LinExpr::new();
+    let mut card = LinExpr::new();
+    for i in 0..n {
+        budget.add_term(x[i], 1.0);
+        card.add_term(z[i], 1.0);
+    }
+    m.add_constr(budget, 1.0);
+    m.add_constr(card, ..=3.0);
+
+    let sol = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    let chosen: usize = z.iter().filter(|&&zi| sol[zi] > 0.5).count();
+    assert!(chosen <= 3, "cardinality violated: {chosen}");
+    let sum_x: f64 = x.iter().map(|&xi| sol[xi]).sum();
+    assert!((sum_x - 1.0).abs() < 1e-6);
+    for i in 0..n {
+        let zi = sol[z[i]].round();
+        assert!((sol[z[i]] - zi).abs() < 1e-6);
+        assert!(sol[x[i]] >= 0.1 * zi - 1e-6 && sol[x[i]] <= 0.6 * zi + 1e-6);
+    }
 }
