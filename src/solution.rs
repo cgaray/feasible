@@ -220,6 +220,29 @@ pub(crate) struct TreeSplit {
     pub up: u64,
 }
 
+/// Result of an internal lazy-cut callback (used by single-tree MIQP outer
+/// approximation) evaluated at an integer-feasible model-space candidate `x`.
+pub(crate) struct LazyCutResult {
+    /// Globally valid linear cuts `sum a_j x_j >= rhs` in model space.
+    pub cuts: Vec<(Vec<(usize, f64)>, f64)>,
+    /// Optional polished feasible solution in model space that satisfies all
+    /// lazy constraints (e.g. from fixed-integer QP polishing).
+    pub polished: Option<Vec<f64>>,
+}
+
+/// Thread-safe lazy-cut callback (internal, not part of the public API).
+/// Thread-safe lazy-cut callback invoked with model-space `x` and `is_integer`
+/// (`true` at integer-feasible solutions for exact separation + polishing,
+/// `false` at fractional node LPs for cheap globally valid gradient cuts).
+#[derive(Clone)]
+pub(crate) struct LazyCutCallback(pub(crate) std::sync::Arc<dyn Fn(&[f64], bool) -> LazyCutResult + Send + Sync>);
+
+impl std::fmt::Debug for LazyCutCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LazyCutCallback")
+    }
+}
+
 /// Settings used by the solver itself (race variants, sub-MIP heuristics,
 /// restarts); not part of the public API.
 #[derive(Debug, Clone, Default)]
@@ -241,6 +264,8 @@ pub(crate) struct Internal {
     pub best_bound_out: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// Debug solution loaded from `FEASIBLE_DEBUG_SOLUTION` (model space).
     pub debug_x: Option<Vec<f64>>,
+    /// Lazy-cut callback for single-tree outer approximation (e.g. convex MIQP).
+    pub lazy_cuts: Option<LazyCutCallback>,
 }
 
 impl Options {

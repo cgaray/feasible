@@ -13,17 +13,19 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AO};
 use std::time::{Duration, Instant};
 
 use super::{MipSolver, solve_qp_bounds};
 use crate::problem::{Problem, Row, Sense};
 use crate::solution::{
-    Branching, Error, Interrupt, Limit, NodeSelection, Options, Outcome, Progress, ProgressEvent, Solution, Stats,
+    Branching, Error, Interrupt, LazyCutCallback, LazyCutResult, Limit, NodeSelection, Options, Outcome, Progress, ProgressEvent,
+    Solution, Stats,
 };
 
 const FEAS_TOL: f64 = 1e-6;
 const BOUND_TOL: f64 = 1e-7;
-const MAX_OA_ROUNDS: usize = 24;
 
 /// A pending branch-and-bound node in the open-node priority queue.
 struct Node {
@@ -855,13 +857,55 @@ fn add_oa_cut(master: &mut Problem, prob: &Problem, sign: f64, eta_col: usize, x
     master.cols[eta_col].coefs.push((row_idx, -1.0));
 }
 
-/// Outer Approximation driver for convex MIQPs.
+/// Build a `>=`-form lazy OA cut `(coefs, rhs)` representing
+/// `eta - (sign * Q * x_k)^T x >= -0.5 * x_k^T (sign * Q) x_k`,
+/// safely relaxing any tiny coefficients (`|g| < 1e-6 * max(1, |g|_inf)`) using
+/// variable bounds so the cut dynamism stays well below `1e7` while remaining
+/// 100% globally valid.
+fn build_oa_cut_ge(
+    prob: &Problem,
+    root_lb: &[f64],
+    root_ub: &[f64],
+    sign: f64,
+    eta_col: usize,
+    x_k: &[f64],
+) -> (Vec<(usize, f64)>, f64) {
+    let (quad_val, qx) = eval_quad_min(prob, sign, x_k);
+    let g_max = qx.iter().fold(1.0f64, |m, &g| m.max(g.abs()));
+    let tiny = 1e-6 * g_max;
+    let mut coefs = Vec::new();
+    let mut rhs = -quad_val;
+    for (j, &g) in qx.iter().enumerate() {
+        if g == 0.0 {
+            continue;
+        }
+        if g.abs() < tiny {
+            // Drop `-g * x_j` from LHS by relaxing RHS using its maximum possible value:
+            // `eta - sum_{kept} g_j x_j >= rhs - max(-g_j x_j) = rhs + min(g_j x_j)`.
+            let bd = if g > 0.0 { root_lb[j] } else { root_ub[j] };
+            if bd.is_finite() {
+                rhs += g * bd;
+                continue;
+            }
+        }
+        coefs.push((j, -g));
+    }
+    coefs.push((eta_col, 1.0));
+    (coefs, rhs)
+}
+
+/// Single-tree Quesada–Grossmann LP/NLP-based branch-and-bound for convex MIQPs.
+///
+/// Builds a single linear MILP master with epigraph variable `eta >= 0` and
+/// attaches a lazy-cut callback that generates globally valid gradient cuts
+/// `eta - (sign * Q * x_k)^T x >= -0.5 * x_k^T (sign * Q) x_k` and polishes
+/// fixed-integer continuous QP completions inside a single parallel MIP tree.
 /// Returns `Some(outcome)` when solved/infeasible/stopped, or `None` to fall back
-/// to QP branch-and-bound (keeping any improved incumbent and global bound).
+/// to QP branch-and-bound (e.g. if the linearized master is unbounded).
 #[allow(clippy::too_many_arguments)]
 fn try_outer_approximation(
     prob: &Problem,
-    rows: &RowView,
+    _rows: &RowView,
     root_lb: &[f64],
     root_ub: &[f64],
     int_vars: &[usize],
@@ -881,7 +925,23 @@ fn try_outer_approximation(
     let n = prob.num_vars();
     let remaining = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
 
-    // Build linear MILP master in minimization form with epigraph variable `eta >= 0`.
+    // Detect purely diagonal convex quadratic objectives so we can disaggregate
+    // `0.5 * sum_j q_j x_j^2` into sparse per-variable epigraphs `eta_t >= 0.5 q_j x_j^2`
+    // (Hijazi–Bonami–Ouorou 2014). Each 1D tangent cut has only 2 nonzeros and
+    // gives strong branching exact per-variable curvature right at the root.
+    let diag_terms: Vec<(usize, f64)> = if !prob.quad.is_empty() && prob.quad.iter().all(|&(i, j, _)| i == j) {
+        let mut diag = vec![0.0; n];
+        for &(i, _, qv) in &prob.quad {
+            diag[i] += sign * qv;
+        }
+        let terms: Vec<(usize, f64)> = diag.into_iter().enumerate().filter(|&(_, q)| q > 1e-15).collect();
+        if terms.len() >= 2 { terms } else { Vec::new() }
+    } else {
+        Vec::new()
+    };
+    let disagg = !diag_terms.is_empty();
+
+    // Build linear MILP master in minimization form with epigraph variable(s) `eta >= 0`.
     let mut master = prob.clone();
     master.sense = Sense::Minimize;
     master.obj_offset = sign * prob.obj_offset;
@@ -891,139 +951,304 @@ fn try_outer_approximation(
         master.cols[j].lb = root_lb[j];
         master.cols[j].ub = root_ub[j];
     }
-    let eta_col = master.add_var(0.0.., 1.0).index();
 
-    // Seed with gradient cut at the root QP optimum (and at the initial incumbent if any).
-    add_oa_cut(&mut master, prob, sign, eta_col, root_x);
-    if let Some(inc) = best_x.as_ref() {
-        add_oa_cut(&mut master, prob, sign, eta_col, inc);
+    let n_eta = if disagg { diag_terms.len() } else { 1 };
+    let eta_cols: Vec<usize> = (0..n_eta).map(|_| master.add_var(0.0.., 1.0).index()).collect();
+
+    if disagg {
+        // Seed each 1D parabola `eta_t >= 0.5 q_j x_j^2` with sparse 2-nonzero
+        // tangent cuts at the root QP optimum, initial incumbent, and domain points.
+        for (t, &(j, qj)) in diag_terms.iter().enumerate() {
+            let mut pts = Vec::with_capacity(5);
+            pts.push(root_x[j]);
+            if let Some(inc) = best_x.as_ref() {
+                pts.push(inc[j]);
+            }
+            if root_lb[j].is_finite() && root_ub[j].is_finite() && root_ub[j] > root_lb[j] + 1e-9 {
+                pts.push(root_lb[j]);
+                pts.push(0.5 * (root_lb[j] + root_ub[j]));
+                pts.push(root_ub[j]);
+            }
+            let mut seeded: Vec<f64> = Vec::new();
+            for x0 in pts {
+                if x0.abs() < 1e-9 || seeded.iter().any(|&s| (s - x0).abs() <= 1e-6 * (1.0 + x0.abs())) {
+                    continue;
+                }
+                seeded.push(x0);
+                let g = qj * x0;
+                let rhs_ub = 0.5 * qj * x0 * x0;
+                let row_idx = master.rows.len();
+                master.rows.push(Row { lb: f64::NEG_INFINITY, ub: rhs_ub });
+                master.cols[j].coefs.push((row_idx, g));
+                master.cols[eta_cols[t]].coefs.push((row_idx, -1.0));
+            }
+        }
+    } else {
+        // Seed with gradient cut at the root QP optimum (and at the initial incumbent if any).
+        add_oa_cut(&mut master, prob, sign, eta_cols[0], root_x);
+        if let Some(inc) = best_x.as_ref() {
+            add_oa_cut(&mut master, prob, sign, eta_cols[0], inc);
+        }
     }
 
-    for _round in 0..MAX_OA_ROUNDS {
-        if opts.interrupt.as_ref().is_some_and(Interrupt::is_triggered) {
-            let best = best_x.clone().map(|x| build_solution(prob, x, *total_iters, *nodes_done, start, *global_bound_min, sign));
-            return Ok(Some(Outcome::Stopped { limit: Limit::Interrupted, best }));
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            let best = best_x.clone().map(|x| build_solution(prob, x, *total_iters, *nodes_done, start, *global_bound_min, sign));
-            return Ok(Some(Outcome::Stopped { limit: Limit::Time, best }));
-        }
-        if best_x.is_some() && rel_gap(*best_inc_min, *global_bound_min) <= opts.mip_gap {
-            let sol = build_solution(prob, best_x.take().unwrap(), *total_iters, *nodes_done, start, *global_bound_min, sign);
-            return Ok(Some(Outcome::Optimal(sol)));
-        }
+    // Shared state captured by the thread-safe lazy-cut callback.
+    let cb_prob = Arc::new(prob.clone());
+    let cb_rows = Arc::new(RowView::from_problem(prob));
+    let cb_lb = Arc::new(root_lb.to_vec());
+    let cb_ub = Arc::new(root_ub.to_vec());
+    let cb_int = Arc::new(int_vars.to_vec());
+    let cb_diag = Arc::new(diag_terms.clone());
+    let cb_eta = Arc::new(eta_cols.clone());
+    let cb_int_tol = opts.int_tol;
+    let cb_interrupt = opts.interrupt.clone();
+    let cb_qp_iters = Arc::new(AtomicU64::new(0));
+    let cb_qp_iters_ref = Arc::clone(&cb_qp_iters);
 
-        let mut master_opts = Options {
-            threads: opts.threads,
-            int_tol: opts.int_tol,
-            primal_tol: opts.primal_tol,
-            dual_tol: opts.dual_tol,
-            presolve: opts.presolve,
-            cuts: opts.cuts,
-            symmetry: opts.symmetry,
-            mip_gap: (opts.mip_gap * 0.5).clamp(1e-7, 1e-4),
-            time_limit: remaining(),
-            interrupt: opts.interrupt.clone(),
-            ..Options::default()
-        };
-        if best_x.is_some() {
-            master_opts.objective_cutoff = Some(cutoff_min(*best_inc_min, opts.mip_gap));
-            if let Some(inc) = best_x.as_ref() {
-                let (q_inc, _) = eval_quad_min(prob, sign, inc);
-                let mut ms = Vec::with_capacity(n + 1);
-                ms.extend_from_slice(inc);
-                ms.push(q_inc);
-                master_opts.mip_start = Some(ms);
+    let lazy_cb = LazyCutCallback(Arc::new(move |x_full: &[f64], is_integer: bool| {
+        if x_full.len() < n + n_eta {
+            return LazyCutResult { cuts: Vec::new(), polished: None };
+        }
+        let mut x_k = x_full[..n].to_vec();
+        if is_integer {
+            for &j in cb_int.iter() {
+                x_k[j] = x_k[j].round();
             }
         }
 
-        let mres = mip_solver(&master, &master_opts)?;
-        match mres {
-            Outcome::Infeasible => {
-                // No integer point can beat `cutoff_min(*best_inc_min, opts.mip_gap)`.
-                return match best_x.take() {
-                    Some(x) => {
-                        Ok(Some(Outcome::Optimal(build_solution(prob, x, *total_iters, *nodes_done, start, *best_inc_min, sign))))
+        if disagg {
+            if !is_integer {
+                let mut cuts = Vec::new();
+                for (t, &(j, qj)) in cb_diag.iter().enumerate() {
+                    let xj = x_k[j];
+                    let qk = 0.5 * qj * xj * xj;
+                    let et = x_full[n + t];
+                    let frac_tol = 1e-4 * (1.0 + qk + et.abs());
+                    if qk > et + frac_tol {
+                        let g = qj * xj;
+                        if g.abs() > 1e-12 {
+                            cuts.push((vec![(j, -g), (cb_eta[t], 1.0)], -qk));
+                        }
                     }
-                    None => Ok(Some(Outcome::Infeasible)),
-                };
-            }
-            Outcome::Unbounded => {
-                // Linearized master is unbounded (e.g. unbounded continuous vars with Q > 0):
-                // fall back to QP branch-and-bound.
-                return Ok(None);
-            }
-            Outcome::Stopped { limit, .. } => {
-                let best =
-                    best_x.clone().map(|x| build_solution(prob, x, *total_iters, *nodes_done, start, *global_bound_min, sign));
-                return Ok(Some(Outcome::Stopped { limit, best }));
-            }
-            Outcome::Optimal(msol) => {
-                *total_iters += msol.stats.iterations;
-                *nodes_done += msol.stats.nodes.max(1);
-                let lb_k = msol.stats.best_bound.min(msol.objective());
-                if lb_k.is_finite() {
-                    *global_bound_min = global_bound_min.max(lb_k);
                 }
-                let mut x_k = msol.x[..n].to_vec();
-                for &j in int_vars {
-                    x_k[j] = x_k[j].round();
+                return LazyCutResult { cuts, polished: None };
+            }
+
+            let mut cuts = Vec::new();
+            let mut polished = None;
+            let mut x_sub_opt = None;
+            if has_cont {
+                let mut sub_lb = (*cb_lb).clone();
+                let mut sub_ub = (*cb_ub).clone();
+                for &j in cb_int.iter() {
+                    sub_lb[j] = x_k[j];
+                    sub_ub[j] = x_k[j];
                 }
-                let eta_k = msol.x[n];
-                let (q_k, _) = eval_quad_min(prob, sign, &x_k);
+                let rem = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+                if cb_rows.propagate(&cb_prob, &mut sub_lb, &mut sub_ub)
+                    && let Ok(Outcome::Optimal(sub_sol)) =
+                        solve_qp_bounds(&cb_prob, &sub_lb, &sub_ub, false, rem, None, cb_interrupt.as_ref(), false)
+                {
+                    cb_qp_iters_ref.fetch_add(sub_sol.stats.iterations, AO::Relaxed);
+                    let mut x_sub = sub_sol.x;
+                    for &j in cb_int.iter() {
+                        x_sub[j] = x_sub[j].round();
+                    }
+                    if is_mip_feasible(&cb_prob, &x_sub, cb_int_tol) {
+                        let mut xp = Vec::with_capacity(n + n_eta);
+                        xp.extend_from_slice(&x_sub);
+                        for &(j, qj) in cb_diag.iter() {
+                            xp.push(0.5 * qj * x_sub[j] * x_sub[j]);
+                        }
+                        polished = Some(xp);
+                        x_sub_opt = Some(x_sub);
+                    }
+                }
+            }
+
+            for (t, &(j, qj)) in cb_diag.iter().enumerate() {
+                let xj = x_k[j];
+                let qk = 0.5 * qj * xj * xj;
+                let et = x_full[n + t];
+                let tol = 1e-6 * (1.0 + qk + et.abs());
                 let mut cut_added = false;
-
-                if is_mip_feasible(prob, &x_k, opts.int_tol) {
-                    let z_k = sign * prob.eval_objective(&x_k);
-                    if z_k < *best_inc_min {
-                        *best_inc_min = z_k;
-                        *best_x = Some(x_k.clone());
-                    }
-                }
-
-                // Solve fixed-integer continuous QP subproblem for optimal continuous completion.
-                if has_cont {
-                    let mut sub_lb = root_lb.to_vec();
-                    let mut sub_ub = root_ub.to_vec();
-                    for &j in int_vars {
-                        sub_lb[j] = x_k[j];
-                        sub_ub[j] = x_k[j];
-                    }
-                    if rows.propagate(prob, &mut sub_lb, &mut sub_ub)
-                        && let Ok(Outcome::Optimal(sub_sol)) =
-                            solve_qp_bounds(prob, &sub_lb, &sub_ub, false, remaining(), None, opts.interrupt.as_ref(), false)
-                    {
-                        *total_iters += sub_sol.stats.iterations;
-                        let mut x_sub = sub_sol.x;
-                        for &j in int_vars {
-                            x_sub[j] = x_sub[j].round();
-                        }
-                        if is_mip_feasible(prob, &x_sub, opts.int_tol) {
-                            let z_sub = sign * prob.eval_objective(&x_sub);
-                            if z_sub < *best_inc_min {
-                                *best_inc_min = z_sub;
-                                *best_x = Some(x_sub.clone());
-                            }
-                        }
-                        add_oa_cut(&mut master, prob, sign, eta_col, &x_sub);
+                if let Some(ref x_sub) = x_sub_opt {
+                    let xs = x_sub[j];
+                    let qs = 0.5 * qj * xs * xs;
+                    let gs = qj * xs;
+                    if gs.abs() > 1e-12 && et - gs * xj < -qs - tol {
+                        cuts.push((vec![(j, -gs), (cb_eta[t], 1.0)], -qs));
                         cut_added = true;
                     }
                 }
-
-                // Also add the OA cut at `x_k` whenever the quadratic term is underestimated.
-                if q_k > eta_k + 1e-7 * (1.0 + eta_k.abs()) {
-                    add_oa_cut(&mut master, prob, sign, eta_col, &x_k);
-                    cut_added = true;
+                if !cut_added && qk > et + tol {
+                    let g = qj * xj;
+                    if g.abs() > 1e-12 {
+                        cuts.push((vec![(j, -g), (cb_eta[t], 1.0)], -qk));
+                    }
                 }
+            }
+            if !has_cont && !cuts.is_empty() && is_mip_feasible(&cb_prob, &x_k, cb_int_tol) {
+                let mut xp = Vec::with_capacity(n + n_eta);
+                xp.extend_from_slice(&x_k);
+                for &(j, qj) in cb_diag.iter() {
+                    xp.push(0.5 * qj * x_k[j] * x_k[j]);
+                }
+                polished = Some(xp);
+            }
+            return LazyCutResult { cuts, polished };
+        }
 
-                if best_x.is_some() && (rel_gap(*best_inc_min, *global_bound_min) <= opts.mip_gap || !cut_added) {
-                    let bnd = (*global_bound_min).min(*best_inc_min);
-                    let sol = build_solution(prob, best_x.take().unwrap(), *total_iters, *nodes_done, start, bnd, sign);
-                    return Ok(Some(Outcome::Optimal(sol)));
+        let eta_col = cb_eta[0];
+        let eta_k = x_full[n];
+        let (q_k, _) = eval_quad_min(&cb_prob, sign, &x_k);
+        if !is_integer {
+            // Cheap globally valid gradient cut at fractional node LP optima (zero QP solves).
+            let frac_tol = 1e-4 * (1.0 + q_k.abs() + eta_k.abs());
+            let mut cuts = Vec::new();
+            if q_k > eta_k + frac_tol {
+                cuts.push(build_oa_cut_ge(&cb_prob, &cb_lb, &cb_ub, sign, eta_col, &x_k));
+            }
+            return LazyCutResult { cuts, polished: None };
+        }
+        let tol = 1e-6 * (1.0 + q_k.abs() + eta_k.abs());
+
+        let mut cuts = Vec::new();
+        let mut polished = None;
+
+        if has_cont {
+            let mut sub_lb = (*cb_lb).clone();
+            let mut sub_ub = (*cb_ub).clone();
+            for &j in cb_int.iter() {
+                sub_lb[j] = x_k[j];
+                sub_ub[j] = x_k[j];
+            }
+            let rem = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            if cb_rows.propagate(&cb_prob, &mut sub_lb, &mut sub_ub)
+                && let Ok(Outcome::Optimal(sub_sol)) =
+                    solve_qp_bounds(&cb_prob, &sub_lb, &sub_ub, false, rem, None, cb_interrupt.as_ref(), false)
+            {
+                cb_qp_iters_ref.fetch_add(sub_sol.stats.iterations, AO::Relaxed);
+                let mut x_sub = sub_sol.x;
+                for &j in cb_int.iter() {
+                    x_sub[j] = x_sub[j].round();
+                }
+                if is_mip_feasible(&cb_prob, &x_sub, cb_int_tol) {
+                    let (q_sub, qx_sub) = eval_quad_min(&cb_prob, sign, &x_sub);
+                    let mut xp = Vec::with_capacity(n + 1);
+                    xp.extend_from_slice(&x_sub);
+                    xp.push(q_sub);
+                    polished = Some(xp);
+                    // Prefer the exact KKT cut at `x_sub` if it cuts off `(x_k, eta_k)`.
+                    let lhs_sub: f64 = eta_k - qx_sub.iter().zip(&x_k).map(|(g, xv)| g * xv).sum::<f64>();
+                    if lhs_sub < -q_sub - tol {
+                        cuts.push(build_oa_cut_ge(&cb_prob, &cb_lb, &cb_ub, sign, eta_col, &x_sub));
+                    }
                 }
             }
         }
+
+        if cuts.is_empty() && q_k > eta_k + tol {
+            cuts.push(build_oa_cut_ge(&cb_prob, &cb_lb, &cb_ub, sign, eta_col, &x_k));
+            if !has_cont && is_mip_feasible(&cb_prob, &x_k, cb_int_tol) {
+                let mut xp = Vec::with_capacity(n + 1);
+                xp.extend_from_slice(&x_k);
+                xp.push(q_k);
+                polished = Some(xp);
+            }
+        }
+
+        LazyCutResult { cuts, polished }
+    }));
+
+    let mut master_opts = Options {
+        threads: opts.threads,
+        int_tol: opts.int_tol,
+        primal_tol: opts.primal_tol,
+        dual_tol: opts.dual_tol,
+        // Disable MIP presolve so model-space columns align 1-to-1 with lazy cuts,
+        // and disable linear symmetry detection because `master.quad` is empty
+        // (Q may break symmetries of the linear constraints).
+        presolve: false,
+        cuts: opts.cuts,
+        symmetry: false,
+        mip_gap: opts.mip_gap,
+        verbose: opts.verbose,
+        time_limit: remaining(),
+        interrupt: opts.interrupt.clone(),
+        ..Options::default()
+    };
+    master_opts.internal.lazy_cuts = Some(lazy_cb);
+    if let Some(inc) = best_x.as_ref() {
+        let mut ms = Vec::with_capacity(n + n_eta);
+        ms.extend_from_slice(inc);
+        if disagg {
+            for &(j, qj) in &diag_terms {
+                ms.push(0.5 * qj * inc[j] * inc[j]);
+            }
+        } else {
+            let (q_inc, _) = eval_quad_min(prob, sign, inc);
+            ms.push(q_inc);
+        }
+        master_opts.mip_start = Some(ms);
+    } else if best_inc_min.is_finite() {
+        master_opts.objective_cutoff = Some(*best_inc_min);
     }
 
-    Ok(None)
+    let mres = mip_solver(&master, &master_opts)?;
+    *total_iters += cb_qp_iters.load(AO::Relaxed);
+
+    match mres {
+        Outcome::Unbounded => {
+            // Linearized master is unbounded (e.g. unbounded continuous vars with Q > 0):
+            // fall back cleanly to QP branch-and-bound.
+            Ok(None)
+        }
+        Outcome::Infeasible => match best_x.take() {
+            Some(x) => Ok(Some(Outcome::Optimal(build_solution(prob, x, *total_iters, *nodes_done, start, *best_inc_min, sign)))),
+            None => Ok(Some(Outcome::Infeasible)),
+        },
+        Outcome::Optimal(msol) => {
+            *total_iters += msol.stats.iterations;
+            *nodes_done += msol.stats.nodes.max(1);
+            let mut x_opt = msol.x[..n].to_vec();
+            for &j in int_vars {
+                x_opt[j] = x_opt[j].round();
+            }
+            let z_opt = sign * prob.eval_objective(&x_opt);
+            if z_opt < *best_inc_min {
+                *best_inc_min = z_opt;
+                *best_x = Some(x_opt);
+            }
+            let lb = msol.stats.best_bound.min(msol.objective());
+            if lb.is_finite() {
+                *global_bound_min = global_bound_min.max(lb);
+            }
+            let bnd = (*global_bound_min).min(*best_inc_min);
+            let x_best = best_x.take().unwrap();
+            Ok(Some(Outcome::Optimal(build_solution(prob, x_best, *total_iters, *nodes_done, start, bnd, sign))))
+        }
+        Outcome::Stopped { limit, best } => {
+            if let Some(msol) = best {
+                *total_iters += msol.stats.iterations;
+                *nodes_done += msol.stats.nodes;
+                let mut x_cand = msol.x[..n].to_vec();
+                for &j in int_vars {
+                    x_cand[j] = x_cand[j].round();
+                }
+                if is_mip_feasible(prob, &x_cand, opts.int_tol) {
+                    let z_cand = sign * prob.eval_objective(&x_cand);
+                    if z_cand < *best_inc_min {
+                        *best_inc_min = z_cand;
+                        *best_x = Some(x_cand);
+                    }
+                }
+                if msol.stats.best_bound.is_finite() {
+                    *global_bound_min = global_bound_min.max(msol.stats.best_bound);
+                }
+            }
+            let best_sol =
+                best_x.clone().map(|x| build_solution(prob, x, *total_iters, *nodes_done, start, *global_bound_min, sign));
+            Ok(Some(Outcome::Stopped { limit, best: best_sol }))
+        }
+    }
 }

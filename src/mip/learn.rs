@@ -870,8 +870,38 @@ impl<'a> Worker<'a> {
     // ----- incumbents ---------------------------------------------------------------
 
     /// Check a candidate (internal column values; integers are rounded) and
-    /// make it the incumbent if it is feasible and better.
+    /// make it the incumbent if it is feasible and better. When lazy cuts are
+    /// active, validates the candidate through the lazy-cut callback first,
+    /// pushing any violated cuts to the global cut pool and accepting only a
+    /// lazy-feasible (or polished) solution.
     pub(super) fn try_incumbent(&mut self, x: &[f64]) -> bool {
+        if let Some(lazy_cb) = self.opts.internal.lazy_cuts.clone() {
+            let mut x_model = vec![0.0; self.n];
+            for j in 0..self.n {
+                let v = x[j] * self.data.col_scale[j];
+                x_model[j] = if self.is_int[j] { v.round() } else { v };
+            }
+            let res = (lazy_cb.0)(&x_model, true);
+            if !res.cuts.is_empty() {
+                let mut pool = self.sh.cut_pool.write().unwrap();
+                for (coefs, rhs) in &res.cuts {
+                    let cut = super::cuts::Cut { coefs: coefs.clone(), rhs: *rhs, efficacy: 1.0, split: None };
+                    let _ = pool.add(&cut, &self.data.col_scale);
+                }
+            }
+            if let Some(xp) = res.polished {
+                let xp_int: Vec<f64> = (0..self.n).map(|j| xp[j] / self.data.col_scale[j]).collect();
+                return self.accept_incumbent(&xp_int);
+            }
+            if !res.cuts.is_empty() {
+                return false;
+            }
+        }
+        self.accept_incumbent(x)
+    }
+
+    /// Core incumbent acceptance check (bounds, linear constraints, and better objective).
+    pub(super) fn accept_incumbent(&mut self, x: &[f64]) -> bool {
         let mut x = x.to_vec();
         for &j in &self.branch_cols {
             x[j] = x[j].round();
