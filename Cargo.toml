@@ -1,10 +1,10 @@
 [package]
 name = "feasible"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # let-chains (1.88); checked by the msrv job in .github/workflows/ci.yml
 rust-version = "1.88"
-description = "A fast pure-Rust linear and mixed-integer programming solver (clean-room implementation)"
+description = "A fast pure-Rust LP, QP, MIP, and MIQP solver (clean-room implementation)"
 authors = ["Christopher Garay"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cgaray/feasible"
@@ -26,7 +26,7 @@ exclude = [
     "/deny.toml",
     "/rustfmt.toml",
 ]
-keywords = ["linear-programming", "simplex", "optimization", "mip", "lp"]
+keywords = ["linear-programming", "quadratic-programming", "optimization", "mip", "qp"]
 categories = ["mathematics", "science"]
 
 [dependencies]

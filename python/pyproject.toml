@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "feasible"
-version = "0.1.0"
-description = "Fast pure-Rust LP and MIP solver for Python"
+version = "0.2.0"
+description = "Fast pure-Rust LP, QP, MIP, and MIQP solver for Python"
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
 requires-python = ">=3.9"
