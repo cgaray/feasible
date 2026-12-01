@@ -14,12 +14,13 @@
 
 mod ipm;
 mod ldl;
+mod miqp;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use self::ipm::{QpData, QpStatus};
 use crate::problem::{Problem, Sense};
-use crate::solution::{Error, Options, Outcome, Solution, Stats};
+use crate::solution::{Error, Interrupt, Options, Outcome, Solution, Stats};
 
 const NONE: usize = usize::MAX;
 
@@ -147,13 +148,28 @@ enum ElimKind {
     MaxForcing,
 }
 
-/// Solve a continuous convex QP.
+/// Solve a continuous convex QP or mixed-integer convex QP (MIQP).
 pub(crate) fn solve_qp(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     if prob.has_integers() && !opts.relax_integrality {
-        return Err(Error::Unsupported(
-            "mixed-integer quadratic programming (MIQP) is not yet supported (set relax_integrality to solve the continuous QP relaxation)".into(),
-        ));
+        return miqp::solve_miqp(prob, opts);
     }
+    let lb: Vec<f64> = prob.cols.iter().map(|c| c.lb).collect();
+    let ub: Vec<f64> = prob.cols.iter().map(|c| c.ub).collect();
+    solve_qp_bounds(prob, &lb, &ub, true, opts.time_limit, opts.iteration_limit, opts.interrupt.as_ref(), opts.verbose)
+}
+
+/// Solve the continuous convex QP relaxation of `prob` with custom variable bounds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_qp_bounds(
+    prob: &Problem,
+    init_lb: &[f64],
+    init_ub: &[f64],
+    check_psd: bool,
+    time_limit: Option<Duration>,
+    iter_limit: Option<u64>,
+    interrupt: Option<&Interrupt>,
+    verbose: bool,
+) -> Result<Outcome, Error> {
     let start = Instant::now();
     let sign = if prob.sense == Sense::Maximize { -1.0 } else { 1.0 };
 
@@ -163,12 +179,11 @@ pub(crate) fn solve_qp(prob: &Problem, opts: &Options) -> Result<Outcome, Error>
     let mut var_lb = vec![0.0; n_orig];
     let mut var_ub = vec![0.0; n_orig];
     for j in 0..n_orig {
-        let col = &prob.cols[j];
-        if col.lb > col.ub {
+        if init_lb[j] > init_ub[j] {
             return Ok(Outcome::Infeasible);
         }
-        var_lb[j] = col.lb;
-        var_ub[j] = col.ub;
+        var_lb[j] = init_lb[j];
+        var_ub[j] = init_ub[j];
     }
 
     // Build row-wise view for lightweight singleton/forcing-row presolve
@@ -376,8 +391,8 @@ pub(crate) fn solve_qp(prob: &Problem, opts: &Options) -> Result<Outcome, Error>
             }
         } else {
             c[mj] = sign * col.obj;
-            lb[mj] = col.lb;
-            ub[mj] = col.ub;
+            lb[mj] = var_lb[j];
+            ub[mj] = var_ub[j];
             for &(i, a) in &col.coefs {
                 let ri = row_map[i];
                 if ri != NONE && a != 0.0 {
@@ -417,7 +432,7 @@ pub(crate) fn solve_qp(prob: &Problem, opts: &Options) -> Result<Outcome, Error>
 
     // Verify convexity on the active (non-fixed) variable space: cross-terms
     // involving fixed variables were folded into the linear objective above.
-    if !ldl::is_psd(n_act, &q_act, 1.0) {
+    if check_psd && !ldl::is_psd(n_act, &q_act, 1.0) {
         return Err(Error::Unsupported("quadratic objective is not convex (Hessian is not positive semidefinite)".into()));
     }
 
@@ -454,14 +469,14 @@ pub(crate) fn solve_qp(prob: &Problem, opts: &Options) -> Result<Outcome, Error>
     let (dc, dr, gamma) = equilibrate(&mut data);
     data.obj_scale = gamma;
     data.obj_offset = gamma * fixed_offset;
-    let res = ipm::run(&data, opts.time_limit, opts.iteration_limit, opts.interrupt.as_ref(), opts.verbose);
+    let res = ipm::run(&data, time_limit, iter_limit, interrupt, verbose);
 
     match res.status {
         QpStatus::Optimal => {
             let mut x = vec![0.0; n_orig];
             for j in 0..n_orig {
                 let mj = col_map[j];
-                x[j] = if mj == NONE { fixed_val[j] } else { (dc[mj] * res.x[mj]).clamp(prob.cols[j].lb, prob.cols[j].ub) };
+                x[j] = if mj == NONE { fixed_val[j] } else { (dc[mj] * res.x[mj]).clamp(var_lb[j], var_ub[j]) };
             }
             let mut duals = vec![0.0; m_orig];
             for i in 0..m_orig {

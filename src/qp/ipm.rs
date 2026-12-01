@@ -452,25 +452,38 @@ pub(crate) fn run(
         }
 
         // Unboundedness / infeasibility detection on diverging iterates.
-        if it >= 8 {
+        let is_farkas_infeasible = |y: &[f64], zl: &[f64], zu: &[f64], aty: &[f64]| -> bool {
+            let z_norm = simd::inf_norm(zl).max(simd::inf_norm(zu));
+            let dual_scale = simd::inf_norm(y).max(z_norm);
+            let min_scale = 1e6 * (1.0 + c_norm + q_norm);
+            if dual_scale <= min_scale || !dual_scale.is_finite() {
+                return false;
+            }
+            let mut ray_err = 0.0f64;
+            for j in 0..n {
+                ray_err = ray_err.max((aty[j] + zl[j] - zu[j]).abs());
+            }
+            if ray_err > 1e-6 * dual_scale {
+                return false;
+            }
+            let mut farkas = simd::dot(&p.b, y);
+            for j in 0..n {
+                if has_l[j] {
+                    farkas += p.lb[j] * zl[j];
+                }
+                if has_u[j] {
+                    farkas -= p.ub[j] * zu[j];
+                }
+            }
+            farkas > 1e-4 * dual_scale * (1.0 + b_norm)
+        };
+
+        if it >= 5 {
             if x_norm > 1e9 && p_rel < 1e-4 && pobj < -1e8 * (1.0 + c_norm) {
                 return QpResult { status: QpStatus::Unbounded, x, y, iterations: it as u64 };
             }
-            let z_norm = simd::inf_norm(&zl).max(simd::inf_norm(&zu));
-            let dual_scale = y_norm.max(z_norm);
-            if dual_scale > 1e9 && p_res > 1e-5 * (1.0 + b_norm) {
-                let mut farkas = simd::dot(&p.b, &y);
-                for j in 0..n {
-                    if has_l[j] {
-                        farkas += p.lb[j] * zl[j];
-                    }
-                    if has_u[j] {
-                        farkas -= p.ub[j] * zu[j];
-                    }
-                }
-                if farkas > 1e-4 * dual_scale {
-                    return QpResult { status: QpStatus::Infeasible, x, y, iterations: it as u64 };
-                }
+            if p_res > 1e-6 * (1.0 + b_norm) && is_farkas_infeasible(&y, &zl, &zu, &aty) {
+                return QpResult { status: QpStatus::Infeasible, x, y, iterations: it as u64 };
             }
         }
 
@@ -490,6 +503,9 @@ pub(crate) fn run(
                 return QpResult { status: QpStatus::Optimal, x, y, iterations: it as u64 };
             }
             if stall >= 35 {
+                if p_res > 1e-6 * (1.0 + b_norm) && is_farkas_infeasible(&y, &zl, &zu, &aty) {
+                    return QpResult { status: QpStatus::Infeasible, x, y, iterations: it as u64 };
+                }
                 return QpResult { status: QpStatus::Numerical, x, y, iterations: it as u64 };
             }
         }
