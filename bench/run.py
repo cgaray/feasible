@@ -65,7 +65,7 @@ INSTANCES_CSV = os.path.join(BENCH, "instances.csv")
 RESULTS = os.path.join(BENCH, "results")
 
 ALL_SOLVERS = ["ours", "glpk", "highs", "highs-simplex"]
-SETS = ["lp", "lp-large", "qp", "mip", "mip-holdout"]
+SETS = ["lp", "lp-large", "qp", "qp-large", "mip", "mip-holdout"]
 
 
 def inst_set(inst):
@@ -73,7 +73,7 @@ def inst_set(inst):
     if inst["type"] == "mip":
         return "mip-holdout" if inst.get("group") == "miplib-holdout" else "mip"
     if inst["type"] == "qp":
-        return "qp"
+        return "qp-large" if inst.get("group") == "maros-meszaros-large" else "qp"
     return "lp" if inst.get("group", "netlib") in ("", "netlib") else "lp-large"
 STATUSES = ["optimal", "infeasible", "unbounded", "inf_or_unb", "time_limit",
             "iteration_limit", "error", "killed", "skipped"]
@@ -649,7 +649,7 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
             continue
         ss = [s for s in solvers
               if not (s == "highs-simplex" and typ not in ("lp", "lp-large"))
-              and not (s == "glpk" and typ == "qp")]
+              and not (s == "glpk" and typ in ("qp", "qp-large"))]
         shift = args.mip_shift if typ.startswith("mip") else args.lp_shift
         P(f"## {typ.upper()} ({len(tin)} instances)\n")
         P("| instance | rows | cols | nnz | " + " | ".join(ss) + " |")

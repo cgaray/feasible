@@ -242,6 +242,7 @@ pub(crate) fn run(
     let mut sl = vec![0.0; n];
     let mut su = vec![0.0; n];
     let mut d_primal = vec![1.0; n];
+    let mut d_unreg = vec![0.0; n];
     let mut theta_l = vec![0.0; n];
     let mut theta_u = vec![0.0; n];
     let mut rhs = vec![0.0; dim];
@@ -363,6 +364,7 @@ pub(crate) fn run(
     let mut it = 0usize;
     let mut best_merit = f64::INFINITY;
     let mut prev_mu = f64::INFINITY;
+    let mut prev_p_rel = f64::INFINITY;
     let mut stall = 0usize;
     let mut reg_boost = 1.0f64;
     let mut last_alpha = 1.0f64;
@@ -489,17 +491,21 @@ pub(crate) fn run(
 
         // Progress check: track combined feasibility + complementarity merit
         // and also count clear complementarity contraction (`mu < 0.95 * prev_mu`)
-        // as progress so temporary barrier expansion while attaining feasibility
-        // does not trigger premature stall termination.
+        // or primal feasibility reduction (`p_rel < 0.98 * prev_p_rel`) as progress.
         let merit = p_rel.max(d_rel).max(gap_rel).max(mu_rel);
-        if merit < 0.99 * best_merit || mu < 0.95 * prev_mu {
+        if merit < 0.99 * best_merit || mu < 0.95 * prev_mu || (p_rel > 1e-6 && p_rel < 0.98 * prev_p_rel) {
             if merit < best_merit {
                 best_merit = merit;
             }
             stall = 0;
         } else {
             stall += 1;
-            if stall >= 15 && p_rel <= 1e-4 && d_rel <= 1e-4 && gap_rel <= 1e-4 && mu_rel <= 1e-4 {
+            if stall >= 15
+                && p_rel <= 1e-4
+                && d_rel <= 1e-4
+                && mu_rel <= 1e-4
+                && (gap_rel <= 1e-4 || (p_rel <= 1e-6 && d_rel <= 1e-6 && mu_rel <= 1e-8))
+            {
                 return QpResult { status: QpStatus::Optimal, x, y, iterations: it as u64 };
             }
             if stall >= 35 {
@@ -510,12 +516,14 @@ pub(crate) fn run(
             }
         }
         prev_mu = mu;
+        prev_p_rel = p_rel;
 
         // Assemble and factorize the regularized KKT matrix.
         // Use the same capped `theta_l = min(zl/sl, 1e16)` and `theta_u = min(zu/su, 1e16)`
         // in the KKT diagonal, RHS elimination, and dual-slack recovery so the
         // Newton system remains algebraically consistent with `rc` even when
-        // `sl` or `su` becomes tiny.
+        // `sl` or `su` becomes tiny. Refine against the unregularized system
+        // `(d_unreg, 0.0)` (Altman-Gondzio 1999) so `rho_d * y` does not stall `A x = b`.
         let reg_floor = if stall >= 5 { 1e-10 } else { 1e-12 };
         let rho_p = (1e-10 * mu.max(1e-4) * reg_boost).clamp(reg_floor, 1e-6);
         let rho_d = (1e-10 * mu.max(1e-4) * reg_boost).clamp(reg_floor, 1e-6);
@@ -524,6 +532,7 @@ pub(crate) fn run(
             let tu = if has_u[j] { (zu[j] / su[j]).min(1e16) } else { 0.0 };
             theta_l[j] = tl;
             theta_u[j] = tu;
+            d_unreg[j] = tl + tu;
             d_primal[j] = rho_p + tl + tu;
         }
         assemble(&mut ldl, &d_primal, rho_d);
@@ -541,7 +550,7 @@ pub(crate) fn run(
             rhs[j] = rx;
         }
         rhs[n..].copy_from_slice(&rb);
-        if !solve_kkt(&mut ldl, p, &d_primal, rho_d, &rhs, &mut u_sol, &mut res, &mut du) {
+        if !solve_kkt(&mut ldl, p, &d_unreg, 0.0, &rhs, &mut u_sol, &mut res, &mut du) {
             reg_boost = (reg_boost * 100.0).min(1e6);
             stall += 1;
             it += 1;
@@ -603,7 +612,7 @@ pub(crate) fn run(
             rhs[j] = rx;
         }
         rhs[n..].copy_from_slice(&rb);
-        if !solve_kkt(&mut ldl, p, &d_primal, rho_d, &rhs, &mut u_sol, &mut res, &mut du) {
+        if !solve_kkt(&mut ldl, p, &d_unreg, 0.0, &rhs, &mut u_sol, &mut res, &mut du) {
             reg_boost = (reg_boost * 100.0).min(1e6);
             stall += 1;
             it += 1;
@@ -679,7 +688,7 @@ pub(crate) fn run(
                     break;
                 }
                 rhs[n..].fill(0.0);
-                if !solve_kkt(&mut ldl, p, &d_primal, rho_d, &rhs, &mut u_sol, &mut res, &mut du) {
+                if !solve_kkt(&mut ldl, p, &d_unreg, 0.0, &rhs, &mut u_sol, &mut res, &mut du) {
                     break;
                 }
                 for j in 0..n {

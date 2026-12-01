@@ -6,6 +6,7 @@ Usage (from the repo root):
     python3 -I bench/fetch.py --lp         # Netlib LP only            (run.py --set lp)
     python3 -I bench/fetch.py --lp-large   # Kennington + MIPLIB LP relaxations (--set lp-large)
     python3 -I bench/fetch.py --qp         # Maros-Meszaros convex QPs (--set qp)
+    python3 -I bench/fetch.py --qp-large   # Large Maros-Meszaros QPs  (--set qp-large)
     python3 -I bench/fetch.py --mip        # MIPLIB subset only        (--set mip)
     python3 -I bench/fetch.py --mip-holdout  # held-out MIPLIB sample (--set mip-holdout)
     python3 -I bench/fetch.py --force      # re-download even if present
@@ -204,6 +205,28 @@ MAROS_MESZAROS_REF = {
     "MOSARQP2": -1597.4821162,
 }
 QP_REF_SOURCE = "maros-meszaros-kkt+highs-1.16"
+
+# Large Maros-Meszaros convex QP subset (15 classic large-scale instances,
+# 1k-20k variables: 2D PDEs, optimal control, smoothing splines, CVXQP_*_L,
+# stochastic QPs, and large Netlib QPs).
+MAROS_MESZAROS_LARGE_REF = {
+    "AUG2D": 1687411.7529,
+    "AUG2DQP": 6237012.0282,
+    "CONT-100": -4.6443978682,
+    "CONT-101": 0.19552732463,
+    "CVXQP1_L": 108704799.96,
+    "CVXQP2_L": 81842458.289,
+    "CVXQP3_L": 115711104.53,
+    "DTOC3": 235.26248104,
+    "LISWET1": 27.24051895,
+    "POWELL20": 52089582812.1,
+    "Q25FV47": 13744447.897,
+    "QSHIP12L": 3018876.5996,
+    "STCQP1": 155143.55495,
+    "STCQP2": 22327.313416,
+    "UBH1": 1.1160008157,
+}
+QP_LARGE_REF_SOURCE = "maros-meszaros-kkt"
 
 
 # --------------------------------------------------------------------------
@@ -740,6 +763,8 @@ def main():
                     help="Kennington LPs + MIPLIB LP relaxations")
     ap.add_argument("--qp", action="store_true",
                     help="Maros-Meszaros convex QP subset")
+    ap.add_argument("--qp-large", action="store_true",
+                    help="Large Maros-Meszaros convex QP subset")
     ap.add_argument("--mip", action="store_true", help="the MIPLIB subset")
     ap.add_argument("--mip-holdout", action="store_true",
                     help="the held-out MIPLIB 2017 benchmark sample")
@@ -747,10 +772,11 @@ def main():
     ap.add_argument("--update-checksums", action="store_true",
                     help="write bench/sha256sums.txt from the downloaded files")
     args = ap.parse_args()
-    any_set = args.lp or args.lp_large or args.qp or args.mip or args.mip_holdout
+    any_set = args.lp or args.lp_large or args.qp or args.qp_large or args.mip or args.mip_holdout
     do_lp = args.lp or not any_set
     do_large = args.lp_large or not any_set
     do_qp = args.qp or not any_set
+    do_qp_large = args.qp_large or not any_set
     do_mip = args.mip or not any_set
     do_holdout = args.mip_holdout or not any_set
 
@@ -900,14 +926,30 @@ def main():
                                    opt_source=QP_REF_SOURCE if ref is not None else "",
                                    obj_rhs=repr(obj_rhs) if obj_rhs else "")
 
+    if do_qp_large:
+        qd = os.path.join(DATA, "qp-large")
+        for name, ref in MAROS_MESZAROS_LARGE_REF.items():
+            dst = os.path.join(qd, name + ".mps")
+            if download(MAROS_MESZAROS_BASE + name + ".SIF", dst, args.force):
+                log(f"qp-large: downloaded {name}")
+            check(dst)
+            r, c, nnz, obj_rhs = mps_stats(dst)
+            instances[name] = dict(name=name, type="qp", group="maros-meszaros-large",
+                                   path=os.path.relpath(dst, BENCH),
+                                   rows=r, cols=c, nnz=nnz,
+                                   known_opt=repr(ref) if ref is not None else "",
+                                   opt_source=QP_LARGE_REF_SOURCE if ref is not None else "",
+                                   obj_rhs=repr(obj_rhs) if obj_rhs else "")
+
     fields = ["name", "type", "group", "path", "rows", "cols", "nnz", "known_opt",
               "opt_source", "obj_rhs"]
     order = {n: i for i, n in enumerate(NETLIB_PROBLEMS + KENNINGTON_PROBLEMS
                                          + [b + "-relax" for b in MIPLIB_RELAX_REF]
                                          + list(MAROS_MESZAROS_REF)
+                                         + list(MAROS_MESZAROS_LARGE_REF)
                                          + MIPLIB_INSTANCES + MIPLIB_HOLDOUT)}
     gorder = {"netlib": 0, "kennington": 1, "miplib-relax": 2, "maros-meszaros": 3,
-              "miplib": 4, "miplib-holdout": 5}
+              "maros-meszaros-large": 4, "miplib": 5, "miplib-holdout": 6}
     for n, inst in instances.items():  # rows written by older versions
         if not inst.get("group"):
             inst["group"] = "miplib" if inst["type"] == "mip" else "netlib"
