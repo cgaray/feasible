@@ -15,14 +15,15 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::time::{Duration, Instant};
 
-use super::solve_qp_bounds;
-use crate::problem::{Problem, Sense};
+use super::{MipSolver, solve_qp_bounds};
+use crate::problem::{Problem, Row, Sense};
 use crate::solution::{
     Branching, Error, Interrupt, Limit, NodeSelection, Options, Outcome, Progress, ProgressEvent, Solution, Stats,
 };
 
 const FEAS_TOL: f64 = 1e-6;
 const BOUND_TOL: f64 = 1e-7;
+const MAX_OA_ROUNDS: usize = 24;
 
 /// A pending branch-and-bound node in the open-node priority queue.
 struct Node {
@@ -307,8 +308,9 @@ fn try_rounding_heuristic(
     None
 }
 
-/// Solve a convex mixed-integer quadratic program via branch-and-bound.
-pub(crate) fn solve_miqp(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
+/// Solve a convex mixed-integer quadratic program via outer approximation
+/// with branch-and-bound fallback.
+pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'_>) -> Result<Outcome, Error> {
     let start = Instant::now();
     let deadline = opts.time_limit.map(|d| start + d);
     let remaining = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
@@ -442,6 +444,39 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options) -> Result<Outcome, Erro
         {
             let sol = build_solution(prob, x, total_iters, nodes_done, start, global_bound_min, sign);
             return Ok(Outcome::Optimal(sol));
+        }
+
+        // Outer Approximation (Duran & Grossmann 1986; Fletcher & Leyffer 1994):
+        // linearize the convex quadratic term `0.5 * x^T (sign * Q) x <= eta` via
+        // globally valid gradient cuts and solve MILP masters with our parallel
+        // MIP engine (reusing dual simplex warm-starts, cuts, symmetry, and
+        // conflict learning). Falls back to QP branch-and-bound if OA hits its
+        // round limit or an unbounded linear master.
+        if opts.branching == Branching::Pseudocost
+            && opts.node_selection == NodeSelection::Hybrid
+            && opts.node_limit.is_none()
+            && opts.iteration_limit.is_none()
+            && let Some(oa_out) = try_outer_approximation(
+                prob,
+                &rows,
+                &root_lb,
+                &root_ub,
+                &int_vars,
+                has_cont,
+                sign,
+                &root_sol.x,
+                &mut best_inc_min,
+                &mut best_x,
+                &mut global_bound_min,
+                &mut total_iters,
+                &mut nodes_done,
+                start,
+                deadline,
+                opts,
+                mip_solver,
+            )?
+        {
+            return Ok(oa_out);
         }
 
         // Initialize pseudocost tables and open-node heap.
@@ -786,4 +821,209 @@ fn build_solution(
         certified: None,
         stats: Stats { iterations, nodes, solve_time: start.elapsed(), best_bound },
     }
+}
+
+/// Evaluate `0.5 * x^T (sign * Q) x` and `qx = (sign * Q) x`.
+fn eval_quad_min(prob: &Problem, sign: f64, x: &[f64]) -> (f64, Vec<f64>) {
+    let n = prob.num_vars();
+    let mut qx = vec![0.0; n];
+    for &(i, j, qv) in &prob.quad {
+        let sq = sign * qv;
+        qx[i] += sq * x[j];
+        if i != j {
+            qx[j] += sq * x[i];
+        }
+    }
+    let mut xqx = 0.0;
+    for j in 0..n {
+        xqx += x[j] * qx[j];
+    }
+    ((0.5 * xqx).max(0.0), qx)
+}
+
+/// Append the globally valid outer-approximation cut
+/// `(sign * Q * x_k)^T x - eta <= 0.5 * x_k^T (sign * Q) x_k` to `master`.
+fn add_oa_cut(master: &mut Problem, prob: &Problem, sign: f64, eta_col: usize, x_k: &[f64]) {
+    let (quad_val, qx) = eval_quad_min(prob, sign, x_k);
+    let row_idx = master.rows.len();
+    master.rows.push(Row { lb: f64::NEG_INFINITY, ub: quad_val });
+    for (j, &g) in qx.iter().enumerate() {
+        if g.abs() > 1e-12 {
+            master.cols[j].coefs.push((row_idx, g));
+        }
+    }
+    master.cols[eta_col].coefs.push((row_idx, -1.0));
+}
+
+/// Outer Approximation driver for convex MIQPs.
+/// Returns `Some(outcome)` when solved/infeasible/stopped, or `None` to fall back
+/// to QP branch-and-bound (keeping any improved incumbent and global bound).
+#[allow(clippy::too_many_arguments)]
+fn try_outer_approximation(
+    prob: &Problem,
+    rows: &RowView,
+    root_lb: &[f64],
+    root_ub: &[f64],
+    int_vars: &[usize],
+    has_cont: bool,
+    sign: f64,
+    root_x: &[f64],
+    best_inc_min: &mut f64,
+    best_x: &mut Option<Vec<f64>>,
+    global_bound_min: &mut f64,
+    total_iters: &mut u64,
+    nodes_done: &mut u64,
+    start: Instant,
+    deadline: Option<Instant>,
+    opts: &Options,
+    mip_solver: MipSolver<'_>,
+) -> Result<Option<Outcome>, Error> {
+    let n = prob.num_vars();
+    let remaining = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
+
+    // Build linear MILP master in minimization form with epigraph variable `eta >= 0`.
+    let mut master = prob.clone();
+    master.sense = Sense::Minimize;
+    master.obj_offset = sign * prob.obj_offset;
+    master.quad.clear();
+    for j in 0..n {
+        master.cols[j].obj *= sign;
+        master.cols[j].lb = root_lb[j];
+        master.cols[j].ub = root_ub[j];
+    }
+    let eta_col = master.add_var(0.0.., 1.0).index();
+
+    // Seed with gradient cut at the root QP optimum (and at the initial incumbent if any).
+    add_oa_cut(&mut master, prob, sign, eta_col, root_x);
+    if let Some(inc) = best_x.as_ref() {
+        add_oa_cut(&mut master, prob, sign, eta_col, inc);
+    }
+
+    for _round in 0..MAX_OA_ROUNDS {
+        if opts.interrupt.as_ref().is_some_and(Interrupt::is_triggered) {
+            let best = best_x.clone().map(|x| build_solution(prob, x, *total_iters, *nodes_done, start, *global_bound_min, sign));
+            return Ok(Some(Outcome::Stopped { limit: Limit::Interrupted, best }));
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            let best = best_x.clone().map(|x| build_solution(prob, x, *total_iters, *nodes_done, start, *global_bound_min, sign));
+            return Ok(Some(Outcome::Stopped { limit: Limit::Time, best }));
+        }
+        if best_x.is_some() && rel_gap(*best_inc_min, *global_bound_min) <= opts.mip_gap {
+            let sol = build_solution(prob, best_x.take().unwrap(), *total_iters, *nodes_done, start, *global_bound_min, sign);
+            return Ok(Some(Outcome::Optimal(sol)));
+        }
+
+        let mut master_opts = Options {
+            threads: opts.threads,
+            int_tol: opts.int_tol,
+            primal_tol: opts.primal_tol,
+            dual_tol: opts.dual_tol,
+            presolve: opts.presolve,
+            cuts: opts.cuts,
+            symmetry: opts.symmetry,
+            mip_gap: (opts.mip_gap * 0.5).clamp(1e-7, 1e-4),
+            time_limit: remaining(),
+            interrupt: opts.interrupt.clone(),
+            ..Options::default()
+        };
+        if best_x.is_some() {
+            master_opts.objective_cutoff = Some(cutoff_min(*best_inc_min, opts.mip_gap));
+            if let Some(inc) = best_x.as_ref() {
+                let (q_inc, _) = eval_quad_min(prob, sign, inc);
+                let mut ms = Vec::with_capacity(n + 1);
+                ms.extend_from_slice(inc);
+                ms.push(q_inc);
+                master_opts.mip_start = Some(ms);
+            }
+        }
+
+        let mres = mip_solver(&master, &master_opts)?;
+        match mres {
+            Outcome::Infeasible => {
+                // No integer point can beat `cutoff_min(*best_inc_min, opts.mip_gap)`.
+                return match best_x.take() {
+                    Some(x) => {
+                        Ok(Some(Outcome::Optimal(build_solution(prob, x, *total_iters, *nodes_done, start, *best_inc_min, sign))))
+                    }
+                    None => Ok(Some(Outcome::Infeasible)),
+                };
+            }
+            Outcome::Unbounded => {
+                // Linearized master is unbounded (e.g. unbounded continuous vars with Q > 0):
+                // fall back to QP branch-and-bound.
+                return Ok(None);
+            }
+            Outcome::Stopped { limit, .. } => {
+                let best =
+                    best_x.clone().map(|x| build_solution(prob, x, *total_iters, *nodes_done, start, *global_bound_min, sign));
+                return Ok(Some(Outcome::Stopped { limit, best }));
+            }
+            Outcome::Optimal(msol) => {
+                *total_iters += msol.stats.iterations;
+                *nodes_done += msol.stats.nodes.max(1);
+                let lb_k = msol.stats.best_bound.min(msol.objective());
+                if lb_k.is_finite() {
+                    *global_bound_min = global_bound_min.max(lb_k);
+                }
+                let mut x_k = msol.x[..n].to_vec();
+                for &j in int_vars {
+                    x_k[j] = x_k[j].round();
+                }
+                let eta_k = msol.x[n];
+                let (q_k, _) = eval_quad_min(prob, sign, &x_k);
+                let mut cut_added = false;
+
+                if is_mip_feasible(prob, &x_k, opts.int_tol) {
+                    let z_k = sign * prob.eval_objective(&x_k);
+                    if z_k < *best_inc_min {
+                        *best_inc_min = z_k;
+                        *best_x = Some(x_k.clone());
+                    }
+                }
+
+                // Solve fixed-integer continuous QP subproblem for optimal continuous completion.
+                if has_cont {
+                    let mut sub_lb = root_lb.to_vec();
+                    let mut sub_ub = root_ub.to_vec();
+                    for &j in int_vars {
+                        sub_lb[j] = x_k[j];
+                        sub_ub[j] = x_k[j];
+                    }
+                    if rows.propagate(prob, &mut sub_lb, &mut sub_ub)
+                        && let Ok(Outcome::Optimal(sub_sol)) =
+                            solve_qp_bounds(prob, &sub_lb, &sub_ub, false, remaining(), None, opts.interrupt.as_ref(), false)
+                    {
+                        *total_iters += sub_sol.stats.iterations;
+                        let mut x_sub = sub_sol.x;
+                        for &j in int_vars {
+                            x_sub[j] = x_sub[j].round();
+                        }
+                        if is_mip_feasible(prob, &x_sub, opts.int_tol) {
+                            let z_sub = sign * prob.eval_objective(&x_sub);
+                            if z_sub < *best_inc_min {
+                                *best_inc_min = z_sub;
+                                *best_x = Some(x_sub.clone());
+                            }
+                        }
+                        add_oa_cut(&mut master, prob, sign, eta_col, &x_sub);
+                        cut_added = true;
+                    }
+                }
+
+                // Also add the OA cut at `x_k` whenever the quadratic term is underestimated.
+                if q_k > eta_k + 1e-7 * (1.0 + eta_k.abs()) {
+                    add_oa_cut(&mut master, prob, sign, eta_col, &x_k);
+                    cut_added = true;
+                }
+
+                if best_x.is_some() && (rel_gap(*best_inc_min, *global_bound_min) <= opts.mip_gap || !cut_added) {
+                    let bnd = (*global_bound_min).min(*best_inc_min);
+                    let sol = build_solution(prob, best_x.take().unwrap(), *total_iters, *nodes_done, start, bnd, sign);
+                    return Ok(Some(Outcome::Optimal(sol)));
+                }
+            }
+        }
+    }
+
+    Ok(None)
 }
