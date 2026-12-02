@@ -1077,6 +1077,21 @@ impl<'a> Worker<'a> {
                     let wb = (ub[b] - lb[b]).min(1e9);
                     wa.total_cmp(&wb)
                 }) else {
+                    // At an integer leaf with lazy cuts (e.g. MIQP outer approximation),
+                    // the callback can evaluate the exact fixed-integer continuous
+                    // completion directly even when the master LP hits dual degeneracy.
+                    if let Some(lazy_cb) = self.opts.internal.lazy_cuts.clone() {
+                        let mut x_model = vec![0.0; self.n];
+                        for &j in &self.int_cols {
+                            x_model[j] = (lb[j] * self.data.col_scale[j]).round();
+                        }
+                        let res = (lazy_cb.0)(&x_model, true);
+                        if let Some(xp) = res.polished {
+                            let xp_int: Vec<f64> = (0..self.n).map(|j| xp[j] / self.data.col_scale[j]).collect();
+                            self.accept_incumbent(&xp_int);
+                        }
+                        return Ok(None);
+                    }
                     return Err(e);
                 };
                 let mid = if ub[j].is_finite() && lb[j].is_finite() {

@@ -778,4 +778,32 @@ fn perspective_miqp_agrees_with_bnb_and_scales_to_200_assets() {
         assert!((bsol[bz[i]] - zi).abs() < 1e-5);
         assert!(bsol[bx[i]] >= 0.04 * zi - 1e-5 && bsol[bx[i]] <= 0.20 * zi + 1e-5);
     }
+
+    // 3. 30-asset non-diagonal diagonally-dominant Markowitz portfolio MIQP
+    //    (exercises Gershgorin Q = D + R perspective + remainder OA decomposition).
+    let mut nd = Model::new(Sense::Minimize);
+    let n_nd = 30usize;
+    let nx: Vec<Var> = (0..n_nd).map(|_| nd.add_var(0.0..=0.30, -(rng.int(5, 25) as f64) / 100.0)).collect();
+    let nz: Vec<Var> = (0..n_nd).map(|_| nd.add_bin_var(0.0)).collect();
+    for i in 0..n_nd {
+        nd.add_quad_term(nx[i], nx[i], 0.25 + (rng.int(1, 10) as f64) / 20.0);
+        if i + 1 < n_nd {
+            nd.add_quad_term(nx[i], nx[i + 1], 0.04);
+        }
+        nd.add_constr(nx[i] - 0.05 * nz[i], 0.0..);
+        nd.add_constr(nx[i] - 0.30 * nz[i], ..=0.0);
+    }
+    let mut nd_budget = LinExpr::new();
+    let mut nd_card = LinExpr::new();
+    for i in 0..n_nd {
+        nd_budget.add_term(nx[i], 1.0);
+        nd_card.add_term(nz[i], 1.0);
+    }
+    nd.add_constr(nd_budget, 1.0);
+    nd.add_constr(nd_card, ..=6.0);
+    let nd_sol = nd.solve(&Options::default().mip_gap(1e-4)).unwrap().into_optimal().unwrap();
+    let nd_chosen: usize = nz.iter().filter(|&&zi| nd_sol[zi] > 0.5).count();
+    assert!(nd_chosen <= 6, "non-diagonal cardinality violated: {nd_chosen}");
+    let nd_sum: f64 = nx.iter().map(|&xi| nd_sol[xi]).sum();
+    assert!((nd_sum - 1.0).abs() < 1e-5);
 }
