@@ -992,6 +992,7 @@ impl<'a> Worker<'a> {
             || self.opts.internal.restart_depth >= MAX_RESTARTS
             || self.opts.internal.heuristic_depth != 0
             || self.sym.is_some()
+            || self.opts.internal.lazy_cuts.is_some()
         {
             return false;
         }
@@ -1058,7 +1059,15 @@ impl<'a> Worker<'a> {
             }
         }
         let start_basis = nbasis.as_deref().or(node.basis.as_deref().map(|b| b.as_slice()));
-        let mut r = match self.lp(lb, ub, start_basis, None) {
+        let mut lp_res = self.lp(lb, ub, start_basis, None);
+        if lp_res.is_err() && start_basis.is_some() {
+            lp_res = self.lp(lb, ub, None, None);
+        }
+        if lp_res.is_err() && !self.active.is_empty() {
+            self.set_active(Default::default());
+            lp_res = self.lp(lb, ub, None, None);
+        }
+        let mut r = match lp_res {
             Ok(r) => r,
             Err(e) => {
                 // The node LP failed numerically. Keep the search complete by
@@ -1100,6 +1109,9 @@ impl<'a> Worker<'a> {
             self.record_pc(j, up, dist, r.obj - parent_z);
         }
         let mut cut_pass = false;
+        let mut pool_pulls = 0usize;
+        let mut lazy_rounds = 0usize;
+        let mut frac_lazy_rounds = 0usize;
         loop {
             match r.status {
                 LpStatus::TimeLimit => {
@@ -1136,6 +1148,137 @@ impl<'a> Worker<'a> {
                     return Ok(None);
                 }
                 _ => return Ok(None),
+            }
+            // When lazy cuts are active (e.g. single-tree MIQP outer approximation),
+            // pull any violated cuts from the global pool at every node so every
+            // branch immediately benefits from cuts separated elsewhere in the tree.
+            if self.opts.internal.lazy_cuts.is_some() && pool_pulls < 2 {
+                let x = &r.x[self.cur.m..];
+                let mut violated = {
+                    let in_lp: std::collections::HashSet<u32> = self.active.iter().map(|c| c.id).collect();
+                    let pool = self.sh.cut_pool.read().unwrap();
+                    pool.select_violated(x, &in_lp, 1e-4)
+                };
+                if !violated.is_empty() {
+                    violated.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    let added: Vec<CutRef> = violated.into_iter().take(16).map(|(_, c)| c).collect();
+                    let keep: Vec<usize> = (0..self.active.len()).filter(|&k| r.stat[self.m + k] != St::Basic).collect();
+                    let basis = self.remap_basis(&r.stat, &keep, added.len(), St::Basic);
+                    let prev_active = self.active.clone();
+                    self.switch_cuts(&keep, added);
+                    if let Ok(r2) = self.lp(lb, ub, Some(&basis), None).or_else(|_| self.lp(lb, ub, None, None)) {
+                        r = r2;
+                        pool_pulls += 1;
+                        continue;
+                    }
+                    self.set_active(prev_active);
+                }
+            }
+            // Single-tree lazy cuts (e.g. Quesada-Grossmann MIQP outer approximation):
+            // - At integer-feasible nodes: query exact separation + primal polishing.
+            // - At fractional nodes: query cheap globally valid gradient cuts to tighten
+            //   the LP epigraph relaxation toward the continuous QP bound without QP solves.
+            if let Some(lazy_cb) = self.opts.internal.lazy_cuts.clone() {
+                let is_int_sol = self.fractional(&r.x[self.cur.m..]).is_empty();
+                if is_int_sol && lazy_rounds < 32 {
+                    let x = &r.x[self.cur.m..];
+                    let mut x_model = vec![0.0; self.n];
+                    for j in 0..self.n {
+                        let v = x[j] * self.data.col_scale[j];
+                        x_model[j] = if self.is_int[j] { v.round() } else { v };
+                    }
+                    let res = (lazy_cb.0)(&x_model, true);
+                    if let Some(xp) = res.polished {
+                        let xp_int: Vec<f64> = (0..self.n).map(|j| xp[j] / self.data.col_scale[j]).collect();
+                        self.accept_incumbent(&xp_int);
+                    }
+                    let had_cuts = !res.cuts.is_empty();
+                    if had_cuts {
+                        let mut added = Vec::with_capacity(res.cuts.len());
+                        {
+                            let mut pool = self.sh.cut_pool.write().unwrap();
+                            for (coefs, rhs) in res.cuts {
+                                let cut = super::cuts::Cut { coefs, rhs, efficacy: 1.0, split: None };
+                                let pc = if let Some(pc) = pool.add(&cut, &self.data.col_scale) {
+                                    Some(pc)
+                                } else {
+                                    let id = self.sh.next_local_cut_id.fetch_add(1, AO::Relaxed);
+                                    super::pool::PoolCut::from_cut(id, &cut, &self.data.col_scale, true)
+                                };
+                                if let Some(pc) = pc
+                                    && !self.active.iter().any(|c| c.hash == pc.hash)
+                                {
+                                    added.push(pc);
+                                }
+                            }
+                        }
+                        if !added.is_empty() {
+                            let keep: Vec<usize> = (0..self.active.len()).filter(|&k| r.stat[self.m + k] != St::Basic).collect();
+                            let basis = self.remap_basis(&r.stat, &keep, added.len(), St::Basic);
+                            let prev_active = self.active.clone();
+                            self.switch_cuts(&keep, added);
+                            let r2 = self.lp(lb, ub, Some(&basis), None).or_else(|_| self.lp(lb, ub, None, None));
+                            if let Ok(r2) = r2 {
+                                r = r2;
+                                lazy_rounds += 1;
+                                continue;
+                            }
+                            self.set_active(prev_active);
+                        }
+                    }
+                    // No violated lazy cuts: integer-feasible point satisfies all lazy constraints!
+                    if !had_cuts {
+                        self.accept_incumbent(&r.x[self.cur.m..]);
+                        return Ok(None);
+                    }
+                    // If all integer variables are already fixed, the callback's polished
+                    // solution already evaluated the exact continuous completion for this
+                    // leaf, so pruning is sound. Otherwise fall through to branch on an
+                    // unfixed integer variable rather than pruning an internal node.
+                    if self.int_cols.iter().all(|&j| lb[j] >= ub[j]) {
+                        return Ok(None);
+                    }
+                    break;
+                } else if !is_int_sol && frac_lazy_rounds < 4 && r.obj < self.cutoff() {
+                    let x = &r.x[self.cur.m..];
+                    let x_model: Vec<f64> = (0..self.n).map(|j| x[j] * self.data.col_scale[j]).collect();
+                    let res = (lazy_cb.0)(&x_model, false);
+                    if !res.cuts.is_empty() {
+                        let mut added = Vec::with_capacity(res.cuts.len());
+                        let share_globally = node.depth <= 6 || self.sh.cut_pool.read().unwrap().len() < 256;
+                        for (coefs, rhs) in res.cuts {
+                            let cut = super::cuts::Cut { coefs, rhs, efficacy: 1.0, split: None };
+                            let pc = if share_globally {
+                                let mut pool = self.sh.cut_pool.write().unwrap();
+                                pool.add(&cut, &self.data.col_scale).or_else(|| {
+                                    let id = self.sh.next_local_cut_id.fetch_add(1, AO::Relaxed);
+                                    super::pool::PoolCut::from_cut(id, &cut, &self.data.col_scale, true)
+                                })
+                            } else {
+                                let id = self.sh.next_local_cut_id.fetch_add(1, AO::Relaxed);
+                                super::pool::PoolCut::from_cut(id, &cut, &self.data.col_scale, true)
+                            };
+                            if let Some(pc) = pc
+                                && !self.active.iter().any(|c| c.hash == pc.hash)
+                            {
+                                added.push(pc);
+                            }
+                        }
+                        if !added.is_empty() {
+                            let keep: Vec<usize> = (0..self.active.len()).filter(|&k| r.stat[self.m + k] != St::Basic).collect();
+                            let basis = self.remap_basis(&r.stat, &keep, added.len(), St::Basic);
+                            let prev_active = self.active.clone();
+                            self.switch_cuts(&keep, added);
+                            let r2 = self.lp(lb, ub, Some(&basis), None).or_else(|_| self.lp(lb, ub, None, None));
+                            if let Ok(r2) = r2 {
+                                r = r2;
+                                frac_lazy_rounds += 1;
+                                continue;
+                            }
+                            self.set_active(prev_active);
+                        }
+                    }
+                }
             }
             // cut rounds (once per node; the result goes through the checks above)
             if !cut_pass

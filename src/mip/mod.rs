@@ -826,7 +826,7 @@ fn branch_and_bound(
             }
         }
     }
-    let obj_step = compute_obj_step(orig, &is_int);
+    let obj_step = if opts.internal.lazy_cuts.is_some() { 0.0 } else { compute_obj_step(orig, &is_int) };
     if opts.verbose && obj_step > 0.0 {
         eprintln!("objective granularity: {obj_step}");
     }
@@ -1241,7 +1241,7 @@ fn polish(c: &Ctx, mut x: Vec<f64>) -> Vec<f64> {
             continuous = true;
         }
     }
-    if !continuous || c.opts.internal.heuristic_depth > 0 {
+    if !continuous || c.opts.internal.heuristic_depth > 0 || c.opts.internal.lazy_cuts.is_some() {
         return x;
     }
     let mut fixed = orig.clone();
