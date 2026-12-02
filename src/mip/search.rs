@@ -1301,10 +1301,15 @@ impl<'a> Worker<'a> {
             break;
         }
 
-        let z = self.round_bound(r.obj);
+        let lp_z = self.round_bound(r.obj);
+        // A child's feasible region is a subset of its parent's, so the parent's
+        // proven lower bound never weakens even if cuts were dropped on jump.
+        let z = lp_z.max(node.bound);
         if z >= self.z_inc() - self.prune_tol() {
             self.ev(Ev::PruneBound);
-            self.learn_cutoff(&r, lb, ub);
+            if lp_z >= self.z_inc() - self.prune_tol() {
+                self.learn_cutoff(&r, lb, ub);
+            }
             return Ok(None);
         }
         let cm = self.cur.m;
@@ -1353,7 +1358,7 @@ impl<'a> Worker<'a> {
         // variables, prefer branching on a variable that is still unfixed.
         let unfixed_frac: Vec<usize> = frac.iter().copied().filter(|&k| lb[k] < ub[k]).collect();
         let branch_cands = if unfixed_frac.is_empty() { &frac[..] } else { &unfixed_frac[..] };
-        let (j, sb_gains, sb_decisions) = self.select_branch(branch_cands, x, lb, ub, &r.stat, z, &branch_path, rc_fixed)?;
+        let (j, sb_gains, sb_decisions) = self.select_branch(branch_cands, x, lb, ub, &r.stat, r.obj, &branch_path, rc_fixed)?;
         if z >= self.z_inc() - self.prune_tol() {
             return Ok(None);
         }
@@ -1410,7 +1415,7 @@ impl<'a> Worker<'a> {
                 bound: if g.is_nan() {
                     z
                 } else if g.is_finite() {
-                    z + g
+                    self.round_bound(r.obj + g).max(z)
                 } else {
                     f64::INFINITY
                 },
