@@ -894,18 +894,98 @@ fn build_oa_cut_ge(
     (coefs, rhs)
 }
 
+/// Detect binary indicator variables `z` such that `z = 0 => x_j = 0` for each
+/// variable `j`, enabling Frangioni–Gentile (2006) perspective cuts
+/// `eta_t >= (q_j * x_bar) * x_j - (0.5 * q_j * x_bar^2) * z`.
+fn detect_binary_indicators(prob: &Problem, rows: &RowView, root_lb: &[f64], root_ub: &[f64]) -> Vec<Option<usize>> {
+    let n = prob.num_vars();
+    let is_bin = |j: usize| prob.cols[j].integer && root_lb[j] >= -1e-9 && root_ub[j] <= 1.0 + 1e-9;
+
+    // For each variable x, track candidate binary z that imply x <= 0 or x >= 0 when z = 0.
+    let mut ub_zero: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut lb_zero: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (i, r) in prob.rows.iter().enumerate() {
+        let entries = &rows.rows[i];
+        if entries.len() != 2 {
+            continue;
+        }
+        let [(c0, a0), (c1, a1)] = [entries[0], entries[1]];
+        let pairs = [(c0, a0, c1), (c1, a1, c0)];
+        for (x, ax, z) in pairs {
+            if x == z || !is_bin(z) || ax.abs() <= 1e-12 {
+                continue;
+            }
+            if r.ub.is_finite() && r.ub.abs() <= 1e-12 {
+                // z = 0 => ax * x <= 0
+                if ax > 0.0 {
+                    ub_zero[x].push(z);
+                } else {
+                    lb_zero[x].push(z);
+                }
+            }
+            if r.lb.is_finite() && r.lb.abs() <= 1e-12 {
+                // z = 0 => ax * x >= 0
+                if ax > 0.0 {
+                    lb_zero[x].push(z);
+                } else {
+                    ub_zero[x].push(z);
+                }
+            }
+        }
+    }
+
+    let mut indicator = vec![None; n];
+    for x in 0..n {
+        let base_lb = root_lb[x] >= -1e-12;
+        let base_ub = root_ub[x] <= 1e-12;
+        if base_lb && base_ub {
+            continue; // x is already fixed to 0
+        }
+        if base_lb {
+            if let Some(&z) = ub_zero[x].first() {
+                indicator[x] = Some(z);
+            }
+        } else if base_ub {
+            if let Some(&z) = lb_zero[x].first() {
+                indicator[x] = Some(z);
+            }
+        } else if let Some(&z) = ub_zero[x].iter().find(|z| lb_zero[x].contains(z)) {
+            indicator[x] = Some(z);
+        }
+    }
+    indicator
+}
+
+/// Build a `>=`-form 1D OA or perspective cut for `eta_col >= 0.5 * qj * x_j^2`
+/// (or `0.5 * qj * x_j^2 / z` when binary indicator `ind = Some(z)` proves `z = 0 => x_j = 0`).
+fn build_1d_cut_ge(j: usize, qj: f64, eta_col: usize, ind: Option<usize>, x0: f64) -> Option<(Vec<(usize, f64)>, f64)> {
+    let g = qj * x0;
+    if g.abs() <= 1e-12 {
+        return None;
+    }
+    let q0 = 0.5 * qj * x0 * x0;
+    if let Some(z) = ind {
+        let amax = g.abs().max(q0).max(1.0);
+        if q0 >= 1e-6 * amax && g.abs() >= 1e-6 * amax {
+            return Some((vec![(j, -g), (z, q0), (eta_col, 1.0)], 0.0));
+        }
+    }
+    Some((vec![(j, -g), (eta_col, 1.0)], -q0))
+}
+
 /// Single-tree Quesada–Grossmann LP/NLP-based branch-and-bound for convex MIQPs.
 ///
-/// Builds a single linear MILP master with epigraph variable `eta >= 0` and
-/// attaches a lazy-cut callback that generates globally valid gradient cuts
-/// `eta - (sign * Q * x_k)^T x >= -0.5 * x_k^T (sign * Q) x_k` and polishes
-/// fixed-integer continuous QP completions inside a single parallel MIP tree.
+/// Builds a single linear MILP master with epigraph variable(s) `eta >= 0` and
+/// attaches a lazy-cut callback that generates globally valid gradient/perspective
+/// cuts and polishes fixed-integer continuous QP completions inside a single
+/// parallel MIP tree.
 /// Returns `Some(outcome)` when solved/infeasible/stopped, or `None` to fall back
 /// to QP branch-and-bound (e.g. if the linearized master is unbounded).
 #[allow(clippy::too_many_arguments)]
 fn try_outer_approximation(
     prob: &Problem,
-    _rows: &RowView,
+    rows: &RowView,
     root_lb: &[f64],
     root_ub: &[f64],
     int_vars: &[usize],
@@ -927,7 +1007,7 @@ fn try_outer_approximation(
 
     // Detect purely diagonal convex quadratic objectives so we can disaggregate
     // `0.5 * sum_j q_j x_j^2` into sparse per-variable epigraphs `eta_t >= 0.5 q_j x_j^2`
-    // (Hijazi–Bonami–Ouorou 2014). Each 1D tangent cut has only 2 nonzeros and
+    // (Hijazi–Bonami–Ouorou 2014). Each 1D tangent cut has only 2–3 nonzeros and
     // gives strong branching exact per-variable curvature right at the root.
     let diag_terms: Vec<(usize, f64)> = if !prob.quad.is_empty() && prob.quad.iter().all(|&(i, j, _)| i == j) {
         let mut diag = vec![0.0; n];
@@ -940,6 +1020,8 @@ fn try_outer_approximation(
         Vec::new()
     };
     let disagg = !diag_terms.is_empty();
+    let indicators: Vec<Option<usize>> =
+        if disagg { detect_binary_indicators(prob, rows, root_lb, root_ub) } else { vec![None; n] };
 
     // Build linear MILP master in minimization form with epigraph variable(s) `eta >= 0`.
     let mut master = prob.clone();
@@ -956,10 +1038,24 @@ fn try_outer_approximation(
     let eta_cols: Vec<usize> = (0..n_eta).map(|_| master.add_var(0.0.., 1.0).index()).collect();
 
     if disagg {
-        // Seed each 1D parabola `eta_t >= 0.5 q_j x_j^2` with sparse 2-nonzero
+        // Seed each 1D parabola `eta_t >= 0.5 q_j x_j^2` (or perspective cone
+        // `eta_t >= 0.5 q_j x_j^2 / z_j` when semi-continuous) with sparse
         // tangent cuts at the root QP optimum, initial incumbent, and domain points.
         for (t, &(j, qj)) in diag_terms.iter().enumerate() {
-            let mut pts = Vec::with_capacity(5);
+            let ind = indicators[j];
+            let mut pts = Vec::with_capacity(6);
+            if let Some(z) = ind
+                && root_x[z] > 1e-6
+            {
+                let mut x_ray = root_x[j] / root_x[z];
+                if root_lb[j].is_finite() {
+                    x_ray = x_ray.max(root_lb[j]);
+                }
+                if root_ub[j].is_finite() {
+                    x_ray = x_ray.min(root_ub[j]);
+                }
+                pts.push(x_ray);
+            }
             pts.push(root_x[j]);
             if let Some(inc) = best_x.as_ref() {
                 pts.push(inc[j]);
@@ -976,11 +1072,19 @@ fn try_outer_approximation(
                 }
                 seeded.push(x0);
                 let g = qj * x0;
-                let rhs_ub = 0.5 * qj * x0 * x0;
+                let q0 = 0.5 * qj * x0 * x0;
                 let row_idx = master.rows.len();
-                master.rows.push(Row { lb: f64::NEG_INFINITY, ub: rhs_ub });
-                master.cols[j].coefs.push((row_idx, g));
-                master.cols[eta_cols[t]].coefs.push((row_idx, -1.0));
+                if let Some(z) = ind {
+                    // Perspective cut: g * x_j - q0 * z - eta_t <= 0
+                    master.rows.push(Row { lb: f64::NEG_INFINITY, ub: 0.0 });
+                    master.cols[j].coefs.push((row_idx, g));
+                    master.cols[z].coefs.push((row_idx, -q0));
+                    master.cols[eta_cols[t]].coefs.push((row_idx, -1.0));
+                } else {
+                    master.rows.push(Row { lb: f64::NEG_INFINITY, ub: q0 });
+                    master.cols[j].coefs.push((row_idx, g));
+                    master.cols[eta_cols[t]].coefs.push((row_idx, -1.0));
+                }
             }
         }
     } else {
@@ -998,6 +1102,7 @@ fn try_outer_approximation(
     let cb_ub = Arc::new(root_ub.to_vec());
     let cb_int = Arc::new(int_vars.to_vec());
     let cb_diag = Arc::new(diag_terms.clone());
+    let cb_ind = Arc::new(indicators);
     let cb_eta = Arc::new(eta_cols.clone());
     let cb_int_tol = opts.int_tol;
     let cb_interrupt = opts.interrupt.clone();
@@ -1020,13 +1125,33 @@ fn try_outer_approximation(
                 let mut cuts = Vec::new();
                 for (t, &(j, qj)) in cb_diag.iter().enumerate() {
                     let xj = x_k[j];
-                    let qk = 0.5 * qj * xj * xj;
                     let et = x_full[n + t];
-                    let frac_tol = 1e-4 * (1.0 + qk + et.abs());
-                    if qk > et + frac_tol {
-                        let g = qj * xj;
-                        if g.abs() > 1e-12 {
-                            cuts.push((vec![(j, -g), (cb_eta[t], 1.0)], -qk));
+                    let ind = cb_ind[j];
+                    if let Some(z) = ind {
+                        let zj = x_k[z];
+                        if zj > 1e-6 {
+                            let mut x_bar = xj / zj;
+                            if cb_lb[j].is_finite() {
+                                x_bar = x_bar.max(cb_lb[j]);
+                            }
+                            if cb_ub[j].is_finite() {
+                                x_bar = x_bar.min(cb_ub[j]);
+                            }
+                            let lhs_p = et - (qj * x_bar) * xj + (0.5 * qj * x_bar * x_bar) * zj;
+                            let frac_tol = 1e-4 * (1.0 + (0.5 * qj * xj * x_bar).abs() + et.abs());
+                            if lhs_p < -frac_tol
+                                && let Some(c) = build_1d_cut_ge(j, qj, cb_eta[t], Some(z), x_bar)
+                            {
+                                cuts.push(c);
+                            }
+                        }
+                    } else {
+                        let qk = 0.5 * qj * xj * xj;
+                        let frac_tol = 1e-4 * (1.0 + qk + et.abs());
+                        if qk > et + frac_tol
+                            && let Some(c) = build_1d_cut_ge(j, qj, cb_eta[t], None, xj)
+                        {
+                            cuts.push(c);
                         }
                     }
                 }
@@ -1069,22 +1194,28 @@ fn try_outer_approximation(
                 let xj = x_k[j];
                 let qk = 0.5 * qj * xj * xj;
                 let et = x_full[n + t];
+                let ind = cb_ind[j];
+                let zj = ind.map_or(1.0, |z| x_k[z]);
                 let tol = 1e-6 * (1.0 + qk + et.abs());
                 let mut cut_added = false;
                 if let Some(ref x_sub) = x_sub_opt {
                     let xs = x_sub[j];
                     let qs = 0.5 * qj * xs * xs;
                     let gs = qj * xs;
-                    if gs.abs() > 1e-12 && et - gs * xj < -qs - tol {
-                        cuts.push((vec![(j, -gs), (cb_eta[t], 1.0)], -qs));
+                    let lhs = if ind.is_some() { et - gs * xj + qs * zj } else { et - gs * xj + qs };
+                    if gs.abs() > 1e-12
+                        && lhs < -tol
+                        && let Some(c) = build_1d_cut_ge(j, qj, cb_eta[t], ind, xs)
+                    {
+                        cuts.push(c);
                         cut_added = true;
                     }
                 }
-                if !cut_added && qk > et + tol {
-                    let g = qj * xj;
-                    if g.abs() > 1e-12 {
-                        cuts.push((vec![(j, -g), (cb_eta[t], 1.0)], -qk));
-                    }
+                if !cut_added
+                    && qk > et + tol
+                    && let Some(c) = build_1d_cut_ge(j, qj, cb_eta[t], ind, xj)
+                {
+                    cuts.push(c);
                 }
             }
             if !has_cont && !cuts.is_empty() && is_mip_feasible(&cb_prob, &x_k, cb_int_tol) {

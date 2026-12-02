@@ -697,3 +697,85 @@ fn large_cardinality_portfolio_miqp_via_outer_approximation() {
         assert!(sol[x[i]] >= 0.05 * zi - 1e-5 && sol[x[i]] <= 0.25 * zi + 1e-5);
     }
 }
+
+#[test]
+fn perspective_miqp_agrees_with_bnb_and_scales_to_200_assets() {
+    // 1. Signed semi-continuous diagonal MIQP (-0.5 z_i <= x_i <= 0.5 z_i):
+    //    verify perspective-cut single-tree OA matches pure QP B&B exactly.
+    let mut m = Model::new(Sense::Minimize);
+    let n_small = 8usize;
+    let lin = [-0.15, 0.12, -0.18, 0.14, -0.10, 0.16, -0.13, 0.11];
+    let qd = [0.40, 0.30, 0.50, 0.35, 0.25, 0.45, 0.28, 0.32];
+    let x: Vec<Var> = (0..n_small).map(|i| m.add_var(-0.5..=0.5, lin[i])).collect();
+    let z: Vec<Var> = (0..n_small).map(|_| m.add_bin_var(0.02)).collect();
+    for i in 0..n_small {
+        m.add_quad_term(x[i], x[i], 0.5 * qd[i]);
+        m.add_constr(x[i] - 0.5 * z[i], ..=0.0);
+        m.add_constr(x[i] + 0.5 * z[i], 0.0..);
+    }
+    let mut sum_x = LinExpr::new();
+    let mut card = LinExpr::new();
+    for i in 0..n_small {
+        sum_x.add_term(x[i], 1.0);
+        card.add_term(z[i], 1.0);
+    }
+    m.add_constr(sum_x, 0.2);
+    m.add_constr(card, ..=4.0);
+
+    let oa_sol = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    let bnb_sol = m.solve(&Options::default().branching(feasible::Branching::MostFractional)).unwrap().into_optimal().unwrap();
+    assert!(
+        (oa_sol.objective() - bnb_sol.objective()).abs() < 1e-5,
+        "signed perspective OA={} vs BnB={}",
+        oa_sol.objective(),
+        bnb_sol.objective()
+    );
+
+    // 2. 200-asset 5-factor cardinality-constrained portfolio MIQP
+    //    (405 variables, 200 binaries, at most 10 assets chosen).
+    let mut rng = Rng(0x200a_55e7_f0c0_1234);
+    let mut big = Model::new(Sense::Minimize);
+    let n = 200usize;
+    let nf = 5usize;
+    let bx: Vec<Var> = (0..n).map(|_| big.add_var(0.0..=0.20, -(rng.int(5, 30) as f64) / 100.0)).collect();
+    let bz: Vec<Var> = (0..n).map(|_| big.add_bin_var(0.0)).collect();
+    let bf: Vec<Var> = (0..nf).map(|_| big.add_var(-5.0..=5.0, 0.0)).collect();
+    for &xj in &bx {
+        big.add_quad_term(xj, xj, 0.2 + (rng.int(1, 10) as f64) / 20.0);
+    }
+    for &fk in &bf {
+        big.add_quad_term(fk, fk, 0.5);
+    }
+    for i in 0..n {
+        big.add_constr(bx[i] - 0.04 * bz[i], 0.0..);
+        big.add_constr(bx[i] - 0.20 * bz[i], ..=0.0);
+    }
+    for &fk in &bf {
+        let mut e = LinExpr::from(fk);
+        for &xj in &bx {
+            if rng.chance(0.25) {
+                e.add_term(xj, -(rng.int(-3, 3) as f64) / 10.0);
+            }
+        }
+        big.add_constr(e, 0.0);
+    }
+    let mut budget = LinExpr::new();
+    let mut card = LinExpr::new();
+    for i in 0..n {
+        budget.add_term(bx[i], 1.0);
+        card.add_term(bz[i], 1.0);
+    }
+    big.add_constr(budget, 1.0);
+    big.add_constr(card, ..=10.0);
+
+    let bsol = big.solve(&Options::default().mip_gap(1e-4)).unwrap().into_optimal().unwrap();
+    let chosen: usize = bz.iter().filter(|&&zi| bsol[zi] > 0.5).count();
+    assert!(chosen <= 10, "cardinality violated: {chosen}");
+    let total_w: f64 = bx.iter().map(|&xi| bsol[xi]).sum();
+    assert!((total_w - 1.0).abs() < 1e-5);
+    for i in 0..n {
+        let zi = bsol[bz[i]].round();
+        assert!((bsol[bz[i]] - zi).abs() < 1e-5);
+        assert!(bsol[bx[i]] >= 0.04 * zi - 1e-5 && bsol[bx[i]] <= 0.20 * zi + 1e-5);
+    }
+}
