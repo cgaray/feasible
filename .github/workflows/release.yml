@@ -1,9 +1,9 @@
 name: Release
 
-# Push a tag like v0.2.0 (matching the version in Cargo.toml) to build the
-# `feasible` command line for Linux (x86_64, aarch64), attach the archives
-# and a SHA256SUMS file to a GitHub release, and (if the
-# CARGO_REGISTRY_TOKEN secret is set) publish the crate to crates.io.
+# Push a tag like v0.3.1 (matching the version in Cargo.toml) to build the
+# `feasible` command line for Linux (x86_64, aarch64) and attach the archives
+# and a SHA256SUMS file to a GitHub release. Crates.io publishing is handled
+# by `.github/workflows/publish.yml`.
 on:
   push:
     tags: ["v*"]
@@ -88,19 +88,3 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
-
-  publish:
-    needs: test
-    runs-on: ubuntu-latest
-    environment: release
-    env:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Publish to crates.io
-        if: env.CARGO_REGISTRY_TOKEN != ''
-        run: cargo publish
-      - name: Skip publish (no token)
-        if: env.CARGO_REGISTRY_TOKEN == ''
-        run: echo "CARGO_REGISTRY_TOKEN is not set; skipping crates.io publish" && cargo publish --dry-run

@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/cgaray/feasible/actions/workflows/ci.yml/badge.svg)](https://github.com/cgaray/feasible/actions/workflows/ci.yml)
 [![Python](https://github.com/cgaray/feasible/actions/workflows/python.yml/badge.svg)](https://github.com/cgaray/feasible/actions/workflows/python.yml)
+[![crates.io](https://img.shields.io/crates/v/feasible.svg)](https://crates.io/crates/feasible)
+[![docs.rs](https://docs.rs/feasible/badge.svg)](https://docs.rs/feasible)
 [![Release](https://img.shields.io/github/v/release/cgaray/feasible)](https://github.com/cgaray/feasible/releases)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
@@ -49,7 +51,7 @@ Models can also be read from and written to MPS (fixed/free) and CPLEX LP files
 ## Command line
 
 ```
-cargo install --path .                     # or download a binary from the GitHub releases
+cargo install feasible                     # or download a binary from the GitHub releases
 feasible model.mps.gz --time-limit 60      # live progress table; Ctrl-C keeps the best solution
 feasible model.lp --output model.sol       # write the solution
 feasible model.mps --format json           # machine-readable result (kv is the default in pipes)
