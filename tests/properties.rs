@@ -853,10 +853,10 @@ fn prop_iis_is_infeasible_and_minimal() {
             }
             // If marked minimal, removing any single member must make it feasible.
             if iis.minimal {
-                for k in 0..iis.members.len() {
+                for (k, member) in iis.members.iter().enumerate() {
                     let out = build_subset(Some(k)).solve(&opts).map_err(|e| format!("iis drop {k}: {e}"))?;
                     if matches!(out, Outcome::Infeasible) {
-                        return Err(format!("IIS is not minimal: dropping member {k} ({:?}) stayed infeasible", iis.members[k]));
+                        return Err(format!("IIS is not minimal: dropping member {k} ({member:?}) stayed infeasible"));
                     }
                 }
             }
