@@ -15,7 +15,9 @@
 //!   a value that propagates to infeasibility fixes the binary, and bounds
 //!   implied by both values are tightened.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::Instant;
 
 use crate::problem::{Problem, Sense};
 

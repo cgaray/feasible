@@ -36,7 +36,7 @@ pub(crate) mod chol;
 mod ipm;
 mod normal;
 
-use std::time::Instant;
+use crate::time::Instant;
 
 use super::crossover;
 use super::data::LpData;

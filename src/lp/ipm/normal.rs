@@ -8,7 +8,7 @@
 //! complement method for handling dense columns in interior-point methods
 //! for linear programming", ACM TOMS 22, 1996).
 
-use std::time::Instant;
+use crate::time::Instant;
 
 use super::super::params::LpParams;
 use super::Problem;
@@ -273,7 +273,7 @@ impl Normal {
             // S = I + V^T V via SIMD/parallel GEMM (V is m x k col-major, S is k x k col-major).
             let flops = (k as u64).saturating_mul(k as u64).saturating_mul(m as u64);
             let nt = self.threads;
-            let par = if nt > 1 && flops >= 250_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
+            let par = crate::time::faer_par(nt, flops, 250_000);
             let vm = faer::MatRef::from_column_major_slice(v, m, k);
             let sm = faer::MatMut::from_column_major_slice_mut(s, k, k);
             faer::linalg::matmul::matmul(sm, faer::Accum::Replace, vm.transpose(), vm, 1.0f64, par);

@@ -26,7 +26,7 @@
 //! The resulting basis is optimal for the perturbed problem; the simplex
 //! method removes the (small) remaining infeasibilities of the original one.
 
-use std::time::Instant;
+use crate::time::Instant;
 
 use super::data::LpData;
 use super::lu::{LuFactor, SparseVec};

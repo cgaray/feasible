@@ -1,6 +1,6 @@
 //! Primal–dual predictor–corrector iterations.
 
-use std::time::Instant;
+use crate::time::Instant;
 
 use super::super::params::LpParams;
 use super::Problem;

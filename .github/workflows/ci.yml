@@ -37,11 +37,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: "rust-linux"
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: wasm32 check (default + exact)
+        run: |
+          cargo check --lib --target wasm32-unknown-unknown
+          cargo check --lib --target wasm32-unknown-unknown --all-features
       - name: docs (broken links and other rustdoc warnings)
         run: cargo doc --no-deps --all-features
         env:

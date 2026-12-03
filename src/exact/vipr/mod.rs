@@ -65,7 +65,7 @@ fn record_tree(
     opts: &Options,
     outcome: &Outcome,
     solve_time: std::time::Duration,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::time::Instant>,
 ) -> std::collections::HashMap<u64, (usize, f64, u64, u64)> {
     if !model.has_integers() {
         return Default::default();
@@ -73,7 +73,7 @@ fn record_tree(
     let tree = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut limit = 10 * solve_time + std::time::Duration::from_secs(30);
     if let Some(d) = deadline {
-        limit = limit.min(d.saturating_duration_since(std::time::Instant::now()));
+        limit = limit.min(d.saturating_duration_since(crate::time::Instant::now()));
     }
     let o = Options {
         presolve: false,
@@ -100,8 +100,10 @@ fn record_tree(
 }
 
 /// Sends written bytes to the caller's thread (see `write_certificate`).
+#[cfg(not(target_family = "wasm"))]
 struct Chunks(std::sync::mpsc::SyncSender<Vec<u8>>);
 
+#[cfg(not(target_family = "wasm"))]
 impl Write for Chunks {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0.send(buf.to_vec()).map_err(|_| std::io::Error::other("certificate receiver gone"))?;
@@ -149,43 +151,63 @@ impl Model {
     /// `opts.node_limit` the proof's nodes, and `opts.interrupt` stops it;
     /// a proof that stops early returns an error and writes nothing.
     pub fn write_certificate(&self, opts: &Options, mut out: impl Write) -> Result<(Outcome, CertificateStats), Error> {
-        let started = std::time::Instant::now();
+        let started = crate::time::Instant::now();
         let outcome = self.solve(opts)?;
         let solve_time = started.elapsed();
+        #[cfg(target_family = "wasm")]
+        let stats = {
+            let cut_budget = (2 * solve_time).max(std::time::Duration::from_secs(300));
+            let deadline = opts.time_limit.map(|t| started + t);
+            let tree = record_tree(&self.prob, opts, &outcome, solve_time, deadline);
+            let mut c = Certifier::new(&self.prob, opts, cut_budget, deadline, tree);
+            let mut w = std::io::BufWriter::with_capacity(1 << 20, &mut out);
+            match &outcome {
+                Outcome::Optimal(sol) => c.certify_optimal(sol.values(), &mut w)?,
+                Outcome::Infeasible => c.certify_infeasible(&mut w)?,
+                _ => return Err(Error::Unsupported("certificates need an optimal or infeasible result".into())),
+            };
+            w.flush()?;
+            drop(w);
+            out.flush()?;
+            c.stats
+        };
+        #[cfg(not(target_family = "wasm"))]
         // the certifying search recurses once per tree level: a big stack;
         // the certificate streams back in chunks (it can be gigabytes)
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-        let stats = std::thread::scope(|s| {
-            let worker = std::thread::Builder::new()
-                .stack_size(1 << 30)
-                .spawn_scoped(s, || {
-                    // a safety cap on the root cut rounds (their progress
-                    // decides when they stop; certifying a cut costs two
-                    // LPs, so a round can take seconds)
-                    let cut_budget = (2 * solve_time).max(std::time::Duration::from_secs(300));
-                    let deadline = opts.time_limit.map(|t| started + t);
-                    let tree = record_tree(&self.prob, opts, &outcome, solve_time, deadline);
-                    let mut c = Certifier::new(&self.prob, opts, cut_budget, deadline, tree);
-                    let mut w = std::io::BufWriter::with_capacity(1 << 20, Chunks(tx));
-                    match &outcome {
-                        Outcome::Optimal(sol) => c.certify_optimal(sol.values(), &mut w)?,
-                        Outcome::Infeasible => c.certify_infeasible(&mut w)?,
-                        _ => return Err(Error::Unsupported("certificates need an optimal or infeasible result".into())),
-                    };
-                    w.flush()?;
-                    Ok(c.stats)
-                })
-                .expect("spawn certifier");
-            let mut written: std::io::Result<()> = Ok(());
-            for chunk in rx {
-                if written.is_ok() {
-                    written = out.write_all(&chunk);
+        let stats = {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+            std::thread::scope(|s| {
+                let worker = std::thread::Builder::new()
+                    .stack_size(1 << 30)
+                    .spawn_scoped(s, || {
+                        // a safety cap on the root cut rounds (their progress
+                        // decides when they stop; certifying a cut costs two
+                        // LPs, so a round can take seconds)
+                        let cut_budget = (2 * solve_time).max(std::time::Duration::from_secs(300));
+                        let deadline = opts.time_limit.map(|t| started + t);
+                        let tree = record_tree(&self.prob, opts, &outcome, solve_time, deadline);
+                        let mut c = Certifier::new(&self.prob, opts, cut_budget, deadline, tree);
+                        let mut w = std::io::BufWriter::with_capacity(1 << 20, Chunks(tx));
+                        match &outcome {
+                            Outcome::Optimal(sol) => c.certify_optimal(sol.values(), &mut w)?,
+                            Outcome::Infeasible => c.certify_infeasible(&mut w)?,
+                            _ => return Err(Error::Unsupported("certificates need an optimal or infeasible result".into())),
+                        };
+                        w.flush()?;
+                        Ok(c.stats)
+                    })
+                    .expect("spawn certifier");
+                let mut written: std::io::Result<()> = Ok(());
+                for chunk in rx {
+                    if written.is_ok() {
+                        written = out.write_all(&chunk);
+                    }
                 }
-            }
-            let stats = worker.join().expect("certifier panicked")?;
-            written.and_then(|()| out.flush())?;
-            Ok::<_, Error>(stats)
-        })?;
+                let stats = worker.join().expect("certifier panicked")?;
+                written.and_then(|()| out.flush())?;
+                Ok::<_, Error>(stats)
+            })?
+        };
         Ok((outcome, stats))
     }
 }
@@ -233,7 +255,7 @@ struct Certifier<'a> {
     /// Time budget of the root cut rounds.
     cut_budget: std::time::Duration,
     /// End of `opts.time_limit` (counted from the start of the solve).
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::time::Instant>,
     /// The solver's recorded splits by node id: `(column, k, down, up)`.
     tree: std::collections::HashMap<u64, (usize, f64, u64, u64)>,
     /// A simplex engine on `data` kept across the search's LPs (warm
@@ -254,7 +276,7 @@ impl<'a> Certifier<'a> {
         model: &'a Problem,
         opts: &'a Options,
         cut_budget: std::time::Duration,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<crate::time::Instant>,
         tree: std::collections::HashMap<u64, (usize, f64, u64, u64)>,
     ) -> Self {
         let n = model.num_vars();
@@ -701,7 +723,7 @@ impl<'a> Certifier<'a> {
             return Err(Error::Unsupported("certificate: node limit reached before the proof was complete".into()));
         }
         if self.stats.nodes.is_multiple_of(32) {
-            if self.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            if self.deadline.is_some_and(|d| crate::time::Instant::now() >= d) {
                 return Err(Error::Unsupported("certificate: time limit reached before the proof was complete".into()));
             }
             if self.opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {

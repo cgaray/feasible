@@ -204,7 +204,7 @@ fn try_solve_dualized(data: &LpData, params: &LpParams) -> Option<LpResult> {
     dual_data.build_rows();
 
     let mut e = Engine::new(&dual_data, params, LuFactor::new(), None, None);
-    let t0 = std::time::Instant::now();
+    let t0 = crate::time::Instant::now();
     let status = e.run(f64::INFINITY).ok()?;
     if std::env::var_os("FEASIBLE_DEBUG").is_some() {
         eprintln!("dualized: {md}x{nd} -> {status:?} in {:.3}s ({} iters)", t0.elapsed().as_secs_f64(), e.iterations());

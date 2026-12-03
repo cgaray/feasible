@@ -15,7 +15,9 @@
 //! the result is still infeasible but not proven irreducible
 //! ([`Iis::minimal`]).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::Instant;
 
 use crate::problem::{Constr, LinExpr, Problem, Sense, Var};
 use crate::solve::solve_problem;

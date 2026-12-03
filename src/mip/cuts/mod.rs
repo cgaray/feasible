@@ -144,7 +144,7 @@ pub(crate) struct SepData {
 }
 
 impl SepData {
-    pub fn new(model: &crate::problem::Problem, lb: &[f64], ub: &[f64], solve_deadline: Option<std::time::Instant>) -> SepData {
+    pub fn new(model: &crate::problem::Problem, lb: &[f64], ub: &[f64], solve_deadline: Option<crate::time::Instant>) -> SepData {
         let base_rows = row_lists(model, model.rows.len());
         let mut base_col_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); model.cols.len()];
         for (i, r) in base_rows.iter().enumerate() {
@@ -156,7 +156,7 @@ impl SepData {
         let multi = MultiNetwork::from_model(model, lb);
         // Probing within a work budget, capped to at most 5s and 10% of any
         // remaining solve time limit so tight time limits are never overrun.
-        let now = std::time::Instant::now();
+        let now = crate::time::Instant::now();
         let cap = std::time::Duration::from_secs(5);
         let budget = solve_deadline.map_or(cap, |d| d.saturating_duration_since(now).mul_f64(0.10).min(cap));
         let deadline = now + budget;
@@ -224,7 +224,7 @@ pub(crate) fn implied_bound_cuts_with_split(
     ub: &[f64],
     max_cuts: usize,
 ) -> Vec<(Cut, usize)> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = crate::time::Instant::now() + std::time::Duration::from_secs(5);
     let (_, imps) = crate::presolve::mip::probing_info(model, deadline);
     let mut out = Vec::new();
     for im in &imps {
@@ -327,7 +327,7 @@ pub(crate) fn separate_global(
     let prof = std::env::var_os("FEASIBLE_SEP_PROF").is_some();
     let mut run = |name: &str, f: &mut dyn FnMut() -> Vec<Cut>| {
         if family_enabled(name) {
-            let t = std::time::Instant::now();
+            let t = crate::time::Instant::now();
             let c = f();
             if prof {
                 eprintln!("sep {name}: {} cuts {:.2?}", c.len(), t.elapsed());

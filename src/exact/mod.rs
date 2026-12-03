@@ -38,7 +38,9 @@ mod vipr;
 
 pub use vipr::CertificateStats;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::Instant;
 
 pub use num_bigint::BigInt;
 pub use num_rational::BigRational;

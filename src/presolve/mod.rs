@@ -1583,15 +1583,15 @@ impl Work {
     }
 
     fn pass(&mut self) -> Result<bool, Abandon> {
-        let t0 = std::time::Instant::now();
+        let t0 = crate::time::Instant::now();
         let mut changed = self.pass_rows()?;
         changed |= self.pass_cols()?;
         changed |= self.pass_doubletons()?;
         self.times[0] += t0.elapsed().as_secs_f64();
-        let mut t = std::time::Instant::now();
+        let mut t = crate::time::Instant::now();
         let mut lap = |w: &mut Work, k: usize| {
             w.times[k] += t.elapsed().as_secs_f64();
-            t = std::time::Instant::now();
+            t = crate::time::Instant::now();
         };
         // aggregation of implied free columns through equality rows; after an
         // (almost) unproductive call only now and then, or when all other
@@ -1673,7 +1673,7 @@ pub(crate) fn presolve(model: &Problem) -> Option<Presolved> {
             w.cu[j] = w.cl[j];
         }
     }
-    let t0 = std::time::Instant::now();
+    let t0 = crate::time::Instant::now();
     // Dependent equations only for LPs: on MIPs a dropped (dependent) flow
     // conservation row can break network structure needed by cut separators
     // and trigger harmful fill-in aggregations.

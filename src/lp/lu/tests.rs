@@ -471,7 +471,7 @@ fn bench_basis(rng: &mut Rng, m: usize, s: usize, banded: bool) -> Cols {
 #[test]
 #[ignore]
 fn lu_bench() {
-    use std::time::Instant;
+    use crate::time::Instant;
     for &(m, s, banded) in
         &[(50_000usize, 15_000usize, false), (50_000, 15_000, true), (200_000, 60_000, false), (200_000, 60_000, true)]
     {

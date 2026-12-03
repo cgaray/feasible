@@ -666,7 +666,7 @@ fn factor_block(block: &mut [f64], nr: usize, nc: usize, diag0: &[f64], tol: f64
             let (top, bot) = panel.split_at_row_mut(c1);
             let l_top = top.as_ref().subrows(c0, w);
             let flops = (mb as u64).saturating_mul(w as u64).saturating_mul(w as u64);
-            let par = if nt > 1 && flops >= 1_000_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
+            let par = crate::time::faer_par(nt, flops, 1_000_000);
             faer::linalg::triangular_solve::solve_lower_triangular_in_place(l_top, bot.transpose_mut(), par);
         }
         c0 = c1;
@@ -695,7 +695,7 @@ fn gemm_nt_sub<const LOWER: bool>(
         return;
     }
     let flops = (mr as u64).saturating_mul(q as u64).saturating_mul(kd as u64);
-    let par = if nt > 1 && flops >= 1_000_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
+    let par = crate::time::faer_par(nt, flops, 1_000_000);
     let a_mat = faer::MatRef::from_column_major_slice(&a[..lda * kd], lda, kd);
     let lhs = a_mat.subrows(ar, mr);
     let rhs = a_mat.subrows(br, q).transpose();
@@ -726,11 +726,19 @@ fn gemm_nt_sub<const LOWER: bool>(
 /// Worker threads for large dense updates (`requested == 0` uses auto up to 4;
 /// `FEASIBLE_IPM_THREADS` overrides when set).
 pub(crate) fn resolve_threads(requested: usize) -> usize {
-    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    if let Some(n) = *ENV.get_or_init(|| std::env::var("FEASIBLE_IPM_THREADS").ok().and_then(|s| s.parse().ok())) {
-        return n.max(1);
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = requested;
+        1
     }
-    if requested == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4) } else { requested.clamp(1, 4) }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        if let Some(n) = *ENV.get_or_init(|| std::env::var("FEASIBLE_IPM_THREADS").ok().and_then(|s| s.parse().ok())) {
+            return n.max(1);
+        }
+        crate::time::worker_threads(requested, 4).clamp(1, 4)
+    }
 }
 
 #[cfg(test)]
@@ -828,7 +836,7 @@ mod bench {
             let reps = (2e8 / (2.0 * (mr * q * kd) as f64)) as usize + 1;
             let mut s = f64::INFINITY;
             for _ in 0..15 {
-                let t = std::time::Instant::now();
+                let t = crate::time::Instant::now();
                 for _ in 0..reps {
                     super::gemm_nt_sub::<false>(
                         &a,
