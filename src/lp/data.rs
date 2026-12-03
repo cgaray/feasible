@@ -84,7 +84,7 @@ impl LpData {
     }
 
     /// Rebuild the row-wise copy from the column-wise matrix.
-    fn build_rows(&mut self) {
+    pub(crate) fn build_rows(&mut self) {
         let (m, n) = (self.m, self.n);
         let mut count = vec![0usize; m + 1];
         for &i in &self.row_idx {

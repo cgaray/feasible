@@ -434,8 +434,26 @@ impl<'a> Worker<'a> {
 
     /// Make the engine's LP the model rows plus the pool cuts `ids` (rebuilds
     /// the engine; the caller passes a matching basis to the next solve).
+    /// Carries over DSE weights for the model rows, shared cuts, and columns
+    /// so node jumps don't reset all steepest-edge weights to 1.0.
     pub(super) fn set_active(&mut self, ids: std::sync::Arc<Vec<CutRef>>) {
-        self.set_active_with_weights(ids, None);
+        let same = std::sync::Arc::ptr_eq(&ids, &self.active)
+            || (ids.len() == self.active.len() && ids.iter().zip(self.active.iter()).all(|(a, b)| a.id == b.id));
+        if same {
+            self.active = ids;
+            return;
+        }
+        let old_w = self.eng.weights_by_var();
+        let m = self.m;
+        let old_cm = m + self.active.len();
+        let mut seed_w = Vec::with_capacity(m + ids.len() + self.n);
+        seed_w.extend_from_slice(&old_w[..m]);
+        for c in ids.iter() {
+            let w = self.active.iter().position(|a| a.id == c.id).map_or(1.0, |i| old_w[m + i]);
+            seed_w.push(w);
+        }
+        seed_w.extend_from_slice(&old_w[old_cm..]);
+        self.set_active_with_weights(ids, Some(seed_w));
     }
 
     pub(super) fn set_active_with_weights(&mut self, ids: std::sync::Arc<Vec<CutRef>>, seed_w: Option<Vec<f64>>) {
