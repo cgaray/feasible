@@ -138,12 +138,17 @@ fn run() -> Result<ExitCode, CliError> {
             }
             "-t" | "--time-limit" => {
                 let secs: f64 = value(&mut it, a)?;
-                if !(secs >= 0.0 && secs.is_finite()) {
-                    return Err(CliError::Args(format!("invalid value for --time-limit: {secs}")));
-                }
-                opts.time_limit = Some(Duration::from_secs_f64(secs));
+                let dur = Duration::try_from_secs_f64(secs)
+                    .map_err(|_| CliError::Args(format!("invalid value for --time-limit: {secs}")))?;
+                opts.time_limit = Some(dur);
             }
-            "--mip-gap" => opts.mip_gap = value(&mut it, a)?,
+            "--mip-gap" => {
+                let gap: f64 = value(&mut it, a)?;
+                if !(gap >= 0.0 && gap.is_finite()) {
+                    return Err(CliError::Args(format!("invalid value for --mip-gap: {gap}")));
+                }
+                opts.mip_gap = gap;
+            }
             "--node-limit" => opts.node_limit = Some(value(&mut it, a)?),
             "--relax" => opts.relax_integrality = true,
             "--barrier" => {
@@ -161,7 +166,13 @@ fn run() -> Result<ExitCode, CliError> {
             // solve (PAMI helpers); 1 means fully serial
             "-j" | "--threads" => opts.threads = value(&mut it, a)?,
             // objective cutoff (for experiments: e.g. the known optimum)
-            "--cutoff" => opts.objective_cutoff = Some(value(&mut it, a)?),
+            "--cutoff" => {
+                let c: f64 = value(&mut it, a)?;
+                if !c.is_finite() {
+                    return Err(CliError::Args(format!("invalid value for --cutoff: {c}")));
+                }
+                opts.objective_cutoff = Some(c);
+            }
             // perturbation seed of the dual simplex (variance studies)
             "--seed" => opts.seed = value(&mut it, a)?,
             "-o" | "--output" => output = Some(value(&mut it, a)?),
@@ -702,10 +713,8 @@ fn iis(args: &[String]) -> Result<ExitCode, CliError> {
         [f] => (f, None),
         [f, flag, t] | [flag, t, f] if flag == "-t" || flag == "--time-limit" => {
             let v = t.parse::<f64>().map_err(|_| CliError::Args(format!("invalid value for {flag}: {t}")))?;
-            if !(v >= 0.0 && v.is_finite()) {
-                return Err(CliError::Args(format!("invalid value for {flag}: {t}")));
-            }
-            (f, Some(v))
+            let dur = Duration::try_from_secs_f64(v).map_err(|_| CliError::Args(format!("invalid value for {flag}: {t}")))?;
+            (f, Some(dur))
         }
         _ => return Err(CliError::Args("usage: feasible iis FILE [--time-limit SECS]".into())),
     };
@@ -713,7 +722,7 @@ fn iis(args: &[String]) -> Result<ExitCode, CliError> {
     let s = Style::stdout();
     let mut opts = Options::default();
     if let Some(t) = secs {
-        opts = opts.time_limit(Duration::from_secs_f64(t));
+        opts = opts.time_limit(t);
     }
     let t0 = Instant::now();
     let iis = model.compute_iis(&opts).map_err(|e| CliError::Runtime(e.to_string()))?;
@@ -976,7 +985,9 @@ fn report_violations(model: &feasible::Model, sol: &feasible::Solution) {
     }
     println!("check_bound_viol: {bv:.3e} (rel {bvr:.3e})");
     println!("check_row_viol: {rv:.3e} (rel {rvr:.3e})");
-    if sol.dual(feasible::Constr::from_index(0)).is_some() || model.num_constrs() == 0 {
+    let has_duals =
+        if model.num_constrs() == 0 { !model.has_integers() } else { sol.dual(feasible::Constr::from_index(0)).is_some() };
+    if has_duals {
         // dual: d_j = (c + Q x)_j - sum a_ij y_i must have the right sign at bounds
         let sgn = if model.sense() == feasible::Sense::Minimize { 1.0 } else { -1.0 };
         let mut grad: Vec<f64> = model.vars().map(|v| model.obj(v)).collect();
@@ -987,7 +998,6 @@ fn report_violations(model: &feasible::Model, sol: &feasible::Solution) {
             }
         }
         let mut dv = 0.0f64;
-        let mut gap_terms = 0.0f64;
         for v in model.vars() {
             let mut d = grad[v.index()];
             for (c, a) in model.column(v) {
@@ -1006,7 +1016,6 @@ fn report_violations(model: &feasible::Model, sol: &feasible::Solution) {
                 (false, false) => ds.abs(),
             };
             dv = dv.max(e);
-            gap_terms = gap_terms.max((d * xv).abs());
         }
         println!("check_dual_viol: {dv:.3e}");
         if let Some(b) = sol.certified_bound() {

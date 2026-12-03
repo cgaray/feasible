@@ -186,3 +186,25 @@ def test_convex_qp_and_scipy_hessian():
     res_q = mq.solve()
     assert res_q.is_optimal
     assert res_q.objective < 0.0
+
+
+def test_handle_accessors_and_validation():
+    m = feasible.Model("maximize")
+    x = m.add_var(lb=0.0, obj=5.0)
+    y = m.add_var(lb=0.0, obj=4.0)
+    c1 = m.add_constr(6.0 * x + 4.0 * y <= 24.0)
+    c2 = m.add_constr(x + 2.0 * y <= 6.0)
+    res = m.solve()
+    assert res.is_optimal
+    assert res.value(x) == pytest.approx(3.0, abs=1e-7)
+    assert res.value(y) == pytest.approx(1.5, abs=1e-7)
+    assert res.dual(c1) is not None
+    assert res.dual(c2) is not None
+    assert res.reduced_cost(x) == pytest.approx(0.0, abs=1e-7)
+
+    with pytest.raises(ValueError):
+        m.solve(time_limit=1e30)
+    with pytest.raises(ValueError):
+        m.solve(objective_cutoff=float("nan"))
+    with pytest.raises(ValueError):
+        feasible.solve_lp([1.0, 2.0], A_ub=[[1.0, 2.0, 3.0]], b_ub=[5.0])

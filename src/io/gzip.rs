@@ -13,10 +13,13 @@ pub(crate) fn is_gzip(data: &[u8]) -> bool {
     data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b
 }
 
+/// Upper bound on decompressed output size to guard against zip bombs.
+const MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+
 /// Decompress a gzip stream (all members, concatenated), checking each
 /// member's CRC-32 and length.
 pub(crate) fn decompress(data: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::with_capacity(data.len() * 4);
+    let mut out = Vec::with_capacity(data.len().saturating_mul(4).min(16 * 1024 * 1024));
     let mut pos = 0;
     while pos < data.len() {
         if !is_gzip(&data[pos..]) {
@@ -236,6 +239,9 @@ fn inflate(r: &mut Bits, out: &mut Vec<u8>) -> Result<(), Error> {
                 if len != !nlen & 0xffff {
                     return Err(bad("stored block length mismatch"));
                 }
+                if out.len().saturating_add(len as usize) > MAX_DECOMPRESSED_BYTES {
+                    return Err(bad("decompressed output exceeds size limit"));
+                }
                 // the reader holds whole bytes only now
                 for _ in 0..len {
                     out.push(r.get(8)? as u8);
@@ -307,6 +313,9 @@ fn codes(r: &mut Bits, out: &mut Vec<u8>, start: usize, lit: &Huffman, dist: &Hu
     loop {
         let sym = lit.decode(r)? as usize;
         if sym < 256 {
+            if out.len() >= MAX_DECOMPRESSED_BYTES {
+                return Err(bad("decompressed output exceeds size limit"));
+            }
             out.push(sym as u8);
         } else if sym == 256 {
             return Ok(());
@@ -323,6 +332,9 @@ fn codes(r: &mut Bits, out: &mut Vec<u8>, start: usize, lit: &Huffman, dist: &Hu
             let back = DIST_BASE[d] as usize + r.get(DIST_EXTRA[d] as u32)? as usize;
             if back > out.len() - start {
                 return Err(bad("distance too far back"));
+            }
+            if out.len().saturating_add(len) > MAX_DECOMPRESSED_BYTES {
+                return Err(bad("decompressed output exceeds size limit"));
             }
             let from = out.len() - back;
             if back >= len {

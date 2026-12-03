@@ -451,7 +451,9 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
         nm.var_names.insert(v.0, c.name);
     }
     for (i, j, q) in quad_entries {
-        p.add_hessian_entry(Var(i), Var(j), q);
+        if let Err(msg) = p.try_add_hessian_entry(Var(i), Var(j), q) {
+            return parse_err(0, msg);
+        }
     }
     Ok((p, nm))
 }
@@ -468,7 +470,8 @@ fn parse_sense(s: &str, ln: usize) -> Result<Sense, Error> {
 fn names(stored: impl Iterator<Item = Option<String>>, prefix: char, fixed: bool) -> Vec<String> {
     let stored: Vec<Option<String>> = stored.collect();
     let ok = |s: &str| !s.is_empty() && !s.contains(char::is_whitespace) && (!fixed || s.len() <= 8);
-    let all_ok = stored.iter().all(|s| s.as_deref().is_some_and(ok));
+    let mut seen = std::collections::HashSet::with_capacity(stored.len());
+    let all_ok = stored.iter().all(|s| s.as_deref().is_some_and(|n| ok(n) && seen.insert(n)));
     stored
         .iter()
         .enumerate()

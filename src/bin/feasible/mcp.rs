@@ -1,24 +1,43 @@
 //! Model Context Protocol (MCP) stdio server for `feasible`.
 //!
 //! Speaks JSON-RPC 2.0 over newline-delimited stdin/stdout with zero extra
-//! dependencies, exposing LP/MIP solving, model inspection, IIS explanation,
-//! and LP/MPS format conversion as MCP tools.
+//! dependencies, exposing LP/QP/MIP/MIQP solving, model inspection, IIS
+//! explanation, and LP/MPS format conversion as MCP tools.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use feasible::io::{MpsFormat, lp, mps};
 use feasible::{IisMember, Limit, Method, Model, Options, Outcome};
 
+/// Maximum JSON-RPC request line length accepted over stdio (64 MiB).
+const MAX_LINE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Run the MCP server on stdin/stdout until EOF.
 pub fn serve_stdio() -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = stdin.lock();
     let mut out = stdout.lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        let trimmed = line.trim();
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        let n = (&mut reader).take(MAX_LINE_BYTES + 1).read_line(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if n as u64 > MAX_LINE_BYTES && !buf.ends_with('\n') {
+            // Drain the rest of the oversized line and return a JSON-RPC error.
+            let mut discard = Vec::new();
+            let _ = reader.read_until(b'\n', &mut discard);
+            let resp = rpc_error(&Json::Null, -32600, "Invalid Request: message exceeds 64 MiB limit");
+            out.write_all(resp.as_bytes())?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+            continue;
+        }
+        let trimmed = buf.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -234,7 +253,7 @@ fn dispatch_tool(name: &str, args: Option<JsonObj<'_>>) -> Result<Json, String> 
         }
         "solve_file" => {
             let path = args.get_str("path").ok_or("missing required string parameter 'path'")?;
-            let fixed = args.get_bool("fixed_mps").unwrap_or(false);
+            let fixed = args.opt_bool("fixed_mps")?.unwrap_or(false);
             let model = read_model_file(path, fixed)?;
             solve_model(&model, args)
         }
@@ -245,11 +264,9 @@ fn dispatch_tool(name: &str, args: Option<JsonObj<'_>>) -> Result<Json, String> 
         "explain_infeasible" => {
             let model = load_model_arg(args)?;
             let mut opts = Options::default();
-            let tl = args.get_f64("time_limit").unwrap_or(30.0);
-            if !(tl >= 0.0 && tl.is_finite()) {
-                return Err(format!("invalid time_limit: {tl}"));
-            }
-            opts = opts.time_limit(Duration::from_secs_f64(tl));
+            let tl = args.opt_f64("time_limit")?.unwrap_or(30.0);
+            let dur = Duration::try_from_secs_f64(tl).map_err(|_| format!("invalid time_limit: {tl}"))?;
+            opts = opts.time_limit(dur);
             explain_iis(&model, &opts)
         }
         "convert_model" => convert_tool(args),
@@ -278,11 +295,11 @@ fn read_model_file(file: &str, fixed: bool) -> Result<Model, String> {
 }
 
 fn load_model_arg(args: JsonObj<'_>) -> Result<Model, String> {
-    if let Some(path) = args.get_str("path") {
-        let fixed = args.get_bool("fixed_mps").unwrap_or(false);
+    if let Some(path) = args.opt_str("path")? {
+        let fixed = args.opt_bool("fixed_mps")?.unwrap_or(false);
         read_model_file(path, fixed)
-    } else if let Some(text) = args.get_str("model") {
-        let fmt = args.get_str("format").unwrap_or("lp");
+    } else if let Some(text) = args.opt_str("model")? {
+        let fmt = args.opt_str("format")?.unwrap_or("lp");
         parse_inline(text, fmt)
     } else {
         Err("provide either 'path' or 'model'".into())
@@ -291,36 +308,34 @@ fn load_model_arg(args: JsonObj<'_>) -> Result<Model, String> {
 
 fn solve_model(model: &Model, args: JsonObj<'_>) -> Result<Json, String> {
     let mut opts = Options::default();
-    let tl = args.get_f64("time_limit").unwrap_or(30.0);
-    if !(tl >= 0.0 && tl.is_finite()) {
-        return Err(format!("invalid time_limit: {tl}"));
-    }
-    opts = opts.time_limit(Duration::from_secs_f64(tl));
-    if let Some(gap) = args.get_f64("mip_gap") {
+    let tl = args.opt_f64("time_limit")?.unwrap_or(30.0);
+    let dur = Duration::try_from_secs_f64(tl).map_err(|_| format!("invalid time_limit: {tl}"))?;
+    opts = opts.time_limit(dur);
+    if let Some(gap) = args.opt_f64("mip_gap")? {
         if !(gap >= 0.0 && gap.is_finite()) {
             return Err(format!("invalid mip_gap: {gap}"));
         }
         opts = opts.mip_gap(gap);
     }
-    if let Some(nodes) = args.get_f64("node_limit") {
+    if let Some(nodes) = args.opt_f64("node_limit")? {
         if !(nodes >= 0.0 && nodes.is_finite() && nodes.fract() == 0.0 && nodes <= 9_007_199_254_740_992.0) {
             return Err(format!("invalid node_limit: {nodes}"));
         }
         opts = opts.node_limit(nodes as u64);
     }
-    if let Some(relax) = args.get_bool("relax") {
+    if let Some(relax) = args.opt_bool("relax")? {
         opts = opts.relax_integrality(relax);
     }
-    if let Some(presolve) = args.get_bool("presolve") {
+    if let Some(presolve) = args.opt_bool("presolve")? {
         opts = opts.presolve(presolve);
     }
-    if let Some(threads) = args.get_f64("threads") {
+    if let Some(threads) = args.opt_f64("threads")? {
         if !(threads >= 0.0 && threads.is_finite() && threads.fract() == 0.0 && threads <= 1024.0) {
             return Err(format!("invalid threads: {threads}"));
         }
         opts = opts.threads(threads as usize);
     }
-    if let Some(method) = args.get_str("method") {
+    if let Some(method) = args.opt_str("method")? {
         opts = match method {
             "auto" => opts,
             "simplex" => opts.method(Method::Auto).concurrent(false),
@@ -395,7 +410,7 @@ fn inspect_model(model: &Model) -> Json {
         if model.is_integer(v) {
             n_int += 1;
             let (l, u) = model.bounds(v);
-            if l == 0.0 && u == 1.0 {
+            if l >= 0.0 && u <= 1.0 {
                 n_bin += 1;
             }
         }
@@ -419,6 +434,8 @@ fn inspect_model(model: &Model) -> Json {
         ("num_binary", Json::Num(n_bin as f64)),
         ("num_constrs", Json::Num(model.num_constrs() as f64)),
         ("num_nonzeros", Json::Num(model.num_nonzeros() as f64)),
+        ("has_quadratic", Json::Bool(model.has_quadratic())),
+        ("num_quad_nonzeros", Json::Num(model.hessian_entries().count() as f64)),
         (
             "row_types",
             Json::obj([
@@ -483,23 +500,23 @@ fn explain_iis(model: &Model, opts: &Options) -> Result<Json, String> {
 }
 
 fn convert_tool(args: JsonObj<'_>) -> Result<Json, String> {
-    let model = if let Some(path) = args.get_str("input_path") {
-        let fixed = args.get_bool("fixed_mps").unwrap_or(false);
+    let model = if let Some(path) = args.opt_str("input_path")? {
+        let fixed = args.opt_bool("fixed_mps")?.unwrap_or(false);
         read_model_file(path, fixed)?
-    } else if let Some(text) = args.get_str("model") {
-        let fmt = args.get_str("input_format").unwrap_or("lp");
+    } else if let Some(text) = args.opt_str("model")? {
+        let fmt = args.opt_str("input_format")?.unwrap_or("lp");
         parse_inline(text, fmt)?
     } else {
         return Err("provide either 'model' or 'input_path'".into());
     };
-    let out_fmt = args.get_str("output_format").ok_or("missing required parameter 'output_format'")?;
+    let out_fmt = args.opt_str("output_format")?.ok_or("missing required parameter 'output_format'")?;
     let text = match out_fmt {
         "lp" | "LP" => lp::to_string(&model),
         "mps" | "MPS" => mps::to_string(&model, MpsFormat::Free),
         "fixed_mps" => mps::to_string(&model, MpsFormat::Fixed),
         _ => return Err(format!("unknown output_format '{out_fmt}': expected 'lp', 'mps', or 'fixed_mps'")),
     };
-    if let Some(out_path) = args.get_str("output_path") {
+    if let Some(out_path) = args.opt_str("output_path")? {
         std::fs::write(out_path, &text).map_err(|e| format!("{out_path}: {e}"))?;
         Ok(Json::obj([("written", Json::str(out_path)), ("bytes", Json::Num(text.len() as f64))]))
     } else {
@@ -531,11 +548,26 @@ impl<'a> JsonObj<'a> {
     fn get_str(&self, key: &str) -> Option<&'a str> {
         self.get(key).and_then(Json::as_str)
     }
-    fn get_f64(&self, key: &str) -> Option<f64> {
-        self.get(key).and_then(Json::as_f64)
+    fn opt_str(&self, key: &str) -> Result<Option<&'a str>, String> {
+        match self.get(key) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::Str(s)) => Ok(Some(s.as_str())),
+            Some(_) => Err(format!("parameter '{key}' must be a string")),
+        }
     }
-    fn get_bool(&self, key: &str) -> Option<bool> {
-        self.get(key).and_then(Json::as_bool)
+    fn opt_f64(&self, key: &str) -> Result<Option<f64>, String> {
+        match self.get(key) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::Num(n)) => Ok(Some(*n)),
+            Some(_) => Err(format!("parameter '{key}' must be a number")),
+        }
+    }
+    fn opt_bool(&self, key: &str) -> Result<Option<bool>, String> {
+        match self.get(key) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err(format!("parameter '{key}' must be a boolean")),
+        }
     }
 }
 
@@ -552,18 +584,6 @@ impl Json {
     fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Json::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            Json::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -731,12 +751,25 @@ impl Parser<'_> {
                     }
                 }
                 b if b < 0x20 => return Err("unescaped control character in string".into()),
-                _ => {
-                    // Decode UTF-8 char starting at self.i - 1.
-                    let rest = std::str::from_utf8(&self.s[self.i - 1..]).map_err(|_| "invalid utf-8")?;
-                    let ch = rest.chars().next().ok_or("invalid utf-8")?;
+                b if b < 0x80 => out.push(b as char),
+                b => {
+                    // Decode one multibyte UTF-8 scalar in O(1) time.
+                    let width = if b < 0xE0 {
+                        2
+                    } else if b < 0xF0 {
+                        3
+                    } else {
+                        4
+                    };
+                    let start = self.i - 1;
+                    let end = start + width;
+                    if end > self.s.len() {
+                        return Err("invalid utf-8".into());
+                    }
+                    let ch =
+                        std::str::from_utf8(&self.s[start..end]).ok().and_then(|s| s.chars().next()).ok_or("invalid utf-8")?;
                     out.push(ch);
-                    self.i += ch.len_utf8() - 1;
+                    self.i = end;
                 }
             }
         }

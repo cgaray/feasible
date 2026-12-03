@@ -396,10 +396,10 @@ impl Parser {
         }
         for (j1, j2, c) in qterms {
             let scaled = block_sign * c / divisor;
-            if !scaled.is_finite() {
-                return parse_err(open_line, "non-finite quadratic objective coefficient");
+            let q = if j1 == j2 { 2.0 * scaled } else { scaled };
+            if let Err(msg) = self.p.try_add_hessian_entry(Var(j1), Var(j2), q) {
+                return parse_err(open_line, msg);
             }
-            self.p.add_quad_term(Var(j1), Var(j2), scaled);
         }
         Ok(())
     }
@@ -689,13 +689,13 @@ pub fn to_string(p: &Model) -> String {
 pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
     let m = p.num_constrs();
     let n = p.num_vars();
-    let mut used_constrs: HashSet<String> = (0..m)
-        .filter_map(|i| nm.constr_names.get(&i).map(String::as_str).filter(|s| valid_name(s)).map(str::to_string))
-        .collect();
+    let mut used_constrs: HashSet<String> = HashSet::with_capacity(m);
     let mut rn: Vec<String> = Vec::with_capacity(m);
     let mut next_row = 1usize;
     for i in 0..m {
-        if let Some(s) = nm.constr_names.get(&i).map(String::as_str).filter(|s| valid_name(s)) {
+        if let Some(s) = nm.constr_names.get(&i).map(String::as_str).filter(|s| valid_name(s))
+            && used_constrs.insert(s.to_string())
+        {
             rn.push(s.to_string());
         } else {
             let mut cand = format!("r_{}", i + 1);
@@ -706,12 +706,13 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
             rn.push(cand);
         }
     }
-    let mut used_vars: HashSet<String> =
-        (0..n).filter_map(|j| nm.var_names.get(&j).map(String::as_str).filter(|s| valid_name(s)).map(str::to_string)).collect();
+    let mut used_vars: HashSet<String> = HashSet::with_capacity(n);
     let mut cn: Vec<String> = Vec::with_capacity(n);
     let mut next_var = 1usize;
     for j in 0..n {
-        if let Some(s) = nm.var_names.get(&j).map(String::as_str).filter(|s| valid_name(s)) {
+        if let Some(s) = nm.var_names.get(&j).map(String::as_str).filter(|s| valid_name(s))
+            && used_vars.insert(s.to_string())
+        {
             cn.push(s.to_string());
         } else {
             let mut cand = format!("x_{}", j + 1);
@@ -724,7 +725,9 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
     }
 
     let mut out = String::new();
-    let _ = writeln!(out, "\\* Problem: {} *\\\n", nm.name.as_deref().unwrap_or("Unknown"));
+    let prob_name: String =
+        nm.name.as_deref().unwrap_or("Unknown").chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
+    let _ = writeln!(out, "\\* Problem: {prob_name} *\\\n");
     out.push_str(match p.sense() {
         Sense::Minimize => "Minimize\n",
         Sense::Maximize => "Maximize\n",
@@ -739,22 +742,32 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
     }
     if p.has_quadratic() {
         push_piece(&mut out, &mut line, "+ [");
-        for (k, &(i, j, q)) in p.quad.iter().enumerate() {
-            // Inside `[ ... ] / 2`: diagonal `q x_i ^ 2` contributes `0.5 * q * x_i^2`,
-            // off-diagonal `(2*q) x_i * x_j` contributes `q * x_i * x_j`.
-            let val = if i == j { q } else { 2.0 * q };
+        let mut first = true;
+        let mut push_qterm = |val: f64, term: String| {
             let sign = if val < 0.0 {
                 "- "
-            } else if k == 0 {
+            } else if first {
                 ""
             } else {
                 "+ "
             };
+            first = false;
             let mag = val.abs();
             let coef_str = if mag == 1.0 { String::new() } else { format!("{} ", fmt_num(mag)) };
-            let piece =
-                if i == j { format!("{sign}{coef_str}{} ^ 2", cn[i]) } else { format!("{sign}{coef_str}{} * {}", cn[i], cn[j]) };
-            push_piece(&mut out, &mut line, &piece);
+            push_piece(&mut out, &mut line, &format!("{sign}{coef_str}{term}"));
+        };
+        for &(i, j, q) in &p.quad {
+            // Inside `[ ... ] / 2`: diagonal `q x_i ^ 2` contributes `0.5 * q * x_i^2`,
+            // off-diagonal `(2*q) x_i * x_j` contributes `q * x_i * x_j`.
+            if i == j {
+                push_qterm(q, format!("{} ^ 2", cn[i]));
+            } else if (2.0 * q).is_finite() {
+                push_qterm(2.0 * q, format!("{} * {}", cn[i], cn[j]));
+            } else {
+                // Split into two terms so `2.0 * q` never overflows to `inf`.
+                push_qterm(q, format!("{} * {}", cn[i], cn[j]));
+                push_qterm(q, format!("{} * {}", cn[i], cn[j]));
+            }
         }
         push_piece(&mut out, &mut line, "] / 2");
     }
