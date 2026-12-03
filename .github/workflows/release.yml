@@ -9,6 +9,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 # Releases are never cancelled halfway; runs for the same tag queue instead.
 concurrency:
@@ -24,16 +25,22 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: "rust-linux"
-      - name: Tag matches Cargo.toml version
+      - name: Verify version matches tag
+        id: meta
         run: |
           v=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(json.load(sys.stdin)['packages'][0]['version'])")
-          [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "tag ${GITHUB_REF_NAME} != Cargo.toml version $v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "tag ${GITHUB_REF_NAME} != Cargo.toml version $v"; exit 1; }
+          fi
       - run: cargo test --release
       - run: cargo test --release --features exact
 
@@ -46,7 +53,7 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: "", archive: tar.gz }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: "", archive: tar.gz }
-          - { os: macos-14, target: aarch64-apple-darwin, ext: "", archive: tar.gz }
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: "", archive: tar.gz }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe", archive: zip }
     steps:
       - uses: actions/checkout@v7
@@ -70,7 +77,7 @@ jobs:
       - name: Stage archive contents
         shell: bash
         run: |
-          dir="feasible-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
+          dir="feasible-${{ needs.test.outputs.version }}-${{ matrix.target }}"
           mkdir -p "$dir/man" "$dir/completions" dist
           cp README.md LICENSE-MIT LICENSE-APACHE "target/${{ matrix.target }}/release/feasible${{ matrix.ext }}" "$dir/"
           cp man/feasible.1 man/feasible-mcp.1 man/feasible-formats.5 man/feasible-examples.7 "$dir/man/"
@@ -79,13 +86,13 @@ jobs:
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          dir="feasible-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
+          dir="feasible-${{ needs.test.outputs.version }}-${{ matrix.target }}"
           tar -czf "dist/$dir.tar.gz" "$dir"
       - name: Package (zip)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          $dir = "feasible-$($env:GITHUB_REF_NAME.TrimStart('v'))-${{ matrix.target }}"
+          $dir = "feasible-${{ needs.test.outputs.version }}-${{ matrix.target }}"
           Compress-Archive -Path $dir -DestinationPath "dist/$dir.zip"
       - uses: actions/upload-artifact@v7
         with:
@@ -93,7 +100,7 @@ jobs:
           path: dist/*
 
   release:
-    needs: archives
+    needs: [test, archives]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -108,7 +115,7 @@ jobs:
         run: |
           sha256sum *.tar.gz *.zip > SHA256SUMS
           cat SHA256SUMS
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ needs.test.outputs.version }}"
           SHA_MACOS_ARM=$(awk '/aarch64-apple-darwin/ {print $1}' SHA256SUMS)
           SHA_LINUX_X64=$(awk '/x86_64-unknown-linux-gnu/ {print $1}' SHA256SUMS)
           SHA_LINUX_ARM=$(awk '/aarch64-unknown-linux-gnu/ {print $1}' SHA256SUMS)
@@ -162,6 +169,7 @@ jobs:
           cat feasible.rb
       - uses: softprops/action-gh-release@v3
         with:
+          tag_name: v${{ needs.test.outputs.version }}
           files: dist/*
           generate_release_notes: true
       - name: Update Homebrew tap (optional, requires HOMEBREW_TAP_TOKEN)
@@ -182,5 +190,5 @@ jobs:
             echo "Homebrew formula already up to date"
             exit 0
           fi
-          git commit -m "Update feasible to ${GITHUB_REF_NAME}"
+          git commit -m "Update feasible to v${{ needs.test.outputs.version }}"
           git push origin main
