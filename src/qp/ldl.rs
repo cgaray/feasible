@@ -368,7 +368,8 @@ fn gemm_nt_sub(
     if m == 0 || n == 0 || k == 0 {
         return;
     }
-    if m * n * k < 128 {
+    let work = (m as u64).saturating_mul(n as u64).saturating_mul(k as u64);
+    if work < 128 {
         for j in 0..n {
             let dst = &mut c[j * ldc..j * ldc + m];
             for p in 0..k {
@@ -381,7 +382,13 @@ fn gemm_nt_sub(
         }
         return;
     }
-    let par = if nt > 1 && m * n * k >= 128_000 { gemm::Parallelism::Rayon(nt) } else { gemm::Parallelism::None };
+    assert!(ar + m <= lda && a.len() >= (k - 1) * lda + ar + m);
+    assert!(n <= ldb && b.len() >= (k - 1) * ldb + n);
+    assert!(m <= ldc && c.len() >= (n - 1) * ldc + m);
+    let par = if nt > 1 && work >= 128_000 { gemm::Parallelism::Rayon(nt) } else { gemm::Parallelism::None };
+    // SAFETY: assertions above guarantee A[ar..ar+m, 0..k], B[0..n, 0..k], and
+    // C[0..m, 0..n] are in-bounds with valid column strides, and `c` is
+    // uniquely borrowed (&mut) so it cannot alias `a` or `b`.
     unsafe {
         gemm::gemm(
             m,
@@ -546,4 +553,49 @@ pub(crate) fn is_psd(n: usize, quad: &[(usize, usize, f64)], sign: f64) -> bool 
         ldl.add_diag(k, shift);
     }
     ldl.factorize_strict(1e-8 * qmax.max(1.0)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ldl;
+
+    #[test]
+    fn ldl_gemm_supernode_solve() {
+        // Dense 12x12 quasi-definite matrix (6 negative pivots, 6 positive pivots):
+        // forms a single supernode large enough to exercise `gemm_nt_sub`'s GEMM path.
+        let n = 12usize;
+        let mut pairs = Vec::new();
+        let mut vals = Vec::new();
+        let mut dense = vec![vec![0.0; n]; n];
+        for i in 0..n {
+            let d = if i < 6 { -10.0 - i as f64 } else { 10.0 + i as f64 };
+            dense[i][i] = d;
+            pairs.push((i, i));
+            vals.push(d);
+            for j in (i + 1)..n {
+                let v = 0.25 / ((i + j + 1) as f64);
+                dense[i][j] = v;
+                dense[j][i] = v;
+                pairs.push((i, j));
+                vals.push(v);
+            }
+        }
+        let signs: Vec<f64> = (0..n).map(|i| if i < 6 { -1.0 } else { 1.0 }).collect();
+        let (mut ldl, map) = Ldl::analyze(n, &pairs, &signs, &|| false).unwrap();
+        ldl.clear_values();
+        for (idx, &v) in vals.iter().enumerate() {
+            ldl.add_at(map[idx], v);
+        }
+        let reg = ldl.factorize(1e-12, 1e-12);
+        assert_eq!(reg, 0);
+        let x_true: Vec<f64> = (0..n).map(|i| (i as f64) - 5.5).collect();
+        let mut rhs = vec![0.0; n];
+        for i in 0..n {
+            rhs[i] = (0..n).map(|j| dense[i][j] * x_true[j]).sum();
+        }
+        let mut x = vec![0.0; n];
+        ldl.solve(&rhs, &mut x);
+        let err = x.iter().zip(&x_true).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(err < 1e-11, "LDL solve error {err:.3e}");
+    }
 }

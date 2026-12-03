@@ -29,4 +29,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo miri setup
       - run: cargo miri test --test miri_smoke
-      - run: "cargo miri test --lib -- chol:: lu::"
+      - run: "cargo miri test --lib -- chol:: lu:: helper:: ldl::"

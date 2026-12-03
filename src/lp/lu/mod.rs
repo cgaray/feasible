@@ -679,7 +679,7 @@ impl LuFactor {
     /// column is stored there for [`update_with_spike`](Self::update_with_spike).
     pub(crate) fn ftran_ws(&self, x: &mut SparseVec, ws: &mut SolveWs, spike: Option<&mut SparseVec>) {
         assert!(self.valid, "ftran on an unfactorized basis");
-        debug_assert_eq!(x.dim(), self.m);
+        assert_eq!(x.dim(), self.m);
         ws.ensure(self.m);
         if x.sparse {
             x.compact();
@@ -841,6 +841,7 @@ impl LuFactor {
 
     fn ftran_r(&self, x: &mut SparseVec, ws: &mut SolveWs) {
         let r = &self.r;
+        assert!(x.val.len() >= self.m);
         ws.upd_work += (r.idx.len() + r.len()) as u64;
         for e in 0..r.len() {
             let (s, t) = (r.start[e], r.start[e + 1]);

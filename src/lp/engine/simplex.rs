@@ -148,7 +148,7 @@ impl<F: Factor> Engine<'_, F> {
                 }
                 let mut fac = std::mem::take(&mut self.factor);
                 let mut tau = std::mem::take(&mut self.tau);
-                let helper = self.helper.take().unwrap();
+                let mut helper = self.helper.take().unwrap();
                 let mut dt = 0.0;
                 let r = helper.join(
                     &mut [&mut || {
@@ -537,7 +537,7 @@ impl<F: Factor> Engine<'_, F> {
             let data = &*self.data;
             let stat = &self.stat[..];
             let part = &self.part;
-            let pool = self.helper.as_ref().unwrap();
+            let pool = self.helper.as_mut().unwrap();
             let nc = newc.len();
             let per = nc.div_ceil(nthreads);
             let mut jobs: Vec<_> = newc
@@ -592,7 +592,7 @@ impl<F: Factor> Engine<'_, F> {
         let nc = self.cands.len();
         if nc > 1 && nthreads > 1 && row.idx.len() > PAMI_PAR_UPDATE_NNZ {
             let per = nc.div_ceil(nthreads);
-            let pool = self.helper.as_ref().unwrap();
+            let pool = self.helper.as_mut().unwrap();
             let upd = &upd;
             let mut jobs: Vec<_> = self.cands.chunks_mut(per).map(|cs| move || cs.iter_mut().for_each(upd)).collect();
             let (first, rest) = jobs.split_first_mut().unwrap();
@@ -621,7 +621,7 @@ impl<F: Factor> Engine<'_, F> {
         let tau = &mut self.tau;
         let col = &mut self.col;
         let spike = &mut self.spike;
-        let pool = self.helper.as_ref().unwrap();
+        let pool = self.helper.as_mut().unwrap();
         let aux = &mut self.aux;
         if aux.idx.is_empty() {
             pool.join(&mut [&mut || fac.ftran_ws(tau, &mut ws1[0], None)], || fac.ftran_ws(col, ws0, Some(spike)));

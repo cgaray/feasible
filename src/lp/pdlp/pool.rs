@@ -4,6 +4,7 @@
 //! once per thread index and returns when all of them have finished.
 
 use std::cell::UnsafeCell;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ type Job = *const (dyn Fn(usize) + Sync + 'static);
 #[repr(align(64))]
 struct CachePadded<T>(T);
 
-pub(crate) struct Shared {
+struct Shared {
     epoch: AtomicU64,
     quit: AtomicBool,
     panicked: AtomicBool,
@@ -30,7 +31,7 @@ unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
 impl Shared {
-    pub(crate) fn new() -> Shared {
+    fn new() -> Shared {
         Shared {
             epoch: AtomicU64::new(0),
             quit: AtomicBool::new(false),
@@ -48,19 +49,24 @@ pub(crate) struct Pool<'s> {
 }
 
 impl<'s> Pool<'s> {
-    /// A pool of `threads` participants (the caller plus `threads - 1`
-    /// workers spawned in `scope`).
-    pub(crate) fn new<'e>(scope: &'s std::thread::Scope<'s, 'e>, shared: &'s Shared, threads: usize) -> Pool<'s> {
-        let mut workers = Vec::new();
-        for t in 1..threads.max(1) {
-            let sh = shared;
-            let h = std::thread::Builder::new().name(format!("feasible-pdlp-{t}")).spawn_scoped(scope, move || worker(sh, t));
-            match h {
-                Ok(h) => workers.push(h.thread().clone()),
-                Err(_) => break,
+    /// Run `f` with a scoped pool of `threads` participants (the caller plus
+    /// `threads - 1` workers). Encapsulating `Shared` inside `with_scope`
+    /// guarantees a 1-to-1 ownership between `Pool` and its `Shared` state.
+    pub(crate) fn with_scope<R>(threads: usize, f: impl FnOnce(&mut Pool<'_>) -> R) -> R {
+        let shared = Shared::new();
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for t in 1..threads.max(1) {
+                let sh = &shared;
+                let h = std::thread::Builder::new().name(format!("feasible-pdlp-{t}")).spawn_scoped(scope, move || worker(sh, t));
+                match h {
+                    Ok(h) => workers.push(h.thread().clone()),
+                    Err(_) => break,
+                }
             }
-        }
-        Pool { shared, workers }
+            let mut pool = Pool { shared: &shared, workers };
+            f(&mut pool)
+        })
     }
 
     /// Number of participants (including the calling thread).
@@ -104,7 +110,7 @@ impl<'s> Pool<'s> {
         let wait = Wait(sh, self.workers.len());
         f(0);
         drop(wait);
-        if sh.panicked.load(Ordering::Relaxed) {
+        if sh.panicked.swap(false, Ordering::Relaxed) {
             panic!("pdlp worker panicked");
         }
     }
@@ -166,22 +172,28 @@ fn worker(sh: &Shared, t: usize) {
 /// Raw pointer to a buffer whose disjoint ranges are written by different
 /// threads.
 #[derive(Clone, Copy)]
-pub(crate) struct SyncPtr(pub *mut f64);
-unsafe impl Sync for SyncPtr {}
-unsafe impl Send for SyncPtr {}
+pub(crate) struct SyncPtr<'a> {
+    ptr: *mut f64,
+    len: usize,
+    _marker: PhantomData<&'a mut [f64]>,
+}
+unsafe impl Sync for SyncPtr<'_> {}
+unsafe impl Send for SyncPtr<'_> {}
 
-impl SyncPtr {
-    pub(crate) fn new(v: &mut [f64]) -> SyncPtr {
-        SyncPtr(v.as_mut_ptr())
+impl<'a> SyncPtr<'a> {
+    pub(crate) fn new(v: &'a mut [f64]) -> SyncPtr<'a> {
+        SyncPtr { ptr: v.as_mut_ptr(), len: v.len(), _marker: PhantomData }
     }
 
     /// The sub-slice `a..b`.
     ///
     /// # Safety
-    /// The range must be in bounds and not accessed concurrently by others.
+    /// `a <= b <= self.len`, the backing slice must outlive the returned
+    /// reference, and `a..b` must not alias any concurrent read or write.
     #[allow(clippy::mut_from_ref)]
     pub(crate) unsafe fn slice(&self, a: usize, b: usize) -> &mut [f64] {
-        unsafe { std::slice::from_raw_parts_mut(self.0.add(a), b - a) }
+        debug_assert!(a <= b && b <= self.len);
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(a), b - a) }
     }
 }
 

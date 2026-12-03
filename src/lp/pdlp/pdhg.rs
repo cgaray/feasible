@@ -281,11 +281,7 @@ impl Kkt {
 
 /// Run restarted Halpern PDHG with `threads` participants.
 pub(crate) fn run(prob: &Prob, set: &Settings, threads: usize) -> Output {
-    let shared = super::pool::Shared::new();
-    std::thread::scope(|scope| {
-        let mut pool = Pool::new(scope, &shared, threads);
-        Solver::new(prob, set, &mut pool).solve()
-    })
+    Pool::with_scope(threads, |pool| Solver::new(prob, set, pool).solve())
 }
 
 struct Solver<'a, 'p> {

@@ -54,7 +54,7 @@ impl Pool {
 
     /// Run `jobs[i]` on helper `i` (at most `size()` jobs) and `main` on
     /// this thread; returns once all are finished.
-    pub(crate) fn join<R>(&self, jobs: &mut [&mut (dyn FnMut() + Send)], main: impl FnOnce() -> R) -> R {
+    pub(crate) fn join<R>(&mut self, jobs: &mut [&mut (dyn FnMut() + Send)], main: impl FnOnce() -> R) -> R {
         assert!(jobs.len() <= self.workers.len());
         struct Wait<'s>(&'s [Worker], usize);
         impl<'s> Wait<'s> {
@@ -99,7 +99,7 @@ impl Pool {
         let r = main();
         drop(wait);
         for w in &self.workers {
-            if w.shared.panicked.load(Ordering::Relaxed) {
+            if w.shared.panicked.swap(false, Ordering::Relaxed) {
                 panic!("helper thread job panicked");
             }
         }
@@ -142,5 +142,40 @@ impl Drop for Pool {
                 let _ = h.join();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pool;
+
+    #[test]
+    fn helper_pool_join_and_panic() {
+        let mut pool = Pool::new(2).expect("spawn helper threads");
+        assert_eq!(pool.size(), 2);
+        let mut a = 0usize;
+        let mut b = 0usize;
+        let res = pool.join(
+            &mut [
+                &mut || {
+                    a = 10;
+                },
+                &mut || {
+                    b = 20;
+                },
+            ],
+            || 30usize,
+        );
+        assert_eq!((a, b, res), (10, 20, 30));
+
+        // Panic in a helper propagates and leaves the pool usable.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.join(&mut [&mut || panic!("boom")], || {});
+        }));
+        assert!(caught.is_err());
+
+        let mut c = 0usize;
+        pool.join(&mut [&mut || c = 42], || {});
+        assert_eq!(c, 42);
     }
 }
