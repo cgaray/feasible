@@ -1,0 +1,91 @@
+name: Playground (GitHub Pages)
+
+# Builds the pure-Rust `feasible-wasm` module (LP, QP, MIP, MIQP, IIS, exact
+# rational LP, VIPR proofs, gzip) and deploys the static browser playground to
+# GitHub Pages at https://cgaray.github.io/feasible/.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "playground/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "playground/wasm -> target"
+          shared-key: "wasm-playground"
+      - name: Build feasible_wasm.wasm
+        run: cargo build --manifest-path playground/wasm/Cargo.toml --release --target wasm32-unknown-unknown
+      - name: Smoke test WASM module in Node
+        run: |
+          node --check playground/site/worker.js
+          node --check playground/site/app.js
+          node - <<'JS'
+          const fs = require('fs');
+          (async () => {
+            const bytes = fs.readFileSync('playground/wasm/target/wasm32-unknown-unknown/release/feasible_wasm.wasm');
+            const { instance } = await WebAssembly.instantiate(bytes, {});
+            const wasm = instance.exports;
+            const enc = new TextEncoder(), dec = new TextDecoder();
+            const call = (obj) => {
+              const input = enc.encode(JSON.stringify(obj));
+              const ptr = wasm.alloc(input.length);
+              new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input);
+              const packed = wasm.dispatch(ptr, input.length);
+              wasm.dealloc(ptr, input.length);
+              const outPtr = Number(packed >> 32n), outLen = Number(packed & 0xffffffffn);
+              const copy = new Uint8Array(wasm.memory.buffer, outPtr, outLen).slice();
+              wasm.dealloc(outPtr, outLen);
+              return JSON.parse(dec.decode(copy));
+            };
+            const lp = 'Maximize\n obj: 10 x + 6 y + 4 z\nSubject To\n c1: x + y + z <= 100\n c2: 10 x + 4 y + 5 z <= 600\n c3: 2 x + 2 y + 6 z <= 300\nEnd\n';
+            const r = call({ action: 'exact', model: lp });
+            if (!r.ok || r.objective_exact !== '2200/3') throw new Error(JSON.stringify(r));
+            console.log('WASM smoke test OK:', r.objective_exact);
+          })();
+          JS
+      - name: Assemble site
+        run: |
+          mkdir -p playground/dist
+          cp playground/site/* playground/dist/
+          cp playground/wasm/target/wasm32-unknown-unknown/release/feasible_wasm.wasm playground/dist/
+          ls -lh playground/dist/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: playground/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
