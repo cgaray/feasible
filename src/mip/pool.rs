@@ -308,8 +308,7 @@ pub(super) fn is_roundoff(v: f64, bmax: f64) -> bool {
 }
 
 pub(super) fn cutoff_proofs() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("FEASIBLE_CUTOFF_PROOF").is_ok_and(|v| v != "0"));
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !env_flag0("FEASIBLE_CUTOFF_PROOF"));
     *ON
 }
 
