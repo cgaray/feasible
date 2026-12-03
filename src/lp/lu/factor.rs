@@ -532,11 +532,14 @@ impl FactorWork {
                     return None;
                 }
                 self.ac.for_each(c, |i, v| {
+                    let cost = (self.ar.line_len(i) - 1) * (k - 1);
+                    if cost > best_cost {
+                        return;
+                    }
                     let a = v.abs();
                     if a < u * cmax {
                         return;
                     }
-                    let cost = (self.ar.line_len(i) - 1) * (k - 1);
                     let ratio = a / cmax;
                     if cost < best_cost || (cost == best_cost && ratio > best_ratio) {
                         best = Some((i, c));
@@ -558,6 +561,10 @@ impl FactorWork {
                 rcols.clear();
                 self.ar.for_each_idx(r, |j| rcols.push(j));
                 for &j in &rcols {
+                    let cost = (k - 1) * (self.ac.line_len(j) - 1);
+                    if cost > best_cost {
+                        continue;
+                    }
                     let cmax = self.col_max(j);
                     if cmax <= self.ctol[j] {
                         continue;
@@ -566,7 +573,6 @@ impl FactorWork {
                     if a < u * cmax {
                         continue;
                     }
-                    let cost = (k - 1) * (self.ac.line_len(j) - 1);
                     let ratio = a / cmax;
                     if cost < best_cost || (cost == best_cost && ratio > best_ratio) {
                         best = Some((r, j));

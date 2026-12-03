@@ -197,6 +197,7 @@ impl<F: Factor> Engine<'_, F> {
             }
             if err > 1e-7 || alpha_c.abs() < tol_piv {
                 self.diag.mismatch += 1;
+                self.need_refine = true;
                 if !self.fresh {
                     self.refactor();
                     continue;
@@ -204,6 +205,7 @@ impl<F: Factor> Engine<'_, F> {
                 if alpha_c.abs() < tol_piv {
                     // cannot pivot on this element; skip this row for now
                     self.diag.tiny_pivot += 1;
+                    self.need_refine = true;
                     self.set_taboo(p);
                     continue;
                 }
@@ -302,6 +304,7 @@ impl<F: Factor> Engine<'_, F> {
                 let (col, x, head, lb, ub) = (&self.col, &mut self.x, &self.head, &self.lb, &self.ub);
                 let (inf_sq, in_inf, inf_list) = (&mut self.inf_sq, &mut self.in_inf, &mut self.inf_list);
                 let (tau, w) = (&self.tau.val, &mut self.w);
+                let inv_alpha = 1.0 / alpha_c;
                 for &i in &col.idx {
                     let v = col.val[i];
                     let k = head[i];
@@ -310,7 +313,7 @@ impl<F: Factor> Engine<'_, F> {
                     if i == p {
                         continue;
                     }
-                    let ratio = v / alpha_c;
+                    let ratio = v * inv_alpha;
                     w[i] = (w[i] - 2.0 * ratio * tau[i] + ratio * ratio * wp).max(1e-4);
                     if track {
                         let f = infeasibility(xn, lb[k], ub[k], tol);
@@ -384,7 +387,8 @@ impl<F: Factor> Engine<'_, F> {
                     (0.0, 0.0)
                 } else {
                     let dk = d[k];
-                    ((dk / beta).max(0.0), ((dk + tol_dj.copysign(beta)) / beta).max(0.0))
+                    let inv_beta = 1.0 / beta;
+                    ((dk * inv_beta).max(0.0), ((dk + tol_dj.copysign(beta)) * inv_beta).max(0.0))
                 };
                 if r > bound {
                     continue;

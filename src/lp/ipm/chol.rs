@@ -354,6 +354,12 @@ pub(crate) struct Factor {
     /// Number of pivots replaced by [`HUGE_PIVOT`] in the last factorization.
     pub huge: usize,
     work: Vec<f64>,
+    link_head: Vec<usize>,
+    link_next: Vec<usize>,
+    next_pos: Vec<usize>,
+    relpos: Vec<usize>,
+    tmp: Vec<f64>,
+    diag0: Vec<f64>,
     threads: usize,
 }
 
@@ -366,7 +372,20 @@ impl Factor {
     pub fn with_threads(sym: Symbolic, threads: usize) -> Factor {
         let nv = *sym.val_ptr.last().unwrap();
         let n = sym.n;
-        Factor { sym, val: vec![0.0; nv], huge: 0, work: vec![0.0; n], threads: threads.max(1) }
+        let ns = sym.sn_start.len().saturating_sub(1);
+        Factor {
+            sym,
+            val: vec![0.0; nv],
+            huge: 0,
+            work: vec![0.0; n],
+            link_head: vec![NONE; ns],
+            link_next: vec![NONE; ns],
+            next_pos: vec![0; ns],
+            relpos: vec![0; n],
+            tmp: Vec::new(),
+            diag0: Vec::new(),
+            threads: threads.max(1),
+        }
     }
 
     pub fn stats(&self) -> FactorStats {
@@ -391,13 +410,13 @@ impl Factor {
     ) -> bool {
         let sym = &self.sym;
         let ns = sym.sn_start.len() - 1;
-        let n = sym.n;
-        let mut link_head = vec![NONE; ns];
-        let mut link_next = vec![NONE; ns];
-        let mut next_pos = vec![0usize; ns];
-        let mut relpos = vec![0usize; n];
-        let mut tmp: Vec<f64> = Vec::new();
-        let mut diag0: Vec<f64> = Vec::new();
+        self.link_head.fill(NONE);
+        let link_head = &mut self.link_head;
+        let link_next = &mut self.link_next;
+        let next_pos = &mut self.next_pos;
+        let relpos = &mut self.relpos;
+        let tmp = &mut self.tmp;
+        let diag0 = &mut self.diag0;
         let work = &mut self.work;
         let mut huge = 0;
         for s in 0..ns {
@@ -454,11 +473,25 @@ impl Factor {
                 let r0 = relpos[rk[p]];
                 let tc0 = rk[p] - f;
                 if mr > 0 && q > 0 && relpos[rk[p + mr - 1]] - r0 == mr - 1 && rk[p + q - 1] - rk[p] == q - 1 {
-                    gemm_nt_sub::<true>(lk, nrk, p, mr, p, q, nck, &mut block[tc0 * nr..(tc0 + q) * nr], nr, r0, self.threads);
-                } else {
-                    tmp.clear();
-                    tmp.resize(mr * q, 0.0);
-                    gemm_nt_sub::<true>(lk, nrk, p, mr, p, q, nck, &mut tmp[..mr * q], mr, 0, self.threads);
+                    gemm_nt_sub::<true>(
+                        lk,
+                        nrk,
+                        p,
+                        mr,
+                        p,
+                        q,
+                        nck,
+                        &mut block[tc0 * nr..(tc0 + q) * nr],
+                        nr,
+                        r0,
+                        faer::Accum::Add,
+                        self.threads,
+                    );
+                } else if mr > 0 && q > 0 {
+                    if tmp.len() < mr * q {
+                        tmp.resize(mr * q, 0.0);
+                    }
+                    gemm_nt_sub::<true>(lk, nrk, p, mr, p, q, nck, &mut tmp[..mr * q], mr, 0, faer::Accum::Replace, self.threads);
                     for c in 0..q {
                         let tc = rk[p + c] - f;
                         let dst = &mut block[tc * nr..(tc + 1) * nr];
@@ -477,7 +510,7 @@ impl Factor {
                 k = knext;
             }
             // dense factorization of the supernode
-            huge += factor_block(block, nr, nc, &diag0, pivot_tol, self.threads);
+            huge += factor_block(block, nr, nc, diag0, pivot_tol, self.threads);
             if nr > nc {
                 next_pos[s] = nc;
                 let t = sym.col_sn[rows[nc]];
@@ -507,20 +540,45 @@ impl Factor {
     pub fn forward(&self, y: &mut [f64]) {
         let sym = &self.sym;
         let ns = sym.sn_start.len() - 1;
+        let mut t: Vec<f64> = Vec::new();
         for s in 0..ns {
             let (f, l) = (sym.sn_start[s], sym.sn_start[s + 1]);
             let nc = l - f;
             let rows = &sym.rows[sym.rows_ptr[s]..sym.rows_ptr[s + 1]];
             let nr = rows.len();
             let block = &self.val[sym.val_ptr[s]..sym.val_ptr[s] + nr * nc];
-            for c in 0..nc {
-                let col = &block[c * nr..(c + 1) * nr];
-                let v = y[f + c] / col[c];
-                y[f + c] = v;
-                if v != 0.0 {
-                    crate::simd::axpy_sub(&mut y[f + c + 1..f + nc], v, &col[c + 1..nc]);
-                    for r in nc..nr {
-                        y[rows[r]] -= col[r] * v;
+            if nc >= 32 && nr > nc {
+                // Solve dense `nc x nc` lower-triangular diagonal block in L1.
+                for c in 0..nc {
+                    let col = &block[c * nr..(c + 1) * nr];
+                    let v = y[f + c] / col[c];
+                    y[f + c] = v;
+                    if v != 0.0 {
+                        crate::simd::axpy_sub(&mut y[f + c + 1..f + nc], v, &col[c + 1..nc]);
+                    }
+                }
+                // Contiguous GEMV `t = L_bot * y[f..f+nc]`, then one scatter pass.
+                let mb = nr - nc;
+                if t.len() < mb {
+                    t.resize(mb, 0.0);
+                }
+                let l_bot = faer::MatRef::from_column_major_slice(block, nr, nc).subrows(nc, mb);
+                let x_vec = faer::MatRef::from_column_major_slice(&y[f..f + nc], nc, 1);
+                let t_vec = faer::MatMut::from_column_major_slice_mut(&mut t[..mb], mb, 1);
+                faer::linalg::matmul::matmul(t_vec, faer::Accum::Replace, l_bot, x_vec, 1.0f64, faer::Par::Seq);
+                for (r, &row) in rows[nc..nr].iter().enumerate() {
+                    y[row] -= t[r];
+                }
+            } else {
+                for c in 0..nc {
+                    let col = &block[c * nr..(c + 1) * nr];
+                    let v = y[f + c] / col[c];
+                    y[f + c] = v;
+                    if v != 0.0 {
+                        crate::simd::axpy_sub(&mut y[f + c + 1..f + nc], v, &col[c + 1..nc]);
+                        for r in nc..nr {
+                            y[rows[r]] -= col[r] * v;
+                        }
                     }
                 }
             }
@@ -531,17 +589,38 @@ impl Factor {
     pub fn backward(&self, y: &mut [f64]) {
         let sym = &self.sym;
         let ns = sym.sn_start.len() - 1;
+        let mut t: Vec<f64> = Vec::new();
         for s in (0..ns).rev() {
             let (f, l) = (sym.sn_start[s], sym.sn_start[s + 1]);
             let nc = l - f;
             let rows = &sym.rows[sym.rows_ptr[s]..sym.rows_ptr[s + 1]];
             let nr = rows.len();
             let block = &self.val[sym.val_ptr[s]..sym.val_ptr[s] + nr * nc];
-            for c in (0..nc).rev() {
-                let col = &block[c * nr..(c + 1) * nr];
-                let mut v = y[f + c] - crate::simd::dot(&col[c + 1..nc], &y[f + c + 1..f + nc]);
-                v -= crate::simd::sparse_dot_usize(&col[nc..nr], &rows[nc..nr], y);
-                y[f + c] = v / col[c];
+            if nc >= 32 && nr > nc {
+                // One gather pass + contiguous GEMV `y[f..f+nc] -= L_bot^T * t`.
+                let mb = nr - nc;
+                if t.len() < mb {
+                    t.resize(mb, 0.0);
+                }
+                for (r, &row) in rows[nc..nr].iter().enumerate() {
+                    t[r] = y[row];
+                }
+                let l_bot_t = faer::MatRef::from_column_major_slice(block, nr, nc).subrows(nc, mb).transpose();
+                let t_vec = faer::MatRef::from_column_major_slice(&t[..mb], mb, 1);
+                let y_vec = faer::MatMut::from_column_major_slice_mut(&mut y[f..f + nc], nc, 1);
+                faer::linalg::matmul::matmul(y_vec, faer::Accum::Add, l_bot_t, t_vec, -1.0f64, faer::Par::Seq);
+                for c in (0..nc).rev() {
+                    let col = &block[c * nr..(c + 1) * nr];
+                    let v = y[f + c] - crate::simd::dot(&col[c + 1..nc], &y[f + c + 1..f + nc]);
+                    y[f + c] = v / col[c];
+                }
+            } else {
+                for c in (0..nc).rev() {
+                    let col = &block[c * nr..(c + 1) * nr];
+                    let mut v = y[f + c] - crate::simd::dot(&col[c + 1..nc], &y[f + c + 1..f + nc]);
+                    v -= crate::simd::sparse_dot_usize(&col[nc..nr], &rows[nc..nr], y);
+                    y[f + c] = v / col[c];
+                }
             }
         }
     }
@@ -557,17 +636,17 @@ fn factor_block(block: &mut [f64], nr: usize, nc: usize, diag0: &[f64], tol: f64
         let w = c1 - c0;
         if c0 > 0 {
             let (left, right) = block.split_at_mut(c0 * nr);
-            gemm_nt_sub::<true>(left, nr, c0, nr - c0, c0, w, c0, &mut right[..nr * w], nr, c0, nt);
+            gemm_nt_sub::<true>(left, nr, c0, nr - c0, c0, w, c0, &mut right[..nr * w], nr, c0, faer::Accum::Add, nt);
         }
+        // Factor diagonal `w x w` block in L1, then apply BLAS-3 TRSM to `L_bot`.
         for j in c0..c1 {
-            // update column j by panel columns c0..j
             let (prev, cur) = block.split_at_mut(j * nr);
             let colj = &mut cur[..nr];
             for k in c0..j {
                 let colk = &prev[k * nr..(k + 1) * nr];
                 let ljk = colk[j];
                 if ljk != 0.0 {
-                    crate::simd::axpy_sub(&mut colj[j..nr], ljk, &colk[j..nr]);
+                    crate::simd::axpy_sub(&mut colj[j..c1], ljk, &colk[j..c1]);
                 }
             }
             let mut d = colj[j];
@@ -578,7 +657,16 @@ fn factor_block(block: &mut [f64], nr: usize, nc: usize, diag0: &[f64], tol: f64
             let d = d.sqrt();
             colj[j] = d;
             let inv = 1.0 / d;
-            crate::simd::scale(&mut colj[j + 1..nr], inv);
+            crate::simd::scale(&mut colj[j + 1..c1], inv);
+        }
+        let mb = nr - c1;
+        if mb > 0 {
+            let panel = faer::MatMut::from_column_major_slice_mut(&mut block[c0 * nr..c1 * nr], nr, w);
+            let (top, bot) = panel.split_at_row_mut(c1);
+            let l_top = top.as_ref().subrows(c0, w);
+            let flops = (mb as u64).saturating_mul(w as u64).saturating_mul(w as u64);
+            let par = if nt > 1 && flops >= 1_000_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
+            faer::linalg::triangular_solve::solve_lower_triangular_in_place(l_top, bot.transpose_mut(), par);
         }
         c0 = c1;
     }
@@ -599,18 +687,39 @@ fn gemm_nt_sub<const LOWER: bool>(
     c: &mut [f64],
     ldc: usize,
     cr: usize,
+    accum: faer::Accum,
     nt: usize,
 ) {
     if mr == 0 || q == 0 || kd == 0 {
         return;
     }
     let flops = (mr as u64).saturating_mul(q as u64).saturating_mul(kd as u64);
-    let par = if nt > 1 && flops >= 250_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
+    let par = if nt > 1 && flops >= 1_000_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
     let a_mat = faer::MatRef::from_column_major_slice(&a[..lda * kd], lda, kd);
     let lhs = a_mat.subrows(ar, mr);
     let rhs = a_mat.subrows(br, q).transpose();
     let dst = faer::MatMut::from_column_major_slice_mut(&mut c[..ldc * q], ldc, q).subrows_mut(cr, mr);
-    faer::linalg::matmul::matmul(dst, faer::Accum::Add, lhs, rhs, -1.0f64, par);
+    if LOWER && mr >= q && q >= 8 {
+        use faer::linalg::matmul::triangular::{self, BlockStructure};
+        let (dst_top, dst_bot) = dst.split_at_row_mut(q);
+        let (lhs_top, lhs_bot) = lhs.split_at_row(q);
+        triangular::matmul(
+            dst_top,
+            BlockStructure::TriangularLower,
+            accum,
+            lhs_top,
+            BlockStructure::Rectangular,
+            rhs,
+            BlockStructure::Rectangular,
+            -1.0f64,
+            par,
+        );
+        if mr > q {
+            faer::linalg::matmul::matmul(dst_bot, accum, lhs_bot, rhs, -1.0f64, par);
+        }
+    } else {
+        faer::linalg::matmul::matmul(dst, accum, lhs, rhs, -1.0f64, par);
+    }
 }
 
 /// Worker threads for large dense updates (`requested == 0` uses auto up to 4;
@@ -720,7 +829,20 @@ mod bench {
             for _ in 0..15 {
                 let t = std::time::Instant::now();
                 for _ in 0..reps {
-                    super::gemm_nt_sub::<false>(&a, lda, 0, mr, 5, q, kd, &mut c, mr, 0, super::resolve_threads(0));
+                    super::gemm_nt_sub::<false>(
+                        &a,
+                        lda,
+                        0,
+                        mr,
+                        5,
+                        q,
+                        kd,
+                        &mut c,
+                        mr,
+                        0,
+                        faer::Accum::Add,
+                        super::resolve_threads(0),
+                    );
                 }
                 s = s.min(t.elapsed().as_secs_f64());
             }

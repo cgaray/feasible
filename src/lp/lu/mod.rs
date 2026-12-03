@@ -282,11 +282,11 @@ impl Default for LuParams {
             search_limit: 4,
             pivot_tol: 1e-11,
             drop_tol: 1e-14,
-            dense_ratio: 0.3,
-            dense_max: 4_000_000,
-            update_limit: 1000,
+            dense_ratio: 0.2,
+            dense_max: 6_000_000,
+            update_limit: 400,
             update_min: 50,
-            refactor_ratio: 6.0,
+            refactor_ratio: 2.0,
             update_tol: 1e-7,
             hyper_in: 0.05,
             hyper_out: 0.05,
@@ -681,6 +681,8 @@ impl LuFactor {
         assert!(self.valid, "ftran on an unfactorized basis");
         assert_eq!(x.dim(), self.m);
         ws.ensure(self.m);
+        // Dense RHS solves (e.g. compute_primal) must not pollute the hypersparse EMA.
+        let save_hist = if !x.sparse { Some(ws.hist) } else { None };
         if x.sparse {
             x.compact();
         }
@@ -698,6 +700,9 @@ impl LuFactor {
         self.ftran_u(x, ws);
         if !self.col_identity {
             self.permute(ws, x, Perm::LabelToCol);
+        }
+        if let Some(h) = save_hist {
+            ws.hist = h;
         }
     }
 
@@ -764,6 +769,7 @@ impl LuFactor {
         assert!(self.valid, "btran on an unfactorized basis");
         debug_assert_eq!(x.dim(), self.m);
         ws.ensure(self.m);
+        let save_hist = if !x.sparse { Some(ws.hist) } else { None };
         if x.sparse {
             x.compact();
         }
@@ -777,6 +783,9 @@ impl LuFactor {
         } else if self.r.len() > 0 {
             // the R stage may have left cancellations in the pattern
             x.tidy(self.params.drop_tol);
+        }
+        if let Some(h) = save_hist {
+            ws.hist = h;
         }
         self.permute(ws, x, Perm::LabelToRow);
     }

@@ -262,12 +262,28 @@ impl Ldl {
                             &mut block[tc0 * nr..(tc0 + q) * nr],
                             nr,
                             r0,
+                            faer::Accum::Add,
                             self.threads,
                         );
                     } else {
-                        self.tmp.clear();
-                        self.tmp.resize(mr * q, 0.0);
-                        gemm_nt_sub(lk, nrk, p, &self.scaled, q, mr, q, nck, &mut self.tmp[..mr * q], mr, 0, self.threads);
+                        if self.tmp.len() < mr * q {
+                            self.tmp.resize(mr * q, 0.0);
+                        }
+                        gemm_nt_sub(
+                            lk,
+                            nrk,
+                            p,
+                            &self.scaled,
+                            q,
+                            mr,
+                            q,
+                            nck,
+                            &mut self.tmp[..mr * q],
+                            mr,
+                            0,
+                            faer::Accum::Replace,
+                            self.threads,
+                        );
                         for c in 0..q {
                             let tc = rk[p + c] - f;
                             let dst = &mut block[tc * nr..(tc + 1) * nr];
@@ -327,13 +343,34 @@ impl Ldl {
             let rows = &sym.rows[sym.rows_ptr[s]..sym.rows_ptr[s + 1]];
             let nr = rows.len();
             let block = &self.val[sym.val_ptr[s]..sym.val_ptr[s] + nr * nc];
-            for c in 0..nc {
-                let v = self.w[f + c];
-                if v != 0.0 {
-                    let col = &block[c * nr..(c + 1) * nr];
-                    crate::simd::axpy_sub(&mut self.w[f + c + 1..f + nc], v, &col[c + 1..nc]);
-                    for r in nc..nr {
-                        self.w[rows[r]] -= col[r] * v;
+            if nc >= 32 && nr > nc {
+                for c in 0..nc {
+                    let v = self.w[f + c];
+                    if v != 0.0 {
+                        let col = &block[c * nr..(c + 1) * nr];
+                        crate::simd::axpy_sub(&mut self.w[f + c + 1..f + nc], v, &col[c + 1..nc]);
+                    }
+                }
+                let mb = nr - nc;
+                if self.tmp.len() < mb {
+                    self.tmp.resize(mb, 0.0);
+                }
+                let l_bot = faer::MatRef::from_column_major_slice(block, nr, nc).subrows(nc, mb);
+                let x_vec = faer::MatRef::from_column_major_slice(&self.w[f..f + nc], nc, 1);
+                let t_vec = faer::MatMut::from_column_major_slice_mut(&mut self.tmp[..mb], mb, 1);
+                faer::linalg::matmul::matmul(t_vec, faer::Accum::Replace, l_bot, x_vec, 1.0f64, faer::Par::Seq);
+                for (r, &row) in rows[nc..nr].iter().enumerate() {
+                    self.w[row] -= self.tmp[r];
+                }
+            } else {
+                for c in 0..nc {
+                    let v = self.w[f + c];
+                    if v != 0.0 {
+                        let col = &block[c * nr..(c + 1) * nr];
+                        crate::simd::axpy_sub(&mut self.w[f + c + 1..f + nc], v, &col[c + 1..nc]);
+                        for r in nc..nr {
+                            self.w[rows[r]] -= col[r] * v;
+                        }
                     }
                 }
             }
@@ -349,11 +386,29 @@ impl Ldl {
             let rows = &sym.rows[sym.rows_ptr[s]..sym.rows_ptr[s + 1]];
             let nr = rows.len();
             let block = &self.val[sym.val_ptr[s]..sym.val_ptr[s] + nr * nc];
-            for c in (0..nc).rev() {
-                let col = &block[c * nr..(c + 1) * nr];
-                let mut v = self.w[f + c] - crate::simd::dot(&col[c + 1..nc], &self.w[f + c + 1..f + nc]);
-                v -= crate::simd::sparse_dot_usize(&col[nc..nr], &rows[nc..nr], &self.w);
-                self.w[f + c] = v;
+            if nc >= 32 && nr > nc {
+                let mb = nr - nc;
+                if self.tmp.len() < mb {
+                    self.tmp.resize(mb, 0.0);
+                }
+                for (r, &row) in rows[nc..nr].iter().enumerate() {
+                    self.tmp[r] = self.w[row];
+                }
+                let l_bot_t = faer::MatRef::from_column_major_slice(block, nr, nc).subrows(nc, mb).transpose();
+                let t_vec = faer::MatRef::from_column_major_slice(&self.tmp[..mb], mb, 1);
+                let w_vec = faer::MatMut::from_column_major_slice_mut(&mut self.w[f..f + nc], nc, 1);
+                faer::linalg::matmul::matmul(w_vec, faer::Accum::Add, l_bot_t, t_vec, -1.0f64, faer::Par::Seq);
+                for c in (0..nc).rev() {
+                    let col = &block[c * nr..(c + 1) * nr];
+                    self.w[f + c] -= crate::simd::dot(&col[c + 1..nc], &self.w[f + c + 1..f + nc]);
+                }
+            } else {
+                for c in (0..nc).rev() {
+                    let col = &block[c * nr..(c + 1) * nr];
+                    let mut v = self.w[f + c] - crate::simd::dot(&col[c + 1..nc], &self.w[f + c + 1..f + nc]);
+                    v -= crate::simd::sparse_dot_usize(&col[nc..nr], &rows[nc..nr], &self.w);
+                    self.w[f + c] = v;
+                }
             }
         }
         for k in 0..dim {
@@ -377,13 +432,14 @@ fn gemm_nt_sub(
     c: &mut [f64],
     ldc: usize,
     cr: usize,
+    accum: faer::Accum,
     nt: usize,
 ) {
     if m == 0 || n == 0 || k == 0 {
         return;
     }
     let work = (m as u64).saturating_mul(n as u64).saturating_mul(k as u64);
-    if work < 128 {
+    if work < 128 && matches!(accum, faer::Accum::Add) {
         for j in 0..n {
             let dst = &mut c[j * ldc + cr..j * ldc + cr + m];
             for p in 0..k {
@@ -396,11 +452,31 @@ fn gemm_nt_sub(
         }
         return;
     }
-    let par = if nt > 1 && work >= 128_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
+    let par = if nt > 1 && work >= 1_000_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
     let lhs = faer::MatRef::from_column_major_slice(&a[..lda * k], lda, k).subrows(ar, m);
     let rhs = faer::MatRef::from_column_major_slice(&b[..ldb * k], ldb, k).subrows(0, n).transpose();
     let dst = faer::MatMut::from_column_major_slice_mut(&mut c[..ldc * n], ldc, n).subrows_mut(cr, m);
-    faer::linalg::matmul::matmul(dst, faer::Accum::Add, lhs, rhs, -1.0f64, par);
+    if m >= n && n >= 8 {
+        use faer::linalg::matmul::triangular::{self, BlockStructure};
+        let (dst_top, dst_bot) = dst.split_at_row_mut(n);
+        let (lhs_top, lhs_bot) = lhs.split_at_row(n);
+        triangular::matmul(
+            dst_top,
+            BlockStructure::TriangularLower,
+            accum,
+            lhs_top,
+            BlockStructure::Rectangular,
+            rhs,
+            BlockStructure::Rectangular,
+            -1.0f64,
+            par,
+        );
+        if m > n {
+            faer::linalg::matmul::matmul(dst_bot, accum, lhs_bot, rhs, -1.0f64, par);
+        }
+    } else {
+        faer::linalg::matmul::matmul(dst, accum, lhs, rhs, -1.0f64, par);
+    }
 }
 
 /// Blocked dense `L D L^T` factorization of a supernode (`nr x nc`, col-major).
@@ -425,8 +501,9 @@ fn factor_block_ldl(
         if c0 > 0 {
             // Update panel `c0..c1` from previously factored columns `0..c0`:
             // `block[c0..nr, c0..c1] -= L[c0..nr, 0..c0] * (L[c0..c1, 0..c0] * diag(D[0..c0]))^T`.
-            scaled.clear();
-            scaled.resize(w * c0, 0.0);
+            if scaled.len() < w * c0 {
+                scaled.resize(w * c0, 0.0);
+            }
             for j in 0..c0 {
                 let dj = d[j];
                 let src = &block[j * nr + c0..j * nr + c1];
@@ -436,18 +513,17 @@ fn factor_block_ldl(
                 }
             }
             let (left, right) = block.split_at_mut(c0 * nr);
-            gemm_nt_sub(left, nr, c0, scaled, w, nr - c0, w, c0, &mut right[..nr * w], nr, c0, nt);
+            gemm_nt_sub(left, nr, c0, &scaled[..w * c0], w, nr - c0, w, c0, &mut right[..nr * w], nr, c0, faer::Accum::Add, nt);
         }
 
-        // Factor columns `c0..c1` in-place.
+        // Factor diagonal `w x w` block in-place in L1.
         for c in c0..c1 {
-            // Apply updates from earlier columns `j in c0..c` in this panel.
             for j in c0..c {
                 let l_cj = block[j * nr + c];
                 if l_cj != 0.0 {
                     let s = l_cj * d[j];
                     let (left, right) = block.split_at_mut(c * nr);
-                    crate::simd::axpy_sub(&mut right[c..nr], s, &left[j * nr + c..j * nr + nr]);
+                    crate::simd::axpy_sub(&mut right[c..c1], s, &left[j * nr + c..j * nr + c1]);
                 }
             }
             let col = &mut block[c * nr..(c + 1) * nr];
@@ -473,8 +549,21 @@ fn factor_block_ldl(
             d[c] = dk;
             col[c] = 1.0;
             let inv_d = 1.0 / dk;
-            for v in &mut col[c + 1..nr] {
-                *v *= inv_d;
+            crate::simd::scale(&mut col[c + 1..c1], inv_d);
+        }
+
+        // Apply BLAS-3 unit-lower TRSM to `L_bot`, then divide each column by `D[c]`.
+        let mb = nr - c1;
+        if mb > 0 {
+            let panel = faer::MatMut::from_column_major_slice_mut(&mut block[c0 * nr..c1 * nr], nr, w);
+            let (top, bot) = panel.split_at_row_mut(c1);
+            let l_top = top.as_ref().subrows(c0, w);
+            let flops = (mb as u64).saturating_mul(w as u64).saturating_mul(w as u64);
+            let par = if nt > 1 && flops >= 1_000_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
+            faer::linalg::triangular_solve::solve_unit_lower_triangular_in_place(l_top, bot.transpose_mut(), par);
+            for c in c0..c1 {
+                let inv_d = 1.0 / d[c];
+                crate::simd::scale(&mut block[c * nr + c1..(c + 1) * nr], inv_d);
             }
         }
         c0 = c1;
@@ -496,10 +585,24 @@ pub(crate) fn is_psd(n: usize, quad: &[(usize, usize, f64)], sign: f64) -> bool 
     if qmax == 0.0 {
         return true;
     }
+    let mut diag = vec![0.0f64; n];
+    let mut off_sum = vec![0.0f64; n];
     for &(i, j, q) in quad {
-        if i == j && sign * q < -1e-9 * qmax {
-            return false;
+        let v = sign * q;
+        if i == j {
+            diag[i] += v;
+        } else {
+            let av = v.abs();
+            off_sum[i] += av;
+            off_sum[j] += av;
         }
+    }
+    if diag.iter().any(|&d| d < -1e-9 * qmax) {
+        return false;
+    }
+    // Gershgorin fast path: diagonally dominant symmetric matrix is guaranteed PSD.
+    if (0..n).all(|i| diag[i] + 1e-9 * qmax >= off_sum[i]) {
+        return true;
     }
     let mut col_id = vec![NONE; n];
     let mut nq = 0usize;
