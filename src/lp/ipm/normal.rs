@@ -273,34 +273,10 @@ impl Normal {
             // S = I + V^T V via SIMD/parallel GEMM (V is m x k col-major, S is k x k col-major).
             let flops = (k as u64).saturating_mul(k as u64).saturating_mul(m as u64);
             let nt = self.threads;
-            let par = if nt > 1 && flops >= 250_000 { gemm::Parallelism::Rayon(nt) } else { gemm::Parallelism::None };
-            // SAFETY: v has length m * k, s has length k * k, and they are disjoint.
-            // lhs(b, i) = V(i, b) = v[i + b * m] -> rs = m, cs = 1
-            // rhs(i, a) = V(i, a) = v[i + a * m] -> rs = 1, cs = m
-            // dst(b, a) = S(b, a) = s[b + a * k] -> rs = 1, cs = k
-            unsafe {
-                gemm::gemm(
-                    k,
-                    k,
-                    m,
-                    s.as_mut_ptr(),
-                    k as isize,
-                    1,
-                    false,
-                    v.as_ptr(),
-                    1,
-                    m as isize,
-                    v.as_ptr(),
-                    m as isize,
-                    1,
-                    0.0f64,
-                    1.0f64,
-                    false,
-                    false,
-                    false,
-                    par,
-                );
-            }
+            let par = if nt > 1 && flops >= 250_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
+            let vm = faer::MatRef::from_column_major_slice(v, m, k);
+            let sm = faer::MatMut::from_column_major_slice_mut(s, k, k);
+            faer::linalg::matmul::matmul(sm, faer::Accum::Replace, vm.transpose(), vm, 1.0f64, par);
             for a in 0..k {
                 s[a + a * k] += 1.0;
             }

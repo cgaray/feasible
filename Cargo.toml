@@ -34,7 +34,7 @@ num-bigint = { version = "0.4", optional = true }
 num-rational = { version = "0.4", optional = true, default-features = false, features = ["num-bigint", "std"] }
 num-traits = { version = "0.2", optional = true }
 num-integer = { version = "0.1", optional = true }
-gemm = "0.19.0"
+faer = { version = "0.22", default-features = false, features = ["std", "rayon"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde_json = "1"
 ctrlc = "3"

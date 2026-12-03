@@ -1,5 +1,7 @@
-//! The `feasible` command: solve, inspect and convert LP/MIP model files.
+//! The `feasible` command: solve, inspect and convert LP/QP/MIP/MIQP model files.
 //! Run `feasible --help` for the options (see `HELP` below).
+
+#![forbid(unsafe_code)]
 
 mod mcp;
 

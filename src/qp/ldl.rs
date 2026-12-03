@@ -250,11 +250,24 @@ impl Ldl {
                     let tc0 = rk[p] - f;
                     if self.relpos[rk[p + mr - 1]] - r0 == mr - 1 && rk[p + q - 1] - rk[p] == q - 1 {
                         // Contiguous target: subtract `L_k * scaled^T` directly into `block`.
-                        gemm_nt_sub(lk, nrk, p, &self.scaled, q, mr, q, nck, &mut block[tc0 * nr + r0..], nr, self.threads);
+                        gemm_nt_sub(
+                            lk,
+                            nrk,
+                            p,
+                            &self.scaled,
+                            q,
+                            mr,
+                            q,
+                            nck,
+                            &mut block[tc0 * nr..(tc0 + q) * nr],
+                            nr,
+                            r0,
+                            self.threads,
+                        );
                     } else {
                         self.tmp.clear();
                         self.tmp.resize(mr * q, 0.0);
-                        gemm_nt_sub(lk, nrk, p, &self.scaled, q, mr, q, nck, &mut self.tmp, mr, self.threads);
+                        gemm_nt_sub(lk, nrk, p, &self.scaled, q, mr, q, nck, &mut self.tmp[..mr * q], mr, 0, self.threads);
                         for c in 0..q {
                             let tc = rk[p + c] - f;
                             let dst = &mut block[tc * nr..(tc + 1) * nr];
@@ -363,6 +376,7 @@ fn gemm_nt_sub(
     k: usize,
     c: &mut [f64],
     ldc: usize,
+    cr: usize,
     nt: usize,
 ) {
     if m == 0 || n == 0 || k == 0 {
@@ -371,7 +385,7 @@ fn gemm_nt_sub(
     let work = (m as u64).saturating_mul(n as u64).saturating_mul(k as u64);
     if work < 128 {
         for j in 0..n {
-            let dst = &mut c[j * ldc..j * ldc + m];
+            let dst = &mut c[j * ldc + cr..j * ldc + cr + m];
             for p in 0..k {
                 let s = b[p * ldb + j];
                 if s != 0.0 {
@@ -382,36 +396,11 @@ fn gemm_nt_sub(
         }
         return;
     }
-    assert!(ar + m <= lda && a.len() >= (k - 1) * lda + ar + m);
-    assert!(n <= ldb && b.len() >= (k - 1) * ldb + n);
-    assert!(m <= ldc && c.len() >= (n - 1) * ldc + m);
-    let par = if nt > 1 && work >= 128_000 { gemm::Parallelism::Rayon(nt) } else { gemm::Parallelism::None };
-    // SAFETY: assertions above guarantee A[ar..ar+m, 0..k], B[0..n, 0..k], and
-    // C[0..m, 0..n] are in-bounds with valid column strides, and `c` is
-    // uniquely borrowed (&mut) so it cannot alias `a` or `b`.
-    unsafe {
-        gemm::gemm(
-            m,
-            n,
-            k,
-            c.as_mut_ptr(),
-            ldc as isize,
-            1,
-            true,
-            a.as_ptr().add(ar),
-            lda as isize,
-            1,
-            b.as_ptr(),
-            1,
-            ldb as isize,
-            1.0f64,
-            -1.0f64,
-            false,
-            false,
-            false,
-            par,
-        );
-    }
+    let par = if nt > 1 && work >= 128_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
+    let lhs = faer::MatRef::from_column_major_slice(&a[..lda * k], lda, k).subrows(ar, m);
+    let rhs = faer::MatRef::from_column_major_slice(&b[..ldb * k], ldb, k).subrows(0, n).transpose();
+    let dst = faer::MatMut::from_column_major_slice_mut(&mut c[..ldc * n], ldc, n).subrows_mut(cr, m);
+    faer::linalg::matmul::matmul(dst, faer::Accum::Add, lhs, rhs, -1.0f64, par);
 }
 
 /// Blocked dense `L D L^T` factorization of a supernode (`nr x nc`, col-major).
@@ -447,7 +436,7 @@ fn factor_block_ldl(
                 }
             }
             let (left, right) = block.split_at_mut(c0 * nr);
-            gemm_nt_sub(left, nr, c0, scaled, w, nr - c0, w, c0, &mut right[c0..], nr, nt);
+            gemm_nt_sub(left, nr, c0, scaled, w, nr - c0, w, c0, &mut right[..nr * w], nr, c0, nt);
         }
 
         // Factor columns `c0..c1` in-place.

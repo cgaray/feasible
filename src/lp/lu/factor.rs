@@ -786,6 +786,7 @@ impl FactorWork {
             // Right-looking panel-blocked LU with `gemm::gemm`.
             let mut panel_pivs: Vec<(usize, usize, f64, usize)> = Vec::with_capacity(NB);
             let mut l_pack: Vec<f64> = Vec::new();
+            let mut u_pack: Vec<f64> = Vec::new();
             let mut jj_start = 0;
             while jj_start < nc {
                 let jj_end = (jj_start + NB).min(nc);
@@ -883,43 +884,20 @@ impl FactorWork {
                                 l_pack.extend_from_slice(&d[p_jj * nr + np..p_jj * nr + nr]);
                             }
                         }
-                        // Derive all pointers into `d` from a single mutable root
-                        // so disjoint sub-blocks do not violate Stacked Borrows.
-                        let base = d.as_mut_ptr();
-                        let (l_ptr, l_cs) = if contiguous {
-                            (unsafe { base.add(jj_start * nr + np) as *const f64 }, nr as isize)
-                        } else {
-                            (l_pack.as_ptr(), m_rem as isize)
-                        };
-                        let u_ptr = unsafe { base.add(jj_end * nr + np_start) as *const f64 };
-                        let a_ptr = unsafe { base.add(jj_end * nr + np) };
-                        // SAFETY:
-                        // - `a_ptr` covers rows `np..nr`, cols `jj_end..nc` (stride `nr`).
-                        // - `u_ptr` covers rows `np_start..np`, cols `jj_end..nc` (disjoint rows).
-                        // - `l_ptr` covers either cols `jj_start..jj_end` (disjoint cols) or `l_pack`.
-                        unsafe {
-                            gemm::gemm(
-                                m_rem,
-                                n_trail,
-                                kb,
-                                a_ptr,
-                                nr as isize,
-                                1,
-                                true,
-                                l_ptr,
-                                l_cs,
-                                1,
-                                u_ptr,
-                                nr as isize,
-                                1,
-                                1.0f64,
-                                -1.0f64,
-                                false,
-                                false,
-                                false,
-                                gemm::Parallelism::None,
-                            );
+                        let (d_left, d_right) = d.split_at_mut(jj_end * nr);
+                        u_pack.clear();
+                        u_pack.reserve(kb * n_trail);
+                        for t in 0..n_trail {
+                            u_pack.extend_from_slice(&d_right[t * nr + np_start..t * nr + np]);
                         }
+                        let l_mat = if contiguous {
+                            faer::MatRef::from_column_major_slice(&d_left[jj_start * nr..jj_end * nr], nr, kb).subrows(np, m_rem)
+                        } else {
+                            faer::MatRef::from_column_major_slice(&l_pack, m_rem, kb)
+                        };
+                        let u_mat = faer::MatRef::from_column_major_slice(&u_pack, kb, n_trail);
+                        let a_mat = faer::MatMut::from_column_major_slice_mut(d_right, nr, n_trail).subrows_mut(np, m_rem);
+                        faer::linalg::matmul::matmul(a_mat, faer::Accum::Add, l_mat, u_mat, -1.0f64, faer::Par::Seq);
                     }
                 }
                 // Record pivots and U rows for the panel in pivot order.

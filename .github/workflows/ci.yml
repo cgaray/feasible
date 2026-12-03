@@ -81,7 +81,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: |
-          deps=$(cargo tree --edges normal --depth 1 --prefix none | tail -n +2 | awk '{print $1}' | grep -Ev '^(gemm|flate2|serde_json|ctrlc)$' || true)
+          deps=$(cargo tree --edges normal --depth 1 --prefix none | tail -n +2 | awk '{print $1}' | grep -Ev '^(faer|flate2|serde_json|ctrlc)$' || true)
           if [ -n "$deps" ]; then echo "unexpected direct dependencies:"; echo "$deps"; exit 1; fi
 
   # Every Netlib LP must be solved and match the published optimum.

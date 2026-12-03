@@ -115,30 +115,22 @@ pub(crate) fn dse_update_dense(w: &mut [f64], col: &[f64], tau: &[f64], inv_alph
     }
 }
 
-/// 4-way unrolled gather dot product `sum_q vals[q] * v[idx[q]]`.
-///
-/// # Safety
-/// Every element of `idx` must be `< v.len()`.
+/// Safe 4-way unrolled gather dot product `sum_q vals[q] * v[idx[q]]` with `u32` indices.
 #[inline(always)]
-pub(crate) unsafe fn sparse_dot_u32_unchecked(vals: &[f64], idx: &[u32], v: &[f64]) -> f64 {
+pub(crate) fn sparse_dot_u32(vals: &[f64], idx: &[u32], v: &[f64]) -> f64 {
     let n = vals.len().min(idx.len());
+    let (vals, idx) = (&vals[..n], &idx[..n]);
     let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
     let mut q = 0;
     while q + 3 < n {
-        // SAFETY: q + 3 < n <= vals.len(), idx.len(); caller guarantees idx[*] < v.len().
-        unsafe {
-            s0 = vals.get_unchecked(q).mul_add(*v.get_unchecked(*idx.get_unchecked(q) as usize), s0);
-            s1 = vals.get_unchecked(q + 1).mul_add(*v.get_unchecked(*idx.get_unchecked(q + 1) as usize), s1);
-            s2 = vals.get_unchecked(q + 2).mul_add(*v.get_unchecked(*idx.get_unchecked(q + 2) as usize), s2);
-            s3 = vals.get_unchecked(q + 3).mul_add(*v.get_unchecked(*idx.get_unchecked(q + 3) as usize), s3);
-        }
+        s0 = vals[q].mul_add(v[idx[q] as usize], s0);
+        s1 = vals[q + 1].mul_add(v[idx[q + 1] as usize], s1);
+        s2 = vals[q + 2].mul_add(v[idx[q + 2] as usize], s2);
+        s3 = vals[q + 3].mul_add(v[idx[q + 3] as usize], s3);
         q += 4;
     }
     while q < n {
-        // SAFETY: q < n <= vals.len(), idx.len(); caller guarantees idx[q] < v.len().
-        unsafe {
-            s0 = vals.get_unchecked(q).mul_add(*v.get_unchecked(*idx.get_unchecked(q) as usize), s0);
-        }
+        s0 = vals[q].mul_add(v[idx[q] as usize], s0);
         q += 1;
     }
     (s0 + s1) + (s2 + s3)
