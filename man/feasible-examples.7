@@ -1,0 +1,204 @@
+.TH FEASIBLE-EXAMPLES 7 "2026-12-03" "feasible 0.3.2" "Miscellaneous Information Manual"
+.SH NAME
+feasible\-examples \- getting started and cookbook for feasible
+.SH DESCRIPTION
+This page walks through common workflows with
+.BR feasible (1),
+from solving a first linear program from standard input to diagnosing
+infeasible models, warm\-starting MIPs, generating exact verification proofs,
+and integrating with shell pipelines.
+.SH GETTING STARTED: YOUR FIRST LP
+Pipe a CPLEX LP model directly into
+.B feasible \-
+without creating a file:
+.PP
+.RS
+.EX
+feasible - --print-solution <<'EOF'
+Maximize
+  obj: 10 x + 6 y + 4 z
+Subject To
+  c1: x + y + z <= 100
+  c2: 10 x + 4 y + 5 z <= 600
+  c3: 2 x + 2 y + 6 z <= 300
+End
+EOF
+.EE
+.RE
+.PP
+Variables are non\-negative by default
+.RB ( "x >= 0" )
+unless overridden in a
+.B Bounds
+section.
+.SH MIXED-INTEGER PROGRAMMING (MIP)
+Declare integer variables under
+.B Generals
+and 0/1 variables under
+.BR Binaries :
+.PP
+.RS
+.EX
+feasible - --print-solution <<'EOF'
+Maximize
+  profit: 5 x + 8 y
+Subject To
+  cap1: x + y <= 6
+  cap2: 5 x + 9 y <= 45
+Generals
+  x y
+End
+EOF
+.EE
+.RE
+.PP
+To inspect the continuous relaxation without editing the model, add
+.BR \-\-relax .
+.SH CONVEX QUADRATIC PROGRAMMING (QP / MIQP)
+Write convex quadratic objective terms inside
+.B "[ ... ] / 2"
+brackets (the
+.B "/ 2"
+follows CPLEX LP convention so
+.B "[ 2 x ^ 2 ] / 2"
+equals
+.IR x^2 ):
+.PP
+.RS
+.EX
+feasible - --print-solution <<'EOF'
+Minimize
+  obj: -2 x - 6 y + [ 2 x ^ 2 - 2 x * y + 2 y ^ 2 ] / 2
+Subject To
+  c1: x + y <= 2
+  c2: -x + 2 y <= 2
+End
+EOF
+.EE
+.RE
+.PP
+Adding a
+.B Generals
+or
+.B Binaries
+section solves the problem as a convex MIQP.
+.SH INSPECTING A MODEL
+Print dimensions, integrality, row types, and coefficient magnitude ranges
+before solving:
+.PP
+.RS
+.EX
+feasible info model.mps.gz
+.EE
+.RE
+.SH EXPLAINING AN INFEASIBLE MODEL (IIS)
+When a solve reports
+.BR infeasible ,
+compute an Irreducible Inconsistent Subsystem (a minimal conflicting subset of
+constraints and bounds):
+.PP
+.RS
+.EX
+feasible iis - <<'EOF'
+Minimize
+  obj: x + y
+Subject To
+  min_total: x + y >= 10
+  cap_x: x <= 3
+  cap_y: y <= 4
+End
+EOF
+.EE
+.RE
+.PP
+For large models, pass
+.B \-\-time\-limit
+to bound the IIS search.
+.SH WARM-STARTING AND TUNING MIPS
+Stop a hard MIP after 60 seconds, save the best incumbent solution, and resume
+later with a tighter optimality gap:
+.PP
+.RS
+.EX
+feasible hard.mps.gz -t 60 --mip-gap 0.01 -o incumbent.sol
+feasible hard.mps.gz --start incumbent.sol --mip-gap 1e-6 -o final.sol
+.EE
+.RE
+.PP
+Press
+.B Ctrl\-C
+once during any solve to stop cleanly and still write the best solution found
+so far.
+.PP
+Verify primal, dual, and bound residuals on the original unscaled model:
+.PP
+.RS
+.EX
+feasible model.mps --check
+.EE
+.RE
+.SH EXACT RATIONAL SOLVING AND VIPR PROOFS
+For binaries built with the
+.B exact
+feature (including GitHub Release and Homebrew builds), solve an LP in exact
+arbitrary\-precision rational arithmetic:
+.PP
+.RS
+.EX
+feasible lp.mps --exact
+.EE
+.RE
+.PP
+Generate an independently checkable VIPR proof certificate for an optimal or
+infeasible MIP:
+.PP
+.RS
+.EX
+feasible mip.mps --certificate mip.vipr
+python3 tools/vipr_check.py mip.vipr
+.EE
+.RE
+.SH SCRIPTING AND FORMAT CONVERSION
+Emit machine\-readable JSON and extract fields with
+.BR jq (1):
+.PP
+.RS
+.EX
+feasible model.lp --format json | jq '{status, objective, time}'
+.EE
+.RE
+.PP
+Pipe gzipped models directly from standard input or convert between MPS and
+CPLEX LP:
+.PP
+.RS
+.EX
+zcat model.mps.gz | feasible - --format json
+feasible convert model.mps model.lp
+feasible convert --fixed-mps legacy.mps modern.lp
+.EE
+.RE
+.SH SHELL COMPLETIONS
+Homebrew installs completions automatically.
+For
+.B cargo install
+or
+.B cargo binstall
+installations, generate and save the completion script for your shell:
+.PP
+.RS
+.EX
+# zsh
+feasible completions zsh > "${fpath[1]}/_feasible"
+
+# bash
+feasible completions bash > ~/.local/share/bash-completion/completions/feasible
+
+# fish
+feasible completions fish > ~/.config/fish/completions/feasible.fish
+.EE
+.RE
+.SH SEE ALSO
+.BR feasible (1),
+.BR feasible\-mcp (1),
+.BR feasible\-formats (5)
