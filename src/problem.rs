@@ -43,8 +43,10 @@ impl Constr {
 /// Optimization direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Sense {
+    /// Minimize the objective function.
     #[default]
     Minimize,
+    /// Maximize the objective function.
     Maximize,
 }
 
@@ -52,6 +54,7 @@ pub enum Sense {
 /// "unbounded": `..`, `a..`, `..=b`, `a..=b`, a single value (fixed) or a
 /// `(lb, ub)` pair.
 pub trait IntoBounds {
+    /// Convert into an explicit `(lower, upper)` bound pair.
     fn into_bounds(self) -> (f64, f64);
 }
 
@@ -107,6 +110,7 @@ pub struct LinExpr {
 }
 
 impl LinExpr {
+    /// Create an empty linear expression (`0.0`).
     pub fn new() -> LinExpr {
         LinExpr::default()
     }
@@ -117,10 +121,12 @@ impl LinExpr {
         self
     }
 
+    /// Linear `(variable, coefficient)` terms in insertion order.
     pub fn terms(&self) -> &[(Var, f64)] {
         &self.terms
     }
 
+    /// Constant offset of the linear expression.
     pub fn constant(&self) -> f64 {
         self.constant
     }
