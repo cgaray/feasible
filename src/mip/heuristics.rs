@@ -676,7 +676,7 @@ impl<'a> Worker<'a> {
     /// point, search again with an objective cutoff.
     pub(super) fn run_fj(&mut self, max_secs: f64) {
         let limit = self.opts.time_limit.map_or(40.0, |t| t.as_secs_f64());
-        let budget = std::time::Duration::from_secs_f64((0.05 * limit).clamp(0.05, max_secs));
+        let budget = std::time::Duration::from_secs_f64((0.05 * limit).min(max_secs).max(0.01));
         let mut deadline = Instant::now() + budget;
         if let Some(d) = self.params.deadline {
             deadline = deadline.min(d);
@@ -721,6 +721,11 @@ impl<'a> Worker<'a> {
             let xi: Vec<f64> = (0..self.n).map(|j| xm[j] / self.data.col_scale[j]).collect();
             if self.try_incumbent(&xi) && self.opts.verbose {
                 eprintln!("feasibility jump found an incumbent");
+            }
+            if let Some(root_obj) = self.sh.root.lock().unwrap().as_ref().map(|r| r.0)
+                && self.round_bound(root_obj) >= self.z_inc() - self.prune_tol()
+            {
+                return;
             }
             // ask for a strictly better objective next time
             let z = self.to_user(self.z_inc());

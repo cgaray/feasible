@@ -500,7 +500,7 @@ pub(crate) fn solve(
 /// Consecutive weak root cut rounds before the loop stops. Cutting-plane
 /// progress is often lumpy (several near-flat rounds before a bound jump),
 /// so a short patience window avoids stopping prematurely.
-const CUT_STALL_ROUNDS: usize = 4;
+const CUT_STALL_ROUNDS: usize = 3;
 
 /// Root cutting-plane rounds. Returns the model with the cuts that are tight
 /// at the final root LP, a warm-start basis, and the sparse non-binding cuts
@@ -517,6 +517,15 @@ fn root_cuts(
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let obj_vec: Vec<f64> = model.cols.iter().map(|c| c.obj).collect();
     let zero_obj = obj_vec.iter().all(|&c| c == 0.0);
+    let obj_step = if opts.internal.lazy_cuts.is_some() { 0.0 } else { compute_obj_step(model, &is_int) };
+    let round_step = |z: f64| -> f64 {
+        if obj_step > 0.0 && z.is_finite() {
+            let q = z / obj_step;
+            (q - 1e-6 * (1.0 + q.abs())).ceil() * obj_step
+        } else {
+            z
+        }
+    };
     let m0 = model.num_constrs();
     let n = model.num_vars();
     let mut cuts: Vec<self::cuts::Cut> = Vec::new();
@@ -543,14 +552,17 @@ fn root_cuts(
     let mut prev_weights: Option<Vec<f64>> = None;
     let mut first_obj = f64::NAN;
     let mut last_obj = f64::NEG_INFINITY;
+    let mut prev_rounded = f64::NEG_INFINITY;
     let mut final_res = None;
     let mut sep = None;
     let mut weak_run = 0usize;
     let mut x_stab: Option<Vec<f64>> = None;
     let t_root_cuts = Instant::now();
     let mut root_cut_budget = f64::INFINITY;
+    let internal_cutoff = opts.objective_cutoff.map(|c| base_data.sign * (c - model.obj_offset));
+    let max_rounds = if opts.internal.restart_depth > 0 { 15 } else { 60 };
     let use_engine = matches!(params.method, crate::Method::Auto | crate::Method::Barrier | crate::Method::Pdlp);
-    for round in 0..60 {
+    for round in 0..max_rounds {
         if params.deadline.is_some_and(|dl| Instant::now() >= dl) || params.interrupted() {
             break;
         }
@@ -618,8 +630,16 @@ fn root_cuts(
             let user = |z: f64| d.sign * z + model.obj_offset;
             eprintln!("root lp bound {:+.10e} -> {:+.10e}", user(first_obj), user(obj));
         }
+        let rounded = round_step(obj);
+        if let Some(cut_z) = internal_cutoff {
+            let tol = opts.mip_gap * cut_z.abs().max(1.0) + 1e-6 * (1.0 + cut_z.abs());
+            if rounded >= cut_z - tol {
+                break;
+            }
+        }
         // stop when the last few rounds contributed little to the total progress
-        let weak = gain <= 0.002 * total.max(1e-9 * (1.0 + obj.abs()));
+        let stalled_step = obj_step > 0.0 && rounded <= prev_rounded + 1e-9 * obj_step && gain < 0.05 * obj_step;
+        let weak = gain <= 0.01 * total.max(1e-4 * (1.0 + obj.abs())) || stalled_step;
         // With no progress at all yet (degenerate or zero-objective root LPs),
         // keep separating for a short patience window.
         let patience = if zero_obj { 4 } else { 10 };
@@ -632,6 +652,7 @@ fn root_cuts(
             break;
         }
         last_obj = obj;
+        prev_rounded = rounded;
         let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * d.col_scale[j]).collect();
         let lbm: Vec<f64> = (0..n).map(|j| lb[j] * d.col_scale[j]).collect();
         let ubm: Vec<f64> = (0..n).map(|j| ub[j] * d.col_scale[j]).collect();
@@ -639,8 +660,9 @@ fn root_cuts(
         let lp_time = t_lp.elapsed();
         if round == 0 {
             // Scale root cut budget to the initial LP solve time (and at most
-            // 25% of the user's time limit) so large MIPs reach tree search.
-            let mut b = (10.0 * lp_time.as_secs_f64()).clamp(1.0, 15.0);
+            // 25% of the user's time limit) so small MIPs don't over-cut and
+            // large MIPs reach tree search promptly.
+            let mut b = (20.0 * lp_time.as_secs_f64()).clamp(0.05, 15.0);
             if let Some(tl) = opts.time_limit {
                 b = b.min((0.25 * tl.as_secs_f64()).max(0.5));
             }
