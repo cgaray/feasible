@@ -1,9 +1,10 @@
 name: Release
 
-# Push a tag like v0.3.1 (matching the version in Cargo.toml) to build the
-# `feasible` command line for Linux (x86_64, aarch64) and attach the archives
-# and a SHA256SUMS file to a GitHub release. Crates.io publishing is handled
-# by `.github/workflows/publish.yml`.
+# Push a tag like v0.3.2 (matching the version in Cargo.toml) to build the
+# `feasible` command line for Linux (x86_64, aarch64) and macOS (aarch64) and
+# attach the archives, SHA256SUMS, and a generated Homebrew formula
+# (`feasible.rb`) to a GitHub release. Crates.io publishing is handled by
+# `.github/workflows/publish.yml` and PyPI wheels by `publish-pypi.yml`.
 on:
   push:
     tags: ["v*"]
@@ -42,6 +43,7 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -57,7 +59,7 @@ jobs:
           "$exe" t.mps | tee out.txt
           grep -q "status: optimal" out.txt
       # feasible-<version>-<target>.tar.gz holding the binary, README and
-      # both licenses (Linux only, for the free tier's minutes)
+      # both licenses
       - name: Package
         shell: bash
         run: |
@@ -81,9 +83,57 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Checksums
+      - name: Checksums and Homebrew formula
         working-directory: dist
-        run: sha256sum * > SHA256SUMS && cat SHA256SUMS
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          VERSION="${GITHUB_REF_NAME#v}"
+          SHA_MACOS_ARM=$(awk '/aarch64-apple-darwin/ {print $1}' SHA256SUMS)
+          SHA_LINUX_X64=$(awk '/x86_64-unknown-linux-gnu/ {print $1}' SHA256SUMS)
+          SHA_LINUX_ARM=$(awk '/aarch64-unknown-linux-gnu/ {print $1}' SHA256SUMS)
+          cat > feasible.rb <<EOF
+          class Feasible < Formula
+            desc "Fast pure-Rust LP, QP, MIP, and MIQP solver"
+            homepage "https://github.com/cgaray/feasible"
+            version "${VERSION}"
+            license any_of: ["MIT", "Apache-2.0"]
+
+            on_macos do
+              on_arm do
+                url "https://github.com/cgaray/feasible/releases/download/v${VERSION}/feasible-${VERSION}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_MACOS_ARM}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/cgaray/feasible/releases/download/v${VERSION}/feasible-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_X64}"
+              end
+              on_arm do
+                url "https://github.com/cgaray/feasible/releases/download/v${VERSION}/feasible-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_ARM}"
+              end
+            end
+
+            def install
+              bin.install "feasible"
+            end
+
+            test do
+              (testpath/"t.lp").write <<~LP
+                Maximize
+                  obj: x
+                Subject To
+                  c1: x <= 3
+                End
+              LP
+              assert_match "status: optimal", shell_output("#{bin}/feasible #{testpath}/t.lp")
+            end
+          end
+          EOF
+          cat feasible.rb
       - uses: softprops/action-gh-release@v3
         with:
           files: dist/*

@@ -20,6 +20,12 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
 
+[project.urls]
+Homepage = "https://github.com/cgaray/feasible"
+Repository = "https://github.com/cgaray/feasible"
+Documentation = "https://docs.rs/feasible"
+Issues = "https://github.com/cgaray/feasible/issues"
+
 [project.optional-dependencies]
 scipy = ["numpy>=1.22", "scipy>=1.9"]
 dev = ["pytest>=7.0", "numpy>=1.22", "scipy>=1.9"]
@@ -27,4 +33,4 @@ dev = ["pytest>=7.0", "numpy>=1.22", "scipy>=1.9"]
 [tool.maturin]
 python-source = "python"
 module-name = "feasible._core"
-features = ["pyo3/extension-module"]
+features = ["pyo3/extension-module", "pyo3/abi3-py39"]

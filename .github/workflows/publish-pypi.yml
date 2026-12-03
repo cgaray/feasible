@@ -1,0 +1,183 @@
+name: Publish to PyPI
+
+# Push a tag like v0.3.2 (matching python/pyproject.toml and Cargo.toml) or
+# trigger manually via workflow_dispatch (with optional dry_run) to build abi3
+# Python wheels (Linux x86_64/aarch64, macOS arm64, Windows x86_64) + sdist
+# and publish them to PyPI via Trusted Publishing (OIDC).
+#
+# One-time PyPI setup (no stored API tokens needed):
+#   https://pypi.org/manage/account/publishing/
+#   Add a pending publisher:
+#     - PyPI Project Name: feasible
+#     - Owner:             cgaray
+#     - Repository name:   feasible
+#     - Workflow name:     publish-pypi.yml
+#     - Environment name:  release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and test wheels without uploading to PyPI"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    name: check version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify pyproject.toml version matches Cargo.toml and tag
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+          with open("Cargo.toml", "rb") as f:
+              cargo_v = tomllib.load(f)["package"]["version"]
+          with open("python/pyproject.toml", "rb") as f:
+              py_v = tomllib.load(f)["project"]["version"]
+          assert cargo_v == py_v, f"Cargo.toml ({cargo_v}) != python/pyproject.toml ({py_v})"
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              assert f"v{py_v}" == ref_name, f"tag {ref_name} != python/pyproject.toml version {py_v}"
+          print(f"Verified version {py_v}")
+          PY
+
+  linux:
+    needs: check-version
+    name: wheel (linux-${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64, container: auto }
+          - { os: ubuntu-24.04-arm, target: aarch64, container: auto }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist -i python3.12
+          working-directory: python
+          manylinux: ${{ matrix.container }}
+      - name: Smoke test wheel
+        run: |
+          python3 -m venv .venv
+          . .venv/bin/activate
+          pip install --upgrade pip pytest numpy scipy
+          pip install python/dist/*.whl
+          pytest -v python/tests
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-linux-${{ matrix.target }}
+          path: python/dist/*.whl
+
+  macos:
+    needs: check-version
+    name: wheel (macos-aarch64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "python -> target"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: aarch64-apple-darwin
+          args: --release --out dist -i python3
+          working-directory: python
+      - name: Smoke test wheel
+        run: |
+          python3 -m venv .venv
+          . .venv/bin/activate
+          pip install --upgrade pip pytest numpy scipy
+          pip install python/dist/*.whl
+          pytest -v python/tests
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos-aarch64
+          path: python/dist/*.whl
+
+  windows:
+    needs: check-version
+    name: wheel (windows-x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "python -> target"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: x64
+          args: --release --out dist -i python
+          working-directory: python
+      - name: Smoke test wheel
+        shell: bash
+        run: |
+          python -m venv .venv
+          . .venv/Scripts/activate
+          pip install --upgrade pip pytest numpy scipy
+          pip install python/dist/*.whl
+          pytest -v python/tests
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-windows-x64
+          path: python/dist/*.whl
+
+  sdist:
+    needs: check-version
+    name: sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+          working-directory: python
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: python/dist/*.tar.gz
+
+  publish:
+    name: publish to PyPI
+    needs: [linux, macos, windows, sdist]
+    if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
