@@ -92,7 +92,7 @@ jobs:
   macos:
     needs: check-version
     name: wheel (macos-aarch64)
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
