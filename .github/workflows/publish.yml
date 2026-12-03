@@ -38,6 +38,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-linux"
       - name: Tag matches Cargo.toml version
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -61,6 +63,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-linux"
 
       - name: Dry run
         if: inputs.dry_run
