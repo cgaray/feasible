@@ -1,10 +1,11 @@
 name: Release
 
 # Push a tag like v0.3.2 (matching the version in Cargo.toml) to build the
-# `feasible` command line for Linux (x86_64, aarch64) and macOS (aarch64) and
-# attach the archives, SHA256SUMS, and a generated Homebrew formula
-# (`feasible.rb`) to a GitHub release. Crates.io publishing is handled by
-# `.github/workflows/publish.yml` and PyPI wheels by `publish-pypi.yml`.
+# `feasible` command line for Linux (x86_64, aarch64), macOS (aarch64), and
+# Windows (x86_64) and attach the archives, SHA256SUMS, and a generated
+# Homebrew formula (`feasible.rb`) to a GitHub release. Crates.io publishing
+# is handled by `.github/workflows/publish.yml` and PyPI wheels by
+# `publish-pypi.yml`.
 on:
   push:
     tags: ["v*"]
@@ -43,9 +44,10 @@ jobs:
     strategy:
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: "", archive: tar.gz }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: "", archive: tar.gz }
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: "", archive: tar.gz }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe", archive: zip }
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -58,20 +60,33 @@ jobs:
       - name: Smoke test
         shell: bash
         run: |
-          exe=target/${{ matrix.target }}/release/feasible
+          exe="target/${{ matrix.target }}/release/feasible${{ matrix.ext }}"
           printf 'NAME T\nROWS\n N obj\n L c1\nCOLUMNS\n x obj -1 c1 1\nRHS\n RHS c1 3\nENDATA\n' > t.mps
           "$exe" t.mps | tee out.txt
           grep -q "status: optimal" out.txt
-      # feasible-<version>-<target>.tar.gz holding the binary, man page,
-      # README and both licenses
-      - name: Package
+          "$exe" - < t.mps | grep -q "status: optimal"
+      # feasible-<version>-<target>.{tar.gz,zip} holding the binary, man page,
+      # shell completions, README and both licenses
+      - name: Stage archive contents
         shell: bash
         run: |
-          dir=feasible-${GITHUB_REF_NAME#v}-${{ matrix.target }}
-          mkdir -p "$dir/man" dist
-          cp README.md LICENSE-MIT LICENSE-APACHE target/${{ matrix.target }}/release/feasible "$dir/"
+          dir="feasible-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
+          mkdir -p "$dir/man" "$dir/completions" dist
+          cp README.md LICENSE-MIT LICENSE-APACHE "target/${{ matrix.target }}/release/feasible${{ matrix.ext }}" "$dir/"
           cp man/feasible.1 "$dir/man/"
+          cp completions/_feasible completions/feasible.bash completions/feasible.fish "$dir/completions/"
+      - name: Package (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          dir="feasible-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
           tar -czf "dist/$dir.tar.gz" "$dir"
+      - name: Package (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $dir = "feasible-$($env:GITHUB_REF_NAME.TrimStart('v'))-${{ matrix.target }}"
+          Compress-Archive -Path $dir -DestinationPath "dist/$dir.zip"
       - uses: actions/upload-artifact@v7
         with:
           name: archive-${{ matrix.target }}
@@ -91,7 +106,7 @@ jobs:
       - name: Checksums and Homebrew formula
         working-directory: dist
         run: |
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum *.tar.gz *.zip > SHA256SUMS
           cat SHA256SUMS
           VERSION="${GITHUB_REF_NAME#v}"
           SHA_MACOS_ARM=$(awk '/aarch64-apple-darwin/ {print $1}' SHA256SUMS)
@@ -125,6 +140,9 @@ jobs:
             def install
               bin.install "feasible"
               man1.install "man/feasible.1"
+              bash_completion.install "completions/feasible.bash" => "feasible"
+              zsh_completion.install "completions/_feasible"
+              fish_completion.install "completions/feasible.fish"
             end
 
             test do

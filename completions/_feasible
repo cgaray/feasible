@@ -1,0 +1,91 @@
+#compdef feasible
+
+_feasible_model_files() {
+  _files -g '*.(mps|lp|mps.gz|lp.gz)(-.)'
+}
+
+_feasible_solve_args() {
+  _arguments -s \
+    '(-t --time-limit)'{-t,--time-limit}'[Stop after SECS seconds]:seconds:' \
+    '(-j --threads)'{-j,--threads}'[Number of threads to use (0 = all cores, 1 = serial)]:threads:' \
+    '--mip-gap[Relative MIP optimality gap]:gap:' \
+    '--node-limit[Stop MIP search after N nodes]:nodes:' \
+    '(-o --output)'{-o,--output}'[Write solution to FILE]:file:_files' \
+    '--start[Initial MIP start solution file]:file:_files' \
+    '(-f --format)'{-f,--format}'[Output format]:format:(human kv json)' \
+    '(-q --quiet)'{-q,--quiet}'[Suppress live progress table]' \
+    '--relax[Ignore integrality (solve LP relaxation)]' \
+    '--barrier[Solve LPs with interior-point method + crossover]' \
+    '--pdlp[Retained compatibility alias for LP method selection]' \
+    '--no-presolve[Disable presolve reductions]' \
+    '--no-concurrent[Disable concurrent LP racing]' \
+    '--no-symmetry[Disable MIP symmetry breaking]' \
+    '--exact[Solve LP exactly in rational arithmetic]' \
+    '--certificate[Write VIPR verification certificate to FILE]:file:_files' \
+    '--fixed-mps[Read input as fixed-format MPS]' \
+    '--print-solution[Print non-zero variable values]' \
+    '--check[Print constraint and bound violations]' \
+    '--verbose[Print solver log to stderr]' \
+    '(-h --help)'{-h,--help}'[Print help]' \
+    '(-V --version)'{-V,--version}'[Print version]' \
+    '1:model file:_feasible_model_files'
+}
+
+_feasible() {
+  local -a subcommands
+  subcommands=(
+    'solve:Solve a model (default command)'
+    'info:Print model size and structure'
+    'iis:Explain an infeasible model (IIS)'
+    'convert:Convert between MPS and LP files'
+    'mcp:Run MCP (Model Context Protocol) server over stdio'
+    'completions:Print shell completion script'
+  )
+
+  if (( CURRENT == 2 )); then
+    if [[ $words[2] == -* ]]; then
+      _feasible_solve_args
+    else
+      _alternative \
+        'commands:subcommand:_describe -t commands "feasible command" subcommands' \
+        'files:model file:_feasible_model_files'
+    fi
+    return
+  fi
+
+  case $words[2] in
+    solve)
+      shift words
+      (( CURRENT-- ))
+      _feasible_solve_args
+      ;;
+    info)
+      _arguments '2:model file:_feasible_model_files'
+      ;;
+    iis)
+      shift words
+      (( CURRENT-- ))
+      _arguments -s \
+        '(-t --time-limit)'{-t,--time-limit}'[Stop after SECS seconds]:seconds:' \
+        '1:model file:_feasible_model_files'
+      ;;
+    convert)
+      shift words
+      (( CURRENT-- ))
+      _arguments -s \
+        '--fixed-mps[Read input as fixed-format MPS]' \
+        '1:input file:_feasible_model_files' \
+        '2:output file:_feasible_model_files'
+      ;;
+    mcp)
+      ;;
+    completions)
+      _arguments '2:shell:(bash zsh fish)'
+      ;;
+    *)
+      _feasible_solve_args
+      ;;
+  esac
+}
+
+_feasible "$@"

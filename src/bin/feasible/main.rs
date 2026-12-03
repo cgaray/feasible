@@ -5,7 +5,7 @@
 
 mod mcp;
 
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -24,9 +24,11 @@ USAGE:
                                         of constraints and bounds that conflict
     feasible convert IN OUT             convert between MPS and LP files
     feasible mcp                        run an MCP (Model Context Protocol) server over stdio
+    feasible completions SHELL          print shell completions (bash, zsh, fish)
 
 FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed
-(.mps, .lp, .mps.gz, .lp.gz).
+(.mps, .lp, .mps.gz, .lp.gz), or `-` to read a model from stdin (format
+auto-detected; gzip supported).
 
 SOLVE OPTIONS:
     -t, --time-limit SECS   stop after SECS seconds and report the best solution
@@ -111,6 +113,7 @@ fn run() -> Result<ExitCode, CliError> {
             mcp::serve_stdio().map_err(|e| CliError::Runtime(e.to_string()))?;
             return Ok(ExitCode::SUCCESS);
         }
+        Some("completions") => return completions(&args[1..]),
         Some("solve") => {
             args.remove(0);
         }
@@ -194,7 +197,7 @@ fn run() -> Result<ExitCode, CliError> {
             "--print-solution" => print_solution = true,
             "--check" => check = true,
             "--exact" => exact = true,
-            f if !f.starts_with('-') => {
+            f if f == "-" || !f.starts_with('-') => {
                 if file.is_some() {
                     return Err(CliError::Args(format!("unexpected argument {f} (one model file at a time)")));
                 }
@@ -223,11 +226,12 @@ fn run() -> Result<ExitCode, CliError> {
     if let Some(path) = &start_file {
         opts.mip_start = Some(read_start(&model, path).map_err(CliError::Runtime)?);
     }
+    let label = display_file(&file);
     let summary = ModelSummary::of(&model);
     if opts.verbose {
         eprintln!(
             "{}: {} rows, {} columns, {} non-zeros, {} integer",
-            file.strip_suffix(".gz").unwrap_or(&file),
+            label.strip_suffix(".gz").unwrap_or(label),
             summary.rows,
             summary.cols,
             summary.nnz,
@@ -241,7 +245,7 @@ fn run() -> Result<ExitCode, CliError> {
     let human = format == Format::Human;
     if human {
         let out = Style::stdout();
-        println!("{} {}", out.bold("feasible"), out.dim(&format!("{} · {file}", env!("CARGO_PKG_VERSION"))));
+        println!("{} {}", out.bold("feasible"), out.dim(&format!("{} · {label}", env!("CARGO_PKG_VERSION"))));
         println!("  {}", summary.line(&out));
     }
 
@@ -332,7 +336,52 @@ fn status_name(o: &Outcome) -> &'static str {
     }
 }
 
+fn display_file(file: &str) -> &str {
+    if file == "-" { "stdin" } else { file }
+}
+
+/// Heuristic to distinguish MPS from CPLEX LP when reading from stdin (where
+/// there is no filename extension). MPS section headers (`NAME`, `OBJSENSE`,
+/// `ROWS`) always start at column 0; CPLEX LP starts with an objective sense.
+fn looks_like_mps(text: &str) -> bool {
+    for line in text.lines() {
+        if line.starts_with('*') {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('\\') {
+            continue;
+        }
+        if line.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let first = trimmed.split_whitespace().next().unwrap_or("");
+        return first.eq_ignore_ascii_case("NAME")
+            || first.eq_ignore_ascii_case("OBJSENSE")
+            || first.eq_ignore_ascii_case("ROWS");
+    }
+    false
+}
+
 fn read_model(file: &str, fixed: bool) -> Result<Model, String> {
+    if file == "-" {
+        let mut bytes = Vec::new();
+        std::io::stdin().lock().read_to_end(&mut bytes).map_err(|e| format!("stdin: {e}"))?;
+        let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+            feasible::io::decompress_gzip(&bytes).map_err(|e| format!("stdin: {e}"))?
+        } else {
+            bytes
+        };
+        let text = String::from_utf8(bytes).map_err(|e| format!("stdin: not UTF-8 text: {e}"))?;
+        let parsed = if fixed {
+            mps::parse(&text, MpsFormat::Fixed)
+        } else if looks_like_mps(&text) {
+            mps::parse(&text, MpsFormat::Free)
+        } else {
+            lp::parse(&text)
+        };
+        return parsed.map_err(|e| format!("stdin: {e}"));
+    }
     let path = Path::new(file);
     let text = feasible::io::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
     let parsed = if feasible::io::is_lp_path(path) {
@@ -668,7 +717,7 @@ fn info(args: &[String]) -> Result<ExitCode, CliError> {
     let model = read_model(file, false).map_err(CliError::Runtime)?;
     let s = Style::stdout();
     let sum = ModelSummary::of(&model);
-    println!("{} {}", s.bold(model.name().unwrap_or("model")), s.dim(&format!("· {file}")));
+    println!("{} {}", s.bold(model.name().unwrap_or("model")), s.dim(&format!("· {}", display_file(file))));
     println!("  {}", sum.line(&s));
     println!("  {:<12}{}", "objective", format!("{:?}", model.sense()).to_lowercase());
     // row types
@@ -729,7 +778,7 @@ fn iis(args: &[String]) -> Result<ExitCode, CliError> {
     let t0 = Instant::now();
     let iis = model.compute_iis(&opts).map_err(|e| CliError::Runtime(e.to_string()))?;
     let Some(iis) = iis else {
-        println!("{} {file} is feasible: nothing to explain", s.green("✓"));
+        println!("{} {} is feasible: nothing to explain", s.green("✓"), display_file(file));
         return Ok(ExitCode::SUCCESS);
     };
     println!(
@@ -803,7 +852,21 @@ fn convert(args: &[String]) -> Result<ExitCode, CliError> {
     };
     res.map_err(|e| CliError::Runtime(format!("{output}: {e}")))?;
     let s = Style::stdout();
-    println!("{} {input} → {output}  {}", s.green("✓"), s.dim(&ModelSummary::of(&model).line(&Style(false))));
+    println!("{} {} → {output}  {}", s.green("✓"), display_file(input), s.dim(&ModelSummary::of(&model).line(&Style(false))));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn completions(args: &[String]) -> Result<ExitCode, CliError> {
+    let [shell] = args else {
+        return Err(CliError::Args("usage: feasible completions <bash|zsh|fish>".into()));
+    };
+    let script = match shell.as_str() {
+        "bash" => include_str!("../../../completions/feasible.bash"),
+        "zsh" => include_str!("../../../completions/_feasible"),
+        "fish" => include_str!("../../../completions/feasible.fish"),
+        other => return Err(CliError::Args(format!("unsupported shell {other} (use bash, zsh or fish)"))),
+    };
+    print!("{script}");
     Ok(ExitCode::SUCCESS)
 }
 

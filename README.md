@@ -59,13 +59,15 @@ LP, MIP, QP/MIQP, warm-start, and IIS examples.
 ## Command line
 
 ```
-brew install cgaray/tap/feasible           # macOS / Linux (Homebrew)
-cargo install feasible                     # or download a binary from the GitHub releases
+brew install cgaray/tap/feasible           # macOS / Linux (Homebrew, includes man page & completions)
+cargo binstall feasible                    # prebuilt binary (Linux, macOS, Windows)
+cargo install feasible                     # or build from source / download from GitHub Releases
 feasible model.mps.gz --time-limit 60      # live progress table; Ctrl-C keeps the best solution
 feasible model.lp --output model.sol       # write the solution
-feasible model.mps --format json           # machine-readable result (kv is the default in pipes)
+cat model.lp | feasible - --format json    # read LP or MPS (plain or gzipped) from stdin
 feasible info model.mps                    # size, row types, coefficient ranges
 feasible convert model.mps model.lp        # MPS <-> LP
+feasible completions zsh                   # shell completions (bash, zsh, fish)
 feasible mcp                               # Model Context Protocol (MCP) stdio server
 ```
 

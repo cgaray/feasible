@@ -21,6 +21,9 @@ feasible \- solve, inspect, and convert LP, QP, MIP, and MIQP models
 .RB [ \-\-fixed\-mps ]
 .br
 .B feasible mcp
+.br
+.B feasible completions
+.I SHELL
 .SH DESCRIPTION
 .B feasible
 is a fast, pure\-Rust solver for linear programming (LP), convex quadratic
@@ -30,6 +33,16 @@ mixed\-integer quadratic programming (MIQP).
 Input files may be in free or fixed MPS format or CPLEX LP format, with
 transparent gzip decompression detected by content
 .RB ( .mps ", " .lp ", " .mps.gz ", " .lp.gz ).
+Pass
+.B \-
+as
+.I FILE
+(or
+.I IN
+for
+.BR convert )
+to read a model from standard input; the format (MPS or CPLEX LP) and optional
+gzip compression are detected automatically.
 .SH COMMANDS
 .TP
 .BI [solve]\  FILE\  [OPTIONS]
@@ -62,6 +75,13 @@ exposing
 .BR explain_infeasible ,
 and
 .BR convert_model .
+.TP
+.BI completions\  SHELL
+Print a shell completion script to stdout for
+.BR bash ,
+.BR zsh ,
+or
+.BR fish .
 .SH SOLVE OPTIONS
 .TP
 .BI \-t ", " \-\-time\-limit\  SECS
@@ -227,6 +247,14 @@ Convert an MPS model to CPLEX LP format:
 .RS
 .EX
 feasible convert model.mps model.lp
+.EE
+.RE
+.PP
+Pipe an LP model from standard input and emit JSON:
+.PP
+.RS
+.EX
+cat model.lp | feasible - --format json
 .EE
 .RE
 .SH SEE ALSO
