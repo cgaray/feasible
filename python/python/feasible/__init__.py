@@ -508,6 +508,8 @@ def solve_lp(
         base = len(row_lb)
         if hasattr(A, "tocsc"):
             csc = A.tocsc()
+            if csc.shape != (len(rhs_list), n):
+                raise ValueError(f"matrix shape {csc.shape} does not match ({len(rhs_list)}, {n})")
             for j in range(n):
                 for p in range(csc.indptr[j], csc.indptr[j + 1]):
                     v = float(csc.data[p])
@@ -515,7 +517,11 @@ def solve_lp(
                         col_entries[j].append((base + int(csc.indices[p]), v))
         else:
             rows = A.tolist() if hasattr(A, "tolist") else [list(r) for r in A]
+            if len(rows) != len(rhs_list):
+                raise ValueError(f"row count {len(rows)} does not match rhs length {len(rhs_list)}")
             for i, row in enumerate(rows):
+                if len(row) != n:
+                    raise ValueError(f"row {i} has length {len(row)}, expected {n}")
                 for j, val in enumerate(row):
                     v = float(val)
                     if v != 0.0:

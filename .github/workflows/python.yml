@@ -5,9 +5,9 @@ name: Python
 on:
   push:
     branches: [main]
-    paths: ["python/**"]
+    paths: ["python/**", "src/**", "Cargo.toml"]
   pull_request:
-    paths: ["python/**"]
+    paths: ["python/**", "src/**", "Cargo.toml"]
   workflow_dispatch:
 
 concurrency:

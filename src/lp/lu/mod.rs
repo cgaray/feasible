@@ -679,7 +679,7 @@ impl LuFactor {
     /// column is stored there for [`update_with_spike`](Self::update_with_spike).
     pub(crate) fn ftran_ws(&self, x: &mut SparseVec, ws: &mut SolveWs, spike: Option<&mut SparseVec>) {
         assert!(self.valid, "ftran on an unfactorized basis");
-        debug_assert_eq!(x.dim(), self.m);
+        assert_eq!(x.dim(), self.m);
         ws.ensure(self.m);
         if x.sparse {
             x.compact();
@@ -841,11 +841,11 @@ impl LuFactor {
 
     fn ftran_r(&self, x: &mut SparseVec, ws: &mut SolveWs) {
         let r = &self.r;
+        assert!(x.val.len() >= self.m);
         ws.upd_work += (r.idx.len() + r.len()) as u64;
         for e in 0..r.len() {
             let (s, t) = (r.start[e], r.start[e + 1]);
-            // SAFETY: r.idx entries are valid row indices < x.val.len().
-            let dot = unsafe { crate::simd::sparse_dot_u32_unchecked(&r.val[s..t], &r.idx[s..t], &x.val) };
+            let dot = crate::simd::sparse_dot_u32(&r.val[s..t], &r.idx[s..t], &x.val);
             if dot != 0.0 {
                 let p = r.piv[e];
                 let old = x.val[p];
@@ -1195,12 +1195,14 @@ impl LuFactor {
         let d_old = self.diag[t];
         let expect = alpha_p * d_old;
         let scale = d_new.abs().max(expect.abs());
-        let err = if scale <= self.params.pivot_tol * d_old.abs().max(1.0) || d_new == 0.0 {
-            Some(UpdateError::ZeroPivot)
-        } else {
-            let rel_err = (d_new - expect).abs() / scale;
-            (rel_err > self.params.update_tol).then_some(UpdateError::Unstable { rel_err })
-        };
+        let err =
+            if !d_new.is_finite() || !expect.is_finite() || scale <= self.params.pivot_tol * d_old.abs().max(1.0) || d_new == 0.0
+            {
+                Some(UpdateError::ZeroPivot)
+            } else {
+                let rel_err = (d_new - expect).abs() / scale;
+                (!(rel_err <= self.params.update_tol)).then_some(UpdateError::Unstable { rel_err })
+            };
         if let Some(e) = err {
             self.r.idx.truncate(r_mark);
             self.r.val.truncate(r_mark);

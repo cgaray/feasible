@@ -1140,7 +1140,7 @@ impl<'a> Certifier<'a> {
                 let pick = col_rows[j]
                     .iter()
                     .filter(|&&(i, a)| i < y.len() && usable(i, &(&y[i] + &g[j] / q(a))))
-                    .max_by(|a, b| (self.row_eq[a.0], a.1.abs()).partial_cmp(&(self.row_eq[b.0], b.1.abs())).unwrap());
+                    .max_by(|a, b| self.row_eq[a.0].cmp(&self.row_eq[b.0]).then_with(|| a.1.abs().total_cmp(&b.1.abs())));
                 if let Some(&(i, a)) = pick {
                     y[i] += &g[j] / q(a);
                     changed = true;

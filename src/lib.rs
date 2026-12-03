@@ -1,4 +1,6 @@
-//! A fast, pure-Rust linear and mixed-integer programming solver.
+//! A fast, pure-Rust linear, quadratic, and mixed-integer programming solver.
+
+#![forbid(unsafe_code)]
 //!
 //! ```
 //! use feasible::{Model, Options, Outcome, Sense};

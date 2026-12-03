@@ -1,31 +1,26 @@
-//! High-performance revised simplex engine.
+//! High-performance revised dual simplex engine.
 //!
-//! Same internal form as [`crate::lp::primal`]: variables `0..m` are the row
-//! (auxiliary) variables with columns `+e_i`, variables `m..m+n` are the
-//! structural variables with columns `-A_j`, and `[I -A] x = 0`.
+//! Internal form: variables `0..m` are the row (auxiliary) variables with
+//! columns `+e_i`, variables `m..m+n` are the structural variables with
+//! columns `-A_j`, and `[I -A] x = 0`.
 //!
 //! The main algorithm is the dual simplex method with
 //! * dual steepest-edge pricing,
 //! * a bound-flipping (long-step) ratio test with Harris tolerances,
 //! * incremental updates of primal values, reduced costs and weights,
 //! * row-wise PRICE that exploits a sparse pivot row,
-//! * a dual phase 1 on an auxiliary boxed problem, and
+//! * a dual phase 1 on an auxiliary boxed problem,
 //! * cost perturbation against degeneracy, followed by a primal phase 2
-//!   clean-up once the perturbation is removed,
+//!   clean-up once the perturbation is removed, and
 //! * a dual phase 1 by artificial bounds, with the auxiliary problem as
-//!   fallback, and
-//! * for large problems, std-thread parallelism: the DSE, entering-column
-//!   and bound-flip FTRANs run concurrently, and with >= 1000 rows the dual
-//!   simplex works with suboptimization (PAMI, Huangfu & Hall 2018): several
-//!   candidate rows are BTRANed and PRICEd in parallel per major iteration
-//!   and pivoted on in minor iterations. `LpParams::threads = 1` is serial.
+//!   fallback.
 //!
 //! The basis factorization is accessed through the [`Factor`] trait.
 
 use std::time::Instant;
 
 use super::data::LpData;
-use super::lu::{LuFactor, SolveWs, SparseVec};
+use super::lu::{LuFactor, SparseVec};
 use super::params::{LpParams, nonbasic_status};
 use crate::solution::BasisStatus as St;
 
@@ -62,11 +57,6 @@ impl From<std::sync::Arc<LpData>> for DataRef<'_> {
 
 const NONE: usize = usize::MAX;
 
-/// Problems with at least this many rows use the helper threads for the
-/// DSE FTRAN (when it is slow enough) ...
-const PAR_MIN_ROWS: usize = 200;
-/// ... and the DSE FTRAN overlaps PRICE/CHUZC once it averages this long.
-const PAR_MIN_TAU_SECS: f64 = 20e-6;
 /// The primal infeasibility list is maintained incrementally for update
 /// vectors with fewer than `m / INF_TRACK_DENSITY` entries, else rebuilt.
 const INF_TRACK_DENSITY: usize = 8;
@@ -79,27 +69,8 @@ const TAU_PARTIAL_GAIN: f64 = 2.0;
 /// step for pruning (above any noise level unless the row has entries
 /// beyond 1e5).
 const CHUZC_PRUNE_BETA: f64 = 1e-7;
-/// PAMI (suboptimization) from this many rows on, with this many candidates.
-const PAMI_MIN_ROWS: usize = 1000;
-const PAMI_CANDIDATES: usize = 4;
-/// A minor iteration needs a candidate merit of at least this fraction of
-/// the best merit of its major iteration.
-const PAMI_MINOR_MERIT: f64 = 0.3;
-/// Update the candidates' pivot rows in parallel above this row length.
-const PAMI_PAR_UPDATE_NNZ: usize = 2000;
-/// Helper threads spin this long (microseconds) for the next job, then park.
-const HELPER_SPIN_US: u64 = 500;
 
-/// Persistent helper threads that run borrowed jobs while the calling
-/// thread does other work (fork-join; std threads only).
-mod helper;
 mod simplex;
-
-struct Cand {
-    p: usize,
-    rho: WorkVec,
-    row: WorkVec,
-}
 
 /// Work vector: dense values plus a non-zero index list.
 pub(crate) type WorkVec = SparseVec;
@@ -135,12 +106,6 @@ fn infeasibility(v: f64, l: f64, u: f64, t: f64) -> f64 {
     } else {
         0.0
     }
-}
-
-/// Threads a solve may use: `params.threads`, or the available parallelism.
-fn thread_budget(params: &LpParams) -> usize {
-    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if params.threads == 0 { avail } else { params.threads.min(avail) }
 }
 
 /// `rho^T N_k` for column `k` of `[I -A]`.
@@ -320,15 +285,6 @@ pub(crate) trait Factor: Default + Send + Sync {
     /// Make subsequent factorizations more stable (e.g. raise the pivot
     /// threshold). Returns false if already at the most stable setting.
     fn tighten(&mut self) -> bool;
-    /// Workspace for [`ftran_ws`](Factor::ftran_ws) / [`btran_ws`](Factor::btran_ws).
-    type Ws: Default + Send;
-    /// `v <- B^{-1} v` with a caller workspace; with `spike`, keep what
-    /// [`update_spike`](Factor::update_spike) needs there.
-    fn ftran_ws(&self, v: &mut WorkVec, ws: &mut Self::Ws, spike: Option<&mut WorkVec>);
-    /// `v <- B^{-T} v` with a caller workspace.
-    fn btran_ws(&self, v: &mut WorkVec, ws: &mut Self::Ws);
-    /// Like `update`, for a column solved by `ftran_ws` with `spike`.
-    fn update_spike(&mut self, p: usize, spike: &WorkVec, alpha_p: f64) -> bool;
     /// Non-zeros in (L, U, R) for diagnostics.
     fn fill(&self) -> (usize, usize, usize) {
         (0, 0, 0)
@@ -345,9 +301,6 @@ pub(crate) trait Factor: Default + Send + Sync {
     fn ftran_partial(&mut self, _v: &mut WorkVec, _targets: &[usize]) -> Option<usize> {
         None
     }
-    /// Fold update solve work accumulated in external workspaces into this
-    /// factorization's refactorization heuristic (and reset the workspaces).
-    fn fold_ws_work(&mut self, _wss: &mut [Self::Ws]) {}
 }
 
 impl Factor for LuFactor {
@@ -383,20 +336,6 @@ impl Factor for LuFactor {
         LuFactor::fill(self)
     }
 
-    type Ws = SolveWs;
-
-    fn ftran_ws(&self, v: &mut WorkVec, ws: &mut Self::Ws, spike: Option<&mut WorkVec>) {
-        LuFactor::ftran_ws(self, v, ws, spike)
-    }
-
-    fn btran_ws(&self, v: &mut WorkVec, ws: &mut Self::Ws) {
-        LuFactor::btran_ws(self, v, ws)
-    }
-
-    fn update_spike(&mut self, p: usize, spike: &WorkVec, alpha_p: f64) -> bool {
-        LuFactor::update_with_spike(self, p, spike, alpha_p).is_ok()
-    }
-
     fn relabel_cols(&mut self, perm: &mut Vec<usize>) -> bool {
         LuFactor::relabel_cols(self, perm);
         true
@@ -404,14 +343,6 @@ impl Factor for LuFactor {
 
     fn ftran_partial(&mut self, v: &mut WorkVec, targets: &[usize]) -> Option<usize> {
         LuFactor::ftran_partial(self, v, targets)
-    }
-
-    fn fold_ws_work(&mut self, wss: &mut [Self::Ws]) {
-        let mut total = 0u64;
-        for ws in wss {
-            total = total.saturating_add(ws.take_upd_work());
-        }
-        self.add_upd_work(total);
     }
 
     fn tighten(&mut self) -> bool {
@@ -460,8 +391,6 @@ pub(crate) struct Diag {
     pub tau_partial: u64,
     pub aux_nnz: u64,
     pub t_factor: f64,
-    pub majors: u64,
-    pub new_cands: u64,
 }
 
 /// Why an iteration loop stopped early.
@@ -546,26 +475,6 @@ pub(crate) struct Engine<'a, F: Factor> {
     cheap_terminal: bool,
     prof_on: bool,
     last_tick: Instant,
-    /// Helper thread for the DSE FTRAN (created on demand), whether to use
-    /// it, and a running average of the DSE FTRAN time in seconds.
-    helper: Option<helper::Pool>,
-    par: bool,
-    tau_time: f64,
-    /// PAMI (dual simplex with suboptimization): number of candidate rows
-    /// per major iteration (<= 1: off), the current candidates, a free list,
-    /// per-thread solve workspaces, and a counter of basis changes that the
-    /// candidates cannot follow.
-    pami_k: usize,
-    cands: Vec<Cand>,
-    cand_free: Vec<Cand>,
-    cand_new: Vec<Cand>,
-    wss: Vec<F::Ws>,
-    epoch: u64,
-    cand_epoch: u64,
-    /// Spike of the entering column when it was solved with `ftran_ws`.
-    spike: WorkVec,
-    use_spike: bool,
-    major_best: f64,
     /// Row multipliers of the last verified infeasibility proof (dense, m).
     farkas: Option<Vec<f64>>,
     /// DSE weights by variable for the basis of the next `resolve` (used
@@ -692,19 +601,6 @@ impl<'a, F: Factor> Engine<'a, F> {
             art_active: false,
             prof_on,
             last_tick: Instant::now(),
-            helper: None,
-            par: m >= PAR_MIN_ROWS && thread_budget(params) >= 2,
-            tau_time: 0.0,
-            pami_k: 0,
-            cands: Vec::new(),
-            cand_free: Vec::new(),
-            cand_new: Vec::new(),
-            wss: Vec::new(),
-            epoch: 0,
-            cand_epoch: 0,
-            spike: WorkVec::new(m),
-            use_spike: false,
-            major_best: 0.0,
             farkas: None,
             seed_w: None,
             rho: WorkVec::new(m),
@@ -822,7 +718,6 @@ impl<'a, F: Factor> Engine<'a, F> {
                         self.diag.threshold_raised += 1;
                     }
                     let repl: Vec<usize> = free_rows.into_iter().filter(|&r| self.stat[r] != St::Basic).collect();
-                    self.epoch += 1;
                     self.part.invalidate();
                     for (pos, r) in bad.into_iter().zip(repl) {
                         let leaving = self.head[pos];
@@ -848,7 +743,6 @@ impl<'a, F: Factor> Engine<'a, F> {
         }
         self.head = (0..self.m).collect();
         self.w.fill(1.0);
-        self.epoch += 1;
         self.part.invalidate();
         self.refactor();
     }
@@ -888,7 +782,6 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
                 self.bcol_start = tmp;
                 self.inf_ok = false;
-                self.epoch += 1;
             }
         }
         self.bcol_idx = perm;
@@ -1087,19 +980,6 @@ impl<'a, F: Factor> Engine<'a, F> {
         }
     }
 
-    /// Create the helper thread on first use; false if that failed.
-    fn helper_ready(&mut self) -> bool {
-        if self.helper.is_none() {
-            let n = thread_budget(&self.params);
-            let want = if self.pami_k > 1 { self.pami_k - 1 } else { 1 }.min(n.saturating_sub(1)).max(1);
-            self.helper = helper::Pool::new(want);
-            if self.helper.is_none() {
-                self.par = false;
-            }
-        }
-        self.helper.is_some()
-    }
-
     #[inline]
     fn tick(&mut self, slot: usize) {
         if self.prof_on {
@@ -1275,13 +1155,7 @@ impl<'a, F: Factor> Engine<'a, F> {
         }
         self.iterations += 1;
         self.fresh = false;
-        let ok = if self.use_spike {
-            self.use_spike = false;
-            let alpha_p = self.col.val[p];
-            self.factor.update_spike(p, &self.spike, alpha_p)
-        } else {
-            self.factor.update(p)
-        };
+        let ok = self.factor.update(p);
         if !ok {
             self.diag.update_fail += 1;
             if self.diag.update_fail.is_multiple_of(4) && self.factor.tighten() {

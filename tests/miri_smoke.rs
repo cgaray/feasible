@@ -55,3 +55,16 @@ fn branch_and_bound() {
     let opts = Options::default().threads(1).presolve(false);
     assert!((objective(m.solve(&opts).unwrap()) - 20.0).abs() < 1e-7);
 }
+
+#[test]
+fn qp() {
+    // min x^2 + y^2 - 2x - 4y s.t. x + y = 3, x, y >= 0 -> x = 1, y = 2, obj = -5
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0.., -2.0);
+    let y = m.add_var(0.0.., -4.0);
+    m.add_quad_term(x, x, 1.0);
+    m.add_quad_term(y, y, 1.0);
+    m.add_constr(x + y, 3.0..=3.0);
+    let opts = Options::default().threads(1);
+    assert!((objective(m.solve(&opts).unwrap()) - (-5.0)).abs() < 1e-6);
+}

@@ -454,11 +454,11 @@ impl Factor {
                 let r0 = relpos[rk[p]];
                 let tc0 = rk[p] - f;
                 if mr > 0 && q > 0 && relpos[rk[p + mr - 1]] - r0 == mr - 1 && rk[p + q - 1] - rk[p] == q - 1 {
-                    gemm_nt_sub::<true>(lk, nrk, p, mr, p, q, nck, &mut block[tc0 * nr + r0..], nr, self.threads);
+                    gemm_nt_sub::<true>(lk, nrk, p, mr, p, q, nck, &mut block[tc0 * nr..(tc0 + q) * nr], nr, r0, self.threads);
                 } else {
                     tmp.clear();
                     tmp.resize(mr * q, 0.0);
-                    gemm_nt_sub::<true>(lk, nrk, p, mr, p, q, nck, &mut tmp, mr, self.threads);
+                    gemm_nt_sub::<true>(lk, nrk, p, mr, p, q, nck, &mut tmp[..mr * q], mr, 0, self.threads);
                     for c in 0..q {
                         let tc = rk[p + c] - f;
                         let dst = &mut block[tc * nr..(tc + 1) * nr];
@@ -557,7 +557,7 @@ fn factor_block(block: &mut [f64], nr: usize, nc: usize, diag0: &[f64], tol: f64
         let w = c1 - c0;
         if c0 > 0 {
             let (left, right) = block.split_at_mut(c0 * nr);
-            gemm_nt_sub::<true>(left, nr, c0, nr - c0, c0, w, c0, &mut right[c0..], nr, nt);
+            gemm_nt_sub::<true>(left, nr, c0, nr - c0, c0, w, c0, &mut right[..nr * w], nr, c0, nt);
         }
         for j in c0..c1 {
             // update column j by panel columns c0..j
@@ -598,42 +598,19 @@ fn gemm_nt_sub<const LOWER: bool>(
     kd: usize,
     c: &mut [f64],
     ldc: usize,
+    cr: usize,
     nt: usize,
 ) {
     if mr == 0 || q == 0 || kd == 0 {
         return;
     }
-    assert!(ar + mr <= lda && br + q <= lda && a.len() >= lda * kd);
-    assert!(c.len() >= ldc * (q - 1) + mr);
     let flops = (mr as u64).saturating_mul(q as u64).saturating_mul(kd as u64);
-    let par = if nt > 1 && flops >= 250_000 { gemm::Parallelism::Rayon(nt) } else { gemm::Parallelism::None };
-    // SAFETY: bounds asserted above; `a` and `c` are disjoint slices.
-    // lhs(i, k) = a[ar + i + k * lda] -> rs = 1, cs = lda
-    // rhs(k, j) = a[br + j + k * lda] -> rs = lda, cs = 1
-    // dst(i, j) = c[i + j * ldc]      -> rs = 1, cs = ldc
-    unsafe {
-        gemm::gemm(
-            mr,
-            q,
-            kd,
-            c.as_mut_ptr(),
-            ldc as isize,
-            1,
-            true,
-            a.as_ptr().add(ar),
-            lda as isize,
-            1,
-            a.as_ptr().add(br),
-            1,
-            lda as isize,
-            1.0f64,
-            -1.0f64,
-            false,
-            false,
-            false,
-            par,
-        );
-    }
+    let par = if nt > 1 && flops >= 250_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
+    let a_mat = faer::MatRef::from_column_major_slice(&a[..lda * kd], lda, kd);
+    let lhs = a_mat.subrows(ar, mr);
+    let rhs = a_mat.subrows(br, q).transpose();
+    let dst = faer::MatMut::from_column_major_slice_mut(&mut c[..ldc * q], ldc, q).subrows_mut(cr, mr);
+    faer::linalg::matmul::matmul(dst, faer::Accum::Add, lhs, rhs, -1.0f64, par);
 }
 
 /// Worker threads for large dense updates (`requested == 0` uses auto up to 4;
@@ -743,7 +720,7 @@ mod bench {
             for _ in 0..15 {
                 let t = std::time::Instant::now();
                 for _ in 0..reps {
-                    super::gemm_nt_sub::<false>(&a, lda, 0, mr, 5, q, kd, &mut c, mr, super::resolve_threads(0));
+                    super::gemm_nt_sub::<false>(&a, lda, 0, mr, 5, q, kd, &mut c, mr, 0, super::resolve_threads(0));
                 }
                 s = s.min(t.elapsed().as_secs_f64());
             }

@@ -1,10 +1,10 @@
 [package]
 name = "feasible"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 # let-chains (1.88); checked by the msrv job in .github/workflows/ci.yml
 rust-version = "1.88"
-description = "A fast pure-Rust LP, QP, MIP, and MIQP solver (clean-room implementation)"
+description = "A fast, 100% safe pure-Rust LP, QP, MIP, and MIQP solver (clean-room implementation)"
 authors = ["Christopher Garay"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cgaray/feasible"
@@ -34,7 +34,10 @@ num-bigint = { version = "0.4", optional = true }
 num-rational = { version = "0.4", optional = true, default-features = false, features = ["num-bigint", "std"] }
 num-traits = { version = "0.2", optional = true }
 num-integer = { version = "0.1", optional = true }
-gemm = "0.19.0"
+faer = { version = "0.22", default-features = false, features = ["std", "rayon"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde_json = "1"
+ctrlc = "3"
 
 [features]
 default = []

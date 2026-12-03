@@ -1,11 +1,8 @@
-//! Dual/primal simplex loops, PAMI batching, Phase 1, and warm-start resolve.
-
-use std::time::Instant;
+//! Dual/primal simplex loops, Phase 1, and warm-start resolve.
 
 use super::super::params::{LpResult, LpStatus, nonbasic_status};
 use super::{
-    CHUZC_PRUNE_BETA, Cand, End, Engine, Factor, INF_TRACK_DENSITY, NONE, PAMI_CANDIDATES, PAMI_MIN_ROWS, PAMI_MINOR_MERIT,
-    PAMI_PAR_UPDATE_NNZ, PAR_MIN_TAU_SECS, Stop, TAU_PARTIAL_GAIN, TAU_PROBE, WorkVec, infeasibility, thread_budget,
+    CHUZC_PRUNE_BETA, End, Engine, Factor, INF_TRACK_DENSITY, NONE, Stop, TAU_PARTIAL_GAIN, TAU_PROBE, WorkVec, infeasibility,
 };
 use crate::solution::BasisStatus as St;
 
@@ -20,12 +17,7 @@ impl<F: Factor> Engine<'_, F> {
         let mut last_gain = self.iterations;
         let mut seen_refactors = u64::MAX;
         let obj_every: u64 = if self.nt > 100_000 { 32 } else { 8 };
-        self.drop_cands();
         self.inf_ok = false;
-        self.pami_k = 0;
-        if self.par && self.m >= PAMI_MIN_ROWS {
-            self.pami_k = PAMI_CANDIDATES.min(thread_budget(&self.params));
-        }
         loop {
             self.check_limits()?;
             if self.recomputes != seen_refactors {
@@ -96,14 +88,7 @@ impl<F: Factor> Engine<'_, F> {
             }
             self.tick(0);
             // CHUZR: dual steepest edge
-            let p;
-            let mut have_row = false;
-            if self.pami_k > 1 && self.helper_ready() {
-                p = self.pami_chuzr();
-                have_row = p != NONE;
-            } else {
-                p = self.chuzr_list();
-            }
+            let p = self.chuzr_list();
             if p == NONE {
                 if !self.fresh {
                     self.refresh();
@@ -120,59 +105,21 @@ impl<F: Factor> Engine<'_, F> {
             let delta = self.primal_infeasible(leaving);
             let to_upper = delta > 0.0;
 
-            // BTRAN (already done for a PAMI candidate)
-            if !have_row {
-                self.rho.clear();
-                self.rho.add(p, 1.0);
-                self.factor.btran(&mut self.rho);
-            }
+            // BTRAN
+            self.rho.clear();
+            self.rho.add(p, 1.0);
+            self.factor.btran(&mut self.rho);
             // exact DSE weight of the leaving row
             let mut wp = 0.0;
             self.rho.for_each(|_, v| wp += v * v);
             self.w[p] = wp.max(1e-12);
 
             self.tick(2);
-            // PRICE and CHUZC; for large problems the DSE FTRAN
-            // (tau = B^{-1} rho) runs concurrently on the helper thread
-            // (Hall & Huangfu's SIP idea).
+            // PRICE and CHUZC
             let sigma = if to_upper { 1.0 } else { -1.0 };
-            let mut tau_done = false;
-            let (q, small_cands) = if have_row {
-                self.tick(3);
-                self.chuzc(delta, sigma)
-            } else if self.par && self.tau_time > PAR_MIN_TAU_SECS && self.helper_ready() {
-                self.tau.clear();
-                {
-                    let (tau, rho) = (&mut self.tau, &self.rho);
-                    rho.for_each(|i, v| tau.add(i, v));
-                }
-                let mut fac = std::mem::take(&mut self.factor);
-                let mut tau = std::mem::take(&mut self.tau);
-                let helper = self.helper.take().unwrap();
-                let mut dt = 0.0;
-                let r = helper.join(
-                    &mut [&mut || {
-                        let t0 = Instant::now();
-                        fac.ftran(&mut tau, false);
-                        dt = t0.elapsed().as_secs_f64();
-                    }],
-                    || {
-                        self.price();
-                        self.tick(3);
-                        self.chuzc(delta, sigma)
-                    },
-                );
-                self.helper = Some(helper);
-                self.factor = fac;
-                self.tau = tau;
-                self.tau_time = 0.9 * self.tau_time + 0.1 * dt;
-                tau_done = true;
-                r
-            } else {
-                self.price();
-                self.tick(3);
-                self.chuzc(delta, sigma)
-            };
+            self.price();
+            self.tick(3);
+            let (q, small_cands) = self.chuzc(delta, sigma);
             if q == NONE {
                 if !self.fresh {
                     self.refresh();
@@ -237,14 +184,7 @@ impl<F: Factor> Engine<'_, F> {
                     }
                 }
             }
-            let mut aux_done = false;
-            if have_row && !tau_done {
-                self.ftran_concurrent();
-                tau_done = true;
-                aux_done = true;
-            } else {
-                self.factor.ftran(&mut self.col, true);
-            }
+            self.factor.ftran(&mut self.col, true);
             if self.prof_on {
                 self.diag.row_nnz += self.row.idx.len() as u64;
                 self.diag.col_nnz += self.col.idx.len() as u64;
@@ -257,7 +197,6 @@ impl<F: Factor> Engine<'_, F> {
             }
             if err > 1e-7 || alpha_c.abs() < tol_piv {
                 self.diag.mismatch += 1;
-                self.use_spike = false;
                 if !self.fresh {
                     self.refactor();
                     continue;
@@ -283,35 +222,29 @@ impl<F: Factor> Engine<'_, F> {
             // DSE: tau = B^{-1} rho. The weight update needs tau only on
             // the pattern of the entering column: when that pattern's
             // closure in U is much smaller than tau, solve for it alone.
-            if !tau_done {
-                let t0 = self.par.then(Instant::now);
-                self.tau.clear();
-                {
-                    let (tau, rho) = (&mut self.tau, &self.rho);
-                    rho.for_each(|i, v| tau.add(i, v));
+            self.tau.clear();
+            {
+                let (tau, rho) = (&mut self.tau, &self.rho);
+                rho.for_each(|i, v| tau.add(i, v));
+            }
+            let probe = self.iterations.is_multiple_of(TAU_PROBE);
+            let partial = !probe && self.closure_avg * TAU_PARTIAL_GAIN < self.tau_avg;
+            let mut done = false;
+            if partial && let Some(n) = self.factor.ftran_partial(&mut self.tau, &self.col.idx) {
+                self.closure_avg = 0.9 * self.closure_avg + 0.1 * n as f64;
+                self.diag.tau_partial += 1;
+                done = true;
+            }
+            if !done {
+                self.factor.ftran(&mut self.tau, false);
+                let n = self.tau.idx.len() as f64;
+                self.tau_avg = 0.9 * self.tau_avg + 0.1 * n;
+                if !partial && self.closure_avg == 0.0 {
+                    // first estimate of the closure: the column's pattern
+                    self.closure_avg = self.col.idx.len() as f64;
                 }
-                let probe = self.iterations.is_multiple_of(TAU_PROBE);
-                let partial = !probe && self.closure_avg * TAU_PARTIAL_GAIN < self.tau_avg;
-                let mut done = false;
-                if partial && let Some(n) = self.factor.ftran_partial(&mut self.tau, &self.col.idx) {
-                    self.closure_avg = 0.9 * self.closure_avg + 0.1 * n as f64;
-                    self.diag.tau_partial += 1;
-                    done = true;
-                }
-                if !done {
-                    self.factor.ftran(&mut self.tau, false);
-                    let n = self.tau.idx.len() as f64;
-                    self.tau_avg = 0.9 * self.tau_avg + 0.1 * n;
-                    if !partial && self.closure_avg == 0.0 {
-                        // first estimate of the closure: the column's pattern
-                        self.closure_avg = self.col.idx.len() as f64;
-                    }
-                    if self.prof_on {
-                        self.diag.tau_nnz += self.tau.idx.len() as u64;
-                    }
-                }
-                if let Some(t0) = t0 {
-                    self.tau_time = 0.9 * self.tau_time + 0.1 * t0.elapsed().as_secs_f64();
+                if self.prof_on {
+                    self.diag.tau_nnz += self.tau.idx.len() as u64;
                 }
             }
 
@@ -325,9 +258,7 @@ impl<F: Factor> Engine<'_, F> {
                     self.stat[k] = st;
                     self.x[k] = to;
                 }
-                if !aux_done {
-                    self.factor.ftran(&mut self.aux, false);
-                }
+                self.factor.ftran(&mut self.aux, false);
                 if self.prof_on {
                     self.diag.aux_nnz += self.aux.idx.len() as u64;
                 }
@@ -407,238 +338,7 @@ impl<F: Factor> Engine<'_, F> {
                 self.inf_touch(p);
             }
             self.tick(9);
-            if !self.cands.is_empty() {
-                self.pami_update(q, leaving, alpha_r);
-            }
         }
-    }
-
-    // ----- PAMI: suboptimization over several candidate rows ------------------------
-
-    fn drop_cands(&mut self) {
-        self.cand_free.append(&mut self.cands);
-    }
-
-    /// CHUZR over the current candidates; when none is left (or still
-    /// attractive), start a major iteration: pick the best `pami_k` rows,
-    /// BTRAN and PRICE them in parallel. The chosen candidate's rho and row
-    /// are moved into `rho` / `row`. Returns NONE if no row is infeasible.
-    fn pami_chuzr(&mut self) -> usize {
-        if self.cand_epoch != self.epoch {
-            self.drop_cands();
-        }
-        let mut fresh_major = false;
-        loop {
-            if (self.cands.is_empty() || fresh_major) && !self.pami_major() {
-                return NONE;
-            }
-            let mut best = 0.0;
-            let mut bi = NONE;
-            for (i, c) in self.cands.iter().enumerate() {
-                if self.taboo[c.p] {
-                    continue;
-                }
-                let inf = self.primal_infeasible(self.head[c.p]);
-                if inf != 0.0 {
-                    let score = inf * inf / self.w[c.p];
-                    if score > best {
-                        best = score;
-                        bi = i;
-                    }
-                }
-            }
-            if bi == NONE || (!fresh_major && best < PAMI_MINOR_MERIT * self.major_best) {
-                // new major iteration; still-wanted candidates are reused
-                if fresh_major {
-                    self.drop_cands();
-                    return NONE;
-                }
-                fresh_major = true;
-                continue;
-            }
-            let mut c = self.cands.swap_remove(bi);
-            std::mem::swap(&mut c.rho, &mut self.rho);
-            std::mem::swap(&mut c.row, &mut self.row);
-            let p = c.p;
-            self.cand_free.push(c);
-            return p;
-        }
-    }
-
-    /// Choose up to `pami_k` rows by the DSE merit and compute their rows of
-    /// the basis inverse and pivot rows in parallel.
-    fn pami_major(&mut self) -> bool {
-        if !self.part.is_valid() {
-            self.part.build(&self.data, &self.stat);
-        }
-        if !self.inf_ok {
-            self.inf_rebuild();
-        }
-        let k = self.pami_k;
-        let mut top: Vec<(f64, usize)> = Vec::with_capacity(k + 1);
-        let mut t = 0;
-        while t < self.inf_list.len() {
-            let pos = self.inf_list[t];
-            let s = self.inf_sq[pos];
-            if s == 0.0 {
-                self.in_inf[pos] = false;
-                self.inf_list.swap_remove(t);
-                continue;
-            }
-            t += 1;
-            if self.taboo[pos] {
-                continue;
-            }
-            let score = s / self.w[pos];
-            if top.len() < k || score > top[top.len() - 1].0 {
-                let at = top.partition_point(|e| e.0 >= score);
-                top.insert(at, (score, pos));
-                top.truncate(k);
-            }
-        }
-        if top.is_empty() {
-            return false;
-        }
-        // keep only reasonably attractive candidates; reuse the rows of
-        // current candidates that are chosen again
-        self.major_best = top[0].0;
-        let mut old = std::mem::take(&mut self.cands);
-        let mut newc = std::mem::take(&mut self.cand_new);
-        for &(_, pos) in &top {
-            if let Some(i) = old.iter().position(|c| c.p == pos) {
-                self.cands.push(old.swap_remove(i));
-                continue;
-            }
-            let mut c =
-                self.cand_free.pop().unwrap_or_else(|| Cand { p: 0, rho: WorkVec::new(self.m), row: WorkVec::new(self.nt) });
-            if c.rho.dim() != self.m {
-                c.rho.resize(self.m);
-            }
-            if c.row.dim() != self.nt {
-                c.row.resize(self.nt);
-            }
-            c.p = pos;
-            c.rho.clear();
-            c.rho.add(pos, 1.0);
-            newc.push(c);
-        }
-        self.cand_free.append(&mut old);
-        let nthreads = (self.helper.as_ref().map_or(0, |h| h.size()) + 1).min(newc.len());
-        while self.wss.len() < nthreads.max(1) {
-            self.wss.push(F::Ws::default());
-        }
-        if nthreads <= 1 {
-            for c in newc.iter_mut() {
-                self.factor.btran_ws(&mut c.rho, &mut self.wss[0]);
-                self.part.price_into(&self.data, &self.stat, &c.rho, &mut c.row);
-            }
-        } else {
-            let fac = &self.factor;
-            let data = &*self.data;
-            let stat = &self.stat[..];
-            let part = &self.part;
-            let pool = self.helper.as_ref().unwrap();
-            let nc = newc.len();
-            let per = nc.div_ceil(nthreads);
-            let mut jobs: Vec<_> = newc
-                .chunks_mut(per)
-                .zip(self.wss.iter_mut())
-                .map(|(cs, ws)| {
-                    move || {
-                        for c in cs.iter_mut() {
-                            fac.btran_ws(&mut c.rho, ws);
-                            part.price_into(data, stat, &c.rho, &mut c.row);
-                        }
-                    }
-                })
-                .collect();
-            let (first, rest) = jobs.split_first_mut().unwrap();
-            let mut refs: Vec<&mut (dyn FnMut() + Send)> = rest.iter_mut().map(|j| j as &mut (dyn FnMut() + Send)).collect();
-            pool.join(&mut refs, first);
-        }
-        self.factor.fold_ws_work(&mut self.wss);
-        self.diag.new_cands += newc.len() as u64;
-        self.cands.append(&mut newc);
-        self.cand_new = newc;
-        self.cand_epoch = self.epoch;
-        self.diag.majors += 1;
-        true
-    }
-
-    /// After the minor iteration with pivot row `row`/`rho` (entering `q`,
-    /// leaving `leaving`, pivot `alpha_r`), update the remaining candidates'
-    /// rows: row_c -= (row_c[q] / alpha_r) * row (Gauss-Jordan step).
-    fn pami_update(&mut self, q: usize, leaving: usize, alpha_r: f64) {
-        if self.cand_epoch != self.epoch {
-            self.drop_cands();
-            return;
-        }
-        let (row, rho) = (&self.row, &self.rho);
-        let upd = |c: &mut Cand| {
-            let ratio = c.row.val[q] / alpha_r;
-            if ratio != 0.0 {
-                for &k in &row.idx {
-                    let v = row.val[k];
-                    if v != 0.0 {
-                        c.row.add(k, -ratio * v);
-                    }
-                }
-                c.row.add(leaving, -ratio);
-                rho.for_each(|i, v| c.rho.add(i, -ratio * v));
-            }
-            c.row.remove(q);
-        };
-        let nthreads = self.helper.as_ref().map_or(0, |h| h.size()) + 1;
-        let nc = self.cands.len();
-        if nc > 1 && nthreads > 1 && row.idx.len() > PAMI_PAR_UPDATE_NNZ {
-            let per = nc.div_ceil(nthreads);
-            let pool = self.helper.as_ref().unwrap();
-            let upd = &upd;
-            let mut jobs: Vec<_> = self.cands.chunks_mut(per).map(|cs| move || cs.iter_mut().for_each(upd)).collect();
-            let (first, rest) = jobs.split_first_mut().unwrap();
-            let mut refs: Vec<&mut (dyn FnMut() + Send)> = rest.iter_mut().map(|j| j as &mut (dyn FnMut() + Send)).collect();
-            pool.join(&mut refs, first);
-        } else {
-            self.cands.iter_mut().for_each(upd);
-        }
-    }
-
-    /// Solve the entering column (keeping the spike), tau = B^{-1} rho and
-    /// nothing else concurrently.
-    fn ftran_concurrent(&mut self) {
-        let nthreads = self.helper.as_ref().map_or(0, |h| h.size()) + 1;
-        while self.wss.len() < nthreads.max(3) {
-            self.wss.push(F::Ws::default());
-        }
-        self.tau.clear();
-        {
-            let (tau, rho) = (&mut self.tau, &self.rho);
-            rho.for_each(|i, v| tau.add(i, v));
-        }
-        let fac = &self.factor;
-        let (ws0, ws1) = self.wss.split_at_mut(1);
-        let ws0 = &mut ws0[0];
-        let tau = &mut self.tau;
-        let col = &mut self.col;
-        let spike = &mut self.spike;
-        let pool = self.helper.as_ref().unwrap();
-        let aux = &mut self.aux;
-        if aux.idx.is_empty() {
-            pool.join(&mut [&mut || fac.ftran_ws(tau, &mut ws1[0], None)], || fac.ftran_ws(col, ws0, Some(spike)));
-        } else if pool.size() >= 2 {
-            let (ws1, ws2) = ws1.split_at_mut(1);
-            let (ws1, ws2) = (&mut ws1[0], &mut ws2[0]);
-            pool.join(&mut [&mut || fac.ftran_ws(tau, ws1, None), &mut || fac.ftran_ws(aux, ws2, None)], || {
-                fac.ftran_ws(col, ws0, Some(spike))
-            });
-        } else {
-            pool.join(&mut [&mut || fac.ftran_ws(tau, &mut ws1[0], None)], || {
-                fac.ftran_ws(col, ws0, Some(spike));
-                fac.ftran_ws(aux, ws0, None);
-            });
-        }
-        self.factor.fold_ws_work(&mut self.wss);
-        self.use_spike = true;
     }
 
     /// CHUZC: bound-flipping ratio test with Harris tolerances on the pivot

@@ -45,41 +45,44 @@ class FEASIBLE(LpSolver_CMD):
         if not self.executable(self.path):
             raise PulpSolverError("feasible: executable not found: " + str(self.path))
         tmp_mps, tmp_sol = self.create_tmp_files(lp.name, "mps", "sol")
-        variable_names = lp.writeMPS(tmp_mps, rename=1, with_objsense=True)[1]
-        cmd = [self.path, tmp_mps, "--output", tmp_sol, "--format", "kv"]
-        if self.timeLimit is not None:
-            cmd += ["--time-limit", str(self.timeLimit)]
-        if self.optionsDict.get("gapRel") is not None:
-            cmd += ["--mip-gap", str(self.optionsDict["gapRel"])]
-        if self.optionsDict.get("threads") is not None:
-            cmd += ["--threads", str(self.optionsDict["threads"])]
-        if not self.mip:
-            cmd += ["--relax"]
-        cmd += list(self.options)
-        # the progress table goes to stderr; the result lines to stdout
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=None if self.msg else subprocess.DEVNULL, text=True)
-        if proc.returncode != 0:
-            raise PulpSolverError("feasible failed: " + proc.stdout.strip())
-        result = dict(line.split(": ", 1) for line in proc.stdout.splitlines() if ": " in line)
-        status, sol_status = {
-            "optimal": (constants.LpStatusOptimal, constants.LpSolutionOptimal),
-            "infeasible": (constants.LpStatusInfeasible, constants.LpSolutionInfeasible),
-            "unbounded": (constants.LpStatusUnbounded, constants.LpSolutionUnbounded),
-        }.get(result.get("status"), (constants.LpStatusNotSolved, constants.LpSolutionNoSolutionFound))
-        values = {}
-        if os.path.exists(tmp_sol):
-            by_mps_name = {}
-            with open(tmp_sol) as f:
-                for line in f:
-                    if line.startswith("#") or not line.strip():
-                        continue
-                    name, value = line.split()
-                    by_mps_name[name] = float(value)
-            values = {name: by_mps_name[mps] for name, mps in variable_names.items() if mps in by_mps_name}
-            if status == constants.LpStatusNotSolved and values:
-                # stopped by a limit with a feasible solution
-                sol_status = constants.LpSolutionIntegerFeasible
-        lp.assignVarsVals(values)
-        lp.assignStatus(status, sol_status)
-        self.delete_tmp_files(tmp_mps, tmp_sol)
-        return status
+        try:
+            variable_names = lp.writeMPS(tmp_mps, rename=1, with_objsense=True)[1]
+            cmd = [self.path, tmp_mps, "--output", tmp_sol, "--format", "kv"]
+            if self.timeLimit is not None:
+                cmd += ["--time-limit", str(self.timeLimit)]
+            if self.optionsDict.get("gapRel") is not None:
+                cmd += ["--mip-gap", str(self.optionsDict["gapRel"])]
+            if self.optionsDict.get("threads") is not None:
+                cmd += ["--threads", str(self.optionsDict["threads"])]
+            if not self.mip:
+                cmd += ["--relax"]
+            cmd += list(self.options)
+            # the progress table goes to stderr; the result lines to stdout
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=None if self.msg else subprocess.PIPE, text=True)
+            if proc.returncode != 0:
+                err = (proc.stderr or "").strip() or proc.stdout.strip()
+                raise PulpSolverError("feasible failed: " + err)
+            result = dict(line.split(": ", 1) for line in proc.stdout.splitlines() if ": " in line)
+            status, sol_status = {
+                "optimal": (constants.LpStatusOptimal, constants.LpSolutionOptimal),
+                "infeasible": (constants.LpStatusInfeasible, constants.LpSolutionInfeasible),
+                "unbounded": (constants.LpStatusUnbounded, constants.LpSolutionUnbounded),
+            }.get(result.get("status"), (constants.LpStatusNotSolved, constants.LpSolutionNoSolutionFound))
+            values = {}
+            if os.path.exists(tmp_sol):
+                by_mps_name = {}
+                with open(tmp_sol) as f:
+                    for line in f:
+                        if line.startswith("#") or not line.strip():
+                            continue
+                        name, value = line.split()
+                        by_mps_name[name] = float(value)
+                values = {name: by_mps_name[mps] for name, mps in variable_names.items() if mps in by_mps_name}
+                if status == constants.LpStatusNotSolved and values:
+                    # stopped by a limit with a feasible solution
+                    sol_status = constants.LpSolutionIntegerFeasible
+            lp.assignVarsVals(values)
+            lp.assignStatus(status, sol_status)
+            return status
+        finally:
+            self.delete_tmp_files(tmp_mps, tmp_sol)

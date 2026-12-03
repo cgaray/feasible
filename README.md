@@ -1,7 +1,8 @@
 # feasible
 
-A fast, pure-Rust linear, quadratic, and mixed-integer programming solver (LP,
-QP, MIP, MIQP). Pure Rust (no C/FFI in the library), MIT OR Apache-2.0.
+A fast, 100% safe pure-Rust linear, quadratic, and mixed-integer programming
+solver (LP, QP, MIP, MIQP). `#![forbid(unsafe_code)]` across the library and
+CLI, no C/FFI, MIT OR Apache-2.0.
 
 - **One binary, nothing to install around it**: no license server, no per-core
   fees, no native libraries to build; it runs the same in a container, on CI
@@ -55,7 +56,7 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
 
 ### MCP server
 
-`feasible mcp` runs a zero-extra-dependency JSON-RPC 2.0 MCP server over stdio exposing `solve_lp_text`, `solve_file`, `model_info`, `explain_infeasible` (IIS), and `convert_model`:
+`feasible mcp` runs a built-in JSON-RPC 2.0 MCP server over stdio exposing `solve_lp_text`, `solve_file`, `model_info`, `explain_infeasible` (IIS), and `convert_model`:
 
 ```json
 {
@@ -102,10 +103,13 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
   CPLEX LP `[ ... ] / 2`, and MPS `QUADOBJ` / `QMATRIX`): Mehrotra
   predictor–corrector interior-point method with Gondzio multiple centrality
   correctors, Ruiz power-of-two equilibration, singleton/forcing-row presolve
-  with dual postsolve, supernodal `gemm`-accelerated quasi-definite `L D L^T`
+  with dual postsolve, supernodal `faer`-accelerated quasi-definite `L D L^T`
   factorization (Vanderbei 1995; Altman & Gondzio 1999; Davis 2005) with
   unregularized iterative refinement, and automatic non-convexity detection.
-- Convex mixed-integer quadratic programming (MIQP): branch-and-bound over
+- Convex mixed-integer quadratic programming (MIQP): single-tree Outer
+  Approximation with disaggregated diagonal epigraphs, Frangioni–Gentile
+  perspective cuts for semi-continuous variables (extended to non-diagonal
+  Hessians via Gershgorin `Q = D + R` splitting), branch-and-bound over
   continuous convex QP relaxations with node-level bound propagation,
   pseudocost branching with diagonal Hessian curvature tie-breaking, and
   rounding + fixed-integer QP polishing heuristics.
@@ -140,16 +144,16 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
 Kennington/MIPLIB LP relaxations, Maros–Mészáros convex QPs, and MIPLIB 2017
 instances, checked against known optima.
 
-Status (Apple Silicon `arm64`, wall time incl. process start, default all-core settings, 2026-12-01):
+Status (Apple Silicon `arm64`, wall time incl. process start, default all-core settings vs HiGHS 1.16.0 `--threads 1`, `--jobs 4`, 2026-12-03):
 
-| set | solved | wrong | SGM |
-|---|---|---|---|
-| Netlib LP (93, 15 s) | **93/93** | 0 | **0.045 s** |
-| LP-large (29, 60 s) | **28/29** | 0 | **2.11 s** |
-| Maros–Mészáros QP (55, 20 s) | **55/55** | 0 | **0.009 s** |
-| Maros–Mészáros QP-large (15, 30 s) | **15/15** | 0 | **0.317 s** |
-| MIPLIB 2017 subset (20, 30 s) | **19/20** | 0 | **1.743 s** |
-| MIPLIB 2017 holdout (30, 15 s) | **3 opt + 1 INF** | 0 | **13.74 s** |
+| set | solved | wrong | SGM | vs HiGHS |
+|---|---:|---:|---:|---:|
+| Netlib LP (93, 15 s) | **93/93** | 0 | **0.048 s** | **0.98×** |
+| LP-large (29, 30 s) | **26/29** | 0 | **2.104 s** | **0.71×** |
+| Maros–Mészáros QP (55, 20 s) | **55/55** | 0 | **0.009 s** | **0.63×** |
+| Maros–Mészáros QP-large (15, 20 s) | **15/15** | 0 | **0.308 s** | **0.08×** |
+| MIPLIB 2017 subset (20, 30 s) | **19/20** | 0 | **1.907 s** | **0.75×** |
+| MIPLIB 2017 holdout (30, 30 s) | **4 opt + 1 INF** | 0 | **25.448 s** | **0.93×** |
 
 `bench/run.py --seeds K` repeats the runs with different random seeds to show
 run-to-run variability.
@@ -159,12 +163,13 @@ instances count as the time limit).
 
 ## Correctness testing
 
-`cargo test --release --features exact` runs, among others: KKT optimality
-certificates on random LPs (also badly scaled ones), brute-force enumeration of
-random MIPs (serial and parallel search), presolve on/off equivalence with dual
-and basis checks over thousands of random models with planted reducible
-structure, independent VIPR certificate verification (`tools/vipr_check.py`),
-and TLA+ trace conformance for parallel branch-and-bound (`specs/`).
+`cargo test --release --features exact` runs, among others: shrinking
+property-based tests (`tests/properties.rs`), KKT optimality certificates on
+random LPs (also badly scaled ones), brute-force enumeration of random MIPs
+(serial and parallel search), presolve on/off equivalence with dual and basis
+checks over thousands of random models with planted reducible structure,
+independent VIPR certificate verification (`tools/vipr_check.py`), and TLA+
+trace conformance for parallel branch-and-bound (`specs/`).
 
 ## Development
 
@@ -180,7 +185,8 @@ and `cargo clippy -- -D warnings` before each push. CI
 (`.github/workflows/ci.yml`, Linux only) runs lint, spelling and the tests on
 every push; cargo-deny (licenses, advisories), the MSRV build (Rust 1.88) and
 every Netlib LP against its published optimum run on manual dispatch, as do
-the larger benchmark sets and Miri on the `unsafe` code.
+the larger benchmark sets. `#![forbid(unsafe_code)]` is enforced across both
+the library and the CLI.
 
 Benchmarks: `python3 -I bench/fetch.py` downloads the instances, and
 `python3 -I bench/run.py --set lp|lp-large|mip|mip-holdout` runs them (see the

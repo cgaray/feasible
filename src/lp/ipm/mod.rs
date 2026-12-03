@@ -100,7 +100,16 @@ impl Problem {
     /// Build from the internal LP; `None` if some bounds are inconsistent.
     fn new(data: &LpData, lb: &[f64], ub: &[f64]) -> Option<Problem> {
         let (m0, n0) = (data.m, data.n);
-        if (0..m0 + n0).any(|k| !(lb[k] <= ub[k]) || lb[k] == f64::INFINITY || ub[k] == f64::NEG_INFINITY) {
+        if (0..m0 + n0).any(|k| {
+            let (l, u) = (lb[k], ub[k]);
+            !(l <= u)
+                || l == f64::INFINITY
+                || u == f64::NEG_INFINITY
+                || (l < u && l.is_finite() && u.is_finite() && {
+                    let mid = l + 0.5 * (u - l);
+                    !(mid > l && mid < u)
+                })
+        }) {
             return None;
         }
         let mut contrib = vec![0.0; m0];
@@ -190,7 +199,16 @@ impl Problem {
     /// instead of `m_alive`. Used automatically on tall LPs (`m_alive > 1.5 * n_unfixed`).
     fn new_dual(data: &LpData, lb: &[f64], ub: &[f64], force: bool) -> Option<Problem> {
         let (m0, n0) = (data.m, data.n);
-        if (0..m0 + n0).any(|k| !(lb[k] <= ub[k]) || lb[k] == f64::INFINITY || ub[k] == f64::NEG_INFINITY) {
+        if (0..m0 + n0).any(|k| {
+            let (l, u) = (lb[k], ub[k]);
+            !(l <= u)
+                || l == f64::INFINITY
+                || u == f64::NEG_INFINITY
+                || (l < u && l.is_finite() && u.is_finite() && {
+                    let mid = l + 0.5 * (u - l);
+                    !(mid > l && mid < u)
+                })
+        }) {
             return None;
         }
         let mut contrib = vec![0.0; m0];

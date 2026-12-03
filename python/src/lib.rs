@@ -183,6 +183,16 @@ impl PySolveResult {
     }
 }
 
+fn extract_index(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
+    if let Ok(idx) = obj.extract::<usize>() {
+        return Ok(idx);
+    }
+    if let Ok(attr) = obj.getattr("index") {
+        return attr.extract::<usize>();
+    }
+    Err(PyValueError::new_err("expected an integer index or Var/Constr handle"))
+}
+
 #[pymethods]
 impl PySolveResult {
     #[getter]
@@ -195,19 +205,22 @@ impl PySolveResult {
         self.basis_inner.clone().map(|inner| PyBasis { inner })
     }
 
-    fn value(&self, index: usize) -> PyResult<f64> {
+    fn value(&self, index: &Bound<'_, PyAny>) -> PyResult<f64> {
+        let index = extract_index(index)?;
         let vals = self.values.as_ref().ok_or_else(|| PyValueError::new_err("no primal solution available"))?;
         vals.get(index).copied().ok_or_else(|| PyIndexError::new_err("variable index out of range"))
     }
 
-    fn dual(&self, index: usize) -> PyResult<Option<f64>> {
+    fn dual(&self, index: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+        let index = extract_index(index)?;
         match &self.duals {
             None => Ok(None),
             Some(d) => d.get(index).copied().map(Some).ok_or_else(|| PyIndexError::new_err("constraint index out of range")),
         }
     }
 
-    fn reduced_cost(&self, index: usize) -> PyResult<Option<f64>> {
+    fn reduced_cost(&self, index: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+        let index = extract_index(index)?;
         match &self.reduced_costs {
             None => Ok(None),
             Some(rc) => rc.get(index).copied().map(Some).ok_or_else(|| PyIndexError::new_err("variable index out of range")),
@@ -514,10 +527,9 @@ impl PyModel {
     ) -> PyResult<PySolveResult> {
         let mut opts = Options::default();
         if let Some(secs) = time_limit {
-            if !secs.is_finite() || secs < 0.0 {
-                return Err(PyValueError::new_err("time_limit must be finite and non-negative"));
-            }
-            opts.time_limit = Some(Duration::from_secs_f64(secs));
+            let dur = Duration::try_from_secs_f64(secs)
+                .map_err(|_| PyValueError::new_err("time_limit must be finite, non-negative, and representable"))?;
+            opts.time_limit = Some(dur);
         }
         opts.iteration_limit = iteration_limit;
         opts.node_limit = node_limit;
@@ -576,6 +588,9 @@ impl PyModel {
             opts.mip_start = Some(ms);
         }
         if let Some(oc) = objective_cutoff {
+            if !oc.is_finite() {
+                return Err(PyValueError::new_err("objective_cutoff must be finite"));
+            }
             opts.objective_cutoff = Some(oc);
         }
         if let Some(ws) = warm_start {
@@ -591,10 +606,9 @@ impl PyModel {
     fn compute_iis(&self, py: Python<'_>, time_limit: Option<f64>, threads: Option<usize>) -> PyResult<Option<PyIis>> {
         let mut opts = Options::default();
         if let Some(secs) = time_limit {
-            if !secs.is_finite() || secs < 0.0 {
-                return Err(PyValueError::new_err("time_limit must be finite and non-negative"));
-            }
-            opts.time_limit = Some(Duration::from_secs_f64(secs));
+            let dur = Duration::try_from_secs_f64(secs)
+                .map_err(|_| PyValueError::new_err("time_limit must be finite, non-negative, and representable"))?;
+            opts.time_limit = Some(dur);
         }
         if let Some(t) = threads {
             opts.threads = t;

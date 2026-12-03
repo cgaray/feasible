@@ -397,6 +397,9 @@ fn mir_inner(
         let t = &its[k];
         let a_orig = if t.comp { -t.a } else { t.a };
         let (old, new) = if t.comp { (ub[t.j], lb[t.j]) } else { (lb[t.j], ub[t.j]) };
+        if new.fract() != 0.0 {
+            continue;
+        }
         let b2 = b + a_orig * old - a_orig * new;
         its[k].comp = !its[k].comp;
         its[k].a = -its[k].a;

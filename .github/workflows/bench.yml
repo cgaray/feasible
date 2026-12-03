@@ -30,6 +30,12 @@ jobs:
           - set: lp-large
             fetch: --lp-large
             limit: 300
+          - set: qp
+            fetch: --qp
+            limit: 30
+          - set: qp-large
+            fetch: --qp-large
+            limit: 60
           - set: mip
             fetch: --mip
             limit: 120

@@ -18,9 +18,6 @@ jobs:
   miri:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    env:
-      FEASIBLE_PDLP_THREADS: "2"
-      MIRIFLAGS: -Zmiri-env-forward=FEASIBLE_PDLP_THREADS
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -29,4 +26,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo miri setup
       - run: cargo miri test --test miri_smoke
-      - run: "cargo miri test --lib -- chol:: lu::"
+      - run: "cargo miri test --lib -- chol:: lu:: ldl::"

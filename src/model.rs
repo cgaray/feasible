@@ -88,6 +88,7 @@ impl Model {
     }
 
     pub fn set_var_name(&mut self, v: Var, name: impl Into<String>) {
+        assert!(v.0 < self.num_vars(), "variable does not belong to this model");
         self.names.var_names.insert(v.0, name.into());
     }
 
@@ -134,6 +135,7 @@ impl Model {
     }
 
     pub fn set_constr_name(&mut self, c: Constr, name: impl Into<String>) {
+        assert!(c.0 < self.num_constrs(), "constraint does not belong to this model");
         self.names.constr_names.insert(c.0, name.into());
     }
 
@@ -156,7 +158,8 @@ impl Model {
         self.prob.set_sense(sense);
     }
 
-    /// Replace the objective by `expr` (its constant becomes the offset).
+    /// Replace the objective by `expr` (clears any quadratic terms; the
+    /// constant becomes the offset).
     pub fn set_objective(&mut self, expr: impl Into<LinExpr>) {
         self.prob.set_objective(expr);
     }

@@ -1,5 +1,5 @@
 //! LP solver stack: internal representation, LU factorization, dual/primal
-//! simplex engines, barrier (IPM), PDLP, crossover, and dual bound certification.
+//! simplex engines, barrier (IPM), crossover, and dual bound certification.
 
 mod basis;
 pub(crate) mod certify;
@@ -10,7 +10,6 @@ mod ipm;
 #[allow(dead_code)]
 pub(crate) mod lu;
 pub(crate) mod params;
-mod pdlp;
 mod primal;
 
 pub(crate) use data::LpData;
@@ -36,28 +35,25 @@ pub(crate) fn solve_lp(
     if params.method == Method::Barrier && basis.is_none() && cutoff == f64::INFINITY {
         return ipm::solve(data, params, col_bounds);
     }
-    if params.method == Method::Pdlp && basis.is_none() && cutoff == f64::INFINITY {
-        return pdlp::solve(data, params, col_bounds);
+    if params.method == Method::Primal {
+        return primal::solve_primal(data, params, col_bounds, basis, cutoff);
     }
-    if matches!(params.method, Method::Auto | Method::Barrier | Method::Pdlp) {
-        let mut e = Engine::new(data, params, LuFactor::new(), col_bounds, basis);
-        let status = match e.run(cutoff) {
-            Ok(s) => s,
-            Err(Stop::IterationLimit) => LpStatus::IterationLimit,
-            Err(Stop::TimeLimit) => LpStatus::TimeLimit,
-            Err(Stop::Numerical) => {
-                if std::env::var_os("FEASIBLE_DEBUG").is_some() {
-                    eprintln!("engine: Numerical iterations={} {:?}", e.iterations(), e.diag);
-                    eprintln!("final: {}", e.quality());
-                }
-                return Err(Error::Numerical("no acceptable pivot in the dual simplex".into()));
+    let mut e = Engine::new(data, params, LuFactor::new(), col_bounds, basis);
+    let status = match e.run(cutoff) {
+        Ok(s) => s,
+        Err(Stop::IterationLimit) => LpStatus::IterationLimit,
+        Err(Stop::TimeLimit) => LpStatus::TimeLimit,
+        Err(Stop::Numerical) => {
+            if std::env::var_os("FEASIBLE_DEBUG").is_some() {
+                eprintln!("engine: Numerical iterations={} {:?}", e.iterations(), e.diag);
+                eprintln!("final: {}", e.quality());
             }
-        };
-        if std::env::var_os("FEASIBLE_DEBUG").is_some() {
-            eprintln!("engine: {status:?} iterations={} {:?}", e.iterations(), e.diag);
-            eprintln!("final: {}", e.quality());
+            return Err(Error::Numerical("no acceptable pivot in the dual simplex".into()));
         }
-        return Ok(e.into_result(status));
+    };
+    if std::env::var_os("FEASIBLE_DEBUG").is_some() {
+        eprintln!("engine: {status:?} iterations={} {:?}", e.iterations(), e.diag);
+        eprintln!("final: {}", e.quality());
     }
-    primal::solve_primal(data, params, col_bounds, basis, cutoff)
+    Ok(e.into_result(status))
 }

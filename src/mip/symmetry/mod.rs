@@ -1135,7 +1135,7 @@ impl Symmetry {
     /// Detection for a MIP solve: skipped inside sub-MIP heuristics and when
     /// disabled; spends at most 5% of the remaining time (and 3 s).
     pub(crate) fn detect_for_mip(model: &Problem, opts: &crate::Options, deadline: Option<Instant>) -> Option<Symmetry> {
-        if !opts.symmetry || opts.internal.heuristic_depth > 0 {
+        if !opts.symmetry || opts.internal.heuristic_depth > 0 || opts.internal.lazy_cuts.is_some() {
             return None;
         }
         let now = Instant::now();

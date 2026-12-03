@@ -742,6 +742,7 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 p.active += 1;
+                self.sh.held[self.id].store(n.bound.to_bits(), AO::Release);
                 #[cfg(test)]
                 self.sh.trace_event("AcquirePop", self.id, p.len(), p.active, p.done);
                 return Some(n);
@@ -839,7 +840,7 @@ impl<'a> Worker<'a> {
                     }
                 }
             };
-            self.sh.held[self.id].store(node.bound.to_bits(), AO::Relaxed);
+            self.sh.held[self.id].store(node.bound.to_bits(), AO::Release);
             self.heartbeat();
             match self.process(node, &mut lb, &mut ub) {
                 Ok(Some(child)) => {
@@ -847,14 +848,14 @@ impl<'a> Worker<'a> {
                     // In parallel hybrid search, worker 0 periodically returns to the
                     // best-bound pool to drive the global dual bound while siblings plunge.
                     if workers >= 2 && self.id == 0 && self.opts.node_selection == NodeSelection::Hybrid && plunge_len >= 8 {
-                        self.sh.held[self.id].store(f64::INFINITY.to_bits(), AO::Relaxed);
                         self.release(Some(child));
+                        self.sh.held[self.id].store(f64::INFINITY.to_bits(), AO::Release);
                     } else {
                         next = Some(child);
                     }
                 }
                 Ok(None) => {
-                    self.sh.held[self.id].store(f64::INFINITY.to_bits(), AO::Relaxed);
+                    self.sh.held[self.id].store(f64::INFINITY.to_bits(), AO::Release);
                     self.release(None)
                 }
                 Err(e) => {
@@ -920,8 +921,12 @@ impl<'a> Worker<'a> {
                 // root propagation is globally valid
                 let mut b = self.sh.bounds.write().unwrap();
                 for j in 0..self.n {
-                    b.0[j] = b.0[j].max(lb[j]);
-                    b.1[j] = b.1[j].min(ub[j]);
+                    let lo = b.0[j].max(lb[j]);
+                    let hi = b.1[j].min(ub[j]);
+                    if lo <= hi {
+                        b.0[j] = lo;
+                        b.1[j] = hi;
+                    }
                 }
                 t.reset(self.n);
             }
@@ -1077,14 +1082,33 @@ impl<'a> Worker<'a> {
                     let wb = (ub[b] - lb[b]).min(1e9);
                     wa.total_cmp(&wb)
                 }) else {
+                    // At an integer leaf with lazy cuts (e.g. MIQP outer approximation),
+                    // the callback can evaluate the exact fixed-integer continuous
+                    // completion directly even when the master LP hits dual degeneracy.
+                    if let Some(lazy_cb) = self.opts.internal.lazy_cuts.clone() {
+                        let mut x_model = vec![0.0; self.n];
+                        for &j in &self.int_cols {
+                            x_model[j] = (lb[j] * self.data.col_scale[j]).round();
+                        }
+                        let res = (lazy_cb.0)(&x_model, true);
+                        if let Some(xp) = res.polished {
+                            let xp_int: Vec<f64> = (0..self.n).map(|j| xp[j] / self.data.col_scale[j]).collect();
+                            self.accept_incumbent(&xp_int);
+                        }
+                        if res.leaf_resolved {
+                            return Ok(None);
+                        }
+                    }
                     return Err(e);
                 };
                 let mid = if ub[j].is_finite() && lb[j].is_finite() {
                     ((lb[j] + ub[j]) / 2.0).floor()
                 } else if lb[j].is_finite() {
                     lb[j]
-                } else {
+                } else if ub[j].is_finite() {
                     ub[j] - 1.0
+                } else {
+                    0.0
                 };
                 let ids = [self.new_id(), self.new_id()];
                 self.record_split(TreeSplit { node: node.id, col: j, k: mid, down: ids[0], up: ids[1] });

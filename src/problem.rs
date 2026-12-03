@@ -335,7 +335,6 @@ impl Problem {
         v
     }
 
-    #[allow(dead_code)]
     pub fn add_bin_var(&mut self, obj: f64) -> Var {
         self.add_int_var(0.0..=1.0, obj)
     }
@@ -453,6 +452,7 @@ impl Problem {
         for (j, a) in terms {
             self.cols[j].obj = a;
         }
+        self.quad.clear();
         self.obj_offset = constant;
     }
 
@@ -465,19 +465,24 @@ impl Problem {
         self.obj_offset = offset;
     }
 
-    /// Add `q` to the symmetric Hessian entry `Q[u, v] = Q[v, u]` of the
-    /// quadratic objective `0.5 * x^T Q x`.
-    pub fn add_hessian_entry(&mut self, u: Var, v: Var, q: f64) {
-        assert!(u.0 < self.cols.len() && v.0 < self.cols.len(), "variable does not belong to this model");
-        assert!(q.is_finite(), "quadratic objective coefficient must be finite");
+    /// Fallible internal helper for parsers: adds `q` to `Q[u, v] = Q[v, u]`.
+    pub(crate) fn try_add_hessian_entry(&mut self, u: Var, v: Var, q: f64) -> Result<(), &'static str> {
+        if u.0 >= self.cols.len() || v.0 >= self.cols.len() {
+            return Err("variable does not belong to this model");
+        }
+        if !q.is_finite() {
+            return Err("quadratic objective coefficient must be finite");
+        }
         if q == 0.0 {
-            return;
+            return Ok(());
         }
         let (i, j) = if u.0 <= v.0 { (u.0, v.0) } else { (v.0, u.0) };
         match self.quad.binary_search_by_key(&(i, j), |&(a, b, _)| (a, b)) {
             Ok(p) => {
                 let sum = self.quad[p].2 + q;
-                assert!(sum.is_finite(), "quadratic objective coefficient must be finite");
+                if !sum.is_finite() {
+                    return Err("quadratic objective coefficient must be finite");
+                }
                 if sum == 0.0 {
                     self.quad.remove(p);
                 } else {
@@ -485,6 +490,15 @@ impl Problem {
                 }
             }
             Err(p) => self.quad.insert(p, (i, j, q)),
+        }
+        Ok(())
+    }
+
+    /// Add `q` to the symmetric Hessian entry `Q[u, v] = Q[v, u]` of the
+    /// quadratic objective `0.5 * x^T Q x`.
+    pub fn add_hessian_entry(&mut self, u: Var, v: Var, q: f64) {
+        if let Err(msg) = self.try_add_hessian_entry(u, v, q) {
+            panic!("{msg}");
         }
     }
 
@@ -517,6 +531,7 @@ impl Problem {
     }
 
     pub fn eval_objective(&self, x: &[f64]) -> f64 {
+        assert_eq!(x.len(), self.cols.len(), "solution length mismatch");
         let mut z = self.obj_offset + self.cols.iter().zip(x).map(|(c, &v)| c.obj * v).sum::<f64>();
         for &(i, j, q) in &self.quad {
             z += if i == j { 0.5 * q * x[i] * x[i] } else { q * x[i] * x[j] };
@@ -525,8 +540,8 @@ impl Problem {
     }
 
     /// Objective gradient `c + Q x` at `x`.
-    #[allow(dead_code)]
     pub fn eval_gradient(&self, x: &[f64]) -> Vec<f64> {
+        assert_eq!(x.len(), self.cols.len(), "solution length mismatch");
         let mut g: Vec<f64> = self.cols.iter().map(|c| c.obj).collect();
         for &(i, j, q) in &self.quad {
             g[i] += q * x[j];
@@ -538,6 +553,7 @@ impl Problem {
     }
 
     pub fn eval_activities(&self, x: &[f64]) -> Vec<f64> {
+        assert_eq!(x.len(), self.cols.len(), "solution length mismatch");
         let mut r = vec![0.0; self.rows.len()];
         for (col, &v) in self.cols.iter().zip(x) {
             if v != 0.0 {

@@ -198,8 +198,17 @@ pub(crate) fn run(
     verbose: bool,
 ) -> QpResult {
     let start = Instant::now();
-    let deadline = time_limit.map(|d| start + d);
-    let stop = || interrupt.is_some_and(Interrupt::is_triggered) || deadline.is_some_and(|d| Instant::now() >= d);
+    let deadline = time_limit.and_then(|d| start.checked_add(d));
+    let stop_limit = || {
+        if interrupt.is_some_and(Interrupt::is_triggered) {
+            Some(Limit::Interrupted)
+        } else if deadline.is_some_and(|d| Instant::now() >= d) {
+            Some(Limit::Time)
+        } else {
+            None
+        }
+    };
+    let stop = || stop_limit().is_some();
 
     let (m, n) = (p.m, p.n);
     let dim = n + m;
@@ -226,7 +235,8 @@ pub(crate) fn run(
     let mut orig_sign = vec![-1.0; dim];
     orig_sign[n..].fill(1.0);
     let Some((mut ldl, map)) = Ldl::analyze(dim, &pairs, &orig_sign, &stop) else {
-        return QpResult { status: QpStatus::Stopped(Limit::Time), x: vec![0.0; n], y: vec![0.0; m], iterations: 0 };
+        let lim = stop_limit().unwrap_or(Limit::Time);
+        return QpResult { status: QpStatus::Stopped(lim), x: vec![0.0; n], y: vec![0.0; m], iterations: 0 };
     };
     let q_slots = &map[..p.q.len()];
     let a_slots = &map[p.q.len()..];
@@ -311,9 +321,11 @@ pub(crate) fn run(
     for j in 0..n {
         x[j] = match (has_l[j], has_u[j]) {
             (true, true) => {
-                let mid = 0.5 * (p.lb[j] + p.ub[j]);
-                let span = 0.25 * (p.ub[j] - p.lb[j]);
-                x[j].clamp(p.lb[j] + span, p.ub[j] - span).clamp(mid - span, mid + span)
+                let mid = 0.5 * p.lb[j] + 0.5 * p.ub[j];
+                let span = 0.25 * p.ub[j] - 0.25 * p.lb[j];
+                let lo = (p.lb[j] + span).min(mid);
+                let hi = (p.ub[j] - span).max(mid);
+                x[j].clamp(lo, hi)
             }
             (true, false) => x[j].max(p.lb[j] + dx_shift),
             (false, true) => x[j].min(p.ub[j] - dx_shift),
@@ -360,7 +372,7 @@ pub(crate) fn run(
     let mut corr_l = vec![0.0; n];
     let mut corr_u = vec![0.0; n];
 
-    let max_it = iter_limit.map_or(MAX_ITER, |l| (l as usize).min(MAX_ITER));
+    let max_it = iter_limit.map_or(MAX_ITER, |l| l as usize);
     let mut it = 0usize;
     let mut best_merit = f64::INFINITY;
     let mut prev_mu = f64::INFINITY;
@@ -371,8 +383,8 @@ pub(crate) fn run(
     let mut last_reg = 0usize;
 
     while it < max_it {
-        if stop() {
-            return QpResult { status: QpStatus::Stopped(Limit::Time), x, y, iterations: it as u64 };
+        if let Some(lim) = stop_limit() {
+            return QpResult { status: QpStatus::Stopped(lim), x, y, iterations: it as u64 };
         }
 
         // Compute residuals and complementarity gap.
@@ -481,7 +493,7 @@ pub(crate) fn run(
         };
 
         if it >= 5 {
-            if x_norm > 1e9 && p_rel < 1e-4 && pobj < -1e8 * (1.0 + c_norm) {
+            if x_norm > 1e9 * (1.0 + b_norm) && p_rel < 1e-4 && pobj < -1e8 * (1.0 + c_norm) * (1.0 + b_norm) {
                 return QpResult { status: QpStatus::Unbounded, x, y, iterations: it as u64 };
             }
             if p_res > 1e-6 * (1.0 + b_norm) && is_farkas_infeasible(&y, &zl, &zu, &aty) {

@@ -175,9 +175,6 @@ fn compute_obj_step(model: &Problem, is_int: &[bool]) -> f64 {
 }
 
 fn lattice_infeasible(model: &Problem) -> bool {
-    fn gcd(a: u64, b: u64) -> u64 {
-        if b == 0 { a } else { gcd(b, a % b) }
-    }
     let integral = |v: f64| v.is_finite() && v.abs() < 1e15 && v.fract() == 0.0;
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); model.rows.len()];
     for (j, col) in model.cols.iter().enumerate() {
@@ -194,7 +191,7 @@ fn lattice_infeasible(model: &Problem) -> bool {
             if !model.cols[j].integer || !integral(a) {
                 return false;
             }
-            g = gcd(g, a.abs() as u64);
+            g = gcd_u64(g, a.abs() as u64);
         }
         g > 1 && !(r.lb.abs() as u64).is_multiple_of(g)
     })
@@ -1396,9 +1393,15 @@ fn unbounded_or_infeasible(
     start: Instant,
     solve_sub: SubSolver<'_>,
 ) -> Result<Outcome, Error> {
+    let mut feas_model = model.clone();
+    feas_model.obj_offset = 0.0;
+    for col in &mut feas_model.cols {
+        col.obj = 0.0;
+    }
     let mut feas = data.clone();
     feas.c.fill(0.0);
-    Ok(match solve(model, &feas, opts, params, start, solve_sub)? {
+    let feas_opts = Options { objective_cutoff: None, mip_start: None, ..opts.clone() };
+    Ok(match solve(&feas_model, &feas, &feas_opts, params, start, solve_sub)? {
         Outcome::Optimal(_) => Outcome::Unbounded,
         Outcome::Infeasible => Outcome::Infeasible,
         Outcome::Unbounded => unreachable!("zero objective cannot be unbounded"),

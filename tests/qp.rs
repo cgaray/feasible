@@ -778,4 +778,132 @@ fn perspective_miqp_agrees_with_bnb_and_scales_to_200_assets() {
         assert!((bsol[bz[i]] - zi).abs() < 1e-5);
         assert!(bsol[bx[i]] >= 0.04 * zi - 1e-5 && bsol[bx[i]] <= 0.20 * zi + 1e-5);
     }
+
+    // 3. 30-asset non-diagonal diagonally-dominant Markowitz portfolio MIQP
+    //    (exercises Gershgorin Q = D + R perspective + remainder OA decomposition).
+    let mut nd = Model::new(Sense::Minimize);
+    let n_nd = 30usize;
+    let nx: Vec<Var> = (0..n_nd).map(|_| nd.add_var(0.0..=0.30, -(rng.int(5, 25) as f64) / 100.0)).collect();
+    let nz: Vec<Var> = (0..n_nd).map(|_| nd.add_bin_var(0.0)).collect();
+    for i in 0..n_nd {
+        nd.add_quad_term(nx[i], nx[i], 0.25 + (rng.int(1, 10) as f64) / 20.0);
+        if i + 1 < n_nd {
+            nd.add_quad_term(nx[i], nx[i + 1], 0.04);
+        }
+        nd.add_constr(nx[i] - 0.05 * nz[i], 0.0..);
+        nd.add_constr(nx[i] - 0.30 * nz[i], ..=0.0);
+    }
+    let mut nd_budget = LinExpr::new();
+    let mut nd_card = LinExpr::new();
+    for i in 0..n_nd {
+        nd_budget.add_term(nx[i], 1.0);
+        nd_card.add_term(nz[i], 1.0);
+    }
+    nd.add_constr(nd_budget, 1.0);
+    nd.add_constr(nd_card, ..=6.0);
+    let nd_sol = nd.solve(&Options::default().mip_gap(1e-4)).unwrap().into_optimal().unwrap();
+    let nd_chosen: usize = nz.iter().filter(|&&zi| nd_sol[zi] > 0.5).count();
+    assert!(nd_chosen <= 6, "non-diagonal cardinality violated: {nd_chosen}");
+    let nd_sum: f64 = nx.iter().map(|&xi| nd_sol[xi]).sum();
+    assert!((nd_sum - 1.0).abs() < 1e-5);
+
+    // 4. Small non-diagonal diagonally-dominant MIQP: verify Gershgorin OA matches
+    //    exact brute-force enumeration over all binary choices.
+    let mut sm = Model::new(Sense::Minimize);
+    let n_sm = 6usize;
+    let sx: Vec<Var> = (0..n_sm).map(|i| sm.add_var(0.0..=0.5, -(i as f64 + 1.0) * 0.05)).collect();
+    let sz: Vec<Var> = (0..n_sm).map(|_| sm.add_bin_var(0.0)).collect();
+    for i in 0..n_sm {
+        sm.add_quad_term(sx[i], sx[i], 0.4 + 0.05 * (i as f64));
+        if i + 1 < n_sm {
+            sm.add_quad_term(sx[i], sx[i + 1], 0.06);
+        }
+        sm.add_constr(sx[i] - 0.1 * sz[i], 0.0..);
+        sm.add_constr(sx[i] - 0.5 * sz[i], ..=0.0);
+    }
+    let mut sm_bud = LinExpr::new();
+    let mut sm_card = LinExpr::new();
+    for i in 0..n_sm {
+        sm_bud.add_term(sx[i], 1.0);
+        sm_card.add_term(sz[i], 1.0);
+    }
+    sm.add_constr(sm_bud, 1.0);
+    sm.add_constr(sm_card, ..=3.0);
+    let oa_sol = sm.solve(&Options::default().mip_gap(1e-7)).unwrap().into_optimal().unwrap();
+    let mut best_bf = f64::INFINITY;
+    for mask in 0u32..(1 << n_sm) {
+        if mask.count_ones() > 3 {
+            continue;
+        }
+        let mut sub = sm.clone();
+        for (i, &zi) in sz.iter().enumerate() {
+            let v = if (mask >> i) & 1 == 1 { 1.0 } else { 0.0 };
+            sub.set_bounds(zi, v..=v);
+        }
+        if let Ok(Outcome::Optimal(s)) = sub.solve(&Options::default().relax_integrality(true)) {
+            best_bf = best_bf.min(s.objective());
+        }
+    }
+    assert!((oa_sol.objective() - best_bf).abs() < 1e-4, "OA obj {} vs brute-force {best_bf}", oa_sol.objective());
+
+    // 5. MIQP with tight objective_cutoff must not panic (returns Infeasible when no solution beats cutoff).
+    let cut_res = sm.solve(&Options::default().objective_cutoff(best_bf - 1.0)).unwrap();
+    assert!(matches!(cut_res, Outcome::Infeasible), "expected Infeasible under tight cutoff, got {cut_res:?}");
+
+    // 6. QP IPM must report Limit::Interrupted (not Limit::Time) when interrupted.
+    let intr = feasible::Interrupt::new();
+    intr.trigger();
+    let mut qm = Model::new(Sense::Minimize);
+    let qx = qm.add_var(0.0.., -1.0);
+    qm.add_quad_term(qx, qx, 1.0);
+    let res = qm.solve(&Options::default().interrupt(&intr)).unwrap();
+    assert!(
+        matches!(res, Outcome::Stopped { limit: feasible::Limit::Interrupted, .. }),
+        "expected Limit::Interrupted, got {res:?}"
+    );
+}
+
+#[test]
+fn qp_and_miqp_invariant_counterexamples() {
+    // 1. Indicator detection must not mistake `2e-12 x - 10 z <= 1e-12` for `z = 0 => x <= 0`.
+    //    True optimum: (x, z) = (0.5, 0), obj = -4.75.
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0..=10.0, -10.0);
+    let z = m.add_bin_var(100.0);
+    m.add_quad_term(x, x, 1.0);
+    m.add_constr(2e-12 * x - 10.0 * z, ..=1e-12);
+    m.add_constr(x - 10.0 * z, ..=0.5);
+    let sol = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    assert!((sol.objective() - (-4.75)).abs() < 1e-4, "expected -4.75, got {}", sol.objective());
+
+    // 2. Infeasible MIQP whose continuous QP relaxation is unbounded must return Infeasible.
+    let mut inf_miqp = Model::new(Sense::Minimize);
+    let x0 = inf_miqp.add_var(0.0.., -1.0);
+    let x1 = inf_miqp.add_bin_var(0.0);
+    inf_miqp.add_quad_term(x1, x1, 0.5);
+    inf_miqp.add_constr(2.0 * x1, 1.0..=1.0);
+    let _ = x0;
+    assert!(matches!(inf_miqp.solve(&Options::default()).unwrap(), Outcome::Infeasible));
+
+    // 3. Small-scale strictly negative-definite QP Q = [-1e-9] must be rejected as non-convex.
+    let mut nc = Model::new(Sense::Minimize);
+    let u = nc.add_var(0.0..=10.0, 0.0);
+    nc.add_hessian_entry(u, u, -1e-9);
+    assert!(matches!(nc.solve(&Options::default()), Err(feasible::Error::Unsupported(_))));
+
+    // 4. Large finite variable bounds [-1e308, 1e308] must not panic in QP IPM.
+    let mut big_b = Model::new(Sense::Minimize);
+    let w = big_b.add_var(-1e308..=1e308, -2.0);
+    big_b.add_quad_term(w, w, 1.0);
+    big_b.add_constr(w, ..=5.0);
+    let _ = big_b.solve(&Options::default());
+
+    // 5. Large-norm bounded QP must not falsely report Unbounded.
+    let mut big_rhs = Model::new(Sense::Minimize);
+    let xb = big_rhs.add_var(0.0.., -1.0);
+    let sb = big_rhs.add_var(0.0.., 0.0);
+    big_rhs.add_quad_term(xb, xb, 0.5e-20);
+    big_rhs.add_constr(xb + sb, 1e11..=1e11);
+    let out_rhs = big_rhs.solve(&Options::default()).unwrap();
+    assert!(!matches!(out_rhs, Outcome::Unbounded), "bounded QP falsely reported Unbounded");
 }

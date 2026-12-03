@@ -75,7 +75,7 @@ pub(crate) fn safe_dual_bound(model: &Problem, y: &[f64]) -> f64 {
         .map(|i| {
             let v = s * y[i];
             let r = &model.rows[i];
-            if (v > 0.0 && !r.lb.is_finite()) || (v < 0.0 && !r.ub.is_finite()) { 0.0 } else { v }
+            if !v.is_finite() || (v > 0.0 && !r.lb.is_finite()) || (v < 0.0 && !r.ub.is_finite()) { 0.0 } else { v }
         })
         .collect();
     let mut total = Iv::point(s * model.obj_offset);
@@ -117,7 +117,9 @@ fn rigorous_box(model: &Problem) -> (Vec<f64>, Vec<f64>) {
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
     for (j, col) in model.cols.iter().enumerate() {
         for &(i, a) in &col.coefs {
-            rows[i].push((j, a));
+            if a != 0.0 {
+                rows[i].push((j, a));
+            }
         }
     }
     let mut lb: Vec<f64> = model.cols.iter().map(|c| c.lb).collect();
