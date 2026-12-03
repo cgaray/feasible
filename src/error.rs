@@ -13,7 +13,12 @@ pub enum Error {
     /// Reading or writing a file failed.
     Io(std::io::Error),
     /// A model file is malformed at the given (1-based) line.
-    Parse { line: usize, msg: String },
+    Parse {
+        /// 1-based line number where parsing failed (`0` if not line-specific).
+        line: usize,
+        /// Human-readable description of the syntax or format error.
+        msg: String,
+    },
     /// Numerical difficulties the solver could not recover from.
     Numerical(String),
     /// The requested operation is not supported for this model (e.g. exact

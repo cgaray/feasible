@@ -29,6 +29,12 @@ MIT OR Apache-2.0.
 It is a clean-room implementation built from the published literature
 (references below), and contains no code from other solvers.
 
+## Quick start
+
+```sh
+cargo add feasible
+```
+
 ```rust
 use feasible::{Model, Options, Outcome, Sense};
 
@@ -46,7 +52,9 @@ match m.solve(&Options::default())? {
 ```
 
 Models can also be read from and written to MPS (fixed/free) and CPLEX LP files
-(`Model::read`, `read_mps`, `read_lp`, `write_mps`, `write_lp`).
+(`Model::read`, `read_mps`, `read_lp`, `write_mps`, `write_lp`). See the
+[API documentation & Quick Start guide on docs.rs](https://docs.rs/feasible) for
+LP, MIP, QP/MIQP, warm-start, and IIS examples.
 
 ## Command line
 

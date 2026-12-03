@@ -3,7 +3,7 @@
 pub use crate::problem::{Constr, IntoBounds, LinExpr, Sense, Var};
 use crate::problem::{Names, Problem};
 
-/// A linear or mixed-integer optimization model.
+/// A linear, quadratic, or mixed-integer optimization model.
 ///
 /// ```
 /// use feasible::{Model, Options, Sense};
@@ -24,6 +24,7 @@ pub struct Model {
 }
 
 impl Model {
+    /// Create an empty model with the given optimization [`Sense`].
     pub fn new(sense: Sense) -> Model {
         Model { prob: Problem::new(sense), names: Names::default() }
     }
@@ -49,14 +50,17 @@ impl Model {
         self.prob.add_bin_var(obj)
     }
 
+    /// Number of variables in the model.
     pub fn num_vars(&self) -> usize {
         self.prob.num_vars()
     }
 
+    /// Iterator over all variable handles in creation order.
     pub fn vars(&self) -> impl ExactSizeIterator<Item = Var> + use<> {
         self.prob.vars()
     }
 
+    /// Set the `(lower, upper)` bounds of variable `v`.
     pub fn set_bounds(&mut self, v: Var, bounds: impl IntoBounds) {
         self.prob.set_bounds(v, bounds);
     }
@@ -66,18 +70,22 @@ impl Model {
         self.prob.bounds(v)
     }
 
+    /// Set the linear objective coefficient of variable `v`.
     pub fn set_obj(&mut self, v: Var, coef: f64) {
         self.prob.set_obj(v, coef);
     }
 
+    /// Linear objective coefficient of variable `v`.
     pub fn obj(&self, v: Var) -> f64 {
         self.prob.obj(v)
     }
 
+    /// Mark variable `v` as integer (`true`) or continuous (`false`).
     pub fn set_integer(&mut self, v: Var, integer: bool) {
         self.prob.set_integer(v, integer);
     }
 
+    /// Whether variable `v` is constrained to take integer values.
     pub fn is_integer(&self, v: Var) -> bool {
         self.prob.is_integer(v)
     }
@@ -87,11 +95,13 @@ impl Model {
         self.prob.column(v)
     }
 
+    /// Assign a display/file-export name to variable `v`.
     pub fn set_var_name(&mut self, v: Var, name: impl Into<String>) {
         assert!(v.0 < self.num_vars(), "variable does not belong to this model");
         self.names.var_names.insert(v.0, name.into());
     }
 
+    /// Assigned name of variable `v`, if any.
     pub fn var_name(&self, v: Var) -> Option<&str> {
         self.names.var_names.get(&v.0).map(String::as_str)
     }
@@ -109,18 +119,22 @@ impl Model {
         self.prob.add_constr(expr, bounds)
     }
 
+    /// Number of linear constraints in the model.
     pub fn num_constrs(&self) -> usize {
         self.prob.num_constrs()
     }
 
+    /// Iterator over all constraint handles in creation order.
     pub fn constrs(&self) -> impl ExactSizeIterator<Item = Constr> + use<> {
         self.prob.constrs()
     }
 
+    /// Set the `(lower, upper)` bounds of constraint `c`.
     pub fn set_constr_bounds(&mut self, c: Constr, bounds: impl IntoBounds) {
         self.prob.set_constr_bounds(c, bounds);
     }
 
+    /// `(lower, upper)` bounds of constraint `c`; infinite when absent.
     pub fn constr_bounds(&self, c: Constr) -> (f64, f64) {
         self.prob.constr_bounds(c)
     }
@@ -130,15 +144,18 @@ impl Model {
         self.prob.set_coef(c, v, value);
     }
 
+    /// Matrix coefficient of variable `v` in constraint `c` (`0.0` if absent).
     pub fn coef(&self, c: Constr, v: Var) -> f64 {
         self.prob.coef(c, v)
     }
 
+    /// Assign a display/file-export name to constraint `c`.
     pub fn set_constr_name(&mut self, c: Constr, name: impl Into<String>) {
         assert!(c.0 < self.num_constrs(), "constraint does not belong to this model");
         self.names.constr_names.insert(c.0, name.into());
     }
 
+    /// Assigned name of constraint `c`, if any.
     pub fn constr_name(&self, c: Constr) -> Option<&str> {
         self.names.constr_names.get(&c.0).map(String::as_str)
     }
@@ -150,10 +167,12 @@ impl Model {
 
     // ----- objective and model attributes -------------------------------------------
 
+    /// Optimization direction (`Minimize` or `Maximize`).
     pub fn sense(&self) -> Sense {
         self.prob.sense()
     }
 
+    /// Change the optimization direction (`Minimize` or `Maximize`).
     pub fn set_sense(&mut self, sense: Sense) {
         self.prob.set_sense(sense);
     }
@@ -169,6 +188,7 @@ impl Model {
         self.prob.obj_offset()
     }
 
+    /// Set the constant term added to the objective value.
     pub fn set_obj_offset(&mut self, offset: f64) {
         self.prob.set_obj_offset(offset);
     }
@@ -204,26 +224,32 @@ impl Model {
         self.prob.hessian_entries()
     }
 
+    /// Model name (e.g. from the MPS `NAME` header), if set.
     pub fn name(&self) -> Option<&str> {
         self.names.name.as_deref()
     }
 
+    /// Set the model name used when writing MPS or LP files.
     pub fn set_name(&mut self, name: impl Into<String>) {
         self.names.name = Some(name.into());
     }
 
+    /// Objective row name (used when writing MPS or LP files), if set.
     pub fn obj_name(&self) -> Option<&str> {
         self.names.obj_name.as_deref()
     }
 
+    /// Set the objective row name used when writing MPS or LP files.
     pub fn set_obj_name(&mut self, name: impl Into<String>) {
         self.names.obj_name = Some(name.into());
     }
 
+    /// Total number of non-zero entries in the linear constraint matrix.
     pub fn num_nonzeros(&self) -> usize {
         self.prob.num_nonzeros()
     }
 
+    /// Whether the model contains any integer or binary variables.
     pub fn has_integers(&self) -> bool {
         self.prob.has_integers()
     }

@@ -135,6 +135,7 @@ impl ExactSolution {
         self.primal(c.0)
     }
 
+    /// Exact values of all constraint linear expressions, indexed by [`Constr::index`].
     pub fn activities(&self) -> Vec<BigRational> {
         (0..self.m).map(|k| self.primal(k)).collect()
     }
@@ -145,6 +146,7 @@ impl ExactSolution {
         self.dual_k(c.0)
     }
 
+    /// Exact dual values of all constraints, indexed by [`Constr::index`].
     pub fn duals(&self) -> Vec<BigRational> {
         (0..self.m).map(|k| self.dual_k(k)).collect()
     }
@@ -154,6 +156,7 @@ impl ExactSolution {
         self.dual_k(self.m + v.0)
     }
 
+    /// Exact reduced costs of all variables, indexed by [`Var::index`].
     pub fn reduced_costs(&self) -> Vec<BigRational> {
         (self.m..self.d.len()).map(|k| self.dual_k(k)).collect()
     }
@@ -169,6 +172,7 @@ impl ExactSolution {
         &self.basis
     }
 
+    /// Statistics for the exact solve.
     pub fn stats(&self) -> &ExactStats {
         &self.stats
     }
@@ -196,6 +200,7 @@ impl InfeasibilityCertificate {
         &self.farkas
     }
 
+    /// Statistics for the exact solve.
     pub fn stats(&self) -> &ExactStats {
         &self.stats
     }
@@ -223,6 +228,7 @@ impl UnboundedCertificate {
         &self.ray
     }
 
+    /// Statistics for the exact solve.
     pub fn stats(&self) -> &ExactStats {
         &self.stats
     }
@@ -231,14 +237,18 @@ impl UnboundedCertificate {
 /// Result of [`Model::solve_exact`].
 #[derive(Debug, Clone)]
 pub enum ExactOutcome {
+    /// Proven optimal in exact rational arithmetic.
     Optimal(ExactSolution),
+    /// Proven infeasible, accompanied by an exact Farkas certificate.
     Infeasible(InfeasibilityCertificate),
+    /// Proven unbounded, accompanied by an exact feasible point and improving ray.
     Unbounded(UnboundedCertificate),
     /// A time or iteration limit stopped a floating-point solve.
     Stopped(Limit),
 }
 
 impl ExactOutcome {
+    /// Returns the exact optimal solution, or `None` if the outcome was not optimal.
     pub fn into_optimal(self) -> Option<ExactSolution> {
         match self {
             ExactOutcome::Optimal(s) => Some(s),
@@ -386,6 +396,7 @@ impl Ctx<'_> {
     }
 }
 
+#[cfg_attr(docsrs, doc(cfg(feature = "exact")))]
 impl Model {
     /// Solve an LP exactly in rational arithmetic.
     ///

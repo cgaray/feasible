@@ -16,16 +16,19 @@ pub enum Method {
     /// Interior point (barrier) method followed by crossover to an optimal
     /// basis. Falls back to the dual simplex when warm starting.
     Barrier,
-    /// First-order restarted PDHG (PDLP) followed by crossover to an
-    /// optimal basis. Falls back to the dual simplex when warm starting.
+    /// Retained for API compatibility; delegates to the interior-point /
+    /// automatic LP solver.
     Pdlp,
 }
 
 /// Branching variable selection for MIPs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Branching {
+    /// Branch on the first fractional integer variable in column order.
     FirstFractional,
+    /// Branch on the last fractional integer variable in column order.
     LastFractional,
+    /// Branch on the variable whose fractional part is closest to `0.5`.
     MostFractional,
     /// Pseudocost branching initialized by strong branching.
     #[default]
@@ -35,7 +38,9 @@ pub enum Branching {
 /// Node selection for MIPs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NodeSelection {
+    /// Explore the deepest open node first.
     DepthFirst,
+    /// Always explore the open node with the best relaxation bound.
     BestBound,
     /// Dive after branching, backtrack to the best-bound node.
     #[default]
@@ -171,6 +176,7 @@ pub enum ProgressEvent {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Progress {
+    /// Reason this progress callback was invoked.
     pub event: ProgressEvent,
     /// Time since the solve started.
     pub elapsed: Duration,
@@ -437,11 +443,15 @@ impl Default for Options {
 }
 
 /// Which limit stopped the solver.
+/// Which limit caused a solve to stop early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Limit {
+    /// Wall-clock [`Options::time_limit`] was reached.
     Time,
+    /// Simplex / IPM [`Options::iteration_limit`] was reached.
     Iterations,
+    /// Branch-and-bound [`Options::node_limit`] was reached.
     Nodes,
     /// An [`Interrupt`] was triggered.
     Interrupted,
@@ -457,7 +467,12 @@ pub enum Outcome {
     /// The objective is unbounded (for MIPs: the LP relaxation is unbounded).
     Unbounded,
     /// A limit was hit; contains the best solution found, if any.
-    Stopped { limit: Limit, best: Option<Solution> },
+    Stopped {
+        /// Which limit stopped the solve.
+        limit: Limit,
+        /// Best feasible solution found before stopping, if any.
+        best: Option<Solution>,
+    },
 }
 
 impl Outcome {
@@ -478,6 +493,7 @@ impl Outcome {
         }
     }
 
+    /// Whether the solve proved optimality (`matches!(self, Outcome::Optimal(_))`).
     pub fn is_optimal(&self) -> bool {
         matches!(self, Outcome::Optimal(_))
     }
@@ -486,8 +502,11 @@ impl Outcome {
 /// Status of a variable or constraint in a simplex basis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BasisStatus {
+    /// Basic variable or constraint slack.
     Basic,
+    /// Non-basic variable or constraint slack at its lower bound.
     AtLower,
+    /// Non-basic variable or constraint slack at its upper bound.
     AtUpper,
     /// Non-basic free variable at zero.
     Free,
@@ -503,10 +522,12 @@ pub struct Basis {
 }
 
 impl Basis {
+    /// Basis status of variable `v`.
     pub fn var_status(&self, v: Var) -> BasisStatus {
         self.vars[v.0]
     }
 
+    /// Basis status of constraint `c`'s slack variable.
     pub fn constr_status(&self, c: Constr) -> BasisStatus {
         self.constrs[c.0]
     }
@@ -523,8 +544,11 @@ impl Basis {
 /// Solver statistics.
 #[derive(Debug, Clone, Default)]
 pub struct Stats {
+    /// Total simplex or interior-point iterations performed.
     pub iterations: u64,
+    /// Total branch-and-bound nodes explored (`0` for continuous LPs/QPs).
     pub nodes: u64,
+    /// Wall-clock duration of the solve.
     pub solve_time: Duration,
     /// Best proven bound on the objective (MIP); equals the objective for LPs.
     pub best_bound: f64,
@@ -545,10 +569,12 @@ pub struct Solution {
 }
 
 impl Solution {
+    /// Objective value of the solution (in the model's original sense and offset).
     pub fn objective(&self) -> f64 {
         self.objective
     }
 
+    /// Primal value of variable `v` (equivalent to `sol[v]`).
     pub fn value(&self, v: Var) -> f64 {
         self.x[v.0]
     }
@@ -593,6 +619,7 @@ impl Solution {
         self.basis.as_ref()
     }
 
+    /// Solve statistics (iterations, nodes, elapsed time, best bound).
     pub fn stats(&self) -> &Stats {
         &self.stats
     }
