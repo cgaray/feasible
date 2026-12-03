@@ -26,7 +26,7 @@ exclude = [
     "/deny.toml",
     "/rustfmt.toml",
 ]
-keywords = ["linear-programming", "quadratic-programming", "optimization", "mip", "qp"]
+keywords = ["linear-programming", "optimization", "mip", "qp", "miqp"]
 categories = ["mathematics", "science"]
 
 [dependencies]
