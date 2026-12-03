@@ -1,6 +1,6 @@
 //! Internal mathematical optimization problem representation and model handles.
 //!
-//! [`Problem`] carries only the mathematical LP/MIP data (sense, objective
+//! [`Problem`] carries only the mathematical LP/QP/MIP/MIQP data (sense, objective
 //! offset, columns, rows) with zero dependencies on I/O or solver pipelines.
 //! [`Names`] carries optional human-readable metadata used by [`crate::Model`]
 //! and [`crate::io`].

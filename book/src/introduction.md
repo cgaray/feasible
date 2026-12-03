@@ -2,17 +2,17 @@
 
 # feasible
 
-<p class="tagline">A fast linear and mixed-integer programming solver, written from scratch in Rust. No dependencies, no C, dual licensed MIT or Apache-2.0.</p>
+<p class="tagline">A fast linear, quadratic, and mixed-integer programming solver, written from scratch in Rust. Pure Rust, no C/FFI, dual licensed MIT or Apache-2.0.</p>
 
-<div class="pills"><span>LP</span><span>MIP</span><span>dual simplex</span><span>interior point</span><span>branch-and-cut</span><span>exact rational mode</span></div>
+<div class="pills"><span>LP</span><span>QP</span><span>MIP</span><span>MIQP</span><span>dual simplex</span><span>interior point</span><span>branch-and-cut</span><span>exact rational mode</span></div>
 
 </div>
 
 `feasible` solves problems of the form
 
-\\[ \min_x \; c^\mathsf{T} x \quad \text{subject to} \quad \ell_r \le A x \le u_r,\quad \ell \le x \le u,\quad x_j \in \mathbb{Z} \text{ for } j \in I \\]
+\\[ \min_x \; \tfrac{1}{2} x^\mathsf{T} Q x + c^\mathsf{T} x \quad \text{subject to} \quad \ell_r \le A x \le u_r,\quad \ell \le x \le u,\quad x_j \in \mathbb{Z} \text{ for } j \in I \\]
 
-where some or none of the variables are required to be integers. It is a library first, with an idiomatic Rust API, and also ships a command-line tool that reads MPS and LP files.
+where \\(Q \succeq 0\\) is an optional positive semidefinite quadratic objective matrix and some or none of the variables are required to be integers. It is a library first, with an idiomatic Rust API, and also ships a command-line tool that reads MPS and LP files.
 
 ```rust,noplayground
 {{#include ../../examples/quickstart.rs:model}}

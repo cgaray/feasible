@@ -1,6 +1,6 @@
 # Model files
 
-`feasible` reads and writes the two common text formats for LP and MIP models:
+`feasible` reads and writes the two common text formats for LP, QP, MIP, and MIQP models:
 
 - **MPS**, free and fixed format: the column-oriented standard used by most solvers and by the MIPLIB and Netlib collections.
 - **CPLEX LP**: an algebraic format that is easier to read and write by hand.

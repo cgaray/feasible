@@ -1,4 +1,4 @@
-"""Python bindings for `feasible`, a fast pure-Rust LP and MIP solver."""
+"""Python bindings for `feasible`, a fast pure-Rust LP, QP, MIP, and MIQP solver."""
 
 from __future__ import annotations
 
@@ -193,7 +193,7 @@ def _to_float_list(seq: Any, default_len: int, default_val: float) -> list[float
 
 
 class Model:
-    """Linear and mixed-integer linear optimization model."""
+    """Linear, quadratic, and mixed-integer optimization model."""
 
     def __init__(self, sense: str = "minimize", *, _raw: Optional[_Model] = None) -> None:
         self._m: _Model = _raw if _raw is not None else _Model(sense)

@@ -1,4 +1,4 @@
-feasible: solve linear and mixed-integer programs
+feasible: solve linear, quadratic, and mixed-integer programs
 
 USAGE:
     feasible [solve] FILE [OPTIONS]     solve a model (the default command)
@@ -6,9 +6,12 @@ USAGE:
     feasible iis FILE                   explain an infeasible model: a minimal set
                                         of constraints and bounds that conflict
     feasible convert IN OUT             convert between MPS and LP files
+    feasible mcp                        run an MCP (Model Context Protocol) server over stdio
+    feasible completions SHELL          print shell completions (bash, zsh, fish)
 
 FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed
-(.mps, .lp, .mps.gz, .lp.gz).
+(.mps, .lp, .mps.gz, .lp.gz), or `-` to read a model from stdin (format
+auto-detected; gzip supported).
 
 SOLVE OPTIONS:
     -t, --time-limit SECS   stop after SECS seconds and report the best solution
