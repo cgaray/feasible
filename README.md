@@ -150,16 +150,16 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
 Kennington/MIPLIB LP relaxations, Maros–Mészáros convex QPs, and MIPLIB 2017
 instances, checked against known optima.
 
-Status (Apple Silicon `arm64`, wall time incl. process start, default all-core settings vs HiGHS 1.16.0 `--threads 1`, `--jobs 4`, 2026-12-03):
+Status (Apple Silicon `arm64`, wall time incl. process start, default all-core settings, 2026-12-03):
 
-| set | solved | wrong | SGM | vs HiGHS |
-|---|---:|---:|---:|---:|
-| Netlib LP (93, 15 s) | **93/93** | 0 | **0.044 s** | **0.98×** |
-| LP-large (29, 30 s) | **27/29** | 0 | **2.151 s** | **0.68×** |
-| Maros–Mészáros QP (55, 20 s) | **55/55** | 0 | **0.009 s** | **0.63×** |
-| Maros–Mészáros QP-large (15, 20 s) | **15/15** | 0 | **0.307 s** | **0.08×** |
-| MIPLIB 2017 subset (20, 30 s) | **19/20** | 0 | **1.703 s** | **0.74×** |
-| MIPLIB 2017 holdout (30, 30 s) | **4 opt + 1 INF** | 0 | **25.448 s** | **0.93×** |
+| set | solved | wrong | SGM |
+|---|---:|---:|---:|
+| Netlib LP (93, 15 s) | **93/93** | 0 | **0.044 s** |
+| LP-large (29, 30 s) | **27/29** | 0 | **2.151 s** |
+| Maros–Mészáros QP (55, 20 s) | **55/55** | 0 | **0.009 s** |
+| Maros–Mészáros QP-large (15, 20 s) | **15/15** | 0 | **0.307 s** |
+| MIPLIB 2017 subset (20, 30 s) | **19/20** | 0 | **1.703 s** |
+| MIPLIB 2017 holdout (30, 30 s) | **4 opt + 1 INF** | 0 | **25.448 s** |
 
 `bench/run.py --seeds K` repeats the runs with different random seeds to show
 run-to-run variability.
