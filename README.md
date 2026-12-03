@@ -1,8 +1,14 @@
 # feasible
 
-A fast, 100% safe pure-Rust linear, quadratic, and mixed-integer programming
-solver (LP, QP, MIP, MIQP). `#![forbid(unsafe_code)]` across the library and
-CLI, no C/FFI, MIT OR Apache-2.0.
+[![CI](https://github.com/cgaray/feasible/actions/workflows/ci.yml/badge.svg)](https://github.com/cgaray/feasible/actions/workflows/ci.yml)
+[![Python](https://github.com/cgaray/feasible/actions/workflows/python.yml/badge.svg)](https://github.com/cgaray/feasible/actions/workflows/python.yml)
+[![Release](https://img.shields.io/github/v/release/cgaray/feasible)](https://github.com/cgaray/feasible/releases)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
+
+A fast, pure-Rust linear, quadratic, and mixed-integer programming solver (LP,
+QP, MIP, MIQP). `#![forbid(unsafe_code)]` across the library and CLI, no C/FFI,
+MIT OR Apache-2.0.
 
 - **One binary, nothing to install around it**: no license server, no per-core
   fees, no native libraries to build; it runs the same in a container, on CI
