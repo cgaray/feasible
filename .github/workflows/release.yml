@@ -62,14 +62,15 @@ jobs:
           printf 'NAME T\nROWS\n N obj\n L c1\nCOLUMNS\n x obj -1 c1 1\nRHS\n RHS c1 3\nENDATA\n' > t.mps
           "$exe" t.mps | tee out.txt
           grep -q "status: optimal" out.txt
-      # feasible-<version>-<target>.tar.gz holding the binary, README and
-      # both licenses
+      # feasible-<version>-<target>.tar.gz holding the binary, man page,
+      # README and both licenses
       - name: Package
         shell: bash
         run: |
           dir=feasible-${GITHUB_REF_NAME#v}-${{ matrix.target }}
-          mkdir -p "$dir" dist
+          mkdir -p "$dir/man" dist
           cp README.md LICENSE-MIT LICENSE-APACHE target/${{ matrix.target }}/release/feasible "$dir/"
+          cp man/feasible.1 "$dir/man/"
           tar -czf "dist/$dir.tar.gz" "$dir"
       - uses: actions/upload-artifact@v7
         with:
@@ -123,6 +124,7 @@ jobs:
 
             def install
               bin.install "feasible"
+              man1.install "man/feasible.1"
             end
 
             test do
