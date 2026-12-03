@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "feasible"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ctrlc",
  "faer",
