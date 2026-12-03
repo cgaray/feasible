@@ -160,10 +160,10 @@ impl Symbolic {
         for &f in &fstart {
             boundary[f] = true;
         }
-        // current group of each fundamental supernode: merges only happen
-        // into the immediately following group, so track by group head index
+        // Reverse postorder so right-to-left sibling children merge into their
+        // parent supernode (multi-child CHOLMOD-style relaxed amalgamation).
         let mut group_of: Vec<usize> = (0..nf).collect();
-        for s in 0..nf {
+        for s in (0..nf).rev() {
             let g = group_of[s];
             let last = first[g] + nc[g] - 1;
             let pcol = parent[last];
@@ -171,7 +171,10 @@ impl Symbolic {
                 continue;
             }
             let ps = fsn[pcol];
-            let pg = group_of[ps];
+            let mut pg = group_of[ps];
+            while group_of[pg] != pg {
+                pg = group_of[pg];
+            }
             if first[pg] != last + 1 {
                 continue;
             }
@@ -190,9 +193,7 @@ impl Symbolic {
             nc[pg] = ncm;
             nr[pg] = nrm;
             zeros[pg] = z;
-            group_of[s] = pg;
-            // any earlier fundamental supernode pointing at g must move too
-            // (lazily resolved below via the boundary array)
+            group_of[g] = pg;
         }
         let mut sn_start = Vec::new();
         for j in 0..n {

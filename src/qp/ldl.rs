@@ -235,8 +235,9 @@ impl Ldl {
 
                 if mr > 0 && q > 0 {
                     // Build `scaled[r + c * q] = L_k[p + r, c] * D_k[c]` (`q x nck`, col-major).
-                    self.scaled.clear();
-                    self.scaled.resize(q * nck, 0.0);
+                    if self.scaled.len() < q * nck {
+                        self.scaled.resize(q * nck, 0.0);
+                    }
                     for j in 0..nck {
                         let dj = dk[j];
                         let src = &lk[j * nrk + p..j * nrk + p + q];
