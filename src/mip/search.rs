@@ -829,7 +829,7 @@ impl<'a> Worker<'a> {
             if self.id == 1 || (workers >= 4 && self.id == 2) {
                 self.run_fj(2.0);
             } else if workers == 1 && (self.n >= 30 || self.m >= 30) {
-                self.run_fj(0.15);
+                self.run_fj(if self.n < 300 { 0.03 } else { 0.15 });
             }
         }
         let mut lb = vec![0.0; self.n];
@@ -965,10 +965,21 @@ impl<'a> Worker<'a> {
     }
 
     /// Run primal heuristics at a node (rounding, ZI-Round, diving, RENS, FP, ALNS).
-    fn run_node_heuristics(&mut self, is_root: bool, x: &[f64], frac: &[usize], stat: &[St], lb: &[f64], ub: &[f64]) {
+    #[allow(clippy::too_many_arguments)]
+    fn run_node_heuristics(&mut self, is_root: bool, z: f64, x: &[f64], frac: &[usize], stat: &[St], lb: &[f64], ub: &[f64]) {
+        let closed = |this: &Self| z >= this.z_inc() - this.prune_tol();
+        if closed(self) {
+            return;
+        }
         self.simple_rounding(x, frac);
+        if closed(self) {
+            return;
+        }
         if is_root || !self.has_incumbent() || self.local_nodes.is_multiple_of(16) {
             self.zi_round(x, frac, lb, ub);
+            if closed(self) {
+                return;
+            }
         }
         let periodic = (self.id == 0 && self.local_nodes.is_multiple_of(100)) || (self.id == 1 && self.local_nodes % 150 == 75);
         if is_root || periodic {
@@ -983,13 +994,25 @@ impl<'a> Worker<'a> {
                 }
             };
             let _ = self.dive(lb, ub, stat, x, mode);
+            if closed(self) {
+                return;
+            }
             if is_root && self.opts.internal.heuristic_depth == 0 {
                 if !self.has_incumbent() {
                     let _ = self.dive(lb, ub, stat, x, DiveMode::CoefficientLock);
+                    if closed(self) {
+                        return;
+                    }
                 }
                 let _ = self.rens(x, lb, ub);
+                if closed(self) {
+                    return;
+                }
                 if !self.has_incumbent() {
                     let _ = self.feasibility_pump(lb, ub, stat, x, 2.0, 80);
+                    if closed(self) {
+                        return;
+                    }
                 }
             }
         }
@@ -1000,6 +1023,9 @@ impl<'a> Worker<'a> {
             && (self.local_nodes == 50 || self.local_nodes == 250)
         {
             let _ = self.feasibility_pump(lb, ub, stat, x, 0.35, 25);
+            if closed(self) {
+                return;
+            }
         }
         if self.has_incumbent() && (is_root || (self.id <= 1 && self.local_nodes.is_multiple_of(self.rins_interval))) {
             if !self.run_alns(x).unwrap_or(false) {
@@ -1014,7 +1040,7 @@ impl<'a> Worker<'a> {
     }
 
     /// Whether global reduced-cost fixings warrant a root restart.
-    fn should_restart(&self, is_root: bool) -> bool {
+    fn should_restart(&self, is_root: bool, z: f64) -> bool {
         let check_restart = is_root || (self.id == 0 && self.local_nodes <= 2000 && self.local_nodes.is_multiple_of(1000));
         if !check_restart
             || self.opts.internal.restart_depth >= MAX_RESTARTS
@@ -1023,6 +1049,13 @@ impl<'a> Worker<'a> {
             || self.opts.internal.lazy_cuts.is_some()
         {
             return false;
+        }
+        let z_inc = self.z_inc();
+        if self.int_cols.len() < 200 && z_inc.is_finite() && z.is_finite() {
+            let rel_gap = (z_inc - z).max(0.0) / z_inc.abs().max(z.abs()).max(1.0);
+            if rel_gap <= 0.02 {
+                return false;
+            }
         }
         let fixed = {
             let b = self.sh.bounds.read().unwrap();
@@ -1374,12 +1407,12 @@ impl<'a> Worker<'a> {
             self.try_incumbent(x);
             return Ok(None);
         }
-        self.run_node_heuristics(is_root, x, &frac, &r.stat, lb, ub);
+        self.run_node_heuristics(is_root, z, x, &frac, &r.stat, lb, ub);
         // heuristics may have found an incumbent that prunes this node
         if z >= self.z_inc() - self.prune_tol() {
             return Ok(None);
         }
-        if self.should_restart(is_root) {
+        if self.should_restart(is_root, z) {
             // Re-push this node with its proven LP bound `z` so `pool.min_bound()`
             // stays valid if the restarted solve hits a limit without a better incumbent.
             self.push(Node { bound: z, ..node });
