@@ -809,75 +809,18 @@ fn convert(args: &[String]) -> Result<ExitCode, CliError> {
 
 /// First Ctrl-C triggers `stop` (the solve returns its best solution), a
 /// second one exits.
-#[cfg(unix)]
 fn catch_ctrl_c(stop: &Interrupt) {
     use std::sync::atomic::{AtomicBool, Ordering};
-    static HIT: AtomicBool = AtomicBool::new(false);
-    unsafe extern "C" {
-        fn signal(sig: i32, handler: usize) -> usize;
-    }
-    const SIGINT: i32 = 2;
-    extern "C" fn on_sigint(_: i32) {
-        if HIT.swap(true, Ordering::SeqCst) {
-            // second Ctrl-C: give up at once (async-signal-safe exit)
-            unsafe extern "C" {
-                fn _exit(code: i32) -> !;
-            }
-            unsafe { _exit(130) }
-        }
-    }
-    // SAFETY: installs a handler that only touches an atomic or calls _exit
-    unsafe {
-        signal(SIGINT, on_sigint as extern "C" fn(i32) as usize);
-    }
+    let hit = AtomicBool::new(false);
     let stop = stop.clone();
-    std::thread::spawn(move || {
-        while !HIT.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(50));
+    let _ = ctrlc::set_handler(move || {
+        if hit.swap(true, Ordering::SeqCst) {
+            std::process::exit(130);
         }
         eprintln!("\ninterrupted: stopping (Ctrl-C again to quit)");
         stop.trigger();
     });
 }
-
-#[cfg(windows)]
-fn catch_ctrl_c(stop: &Interrupt) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static HIT: AtomicBool = AtomicBool::new(false);
-    type Handler = unsafe extern "system" fn(u32) -> i32;
-    unsafe extern "system" {
-        fn SetConsoleCtrlHandler(handler: Option<Handler>, add: i32) -> i32;
-        fn ExitProcess(code: u32) -> !;
-    }
-    const CTRL_C_EVENT: u32 = 0;
-    const CTRL_BREAK_EVENT: u32 = 1;
-    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
-        if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
-            if HIT.swap(true, Ordering::SeqCst) {
-                // second Ctrl-C: give up at once
-                // SAFETY: terminates the process immediately with code 130.
-                unsafe { ExitProcess(130) }
-            }
-            return 1;
-        }
-        0
-    }
-    // SAFETY: installs a console control handler that only touches an atomic or exits.
-    unsafe {
-        SetConsoleCtrlHandler(Some(on_ctrl), 1);
-    }
-    let stop = stop.clone();
-    std::thread::spawn(move || {
-        while !HIT.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        eprintln!("\ninterrupted: stopping (Ctrl-C again to quit)");
-        stop.trigger();
-    });
-}
-
-#[cfg(not(any(unix, windows)))]
-fn catch_ctrl_c(_: &Interrupt) {}
 
 /// `--certificate`: solve and write a VIPR certificate.
 #[cfg(feature = "exact")]

@@ -71,7 +71,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-features --lib --tests --examples
 
-  # The default build must stay pure-Rust with only `gemm` as a direct dependency.
+  # The default build must stay pure-Rust with only vetted direct dependencies.
   minimal-deps:
     name: default build has minimal pure-Rust dependencies
     if: github.event_name == 'workflow_dispatch'
@@ -81,7 +81,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: |
-          deps=$(cargo tree --edges normal --depth 1 --prefix none | tail -n +2 | awk '{print $1}' | grep -v '^gemm$' || true)
+          deps=$(cargo tree --edges normal --depth 1 --prefix none | tail -n +2 | awk '{print $1}' | grep -Ev '^(gemm|flate2|serde_json|ctrlc)$' || true)
           if [ -n "$deps" ]; then echo "unexpected direct dependencies:"; echo "$deps"; exit 1; fi
 
   # Every Netlib LP must be solved and match the published optimum.

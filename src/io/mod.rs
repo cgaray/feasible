@@ -1,10 +1,12 @@
 //! Reading and writing problems in MPS and CPLEX LP formats.
 
-mod gzip;
 pub mod lp;
 pub mod mps;
 
+use std::io::Read;
 use std::path::Path;
+
+use flate2::read::MultiGzDecoder;
 
 use crate::Model;
 pub use mps::MpsFormat;
@@ -48,18 +50,30 @@ pub(crate) fn classify(l: f64, u: f64) -> Bnd {
     }
 }
 
+/// Upper bound on decompressed gzip output size to guard against zip bombs.
+const MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+
 /// Read a text file, decompressing it if it is gzip-compressed (detected by
 /// its content, not its name).
 pub fn read_to_string(path: impl AsRef<Path>) -> Result<String, Error> {
     let path = path.as_ref();
     let bytes = std::fs::read(path)?;
-    let bytes = if gzip::is_gzip(&bytes) { gzip::decompress(&bytes)? } else { bytes };
+    let bytes = if bytes.starts_with(&[0x1f, 0x8b]) { decompress_gzip(&bytes)? } else { bytes };
     String::from_utf8(bytes).map_err(|e| Error::Parse { line: 0, msg: format!("not UTF-8 text: {e}") })
 }
 
 #[doc(hidden)]
 pub fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>, Error> {
-    gzip::decompress(data)
+    if !data.starts_with(&[0x1f, 0x8b]) {
+        return Err(Error::Parse { line: 0, msg: "gzip: not a gzip stream".into() });
+    }
+    let mut decoder = MultiGzDecoder::new(data).take((MAX_DECOMPRESSED_BYTES + 1) as u64);
+    let mut out = Vec::with_capacity(data.len().saturating_mul(4).min(16 * 1024 * 1024));
+    decoder.read_to_end(&mut out).map_err(|e| Error::Parse { line: 0, msg: format!("gzip: {e}") })?;
+    if out.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(Error::Parse { line: 0, msg: "gzip: decompressed output exceeds size limit".into() });
+    }
+    Ok(out)
 }
 
 /// Whether `path` names a CPLEX LP file (`.lp` or `.lp.gz`, any case).
