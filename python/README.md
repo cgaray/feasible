@@ -1,6 +1,12 @@
 # `feasible` Python Bindings
 
-Native PyO3/maturin Python bindings for [`feasible`](../README.md), a fast pure-Rust LP and MIP solver.
+Native PyO3/maturin Python bindings for [`feasible`](https://github.com/cgaray/feasible), a fast pure-Rust LP, QP, MIP, and MIQP solver.
+
+## Install
+
+```bash
+pip install feasible
+```
 
 ## Build & Install Locally
 
