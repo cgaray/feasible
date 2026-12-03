@@ -1,0 +1,80 @@
+//! End-to-end CLI tests for stdin input (`-`) and `completions`.
+
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+
+fn run_cli(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
+    let bin = env!("CARGO_BIN_EXE_feasible");
+    let mut cmd = Command::new(bin);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().expect("failed to spawn feasible");
+    if let Some(bytes) = stdin_bytes {
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn stdin_solves_lp_mps_and_gzip() {
+    // 1. CPLEX LP with leading comment via stdin -> JSON output
+    let lp = b"\\ leading LP comment\nMaximize\n obj: 5 x + 8 y\nSubject To\n c1: x + y <= 6\n c2: 5 x + 9 y <= 45\nGenerals\n x y\nEnd\n";
+    let out = run_cli(&["-", "--format", "json"], Some(lp));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(json["status"], "optimal");
+    assert!((json["objective"].as_f64().unwrap() - 40.0).abs() < 1e-6);
+
+    // 2. Free MPS with leading '*' comment via `solve -`
+    let mps = b"* leading MPS comment\nNAME T\nROWS\n N obj\n L c1\nCOLUMNS\n x obj -2 c1 1\nRHS\n RHS c1 4\nENDATA\n";
+    let out = run_cli(&["solve", "-", "--format", "json"], Some(mps));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(json["status"], "optimal");
+    assert!((json["objective"].as_f64().unwrap() - (-8.0)).abs() < 1e-6);
+
+    // 3. Gzipped MPS stream via stdin
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(mps).unwrap();
+    let gz_bytes = gz.finish().unwrap();
+    let out = run_cli(&["-", "--format", "json"], Some(&gz_bytes));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(json["status"], "optimal");
+    assert!((json["objective"].as_f64().unwrap() - (-8.0)).abs() < 1e-6);
+}
+
+#[test]
+fn stdin_works_for_info_and_iis() {
+    let inf_lp = b"Minimize\n obj: x\nSubject To\n c1: x >= 5\n c2: x <= 2\nEnd\n";
+
+    let info_out = run_cli(&["info", "-"], Some(inf_lp));
+    assert!(info_out.status.success(), "stderr: {}", String::from_utf8_lossy(&info_out.stderr));
+    let info_stdout = String::from_utf8_lossy(&info_out.stdout);
+    assert!(info_stdout.contains("stdin") && info_stdout.contains("2 rows"), "unexpected info: {info_stdout}");
+
+    let iis_out = run_cli(&["iis", "-"], Some(inf_lp));
+    assert!(iis_out.status.success(), "stderr: {}", String::from_utf8_lossy(&iis_out.stderr));
+    let iis_stdout = String::from_utf8_lossy(&iis_out.stdout);
+    assert!(iis_stdout.contains("c1") && iis_stdout.contains("c2"), "missing IIS members: {iis_stdout}");
+}
+
+#[test]
+fn completions_subcommand() {
+    for (shell, marker) in [("bash", "_feasible"), ("zsh", "#compdef feasible"), ("fish", "complete -c feasible")] {
+        let out = run_cli(&["completions", shell], None);
+        assert!(out.status.success(), "{shell} failed: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(marker), "{shell} completion missing {marker}");
+    }
+
+    let bad = run_cli(&["completions", "tcsh"], None);
+    assert_eq!(bad.status.code(), Some(2));
+}
