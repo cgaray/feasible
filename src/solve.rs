@@ -250,10 +250,19 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
                         stats,
                     }
                 };
+                let beats_cutoff =
+                    |z: f64| opts.objective_cutoff.is_none_or(|c| if prob.sense == Sense::Minimize { z < c } else { z > c });
                 match solve_problem(&reduced, &sub) {
-                    Ok(Outcome::Optimal(sol)) => return Ok(Outcome::Optimal(restore(sol))),
+                    Ok(Outcome::Optimal(sol)) => {
+                        let sol = restore(sol);
+                        if beats_cutoff(sol.objective) {
+                            return Ok(Outcome::Optimal(sol));
+                        }
+                        return Ok(Outcome::Infeasible);
+                    }
                     Ok(Outcome::Stopped { limit, best }) => {
-                        return Ok(Outcome::Stopped { limit, best: best.map(restore) });
+                        let best = best.map(restore).filter(|s| beats_cutoff(s.objective));
+                        return Ok(Outcome::Stopped { limit, best });
                     }
                     Ok(other) => return Ok(other),
                     Err(e) if opts.internal.interrupt.is_some() => return Err(e),

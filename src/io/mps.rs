@@ -553,7 +553,9 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
 
     let mut w = Writer { out: String::new(), fixed };
     let _ = writeln!(w.out, "* Problem written by feasible");
-    let _ = writeln!(w.out, "NAME          {}", nm.name.as_deref().unwrap_or(""));
+    let prob_name: String =
+        nm.name.as_deref().unwrap_or("").chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
+    let _ = writeln!(w.out, "NAME          {prob_name}");
     if p.sense() == Sense::Maximize {
         w.out.push_str("OBJSENSE\n    MAX\n");
     }
