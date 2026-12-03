@@ -154,11 +154,11 @@ Status (Apple Silicon `arm64`, wall time incl. process start, default all-core s
 
 | set | solved | wrong | SGM | vs HiGHS |
 |---|---:|---:|---:|---:|
-| Netlib LP (93, 15 s) | **93/93** | 0 | **0.048 s** | **0.98×** |
-| LP-large (29, 30 s) | **26/29** | 0 | **2.104 s** | **0.71×** |
+| Netlib LP (93, 15 s) | **93/93** | 0 | **0.044 s** | **0.98×** |
+| LP-large (29, 30 s) | **27/29** | 0 | **2.151 s** | **0.68×** |
 | Maros–Mészáros QP (55, 20 s) | **55/55** | 0 | **0.009 s** | **0.63×** |
-| Maros–Mészáros QP-large (15, 20 s) | **15/15** | 0 | **0.308 s** | **0.08×** |
-| MIPLIB 2017 subset (20, 30 s) | **19/20** | 0 | **1.907 s** | **0.75×** |
+| Maros–Mészáros QP-large (15, 20 s) | **15/15** | 0 | **0.307 s** | **0.08×** |
+| MIPLIB 2017 subset (20, 30 s) | **19/20** | 0 | **1.703 s** | **0.74×** |
 | MIPLIB 2017 holdout (30, 30 s) | **4 opt + 1 INF** | 0 | **25.448 s** | **0.93×** |
 
 `bench/run.py --seeds K` repeats the runs with different random seeds to show
