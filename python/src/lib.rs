@@ -235,7 +235,7 @@ impl PySolveResult {
     }
 }
 
-/// Low-level Rust LP/MIP model backing the Python `feasible.Model` class.
+/// Low-level Rust LP/QP/MIP/MIQP model backing the Python `feasible.Model` class.
 #[pyclass(name = "_Model")]
 struct PyModel {
     inner: RsModel,

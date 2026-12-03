@@ -1,6 +1,6 @@
 [book]
 title = "feasible"
-description = "A fast, pure-Rust linear and mixed-integer programming solver"
+description = "A fast, pure-Rust linear, quadratic, and mixed-integer programming solver"
 authors = ["Christopher Garay"]
 language = "en"
 src = "src"

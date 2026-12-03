@@ -15,7 +15,7 @@ use feasible::io::{MpsFormat, lp, mps};
 use feasible::{Interrupt, Limit, Method, Model, Options, Outcome, Progress, ProgressEvent};
 
 const HELP: &str = "\
-feasible: solve linear and mixed-integer programs
+feasible: solve linear, quadratic, and mixed-integer programs
 
 USAGE:
     feasible [solve] FILE [OPTIONS]     solve a model (the default command)
