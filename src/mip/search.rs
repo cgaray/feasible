@@ -566,10 +566,11 @@ impl<'a> Worker<'a> {
             }
             self.sep_round += 1;
             // GMI from the node tableau: global bounds when no local cut is
-            // active (cuts enter the global pool), plus local bounds (kept local
-            // to this node and its descendants).
+            // active (cuts enter the global pool); local-bound GMI only before
+            // an incumbent is found, so local cuts never poison global 1-UIP
+            // cutoff proofs once pruning is active.
             let nt = cm + n;
-            let mut new_local = Vec::new();
+            let mut new_local: Vec<self::cuts::Cut> = Vec::new();
             if cfg.gmi && (0..nt).all(|k| self.eng.status(k) == r.stat[k]) {
                 let cur = self.cur.clone();
                 let mut clb = cur.lb.clone();
@@ -583,9 +584,11 @@ impl<'a> Worker<'a> {
                     }
                     new.extend(self::cuts::gmi_from_engine(&mut self.eng, &cur, &clb, &cub, &self.c.is_int, &xm, 100));
                 }
-                clb[cm..].copy_from_slice(lb);
-                cub[cm..].copy_from_slice(ub);
-                new_local.extend(self::cuts::gmi_from_engine(&mut self.eng, &cur, &clb, &cub, &self.c.is_int, &xm, 100));
+                if !self.z_inc().is_finite() {
+                    clb[cm..].copy_from_slice(lb);
+                    cub[cm..].copy_from_slice(ub);
+                    new_local.extend(self::cuts::gmi_from_engine(&mut self.eng, &cur, &clb, &cub, &self.c.is_int, &xm, 100));
+                }
             }
             let inc_dir: Option<Vec<f64>> = self
                 .sh
