@@ -468,6 +468,9 @@ pub(crate) struct Engine<'a, F: Factor> {
     factored: bool,
     /// Number of from-scratch recomputations of x and d.
     recomputes: u64,
+    /// Run double-double iterative refinement on the next `compute_primal()`
+    /// (set on mismatch/singularity/tiny-pivot, cleared after refinement).
+    need_refine: bool,
     /// Temporary artificial bounds (dual phase 1) are in force.
     art_active: bool,
     /// Use a recomputation instead of a refactorization before terminal
@@ -597,6 +600,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             iter_start: 0,
             factored: false,
             recomputes: 0,
+            need_refine: false,
             cheap_terminal: false,
             art_active: false,
             prof_on,
@@ -647,11 +651,8 @@ impl<'a, F: Factor> Engine<'a, F> {
         } else {
             let j = k - self.m;
             let d = &*self.data;
-            let mut s = 0.0;
-            for p in d.col_start[j]..d.col_start[j + 1] {
-                s -= rho[d.row_idx[p]] * d.vals[p];
-            }
-            s
+            let (s, e) = (d.col_start[j], d.col_start[j + 1]);
+            -crate::simd::sparse_dot_usize(&d.vals[s..e], &d.row_idx[s..e], rho)
         }
     }
 
@@ -714,6 +715,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                 }
                 Err((bad, free_rows)) => {
                     self.diag.singular += 1;
+                    self.need_refine = true;
                     if self.factor.tighten() {
                         self.diag.threshold_raised += 1;
                     }
@@ -845,7 +847,8 @@ impl<'a, F: Factor> Engine<'a, F> {
         // only on numerically stressed bases (mismatch, singularity, or tiny pivot),
         // compute exact residual r = [I -A] x in double-double precision and commit
         // one refinement step only if it strictly reduces the relative residual.
-        if self.diag.mismatch > 0 || self.diag.singular > 0 || self.diag.tiny_pivot > 0 {
+        if self.need_refine {
+            self.need_refine = false;
             let m = self.m;
             let mut sum = vec![0.0f64; m];
             let mut err = vec![0.0f64; m];
@@ -1066,7 +1069,11 @@ impl<'a, F: Factor> Engine<'a, F> {
             if self.taboo[pos] {
                 continue;
             }
-            let score = s / self.w[pos];
+            let w = self.w[pos];
+            if s < best * w {
+                continue;
+            }
+            let score = s / w;
             // ties: lowest position (the order of a full scan)
             if score > best || (score == best && pos < p) {
                 best = score;
