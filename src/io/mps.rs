@@ -1,11 +1,55 @@
-//! MPS format (fixed and free).
+//! MPS format reader and writer (fixed and free dialects).
 //!
-//! Supported sections: `NAME`, `OBJSENSE`, `ROWS`, `COLUMNS` (with integer
-//! `MARKER` lines), `RHS`, `RANGES`, `BOUNDS` (`UP LO FX FR MI PL BV LI UI`)
-//! and `ENDATA`. The first `N` row is the objective; further `N` rows become
-//! free rows. An RHS entry on the objective row is the *negated* objective
-//! constant (standard MPS convention). Only the first RHS, RANGES and
-//! BOUNDS vector is used.
+//! MPS is a column-oriented archival format. Comment lines begin with `*` in
+//! column 1 and blank lines are ignored. Section headers start in column 1;
+//! data lines are indented.
+//!
+//! # Free vs. Fixed Format
+//!
+//! - [`MpsFormat::Free`] (default): fields are separated by whitespace and
+//!   names may not contain spaces.
+//! - [`MpsFormat::Fixed`]: fields occupy fixed 1-based column spans
+//!   `2–3`, `5–12`, `15–22`, `25–36`, `40–47`, and `50–61`, allowing spaces
+//!   inside names.
+//!
+//! # Supported Sections
+//!
+//! | Section | Notes |
+//! |---|---|
+//! | `NAME` | Optional model name |
+//! | `OBJSENSE` | Optional direction (`MIN`/`MINIMIZE` or `MAX`/`MAXIMIZE`, same or next line; default minimize) |
+//! | `ROWS` | `N` (free; first `N` row is the objective), `L` (`<=`), `G` (`>=`), `E` (`=`) |
+//! | `COLUMNS` | Matrix & objective entries; integer blocks bracketed by `'MARKER' 'INTORG'` / `'INTEND'` |
+//! | `RHS` | Right-hand sides (first vector used; entry on objective row is the *negated* constant) |
+//! | `RANGES` | Optional range widths turning `L`/`G`/`E` rows into double-bounded rows (first vector used) |
+//! | `BOUNDS` | `LO` (lower), `UP` (upper), `FX` (fixed), `FR` (free), `MI` (`-inf`), `PL` (`+inf`), `BV` (binary), `LI`/`UI` (integer lower/upper); first vector used |
+//! | `QUADOBJ` / `QMATRIX` | Optional quadratic objective Hessian entries (`col1 col2 value`) |
+//! | `ENDATA` | Terminates the document |
+//!
+//! # Example
+//!
+//! ```
+//! use feasible::io::{MpsFormat, mps};
+//! use feasible::Options;
+//!
+//! let src = "\
+//! * Minimal free-MPS LP
+//! NAME DEMO
+//! ROWS
+//!  N obj
+//!  L c1
+//! COLUMNS
+//!  x obj -2 c1 1
+//! RHS
+//!  RHS c1 4
+//! ENDATA
+//! ";
+//!
+//! let model = mps::parse(src, MpsFormat::Free)?;
+//! let sol = model.solve(&Options::default())?.into_optimal().unwrap();
+//! assert!((sol.objective() - (-8.0)).abs() < 1e-9);
+//! # Ok::<(), feasible::Error>(())
+//! ```
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;

@@ -1,14 +1,44 @@
-//! CPLEX LP format.
+//! CPLEX LP format reader and writer.
 //!
-//! Supported: objective sense and (optional) label, linear objective with an
-//! optional constant term, `Subject To` constraints (`<=`, `>=`, `=`, also with
-//! the constant on the left and double-bounded `lb <= expr <= ub`), `Bounds`
-//! (including `free` and `[-+]inf`), `General(s)`, `Binary`/`Binaries` and
-//! `End`. Comments start with `\`. Section keywords are recognized only at
-//! the beginning of a line.
+//! CPLEX LP is a human-readable algebraic format. Comments start with `\` and
+//! extend to the end of the line. Section keywords are recognized only at the
+//! start of a line (case-insensitive).
 //!
-//! Ranged rows are written with a `~r_<i>` slack column and free rows are
-//! omitted.
+//! # Supported Sections
+//!
+//! | Section | Aliases | Notes |
+//! |---|---|---|
+//! | `Minimize` / `Maximize` | `Min`, `Minimum`, `Max`, `Maximum` | Optional `label:`, linear terms, optional constant, and optional quadratic block `[ ... ] / 2` with `x ^ 2` and `x * y` terms |
+//! | `Subject To` | `Such That`, `s.t.`, `st` | Optional `label:`, `<=`, `>=`, `=`, constant on either side, and double-bounded `lb <= expr <= ub` |
+//! | `Bounds` | — | Variables default to `0 <= x < +inf`; supports `l <= x <= u`, one-sided bounds, `x = v`, `x free`, and `[-+]inf` / `infinity` |
+//! | `Generals` | `General`, `Gen`, `Integer`, `Integers` | General integer variables |
+//! | `Binaries` | `Binary`, `Bin` | 0/1 integer variables |
+//! | `End` | — | Terminates the model |
+//!
+//! When writing, ranged rows are emitted with a `~r_<i>` slack column and free
+//! rows are omitted.
+//!
+//! # Example
+//!
+//! ```
+//! use feasible::io::lp;
+//! use feasible::Options;
+//!
+//! let src = r#"
+//! \ Convex QP in CPLEX LP format
+//! Minimize
+//!   obj: -2 x - 6 y + [ 2 x ^ 2 - 2 x * y + 2 y ^ 2 ] / 2
+//! Subject To
+//!   c1: x + y <= 2
+//!   c2: -x + 2 y <= 2
+//! End
+//! "#;
+//!
+//! let model = lp::parse(src)?;
+//! let sol = model.solve(&Options::default())?.into_optimal().unwrap();
+//! assert!((sol.objective() - (-8.0)).abs() < 1e-6);
+//! # Ok::<(), feasible::Error>(())
+//! ```
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
