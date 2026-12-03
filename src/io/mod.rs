@@ -1,4 +1,33 @@
-//! Reading and writing problems in MPS and CPLEX LP formats.
+//! Reading and writing optimization models in CPLEX LP and MPS formats.
+//!
+//! | Format | Module | Extensions | Notes |
+//! |---|---|---|---|
+//! | CPLEX LP | [`lp`] | `.lp`, `.lp.gz` | Algebraic syntax; linear & convex quadratic (`[ ... ] / 2`), ranged rows, `Generals`/`Binaries` |
+//! | Free MPS | [`mps`] | `.mps`, `.mps.gz`, other | Whitespace-delimited fields (`MpsFormat::Free`, default) |
+//! | Fixed MPS | [`mps`] | any | Fixed 1-based column spans (`MpsFormat::Fixed`), allowing spaces in names |
+//!
+//! # Format Detection & Gzip
+//!
+//! - [`Model::read`] chooses [`lp`] when [`is_lp_path`] matches `.lp` or
+//!   `.lp.gz` (case-insensitive) and [`mps`] ([`MpsFormat::Free`]) otherwise.
+//! - [`read_to_string`] and all `Model::read*` methods transparently
+//!   decompress gzip streams detected by magic bytes (`0x1f 0x8b`), regardless
+//!   of filename.
+//!
+//! # Example
+//!
+//! Parse an LP string, convert it to free MPS, and re-parse it:
+//!
+//! ```
+//! use feasible::io::{lp, mps, MpsFormat};
+//!
+//! let model = lp::parse("Maximize\n obj: 3 x + 2 y\nSubject To\n c1: x + y <= 4\nEnd\n")?;
+//! let mps_text = mps::to_string(&model, MpsFormat::Free);
+//! let roundtrip = mps::parse(&mps_text, MpsFormat::Free)?;
+//! assert_eq!(roundtrip.num_vars(), 2);
+//! assert_eq!(roundtrip.num_constrs(), 1);
+//! # Ok::<(), feasible::Error>(())
+//! ```
 
 pub mod lp;
 pub mod mps;

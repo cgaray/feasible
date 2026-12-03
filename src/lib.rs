@@ -20,6 +20,9 @@
 //!   certificates (`exact` feature).
 //! - **File I/O**: fixed/free MPS and CPLEX LP readers/writers with transparent
 //!   gzip decompression ([`Model::read`], [`io`]).
+//! - **Portable**: pure Rust with no native build dependencies; compiles cleanly
+//!   to native targets (multi-threaded) and `wasm32-unknown-unknown`
+//!   (single-threaded).
 //!
 //! # Quick Start
 //!
@@ -32,11 +35,13 @@
 //! ```
 //!
 //! Enable the optional `exact` feature for exact rational LP solving and
-//! certificates, or install the standalone CLI:
+//! VIPR certificates, or install the standalone CLI:
 //!
 //! ```text
 //! cargo add feasible --features exact
-//! cargo install feasible
+//! brew install cgaray/tap/feasible   # macOS / Linux (includes man pages & completions)
+//! cargo binstall feasible            # prebuilt binary (Linux, macOS, Windows)
+//! cargo install feasible             # or build from source
 //! ```
 //!
 //! ## 2. Build and solve a model
@@ -236,11 +241,56 @@
 //! # Ok::<(), feasible::Error>(())
 //! ```
 //!
+//! ## Exact Rational Solving & VIPR Certificates (`exact` feature)
+//!
+//! With `--features exact`, `Model::solve_exact` computes an exact rational LP
+//! optimum (or exact Farkas / ray certificate) verified on the unscaled model,
+//! and `Model::write_certificate` emits a VIPR proof for an optimal or
+//! infeasible MIP:
+//!
+//! ```
+//! # #[cfg(feature = "exact")]
+//! # {
+//! use feasible::{ExactOutcome, Model, Options, Sense};
+//!
+//! // Exact rational LP: maximize x subject to 3x <= 1
+//! let mut lp = Model::new(Sense::Maximize);
+//! let x = lp.add_var(0.0.., 1.0);
+//! lp.add_constr(3.0 * x, ..=1.0);
+//!
+//! let ExactOutcome::Optimal(sol) = lp.solve_exact(&Options::default())? else { panic!() };
+//! assert_eq!(sol.objective().to_string(), "1/3");
+//!
+//! // VIPR proof certificate for a MIP
+//! let mut mip = Model::new(Sense::Maximize);
+//! let y = mip.add_int_var(0.0.., 1.0);
+//! mip.add_constr(2.0 * y, ..=3.0);
+//! let mut vipr = Vec::new();
+//! let (_outcome, stats) = mip.write_certificate(&Options::default(), &mut vipr)?;
+//! assert!(stats.derivations > 0);
+//! assert!(String::from_utf8(vipr).unwrap().contains("VER "));
+//! # }
+//! # Ok::<(), feasible::Error>(())
+//! ```
+//!
+//! # CLI, MCP Server & Man Pages
+//!
+//! The `feasible` binary provides subcommands for solving (including piped
+//! stdin via `feasible -`), inspecting models (`feasible info`), explaining
+//! infeasibility (`feasible iis`), converting formats (`feasible convert`),
+//! generating shell completions (`feasible completions bash|zsh|fish`), and
+//! running a built-in JSON-RPC 2.0 Model Context Protocol stdio server
+//! (`feasible mcp`).
+//!
+//! Homebrew and GitHub Release archives ship four Unix man pages:
+//! `feasible(1)`, `feasible-mcp(1)`, `feasible-formats(5)`, and
+//! `feasible-examples(7)`.
+//!
 //! # Cargo Features
 //!
 //! | Feature | Default | Description |
 //! |---|---|---|
-//! | `exact` | no | Enables the `exact` module and `Model::solve_exact` for exact rational LP solving and exact infeasibility / unboundedness certificates. |
+//! | `exact` | no | Enables the `exact` module, `Model::solve_exact` (exact rational LP solving & certificates), and `Model::write_certificate` (VIPR MIP proofs). |
 //!
 //! # Key Types
 //!
