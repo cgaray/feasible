@@ -1,7 +1,9 @@
 //! Primal heuristics: rounding, diving, feasibility pump, LNS/RINS/DINS/RENS, and Feasibility Jump.
 
 use std::sync::atomic::Ordering as AO;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::Instant;
 
 use super::Worker;
 use super::fj;

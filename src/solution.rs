@@ -265,7 +265,7 @@ pub(crate) struct Internal {
     /// Nesting depth of sub-MIP heuristics.
     pub heuristic_depth: u8,
     /// Start of the user's solve call (progress reports time from here).
-    pub started: Option<std::time::Instant>,
+    pub started: Option<crate::time::Instant>,
     /// Records the branchings of the search (certificates follow them).
     pub tree: Option<std::sync::Arc<std::sync::Mutex<Vec<TreeSplit>>>>,
     /// Optional out-slot for the proven user-space dual bound when a MIP stops

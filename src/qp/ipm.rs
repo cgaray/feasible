@@ -8,7 +8,9 @@
 //! Solves the regularized symmetric quasi-definite KKT system with sparse
 //! `L D L^T` ([`super::ldl::Ldl`]).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::Instant;
 
 use super::ldl::Ldl;
 use crate::simd;

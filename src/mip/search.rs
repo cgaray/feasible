@@ -1,7 +1,9 @@
 //! Branching selection, node cutting planes, node pool dispatch, and worker loop.
 
 use std::sync::atomic::Ordering as AO;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::Instant;
 
 use super::cuts;
 use super::pool::{

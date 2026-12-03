@@ -63,7 +63,9 @@
 //! propagator runs at every node of the tree search; the fixings implied at
 //! the root are applied to the model before the cut loop.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::Instant;
 
 use crate::problem::Problem;
 

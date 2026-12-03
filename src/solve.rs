@@ -1,6 +1,6 @@
 //! Top-level solve entry point.
 
-use std::time::Instant;
+use crate::time::Instant;
 
 use crate::lp::certify;
 use crate::lp::{LpData, LpParams, LpResult, LpStatus, solve_lp};
@@ -71,10 +71,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
         }
         return solve_impl(&lp, opts);
     }
-    let threads = match opts.threads {
-        0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(16),
-        t => t,
-    };
+    let threads = crate::time::worker_threads(opts.threads, 16);
     let is_lp = !prob.has_integers() || opts.relax_integrality;
     if !is_lp
         && opts.mip_start.is_none()
@@ -415,10 +412,7 @@ fn solve_concurrent(prob: &Problem, opts: &Options, k: usize) -> Result<Outcome,
     let seeds = [0x2545F4914F6CDD1D_u64, 0x9E3779B97F4A7C15, 0xD1B54A32D192ED03, 0x8CB92BA72F3D8DD7];
     // variants: dual simplex; barrier + crossover; dual simplex without
     // presolve; dual simplex with another perturbation seed
-    let avail = match opts.threads {
-        0 => std::thread::available_parallelism().map_or(1, |p| p.get()),
-        t => t,
-    };
+    let avail = crate::time::worker_threads(opts.threads, usize::MAX);
     let barrier_threads = avail.saturating_sub(1).clamp(1, 4);
     let simplex_threads = avail.saturating_sub(barrier_threads).max(1);
     let variants: Vec<Options> = (0..k)

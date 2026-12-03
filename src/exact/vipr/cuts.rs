@@ -301,7 +301,7 @@ impl Certifier<'_> {
     }
 
     pub(super) fn root_cuts(&mut self, rounds: usize, target: Option<f64>) -> Result<(), Error> {
-        let started = std::time::Instant::now();
+        let started = crate::time::Instant::now();
         if !self.model.has_integers() {
             return Ok(());
         }

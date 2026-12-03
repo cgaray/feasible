@@ -39,7 +39,7 @@ impl CliqueTable {
     /// literals conflict if their weights exceed the capacity together.
     #[cfg(test)]
     pub fn from_model(model: &crate::problem::Problem, lb: &[f64], ub: &[f64]) -> CliqueTable {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = crate::time::Instant::now() + std::time::Duration::from_secs(5);
         Self::with_conflicts(model, lb, ub, crate::presolve::mip::probing_info(model, deadline).0)
     }
 

@@ -16,7 +16,9 @@ mod ipm;
 mod ldl;
 mod miqp;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::Instant;
 
 use self::ipm::{QpData, QpStatus};
 use crate::problem::{Problem, Sense};

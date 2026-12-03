@@ -11,7 +11,7 @@
 //! the `n` structural (column) variables. The initial basis consists of the
 //! auxiliary variables, so it is always available and non-singular.
 
-use std::time::Instant;
+use crate::time::Instant;
 
 use super::basis::{BasisInverse, Singular};
 use super::data::LpData;

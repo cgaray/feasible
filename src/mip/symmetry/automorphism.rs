@@ -1,8 +1,8 @@
 //! Colored bipartite graph construction, partition refinement, and
 //! backtracking automorphism group search.
 
+use crate::time::Instant;
 use std::collections::VecDeque;
-use std::time::Instant;
 
 use crate::problem::Problem;
 

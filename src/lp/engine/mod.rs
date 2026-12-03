@@ -17,7 +17,7 @@
 //!
 //! The basis factorization is accessed through the [`Factor`] trait.
 
-use std::time::Instant;
+use crate::time::Instant;
 
 use super::data::LpData;
 use super::lu::{LuFactor, SparseVec};

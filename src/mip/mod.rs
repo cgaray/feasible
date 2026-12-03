@@ -50,10 +50,10 @@ mod tests;
 use pool::{CutPool, CutRef, EV_COUNT, EV_NAMES, Ev, Node, NodeCutCfg, Pc, Pool, cutoff_proofs};
 use propagate::{Clause, Conflict, Log, PropIndex, Trail};
 
+use crate::time::Instant;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AO};
 use std::sync::{Condvar, Mutex, RwLock};
-use std::time::Instant;
 
 use crate::lp::{Engine, LpData, LpParams, LpResult, LpStatus, LuFactor, Stop, solve_lp};
 use crate::problem::Problem;
@@ -828,10 +828,7 @@ fn branch_and_bound(
         eprintln!("objective granularity: {obj_step}");
     }
     let (is_int_root, glb_root, gub_root) = (is_int.clone(), glb.clone(), gub.clone());
-    let threads = match opts.threads {
-        0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(16),
-        t => t,
-    };
+    let threads = crate::time::worker_threads(opts.threads, 16).max(1);
     // with a parallel tree search, node LPs must not spawn helper threads
     let node_params = LpParams { threads: if threads > 1 { 1 } else { params.threads }, ..params.clone() };
     let params = &node_params;
@@ -1010,37 +1007,41 @@ fn branch_and_bound(
         #[cfg(test)]
         trace: TLA_TRACE.with(|t| t.borrow().is_some()).then(Default::default),
     };
-    std::thread::scope(|scope| {
-        for id in 0..threads {
-            let (ctx, sh) = (&ctx, &sh);
-            scope.spawn(move || {
-                let eng = Engine::new_for_mip(ctx.data, ctx.params, LuFactor::new(), None);
-                let mut w = Worker {
-                    c: ctx,
-                    sh,
-                    id,
-                    eng,
-                    cur: std::sync::Arc::new(ctx.data.clone()),
-                    active: Default::default(),
-                    slack_age: Vec::new(),
-                    dive_iterations: 0,
-                    rins_interval: 200,
-                    local_nodes: 0,
-                    trail: Trail::default(),
-                    ix: PropIndex::default(),
-                    sep_round: 0,
-                    sep_time: 0.0,
-                    cut_skipped: 0,
-                    lb0: vec![0.0; ctx.n],
-                    ub0: vec![0.0; ctx.n],
-                    plb: vec![0.0; ctx.n],
-                    pub_: vec![0.0; ctx.n],
-                    sb_trail: Trail::default(),
-                };
-                w.run();
-            });
-        }
-    });
+    let run_worker = |id: usize| {
+        let eng = Engine::new_for_mip(ctx.data, ctx.params, LuFactor::new(), None);
+        let mut w = Worker {
+            c: &ctx,
+            sh: &sh,
+            id,
+            eng,
+            cur: std::sync::Arc::new(ctx.data.clone()),
+            active: Default::default(),
+            slack_age: Vec::new(),
+            dive_iterations: 0,
+            rins_interval: 200,
+            local_nodes: 0,
+            trail: Trail::default(),
+            ix: PropIndex::default(),
+            sep_round: 0,
+            sep_time: 0.0,
+            cut_skipped: 0,
+            lb0: vec![0.0; ctx.n],
+            ub0: vec![0.0; ctx.n],
+            plb: vec![0.0; ctx.n],
+            pub_: vec![0.0; ctx.n],
+            sb_trail: Trail::default(),
+        };
+        w.run();
+    };
+    if threads <= 1 {
+        run_worker(0);
+    } else {
+        std::thread::scope(|scope| {
+            for id in 0..threads {
+                scope.spawn(move || run_worker(id));
+            }
+        });
+    }
 
     #[cfg(test)]
     if let Some(r) = &sh.learned {

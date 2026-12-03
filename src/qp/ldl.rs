@@ -453,7 +453,7 @@ fn gemm_nt_sub(
         }
         return;
     }
-    let par = if nt > 1 && work >= 1_000_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
+    let par = crate::time::faer_par(nt, work, 1_000_000);
     let lhs = faer::MatRef::from_column_major_slice(&a[..lda * k], lda, k).subrows(ar, m);
     let rhs = faer::MatRef::from_column_major_slice(&b[..ldb * k], ldb, k).subrows(0, n).transpose();
     let dst = faer::MatMut::from_column_major_slice_mut(&mut c[..ldc * n], ldc, n).subrows_mut(cr, m);
@@ -560,7 +560,7 @@ fn factor_block_ldl(
             let (top, bot) = panel.split_at_row_mut(c1);
             let l_top = top.as_ref().subrows(c0, w);
             let flops = (mb as u64).saturating_mul(w as u64).saturating_mul(w as u64);
-            let par = if nt > 1 && flops >= 1_000_000 { faer::Par::rayon(nt) } else { faer::Par::Seq };
+            let par = crate::time::faer_par(nt, flops, 1_000_000);
             faer::linalg::triangular_solve::solve_unit_lower_triangular_in_place(l_top, bot.transpose_mut(), par);
             for c in c0..c1 {
                 let inv_d = 1.0 / d[c];

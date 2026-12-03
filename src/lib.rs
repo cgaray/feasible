@@ -273,6 +273,95 @@ mod simd;
 mod solution;
 mod solve;
 
+/// Platform-portable monotonic time and parallelism helpers.
+///
+/// On native targets `Instant` is a zero-cost re-export of `std::time::Instant`.
+/// On `wasm32` targets `std::time::Instant::now()` panics at runtime, so we
+/// provide a zero-panic stub backed by `Duration::ZERO` and force
+/// single-threaded execution (`faer::Par::Seq`, 1 worker).
+pub(crate) mod time {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) use std::time::Instant;
+
+    #[cfg(target_family = "wasm")]
+    mod wasm_instant {
+        use std::ops::{Add, Sub};
+        use std::time::Duration;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub(crate) struct Instant(Duration);
+
+        #[allow(dead_code)]
+        impl Instant {
+            pub(crate) fn now() -> Self {
+                Instant(Duration::ZERO)
+            }
+
+            pub(crate) fn elapsed(&self) -> Duration {
+                Duration::ZERO
+            }
+
+            pub(crate) fn duration_since(&self, earlier: Instant) -> Duration {
+                self.0.saturating_sub(earlier.0)
+            }
+
+            pub(crate) fn saturating_duration_since(&self, earlier: Instant) -> Duration {
+                self.0.saturating_sub(earlier.0)
+            }
+
+            pub(crate) fn checked_add(&self, duration: Duration) -> Option<Instant> {
+                self.0.checked_add(duration).map(Instant)
+            }
+        }
+
+        impl Add<Duration> for Instant {
+            type Output = Instant;
+            fn add(self, rhs: Duration) -> Instant {
+                Instant(self.0.saturating_add(rhs))
+            }
+        }
+
+        impl Sub<Instant> for Instant {
+            type Output = Duration;
+            fn sub(self, rhs: Instant) -> Duration {
+                self.0.saturating_sub(rhs.0)
+            }
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) use wasm_instant::Instant;
+
+    #[inline]
+    pub(crate) fn worker_threads(requested: usize, max_auto: usize) -> usize {
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (requested, max_auto);
+            1
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            match requested {
+                0 => std::thread::available_parallelism().map_or(1, |p| p.get()).min(max_auto),
+                t => t,
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn faer_par(nt: usize, work: u64, threshold: u64) -> faer::Par {
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (nt, work, threshold);
+            faer::Par::Seq
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if nt > 1 && work >= threshold { faer::Par::rayon(nt) } else { faer::Par::Seq }
+        }
+    }
+}
+
 pub use error::Error;
 #[cfg(feature = "exact")]
 #[cfg_attr(docsrs, doc(cfg(feature = "exact")))]

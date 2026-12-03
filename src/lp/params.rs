@@ -1,6 +1,6 @@
 //! Shared internal LP solver parameters, status, result, and basis helpers.
 
-use std::time::Instant;
+use crate::time::Instant;
 
 use crate::solution::{BasisStatus as VarStatus, Method};
 

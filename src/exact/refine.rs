@@ -160,7 +160,7 @@ impl Refiner<'_> {
         let mut exact_pivots = 0usize;
         loop {
             self.stats.refinement_rounds += 1;
-            let t = std::time::Instant::now();
+            let t = crate::time::Instant::now();
             let kernel = Kernel::new(self.ex, &mut stat);
             self.stats.exact_time += t.elapsed();
             let ker = match kernel {
@@ -198,7 +198,7 @@ impl Refiner<'_> {
                     continue;
                 }
             };
-            let t = std::time::Instant::now();
+            let t = crate::time::Instant::now();
             let shift_ref = shift.as_ref().map(|(c, d): &(Vec<Dy>, BigInt)| (&c[..], d));
             let mut pt = ker.basic_solution(self.ex, &stat, shift_ref).map_err(Error::Numerical)?;
             self.stats.exact_time += t.elapsed();
@@ -222,7 +222,7 @@ impl Refiner<'_> {
                 continue;
             }
             if pv == 0.0 && dv == 0.0 {
-                let t = std::time::Instant::now();
+                let t = crate::time::Instant::now();
                 let ok = verify::optimal(self.ex, &pt.x, &pt.xden, &pt.d[..m], &pt.dden);
                 self.stats.exact_time += t.elapsed();
                 if !ok {
@@ -265,7 +265,7 @@ impl Refiner<'_> {
                     }
                     shift = Some((cost, pt.dden.clone()));
                 }
-                let t = std::time::Instant::now();
+                let t = crate::time::Instant::now();
                 let step = exact_pivot(self.ex, &mut stat, &ker, &pt).map_err(Error::Numerical)?;
                 self.stats.exact_time += t.elapsed();
                 match step {

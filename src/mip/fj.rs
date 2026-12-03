@@ -6,7 +6,7 @@
 //! weighted violation of its rows given all other variables; when no move
 //! improves, the weights of the violated rows are increased.
 
-use std::time::Instant;
+use crate::time::Instant;
 
 use crate::problem::Problem;
 
