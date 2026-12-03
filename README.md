@@ -59,6 +59,7 @@ LP, MIP, QP/MIQP, warm-start, and IIS examples.
 ## Command line
 
 ```
+brew install cgaray/tap/feasible           # macOS / Linux (Homebrew)
 cargo install feasible                     # or download a binary from the GitHub releases
 feasible model.mps.gz --time-limit 60      # live progress table; Ctrl-C keeps the best solution
 feasible model.lp --output model.sol       # write the solution
