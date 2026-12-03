@@ -142,3 +142,23 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+      - name: Update Homebrew tap (optional, requires HOMEBREW_TAP_TOKEN)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping automatic cgaray/homebrew-tap update"
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/cgaray/homebrew-tap.git" tap
+          cp dist/feasible.rb tap/Formula/feasible.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/feasible.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula already up to date"
+            exit 0
+          fi
+          git commit -m "Update feasible to ${GITHUB_REF_NAME}"
+          git push origin main
