@@ -68,7 +68,7 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
     let unsupported = m == 0
         || n == 0
         || nnz == 0
-        || (0..m + n).any(|k| lb[k] > ub[k] || lb[k] == f64::INFINITY || ub[k] == f64::NEG_INFINITY)
+        || (0..m + n).any(|k| !(lb[k] <= ub[k]) || lb[k] == f64::INFINITY || ub[k] == f64::NEG_INFINITY)
         || data.c[..m].iter().any(|&c| c != 0.0);
     if unsupported {
         return simplex(data, params, col_bounds, None, 0);
@@ -136,19 +136,9 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
                 iterations: iters,
             });
         }
-        pdhg::Status::PrimalInfeasible => {
-            return Ok(LpResult {
-                status: LpStatus::Infeasible,
-                obj: f64::NAN,
-                x: vec![0.0; m + n],
-                d: vec![0.0; m + n],
-                stat: slack_basis(m, &lb, &ub),
-                iterations: iters,
-            });
-        }
-        pdhg::Status::DualInfeasible => {
-            // Dual infeasibility alone does not distinguish Unbounded from
-            // Primal-and-Dual Infeasible; confirm with simplex.
+        pdhg::Status::PrimalInfeasible | pdhg::Status::DualInfeasible => {
+            // Confirm infeasibility / unboundedness with simplex so every
+            // reported certificate is verified.
             return simplex(data, params, col_bounds, None, iters);
         }
         pdhg::Status::Optimal | pdhg::Status::IterationLimit => {}

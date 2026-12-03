@@ -407,3 +407,37 @@ fn set_objective_clears_quadratic_terms() {
     let sol = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
     assert!((sol.objective() - (-10.0)).abs() < 1e-7);
 }
+
+#[test]
+fn pdlp_large_rhs_and_adjacent_ipm_bounds_do_not_panic() {
+    // PDLP must not overflow `bnorm` to +Inf and panic in `f64::clamp`.
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0.., 1.0);
+    m.add_constr(x, 1e155..);
+    let sol = m.solve(&Options::default().method(feasible::Method::Pdlp).presolve(false)).unwrap().into_optimal().unwrap();
+    assert!((sol[x] - 1e155).abs() <= 1e148);
+
+    // Barrier IPM must handle adjacent f64 bounds [1.0, 1.0.next_up()] cleanly without 0/0 NaN.
+    let mut adj = Model::new(Sense::Minimize);
+    let a = adj.add_var(1.0..=1.0f64.next_up(), 1.0);
+    let b = adj.add_var(0.0..=5.0, 2.0);
+    adj.add_constr(a + b, 2.0..);
+    let sol_adj =
+        adj.solve(&Options::default().method(feasible::Method::Barrier).presolve(false)).unwrap().into_optimal().unwrap();
+    assert!((sol_adj.objective() - 3.0).abs() < 1e-7);
+}
+
+#[test]
+fn mip_unbounded_or_infeasible_with_implied_int_and_cutoff() {
+    // 1. Implied integer on unbounded MIP must not infinitely recurse.
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_int_var(0.0.., -1.0);
+    let y = m.add_var(0.0.., -1.0);
+    m.add_constr(x - y, 0.0..=0.0);
+    assert!(matches!(m.solve(&Options::default().presolve(false)).unwrap(), Outcome::Unbounded));
+
+    // 2. Unbounded MIP with objective_cutoff must still return Unbounded (not Infeasible).
+    let mut u = Model::new(Sense::Minimize);
+    let _z = u.add_int_var(0.0.., -1.0);
+    assert!(matches!(u.solve(&Options::default().presolve(false).objective_cutoff(-1.0)).unwrap(), Outcome::Unbounded));
+}

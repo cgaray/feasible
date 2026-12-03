@@ -321,9 +321,11 @@ pub(crate) fn run(
     for j in 0..n {
         x[j] = match (has_l[j], has_u[j]) {
             (true, true) => {
-                let mid = 0.5 * (p.lb[j] + p.ub[j]);
-                let span = 0.25 * (p.ub[j] - p.lb[j]);
-                x[j].clamp(p.lb[j] + span, p.ub[j] - span).clamp(mid - span, mid + span)
+                let mid = 0.5 * p.lb[j] + 0.5 * p.ub[j];
+                let span = 0.25 * p.ub[j] - 0.25 * p.lb[j];
+                let lo = (p.lb[j] + span).min(mid);
+                let hi = (p.ub[j] - span).max(mid);
+                x[j].clamp(lo, hi)
             }
             (true, false) => x[j].max(p.lb[j] + dx_shift),
             (false, true) => x[j].min(p.ub[j] - dx_shift),
@@ -491,7 +493,7 @@ pub(crate) fn run(
         };
 
         if it >= 5 {
-            if x_norm > 1e9 && p_rel < 1e-4 && pobj < -1e8 * (1.0 + c_norm) {
+            if x_norm > 1e9 * (1.0 + b_norm) && p_rel < 1e-4 && pobj < -1e8 * (1.0 + c_norm) * (1.0 + b_norm) {
                 return QpResult { status: QpStatus::Unbounded, x, y, iterations: it as u64 };
             }
             if p_res > 1e-6 * (1.0 + b_norm) && is_farkas_infeasible(&y, &zl, &zu, &aty) {

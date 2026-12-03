@@ -148,17 +148,22 @@ impl Prob {
         let mut ucs: Vec<f64> = (0..m).map(|i| uc[i] * r[i]).collect();
         let mut ls: Vec<f64> = (0..n).map(|j| l[j] / s[j]).collect();
         let mut us: Vec<f64> = (0..n).map(|j| u[j] / s[j]).collect();
-        let cnorm = cc.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let bnorm = (0..m)
-            .map(|i| {
-                let a = if lcs[i].is_finite() { lcs[i].abs() } else { 0.0 };
-                let b = if ucs[i].is_finite() { ucs[i].abs() } else { 0.0 };
-                a.max(b).powi(2)
-            })
-            .sum::<f64>()
-            .sqrt();
-        let cs = cnorm + 1.0;
-        let bs = bnorm + 1.0;
+        fn scaled_l2(vals: impl Iterator<Item = f64> + Clone) -> f64 {
+            let max_v = vals.clone().fold(0.0f64, |acc, v| acc.max(v.abs()));
+            if max_v == 0.0 || !max_v.is_finite() {
+                return max_v;
+            }
+            let sum_sq: f64 = vals.map(|v| (v / max_v).powi(2)).sum();
+            max_v * sum_sq.sqrt()
+        }
+        let cnorm = scaled_l2(cc.iter().copied());
+        let bnorm = scaled_l2((0..m).map(|i| {
+            let a = if lcs[i].is_finite() { lcs[i].abs() } else { 0.0 };
+            let b = if ucs[i].is_finite() { ucs[i].abs() } else { 0.0 };
+            a.max(b)
+        }));
+        let cs = if cnorm.is_finite() { cnorm + 1.0 } else { 1.0 };
+        let bs = if bnorm.is_finite() { bnorm + 1.0 } else { 1.0 };
         for v in cc.iter_mut() {
             *v /= cs;
         }

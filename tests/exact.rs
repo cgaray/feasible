@@ -577,6 +577,22 @@ fn exact_basis_matches_reported_statuses() {
     }
 }
 
+#[test]
+fn dixon_handles_basis_divisible_by_initial_primes() {
+    // Diagonal entries equal to the first three 31-bit Dixon primes (all exact f64):
+    // must fall back to additional primes rather than failing with repeated singular bases.
+    let mut m = Model::new(Sense::Minimize);
+    let primes = [2_147_483_647.0, 2_147_483_629.0, 2_147_483_587.0];
+    let vars: Vec<_> = primes.iter().map(|_| m.add_var(0.0.., 1.0)).collect();
+    for (&p, &v) in primes.iter().zip(&vars) {
+        m.add_constr(p * v, p..=p);
+    }
+    let ExactOutcome::Optimal(sol) = solve_checked(&m) else {
+        panic!("expected exact optimal solution");
+    };
+    assert_eq!(sol.objective(), &BigRational::from_integer(3.into()));
+}
+
 /// Independent checks on MPS files: `EXACT_MPS="a.mps b.mps" (or
 /// EXACT_MPS=@list.txt) cargo test
 /// --release --features exact --test exact mps_files -- --ignored`.

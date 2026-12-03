@@ -1393,9 +1393,15 @@ fn unbounded_or_infeasible(
     start: Instant,
     solve_sub: SubSolver<'_>,
 ) -> Result<Outcome, Error> {
+    let mut feas_model = model.clone();
+    feas_model.obj_offset = 0.0;
+    for col in &mut feas_model.cols {
+        col.obj = 0.0;
+    }
     let mut feas = data.clone();
     feas.c.fill(0.0);
-    Ok(match solve(model, &feas, opts, params, start, solve_sub)? {
+    let feas_opts = Options { objective_cutoff: None, mip_start: None, ..opts.clone() };
+    Ok(match solve(&feas_model, &feas, &feas_opts, params, start, solve_sub)? {
         Outcome::Optimal(_) => Outcome::Unbounded,
         Outcome::Infeasible => Outcome::Infeasible,
         Outcome::Unbounded => unreachable!("zero objective cannot be unbounded"),

@@ -1196,12 +1196,14 @@ impl LuFactor {
         let d_old = self.diag[t];
         let expect = alpha_p * d_old;
         let scale = d_new.abs().max(expect.abs());
-        let err = if scale <= self.params.pivot_tol * d_old.abs().max(1.0) || d_new == 0.0 {
-            Some(UpdateError::ZeroPivot)
-        } else {
-            let rel_err = (d_new - expect).abs() / scale;
-            (rel_err > self.params.update_tol).then_some(UpdateError::Unstable { rel_err })
-        };
+        let err =
+            if !d_new.is_finite() || !expect.is_finite() || scale <= self.params.pivot_tol * d_old.abs().max(1.0) || d_new == 0.0
+            {
+                Some(UpdateError::ZeroPivot)
+            } else {
+                let rel_err = (d_new - expect).abs() / scale;
+                (!(rel_err <= self.params.update_tol)).then_some(UpdateError::Unstable { rel_err })
+            };
         if let Some(e) = err {
             self.r.idx.truncate(r_mark);
             self.r.val.truncate(r_mark);

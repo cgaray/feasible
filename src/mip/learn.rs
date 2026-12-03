@@ -859,11 +859,10 @@ impl<'a> Worker<'a> {
         });
         #[cfg(test)]
         self.record(Learned::Lin(idx.clone(), val.clone(), f64::NEG_INFINITY, rhs, self.cutoff()));
-        self.sh
-            .conflicts
-            .write()
-            .unwrap()
-            .push(std::sync::Arc::new(Conflict { idx, val, lo: f64::NEG_INFINITY, hi: rhs }), MAX_CONFLICTS);
+        let mut c = self.sh.conflicts.write().unwrap();
+        c.push(std::sync::Arc::new(Conflict { idx, val, lo: f64::NEG_INFINITY, hi: rhs }), MAX_CONFLICTS);
+        self.sh.conflicts_end.store(c.end(), AO::Release);
+        drop(c);
         self.ev(kind);
     }
 
@@ -954,8 +953,10 @@ impl<'a> Worker<'a> {
 
     /// Lower bound (internal) over the open and the in-process nodes.
     pub(super) fn global_bound(&self) -> f64 {
-        let open = self.sh.pool.lock().unwrap().min_bound();
-        let held = self.sh.held.iter().map(|h| f64::from_bits(h.load(AO::Relaxed))).fold(f64::INFINITY, f64::min);
+        let pool = self.sh.pool.lock().unwrap();
+        let open = pool.min_bound();
+        let held = self.sh.held.iter().map(|h| f64::from_bits(h.load(AO::Acquire))).fold(f64::INFINITY, f64::min);
+        drop(pool);
         open.min(held).min(self.z_inc())
     }
 

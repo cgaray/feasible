@@ -501,15 +501,16 @@ pub(crate) fn is_psd(n: usize, quad: &[(usize, usize, f64)], sign: f64) -> bool 
         return true;
     }
     let mut qmax = 0.0f64;
-    for &(i, j, q) in quad {
-        let v = sign * q;
-        qmax = qmax.max(v.abs());
-        if i == j && v < -1e-9 * (1.0 + qmax) {
-            return false;
-        }
+    for &(_, _, q) in quad {
+        qmax = qmax.max((sign * q).abs());
     }
     if qmax == 0.0 {
         return true;
+    }
+    for &(i, j, q) in quad {
+        if i == j && sign * q < -1e-9 * qmax {
+            return false;
+        }
     }
     let mut col_id = vec![NONE; n];
     let mut nq = 0usize;
@@ -545,14 +546,14 @@ pub(crate) fn is_psd(n: usize, quad: &[(usize, usize, f64)], sign: f64) -> bool 
         return false;
     };
     ldl.clear_values();
-    let shift = 1e-10 * qmax.max(1.0);
+    let shift = 1e-10 * qmax;
     for (idx, &v) in vals.iter().enumerate() {
         ldl.add_at(map[idx], v);
     }
     for k in 0..nq {
         ldl.add_diag(k, shift);
     }
-    ldl.factorize_strict(1e-8 * qmax.max(1.0)).is_ok()
+    ldl.factorize_strict(1e-8 * qmax).is_ok()
 }
 
 #[cfg(test)]

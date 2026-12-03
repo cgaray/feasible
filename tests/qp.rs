@@ -862,3 +862,48 @@ fn perspective_miqp_agrees_with_bnb_and_scales_to_200_assets() {
         "expected Limit::Interrupted, got {res:?}"
     );
 }
+
+#[test]
+fn qp_and_miqp_invariant_counterexamples() {
+    // 1. Indicator detection must not mistake `2e-12 x - 10 z <= 1e-12` for `z = 0 => x <= 0`.
+    //    True optimum: (x, z) = (0.5, 0), obj = -4.75.
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0..=10.0, -10.0);
+    let z = m.add_bin_var(100.0);
+    m.add_quad_term(x, x, 1.0);
+    m.add_constr(2e-12 * x - 10.0 * z, ..=1e-12);
+    m.add_constr(x - 10.0 * z, ..=0.5);
+    let sol = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    assert!((sol.objective() - (-4.75)).abs() < 1e-4, "expected -4.75, got {}", sol.objective());
+
+    // 2. Infeasible MIQP whose continuous QP relaxation is unbounded must return Infeasible.
+    let mut inf_miqp = Model::new(Sense::Minimize);
+    let x0 = inf_miqp.add_var(0.0.., -1.0);
+    let x1 = inf_miqp.add_bin_var(0.0);
+    inf_miqp.add_quad_term(x1, x1, 0.5);
+    inf_miqp.add_constr(2.0 * x1, 1.0..=1.0);
+    let _ = x0;
+    assert!(matches!(inf_miqp.solve(&Options::default()).unwrap(), Outcome::Infeasible));
+
+    // 3. Small-scale strictly negative-definite QP Q = [-1e-9] must be rejected as non-convex.
+    let mut nc = Model::new(Sense::Minimize);
+    let u = nc.add_var(0.0..=10.0, 0.0);
+    nc.add_hessian_entry(u, u, -1e-9);
+    assert!(matches!(nc.solve(&Options::default()), Err(feasible::Error::Unsupported(_))));
+
+    // 4. Large finite variable bounds [-1e308, 1e308] must not panic in QP IPM.
+    let mut big_b = Model::new(Sense::Minimize);
+    let w = big_b.add_var(-1e308..=1e308, -2.0);
+    big_b.add_quad_term(w, w, 1.0);
+    big_b.add_constr(w, ..=5.0);
+    let _ = big_b.solve(&Options::default());
+
+    // 5. Large-norm bounded QP must not falsely report Unbounded.
+    let mut big_rhs = Model::new(Sense::Minimize);
+    let xb = big_rhs.add_var(0.0.., -1.0);
+    let sb = big_rhs.add_var(0.0.., 0.0);
+    big_rhs.add_quad_term(xb, xb, 0.5e-20);
+    big_rhs.add_constr(xb + sb, 1e11..=1e11);
+    let out_rhs = big_rhs.solve(&Options::default()).unwrap();
+    assert!(!matches!(out_rhs, Outcome::Unbounded), "bounded QP falsely reported Unbounded");
+}

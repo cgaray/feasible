@@ -388,7 +388,22 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
 
     let root_sol = match root_out {
         Outcome::Infeasible => return Ok(Outcome::Infeasible),
-        Outcome::Unbounded => return Ok(Outcome::Unbounded),
+        Outcome::Unbounded => {
+            // An unbounded continuous QP relaxation does not prove MIQP
+            // unboundedness if no integer-feasible point exists.
+            let mut feas = prob.clone();
+            feas.quad.clear();
+            feas.obj_offset = 0.0;
+            for c in &mut feas.cols {
+                c.obj = 0.0;
+            }
+            let feas_opts = Options { objective_cutoff: None, mip_start: None, time_limit: remaining(), ..opts.clone() };
+            return match mip_solver(&feas, &feas_opts)? {
+                Outcome::Infeasible => Ok(Outcome::Infeasible),
+                Outcome::Stopped { limit, .. } => Ok(Outcome::Stopped { limit, best: None }),
+                Outcome::Optimal(_) | Outcome::Unbounded => Ok(Outcome::Unbounded),
+            };
+        }
         Outcome::Stopped { limit, .. } => {
             let best = best_x.map(|x| build_solution(prob, x, total_iters, nodes_done, start, f64::NEG_INFINITY, sign));
             return Ok(Outcome::Stopped { limit, best });
@@ -848,7 +863,7 @@ fn add_oa_cut(master: &mut Problem, n: usize, quad: &[(usize, usize, f64)], eta_
     let row_idx = master.rows.len();
     master.rows.push(Row { lb: f64::NEG_INFINITY, ub: quad_val });
     for (j, &g) in qx.iter().enumerate() {
-        if g.abs() > 1e-12 {
+        if g != 0.0 {
             master.cols[j].coefs.push((row_idx, g));
         }
     }
@@ -914,7 +929,7 @@ fn detect_binary_indicators(prob: &Problem, rows: &RowView, root_lb: &[f64], roo
             if x == z || !is_bin(z) || ax.abs() <= 1e-12 {
                 continue;
             }
-            if r.ub.is_finite() && r.ub.abs() <= 1e-12 {
+            if r.ub.is_finite() && r.ub.abs() <= 1e-12 * ax.abs() {
                 // z = 0 => ax * x <= 0
                 if ax > 0.0 {
                     ub_zero[x].push(z);
@@ -922,7 +937,7 @@ fn detect_binary_indicators(prob: &Problem, rows: &RowView, root_lb: &[f64], roo
                     lb_zero[x].push(z);
                 }
             }
-            if r.lb.is_finite() && r.lb.abs() <= 1e-12 {
+            if r.lb.is_finite() && r.lb.abs() <= 1e-12 * ax.abs() {
                 // z = 0 => ax * x >= 0
                 if ax > 0.0 {
                     lb_zero[x].push(z);
@@ -1013,7 +1028,7 @@ fn try_outer_approximation(
     //    dominant (hence guaranteed PSD by Gershgorin's circle theorem).
     // 3. General non-diagonal `Q`: monolithic epigraph on `R = sign * Q`.
     let indicators = detect_binary_indicators(prob, rows, root_lb, root_ub);
-    let fixed: Vec<bool> = (0..n).map(|j| root_lb[j].is_finite() && (root_ub[j] - root_lb[j]).abs() <= 1e-12).collect();
+    let fixed: Vec<bool> = (0..n).map(|j| root_lb[j].is_finite() && root_lb[j] == root_ub[j]).collect();
     let mut fixed_const = 0.0;
     let mut fixed_lin = vec![0.0; n];
     let mut active_quad: Vec<(usize, usize, f64)> = Vec::with_capacity(prob.quad.len());
@@ -1053,7 +1068,7 @@ fn try_outer_approximation(
             (Vec::new(), active_quad)
         }
     } else {
-        let diag_dom = (0..n).all(|i| fixed[i] || diag[i] >= off_abs[i] - 1e-12 * (1.0 + diag[i].abs()));
+        let diag_dom = (0..n).all(|i| fixed[i] || diag[i] >= off_abs[i]);
         if diag_dom {
             let mut extracted = Vec::new();
             let mut rem_diag = diag.clone();
@@ -1069,7 +1084,7 @@ fn try_outer_approximation(
             if !extracted.is_empty() {
                 let mut rq = Vec::new();
                 for (j, &rj) in rem_diag.iter().enumerate() {
-                    if !fixed[j] && rj > 1e-15 {
+                    if !fixed[j] && (rj > 1e-15 || (off_abs[j] > 0.0 && rj > 0.0)) {
                         rq.push((j, j, rj));
                     }
                 }
@@ -1386,10 +1401,22 @@ fn try_outer_approximation(
             // fall back cleanly to QP branch-and-bound.
             Ok(None)
         }
-        Outcome::Infeasible => match best_x.take() {
-            Some(x) => Ok(Some(Outcome::Optimal(build_solution(prob, x, *total_iters, *nodes_done, start, *best_inc_min, sign)))),
-            None => Ok(Some(Outcome::Infeasible)),
-        },
+        Outcome::Infeasible => {
+            if master_opts.objective_cutoff.is_some() {
+                match best_x.take() {
+                    Some(x) => {
+                        Ok(Some(Outcome::Optimal(build_solution(prob, x, *total_iters, *nodes_done, start, *best_inc_min, sign))))
+                    }
+                    None => Ok(Some(Outcome::Infeasible)),
+                }
+            } else if best_x.is_some() {
+                // Unexpected infeasibility of the master when a feasible incumbent exists:
+                // fall back to QP branch-and-bound rather than falsely certifying 0% gap.
+                Ok(None)
+            } else {
+                Ok(Some(Outcome::Infeasible))
+            }
+        }
         Outcome::Optimal(msol) => {
             *total_iters += msol.stats.iterations;
             *nodes_done += msol.stats.nodes.max(1);

@@ -18,8 +18,55 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use super::modp::{LuModP, LuOutcome, factor};
 
-/// Primes below `2^31` (products of two residues fit in `u64`).
+/// Initial primes below `2^31` (products of two residues fit in `u64`).
 pub(crate) const PRIMES: [u64; 3] = [2147483647, 2147483629, 2147483587];
+
+/// Deterministic Miller–Rabin primality test (exact for all `n < 4_759_123_141`,
+/// covering every `n < 2^31`).
+fn is_prime_u31(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    for p in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+        if n == p {
+            return true;
+        }
+        if n.is_multiple_of(p) {
+            return false;
+        }
+    }
+    let d = (n - 1) >> (n - 1).trailing_zeros();
+    let s = (n - 1).trailing_zeros();
+    let pow_mod = |mut base: u64, mut exp: u64| -> u64 {
+        let mut acc = 1u128;
+        let m = n as u128;
+        while exp > 0 {
+            if exp & 1 == 1 {
+                acc = (acc * base as u128) % m;
+            }
+            base = ((base as u128 * base as u128) % m) as u64;
+            exp >>= 1;
+        }
+        acc as u64
+    };
+    'witness: for a in [2u64, 7, 61] {
+        if a >= n {
+            continue;
+        }
+        let mut x = pow_mod(a, d);
+        if x == 1 || x == n - 1 {
+            continue;
+        }
+        for _ in 1..s {
+            x = ((x as u128 * x as u128) % n as u128) as u64;
+            if x == n - 1 {
+                continue 'witness;
+            }
+        }
+        return false;
+    }
+    true
+}
 
 #[derive(Debug, Clone)]
 enum Ent {
@@ -221,6 +268,21 @@ pub(crate) fn factorize(mat: IntMat) -> FactorOutcome {
             LuOutcome::Ok(lu) => return FactorOutcome::Ok(Factored { mat, lu }),
             LuOutcome::Singular { rows, cols } => last = Some((rows, cols)),
         }
+    }
+    // Try additional descending 31-bit primes so an unlucky product of `PRIMES`
+    // (up to 11 primes, >340 bits) never causes false singularity.
+    let extra = 8usize;
+    let mut cand = *PRIMES.last().unwrap() - 2;
+    let mut tried = 0;
+    while tried < extra && cand > 3 {
+        if is_prime_u31(cand) {
+            tried += 1;
+            match factor(mat.k, &mat.mod_p(cand), cand) {
+                LuOutcome::Ok(lu) => return FactorOutcome::Ok(Factored { mat, lu }),
+                LuOutcome::Singular { rows, cols } => last = Some((rows, cols)),
+            }
+        }
+        cand -= 2;
     }
     let (rows, cols) = last.unwrap();
     FactorOutcome::Singular { rows, cols }
