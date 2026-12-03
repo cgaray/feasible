@@ -5,6 +5,7 @@
 [![crates.io](https://img.shields.io/crates/v/feasible.svg)](https://crates.io/crates/feasible)
 [![docs.rs](https://docs.rs/feasible/badge.svg)](https://docs.rs/feasible)
 [![Release](https://img.shields.io/github/v/release/cgaray/feasible)](https://github.com/cgaray/feasible/releases)
+[![Playground](https://img.shields.io/badge/playground-try%20in%20browser-2ea44f.svg)](https://cgaray.github.io/feasible/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
 
@@ -21,7 +22,8 @@ MIT OR Apache-2.0.
   constraints (`feasible iis`), and MIP results with a VIPR certificate that an
   independent checker verifies in exact arithmetic (`--certificate`; 12 of
   the 19 solved small-set MIPLIB instances certify within 30 minutes).
-- **Easy to drive**: a Rust API with progress callbacks and interrupts, a
+- **Easy to drive**: a [live browser playground](https://cgaray.github.io/feasible/)
+  (pure-Rust WebAssembly), a Rust API with progress callbacks and interrupts, a
   command line with a live progress table, a built-in **MCP server**
   (`feasible mcp`) for AI agents, native [Python bindings](python/README.md),
   and [PuLP](integrations/pulp).

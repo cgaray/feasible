@@ -18,6 +18,7 @@ exclude = [
     "/.githooks",
     "/fuzz",
     "/integrations",
+    "/playground",
     "/python",
     "/specs",
     "/target-dev",

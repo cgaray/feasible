@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>feasible playground — LP, QP, MIP &amp; MIQP solver in WebAssembly</title>
+  <meta name="description" content="Interactive browser playground for feasible, a fast pure-Rust LP, QP, MIP, MIQP, IIS, and exact rational solver compiled to WebAssembly." />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">feasible</span>
+      <span id="version-pill" class="pill">loading wasm…</span>
+      <span class="subtitle">Pure-Rust LP · QP · MIP · MIQP solver running locally in WebAssembly</span>
+    </div>
+    <nav class="links">
+      <a href="https://github.com/cgaray/feasible" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://docs.rs/feasible" target="_blank" rel="noopener">docs.rs</a>
+      <a href="https://crates.io/crates/feasible" target="_blank" rel="noopener">crates.io</a>
+      <a href="https://pypi.org/project/feasible/" target="_blank" rel="noopener">PyPI</a>
+      <button id="theme-toggle" class="icon-btn" title="Toggle light/dark theme" aria-label="Toggle theme">◐</button>
+    </nav>
+  </header>
+
+  <main class="workspace">
+    <section class="pane editor-pane">
+      <div class="pane-header">
+        <div class="header-group">
+          <label class="field-label" for="preset-select">Preset</label>
+          <select id="preset-select" class="select"></select>
+          <label class="field-label" for="format-select">Format</label>
+          <select id="format-select" class="select select-sm">
+            <option value="auto" selected>Auto</option>
+            <option value="lp">CPLEX LP</option>
+            <option value="mps">Free MPS</option>
+            <option value="fixed_mps">Fixed MPS</option>
+          </select>
+        </div>
+        <div class="header-group">
+          <label class="btn btn-ghost btn-sm" for="file-input" title="Load .lp, .mps, .lp.gz, or .mps.gz">Upload</label>
+          <input id="file-input" type="file" accept=".lp,.mps,.gz,.txt" hidden />
+          <button id="share-btn" class="btn btn-ghost btn-sm" title="Copy shareable link">Share</button>
+        </div>
+      </div>
+
+      <div id="drop-zone" class="editor-wrap">
+        <textarea id="model-editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="Optimization model editor"></textarea>
+        <div id="drop-overlay" class="drop-overlay">Drop an .lp, .mps, .lp.gz, or .mps.gz file</div>
+      </div>
+
+      <div class="action-bar">
+        <div class="action-buttons">
+          <button id="solve-btn" class="btn btn-primary" disabled>Solve <kbd>⌘↵</kbd></button>
+          <button id="iis-btn" class="btn" disabled>Explain IIS</button>
+          <button id="exact-btn" class="btn" disabled title="Solve LP in exact arbitrary-precision rational arithmetic">Exact LP</button>
+          <button id="convert-btn" class="btn" disabled title="Convert between CPLEX LP and MPS">Convert</button>
+          <button id="stop-btn" class="btn btn-danger" hidden>Stop</button>
+        </div>
+        <div class="options-row">
+          <label class="check"><input id="opt-relax" type="checkbox" /> Relax MIP</label>
+          <label class="check"><input id="opt-presolve" type="checkbox" checked /> Presolve</label>
+          <label class="check" title="Generate an independently checkable VIPR proof for MIPs"><input id="opt-cert" type="checkbox" /> VIPR proof</label>
+          <label class="opt-inline">Method
+            <select id="opt-method" class="select select-xs">
+              <option value="auto" selected>auto</option>
+              <option value="barrier">barrier</option>
+            </select>
+          </label>
+          <label class="opt-inline">Gap
+            <input id="opt-gap" class="input-xs" type="text" value="1e-6" />
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section class="pane output-pane">
+      <div id="status-card" class="status-card status-idle">
+        <div class="status-top">
+          <span id="status-badge" class="badge">Ready</span>
+          <span id="status-objective" class="objective"></span>
+        </div>
+        <div id="status-meta" class="status-meta">Choose a preset or edit the model and click Solve.</div>
+        <div id="status-extra" class="status-extra" hidden></div>
+      </div>
+
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="solution">Solution</button>
+        <button class="tab" data-tab="duals">Duals</button>
+        <button class="tab" data-tab="iis">IIS</button>
+        <button class="tab" data-tab="info">Model Info</button>
+        <button class="tab" data-tab="artifact">VIPR / Convert</button>
+        <button class="tab" data-tab="json">JSON</button>
+      </div>
+
+      <div class="tab-panels">
+        <div id="panel-solution" class="panel active">
+          <div class="table-toolbar">
+            <input id="var-filter" class="input-sm" type="search" placeholder="Filter variables…" />
+            <label class="check"><input id="show-zeros" type="checkbox" /> Show zeros</label>
+            <span id="violations-note" class="muted"></span>
+          </div>
+          <div id="solution-content" class="scroll-area empty-state">Run a solve to inspect primal variable values.</div>
+        </div>
+
+        <div id="panel-duals" class="panel">
+          <div id="duals-content" class="scroll-area empty-state">Constraint shadow prices appear here for continuous LPs and LP relaxations.</div>
+        </div>
+
+        <div id="panel-iis" class="panel">
+          <div id="iis-content" class="scroll-area empty-state">Click <strong>Explain IIS</strong> on an infeasible model to isolate a minimal conflicting subset of constraints and bounds.</div>
+        </div>
+
+        <div id="panel-info" class="panel">
+          <div id="info-content" class="scroll-area empty-state">Model dimensions, row types, and coefficient ranges appear here.</div>
+        </div>
+
+        <div id="panel-artifact" class="panel">
+          <div class="table-toolbar">
+            <span id="artifact-title" class="muted">Converted model or VIPR certificate</span>
+            <div class="header-group">
+              <button id="artifact-load-btn" class="btn btn-ghost btn-sm" hidden>Load into Editor</button>
+              <button id="artifact-copy-btn" class="btn btn-ghost btn-sm" hidden>Copy</button>
+              <button id="artifact-dl-btn" class="btn btn-ghost btn-sm" hidden>Download</button>
+            </div>
+          </div>
+          <pre id="artifact-content" class="code-out">Use <strong>Convert</strong> (LP ↔ MPS) or enable <strong>VIPR proof</strong> before solving a MIP.</pre>
+        </div>
+
+        <div id="panel-json" class="panel">
+          <div class="table-toolbar">
+            <span class="muted">Raw response payload</span>
+            <button id="json-copy-btn" class="btn btn-ghost btn-sm">Copy JSON</button>
+          </div>
+          <pre id="json-content" class="code-out">{}</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="install-snippets">
+      <code>brew install cgaray/tap/feasible</code>
+      <code>cargo add feasible</code>
+      <code>pip install feasible</code>
+    </div>
+    <span class="privacy">100% client-side WebAssembly · Your models never leave your browser</span>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+[package]
+name = "feasible-wasm"
+version = "0.3.3"
+edition = "2024"
+rust-version = "1.88"
+description = "WebAssembly bindings for the feasible browser playground"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+feasible = { path = "../..", features = ["exact"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
