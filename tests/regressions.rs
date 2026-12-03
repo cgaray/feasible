@@ -386,3 +386,24 @@ fn root_heuristics_produce_feasible_integral_incumbent() {
         assert!(sol.value(x[i]) <= 5.0 * sol.value(y[i]) + 1e-6, "linking row {i} violated");
     }
 }
+
+#[test]
+fn crafted_quad_overflow_returns_parse_error() {
+    let lp_text = "Minimize\n obj: [ 1e308 x ^ 2 ]\nSubject To\n c1: x >= 0\nEnd\n";
+    assert!(matches!(feasible::io::lp::parse(lp_text), Err(feasible::Error::Parse { .. })));
+
+    let mps_text = "NAME Q\nROWS\n N OBJ\n G C1\nCOLUMNS\n X OBJ 0 C1 1\nRHS\n R C1 0\nQUADOBJ\n X X 1e308\n X X 1e308\nENDATA\n";
+    assert!(matches!(feasible::io::mps::parse(mps_text, feasible::io::MpsFormat::Free), Err(feasible::Error::Parse { .. })));
+}
+
+#[test]
+fn set_objective_clears_quadratic_terms() {
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0..=5.0, 0.0);
+    m.add_quad_term(x, x, 1.0);
+    assert!(m.has_quadratic());
+    m.set_objective(-2.0 * x);
+    assert!(!m.has_quadratic());
+    let sol = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    assert!((sol.objective() - (-10.0)).abs() < 1e-7);
+}

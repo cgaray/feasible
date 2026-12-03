@@ -250,7 +250,7 @@ pub(crate) fn sparse_dot_usize(vals: &[f64], idx: &[usize], v: &[f64]) -> f64 {
 // Portable 4-way unrolled fallbacks
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
+#[cfg(not(all(target_arch = "aarch64", not(miri))))]
 #[inline]
 fn dot_scalar(a: &[f64], b: &[f64]) -> f64 {
     let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
@@ -268,7 +268,7 @@ fn dot_scalar(a: &[f64], b: &[f64]) -> f64 {
     (s0 + s1) + (s2 + s3)
 }
 
-#[allow(dead_code)]
+#[cfg(not(all(target_arch = "aarch64", not(miri))))]
 #[inline]
 fn dist_sq_scalar(a: &[f64], b: &[f64]) -> f64 {
     let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
@@ -291,7 +291,7 @@ fn dist_sq_scalar(a: &[f64], b: &[f64]) -> f64 {
     (s0 + s1) + (s2 + s3)
 }
 
-#[allow(dead_code)]
+#[cfg(not(all(target_arch = "aarch64", not(miri))))]
 #[inline]
 fn axpy_scalar(y: &mut [f64], alpha: f64, x: &[f64]) {
     for (yi, &xi) in y.iter_mut().zip(x) {
@@ -299,7 +299,7 @@ fn axpy_scalar(y: &mut [f64], alpha: f64, x: &[f64]) {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(not(all(target_arch = "aarch64", not(miri))))]
 #[inline]
 fn xpay_scalar(y: &mut [f64], beta: f64, x: &[f64]) {
     for (yi, &xi) in y.iter_mut().zip(x) {
@@ -307,7 +307,7 @@ fn xpay_scalar(y: &mut [f64], beta: f64, x: &[f64]) {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(not(all(target_arch = "aarch64", not(miri))))]
 #[inline]
 fn dse_update_scalar(w: &mut [f64], col: &[f64], tau: &[f64], inv_alpha_c: f64, wp: f64) {
     let neg_two = -2.0;

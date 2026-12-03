@@ -84,7 +84,7 @@ fn compute_iis_problem(prob: &Problem, opts: &Options) -> Result<Option<Iis>, Er
         return Err(Error::Unsupported("iis does not support quadratic objectives".into()));
     }
     let start = Instant::now();
-    let deadline = opts.time_limit.map(|t| start + t);
+    let deadline = opts.time_limit.and_then(|t| start.checked_add(t));
     let all = all_members(prob);
     let mut oracle = Oracle { prob, opts, deadline, undecided: false, checks: 0 };
     if oracle.feasible(&all)? {

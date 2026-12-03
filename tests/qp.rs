@@ -806,4 +806,59 @@ fn perspective_miqp_agrees_with_bnb_and_scales_to_200_assets() {
     assert!(nd_chosen <= 6, "non-diagonal cardinality violated: {nd_chosen}");
     let nd_sum: f64 = nx.iter().map(|&xi| nd_sol[xi]).sum();
     assert!((nd_sum - 1.0).abs() < 1e-5);
+
+    // 4. Small non-diagonal diagonally-dominant MIQP: verify Gershgorin OA matches
+    //    exact brute-force enumeration over all binary choices.
+    let mut sm = Model::new(Sense::Minimize);
+    let n_sm = 6usize;
+    let sx: Vec<Var> = (0..n_sm).map(|i| sm.add_var(0.0..=0.5, -(i as f64 + 1.0) * 0.05)).collect();
+    let sz: Vec<Var> = (0..n_sm).map(|_| sm.add_bin_var(0.0)).collect();
+    for i in 0..n_sm {
+        sm.add_quad_term(sx[i], sx[i], 0.4 + 0.05 * (i as f64));
+        if i + 1 < n_sm {
+            sm.add_quad_term(sx[i], sx[i + 1], 0.06);
+        }
+        sm.add_constr(sx[i] - 0.1 * sz[i], 0.0..);
+        sm.add_constr(sx[i] - 0.5 * sz[i], ..=0.0);
+    }
+    let mut sm_bud = LinExpr::new();
+    let mut sm_card = LinExpr::new();
+    for i in 0..n_sm {
+        sm_bud.add_term(sx[i], 1.0);
+        sm_card.add_term(sz[i], 1.0);
+    }
+    sm.add_constr(sm_bud, 1.0);
+    sm.add_constr(sm_card, ..=3.0);
+    let oa_sol = sm.solve(&Options::default().mip_gap(1e-7)).unwrap().into_optimal().unwrap();
+    let mut best_bf = f64::INFINITY;
+    for mask in 0u32..(1 << n_sm) {
+        if mask.count_ones() > 3 {
+            continue;
+        }
+        let mut sub = sm.clone();
+        for (i, &zi) in sz.iter().enumerate() {
+            let v = if (mask >> i) & 1 == 1 { 1.0 } else { 0.0 };
+            sub.set_bounds(zi, v..=v);
+        }
+        if let Ok(Outcome::Optimal(s)) = sub.solve(&Options::default().relax_integrality(true)) {
+            best_bf = best_bf.min(s.objective());
+        }
+    }
+    assert!((oa_sol.objective() - best_bf).abs() < 1e-4, "OA obj {} vs brute-force {best_bf}", oa_sol.objective());
+
+    // 5. MIQP with tight objective_cutoff must not panic (returns Infeasible when no solution beats cutoff).
+    let cut_res = sm.solve(&Options::default().objective_cutoff(best_bf - 1.0)).unwrap();
+    assert!(matches!(cut_res, Outcome::Infeasible), "expected Infeasible under tight cutoff, got {cut_res:?}");
+
+    // 6. QP IPM must report Limit::Interrupted (not Limit::Time) when interrupted.
+    let intr = feasible::Interrupt::new();
+    intr.trigger();
+    let mut qm = Model::new(Sense::Minimize);
+    let qx = qm.add_var(0.0.., -1.0);
+    qm.add_quad_term(qx, qx, 1.0);
+    let res = qm.solve(&Options::default().interrupt(&intr)).unwrap();
+    assert!(
+        matches!(res, Outcome::Stopped { limit: feasible::Limit::Interrupted, .. }),
+        "expected Limit::Interrupted, got {res:?}"
+    );
 }

@@ -175,9 +175,6 @@ fn compute_obj_step(model: &Problem, is_int: &[bool]) -> f64 {
 }
 
 fn lattice_infeasible(model: &Problem) -> bool {
-    fn gcd(a: u64, b: u64) -> u64 {
-        if b == 0 { a } else { gcd(b, a % b) }
-    }
     let integral = |v: f64| v.is_finite() && v.abs() < 1e15 && v.fract() == 0.0;
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); model.rows.len()];
     for (j, col) in model.cols.iter().enumerate() {
@@ -194,7 +191,7 @@ fn lattice_infeasible(model: &Problem) -> bool {
             if !model.cols[j].integer || !integral(a) {
                 return false;
             }
-            g = gcd(g, a.abs() as u64);
+            g = gcd_u64(g, a.abs() as u64);
         }
         g > 1 && !(r.lb.abs() as u64).is_multiple_of(g)
     })

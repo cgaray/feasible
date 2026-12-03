@@ -314,7 +314,7 @@ fn try_rounding_heuristic(
 /// with branch-and-bound fallback.
 pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'_>) -> Result<Outcome, Error> {
     let start = Instant::now();
-    let deadline = opts.time_limit.map(|d| start + d);
+    let deadline = opts.time_limit.and_then(|d| start.checked_add(d));
     let remaining = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
     let sign = if prob.sense == Sense::Maximize { -1.0 } else { 1.0 };
 
@@ -1013,34 +1013,52 @@ fn try_outer_approximation(
     //    dominant (hence guaranteed PSD by Gershgorin's circle theorem).
     // 3. General non-diagonal `Q`: monolithic epigraph on `R = sign * Q`.
     let indicators = detect_binary_indicators(prob, rows, root_lb, root_ub);
+    let fixed: Vec<bool> = (0..n).map(|j| root_lb[j].is_finite() && (root_ub[j] - root_lb[j]).abs() <= 1e-12).collect();
+    let mut fixed_const = 0.0;
+    let mut fixed_lin = vec![0.0; n];
+    let mut active_quad: Vec<(usize, usize, f64)> = Vec::with_capacity(prob.quad.len());
     let mut diag = vec![0.0; n];
     let mut off_abs = vec![0.0; n];
     let mut has_off_diag = false;
     for &(i, j, qv) in &prob.quad {
         let sq = sign * qv;
+        if sq == 0.0 {
+            continue;
+        }
         if i == j {
-            diag[i] += sq;
-        } else if sq != 0.0 {
+            if fixed[i] {
+                fixed_const += 0.5 * sq * root_lb[i] * root_lb[i];
+            } else {
+                diag[i] += sq;
+                active_quad.push((i, j, sq));
+            }
+        } else if fixed[i] && fixed[j] {
+            fixed_const += sq * root_lb[i] * root_lb[j];
+        } else if fixed[i] {
+            fixed_lin[j] += sq * root_lb[i];
+        } else if fixed[j] {
+            fixed_lin[i] += sq * root_lb[j];
+        } else {
             has_off_diag = true;
             off_abs[i] += sq.abs();
             off_abs[j] += sq.abs();
+            active_quad.push((i, j, sq));
         }
     }
     let (diag_terms, rem_quad): (Vec<(usize, f64)>, Vec<(usize, usize, f64)>) = if !has_off_diag {
         let terms: Vec<(usize, f64)> = diag.iter().enumerate().filter(|&(_, &q)| q > 1e-15).map(|(j, &q)| (j, q)).collect();
-        if terms.len() >= 2 {
+        if terms.len() >= 2 || (terms.len() == 1 && indicators[terms[0].0].is_some()) {
             (terms, Vec::new())
         } else {
-            let rq: Vec<(usize, usize, f64)> = prob.quad.iter().map(|&(i, j, v)| (i, j, sign * v)).collect();
-            (Vec::new(), rq)
+            (Vec::new(), active_quad)
         }
     } else {
-        let diag_dom = (0..n).all(|i| diag[i] >= off_abs[i] - 1e-12 * (1.0 + diag[i].abs()));
+        let diag_dom = (0..n).all(|i| fixed[i] || diag[i] >= off_abs[i] - 1e-12 * (1.0 + diag[i].abs()));
         if diag_dom {
             let mut extracted = Vec::new();
             let mut rem_diag = diag.clone();
             for j in 0..n {
-                if indicators[j].is_some() {
+                if !fixed[j] && indicators[j].is_some() {
                     let dj = (diag[j] - off_abs[j]).max(0.0);
                     if dj > 1e-12 {
                         extracted.push((j, dj));
@@ -1051,23 +1069,21 @@ fn try_outer_approximation(
             if !extracted.is_empty() {
                 let mut rq = Vec::new();
                 for (j, &rj) in rem_diag.iter().enumerate() {
-                    if rj > 1e-15 {
+                    if !fixed[j] && rj > 1e-15 {
                         rq.push((j, j, rj));
                     }
                 }
-                for &(i, j, qv) in &prob.quad {
-                    if i != j && qv != 0.0 {
-                        rq.push((i, j, sign * qv));
+                for &(i, j, sq) in &active_quad {
+                    if i != j {
+                        rq.push((i, j, sq));
                     }
                 }
                 (extracted, rq)
             } else {
-                let rq: Vec<(usize, usize, f64)> = prob.quad.iter().map(|&(i, j, v)| (i, j, sign * v)).collect();
-                (Vec::new(), rq)
+                (Vec::new(), active_quad)
             }
         } else {
-            let rq: Vec<(usize, usize, f64)> = prob.quad.iter().map(|&(i, j, v)| (i, j, sign * v)).collect();
-            (Vec::new(), rq)
+            (Vec::new(), active_quad)
         }
     };
     let has_rem = !rem_quad.is_empty();
@@ -1075,10 +1091,10 @@ fn try_outer_approximation(
     // Build linear MILP master in minimization form with epigraph variable(s) `eta >= 0`.
     let mut master = prob.clone();
     master.sense = Sense::Minimize;
-    master.obj_offset = sign * prob.obj_offset;
+    master.obj_offset = sign * prob.obj_offset + fixed_const;
     master.quad.clear();
     for j in 0..n {
-        master.cols[j].obj *= sign;
+        master.cols[j].obj = master.cols[j].obj * sign + fixed_lin[j];
         master.cols[j].lb = root_lb[j];
         master.cols[j].ub = root_ub[j];
     }
@@ -1120,9 +1136,18 @@ fn try_outer_approximation(
             if x0.abs() < 1e-9 || seeded.iter().any(|&s| (s - x0).abs() <= 1e-6 * (1.0 + x0.abs())) {
                 continue;
             }
-            seeded.push(x0);
             let g = qj * x0;
             let q0 = 0.5 * qj * x0 * x0;
+            if g.abs() <= 1e-12 {
+                continue;
+            }
+            if ind.is_some() {
+                let amax = g.abs().max(q0).max(1.0);
+                if q0 < 1e-6 * amax {
+                    continue;
+                }
+            }
+            seeded.push(x0);
             let row_idx = master.rows.len();
             if let Some(z) = ind {
                 // Perspective cut: g * x_j - q0 * z - eta_t <= 0
@@ -1162,7 +1187,7 @@ fn try_outer_approximation(
 
     let lazy_cb = LazyCutCallback(Arc::new(move |x_full: &[f64], is_integer: bool| {
         if x_full.len() < n + n_eta {
-            return LazyCutResult { cuts: Vec::new(), polished: None };
+            return LazyCutResult { cuts: Vec::new(), polished: None, leaf_resolved: false };
         }
         let mut x_k = x_full[..n].to_vec();
         if is_integer {
@@ -1226,12 +1251,13 @@ fn try_outer_approximation(
                     cuts.push(build_oa_cut_ge(n, &cb_rem, &cb_lb, &cb_ub, cb_eta[n_diag], &x_k));
                 }
             }
-            return LazyCutResult { cuts, polished: None };
+            return LazyCutResult { cuts, polished: None, leaf_resolved: false };
         }
 
         let mut cuts = Vec::new();
         let mut polished = None;
         let mut x_sub_opt = None;
+        let mut leaf_resolved = !has_cont;
         if has_cont {
             let mut sub_lb = (*cb_lb).clone();
             let mut sub_ub = (*cb_ub).clone();
@@ -1240,18 +1266,26 @@ fn try_outer_approximation(
                 sub_ub[j] = x_k[j];
             }
             let rem = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-            if cb_rows.propagate(&cb_prob, &mut sub_lb, &mut sub_ub)
-                && let Ok(Outcome::Optimal(sub_sol)) =
-                    solve_qp_bounds(&cb_prob, &sub_lb, &sub_ub, false, rem, None, cb_interrupt.as_ref(), false)
-            {
-                cb_qp_iters_ref.fetch_add(sub_sol.stats.iterations, AO::Relaxed);
-                let mut x_sub = sub_sol.x;
-                for &j in cb_int.iter() {
-                    x_sub[j] = x_sub[j].round();
-                }
-                if is_mip_feasible(&cb_prob, &x_sub, cb_int_tol) {
-                    polished = Some(eval_epigraph(&x_sub));
-                    x_sub_opt = Some(x_sub);
+            if !cb_rows.propagate(&cb_prob, &mut sub_lb, &mut sub_ub) {
+                leaf_resolved = true;
+            } else {
+                match solve_qp_bounds(&cb_prob, &sub_lb, &sub_ub, false, rem, None, cb_interrupt.as_ref(), false) {
+                    Ok(Outcome::Optimal(sub_sol)) => {
+                        cb_qp_iters_ref.fetch_add(sub_sol.stats.iterations, AO::Relaxed);
+                        let mut x_sub = sub_sol.x;
+                        for &j in cb_int.iter() {
+                            x_sub[j] = x_sub[j].round();
+                        }
+                        if is_mip_feasible(&cb_prob, &x_sub, cb_int_tol) {
+                            polished = Some(eval_epigraph(&x_sub));
+                            x_sub_opt = Some(x_sub);
+                            leaf_resolved = true;
+                        }
+                    }
+                    Ok(Outcome::Infeasible) => {
+                        leaf_resolved = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1303,11 +1337,11 @@ fn try_outer_approximation(
             }
         }
 
-        if !has_cont && !cuts.is_empty() && is_mip_feasible(&cb_prob, &x_k, cb_int_tol) {
+        if !has_cont && is_mip_feasible(&cb_prob, &x_k, cb_int_tol) {
             polished = Some(eval_epigraph(&x_k));
         }
 
-        LazyCutResult { cuts, polished }
+        LazyCutResult { cuts, polished, leaf_resolved }
     }));
 
     let mut master_opts = Options {
@@ -1373,8 +1407,12 @@ fn try_outer_approximation(
                 *global_bound_min = global_bound_min.max(lb);
             }
             let bnd = (*global_bound_min).min(*best_inc_min);
-            let x_best = best_x.take().unwrap();
-            Ok(Some(Outcome::Optimal(build_solution(prob, x_best, *total_iters, *nodes_done, start, bnd, sign))))
+            match best_x.take() {
+                Some(x_best) => {
+                    Ok(Some(Outcome::Optimal(build_solution(prob, x_best, *total_iters, *nodes_done, start, bnd, sign))))
+                }
+                None => Ok(Some(Outcome::Infeasible)),
+            }
         }
         Outcome::Stopped { limit, best } => {
             if let Some(msol) = best {

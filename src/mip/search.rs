@@ -1090,7 +1090,9 @@ impl<'a> Worker<'a> {
                             let xp_int: Vec<f64> = (0..self.n).map(|j| xp[j] / self.data.col_scale[j]).collect();
                             self.accept_incumbent(&xp_int);
                         }
-                        return Ok(None);
+                        if res.leaf_resolved {
+                            return Ok(None);
+                        }
                     }
                     return Err(e);
                 };

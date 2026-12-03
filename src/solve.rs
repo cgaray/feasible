@@ -12,11 +12,12 @@ use crate::problem::{Problem, Sense};
 use crate::solution::{Basis, Error, Internal, Limit, Options, Outcome, Solution, Stats};
 
 impl Model {
-    /// Solve the model: the simplex method for LPs, branch-and-bound for MIPs.
+    /// Solve the model (LP, QP, MIP, or MIQP).
     ///
     /// Returns `Err` only on unrecoverable numerical failure; infeasibility,
     /// unboundedness and limits are reported through [`Outcome`].
     pub fn solve(&self, opts: &Options) -> Result<Outcome, Error> {
+        #[cfg(debug_assertions)]
         if opts.internal.debug_x.is_none()
             && let Some(path) = std::env::var_os("FEASIBLE_DEBUG_SOLUTION")
             && let Ok(text) = std::fs::read_to_string(path)
@@ -170,7 +171,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
             // sparsifications expose new integer-rounding, GCD, coefficient-
             // tightening, dual-fixing, and probing reductions, and vice versa.
             const MAX_OUTER_ROUNDS: usize = 3;
-            let pre_deadline = opts.time_limit.map(|t| start + t / 10);
+            let pre_deadline = opts.time_limit.and_then(|t| start.checked_add(t / 10));
             let mut cur_owned: Option<Problem> = None;
             let mut pre_stack: Vec<presolve::Presolved> = Vec::new();
             let mut mip_stats = mip_presolve::MipPresolveStats::default();
@@ -263,7 +264,13 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
             }
         }
     }
-    if opts.concurrent && is_lp && threads > 1 && opts.warm_start.is_none() && prob.num_constrs() + prob.num_vars() >= 1000 {
+    if opts.concurrent
+        && opts.method == crate::Method::Auto
+        && is_lp
+        && threads > 1
+        && opts.warm_start.is_none()
+        && prob.num_constrs() + prob.num_vars() >= 1000
+    {
         // dual simplex vs barrier + crossover on the (already presolved) model
         let mut c_opts = opts.clone();
         c_opts.presolve = false;
@@ -451,7 +458,7 @@ pub(crate) fn lp_params(opts: &Options, start: Instant) -> LpParams {
     LpParams {
         method: opts.method,
         iteration_limit: opts.iteration_limit.unwrap_or(u64::MAX),
-        deadline: opts.time_limit.map(|t| start + t),
+        deadline: opts.time_limit.and_then(|t| start.checked_add(t)),
         tol_bnd: opts.primal_tol,
         tol_dj: opts.dual_tol,
         verbose: opts.verbose,

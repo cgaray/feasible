@@ -228,6 +228,9 @@ pub(crate) struct LazyCutResult {
     /// Optional polished feasible solution in model space that satisfies all
     /// lazy constraints (e.g. from fixed-integer QP polishing).
     pub polished: Option<Vec<f64>>,
+    /// True when the callback conclusively resolved an integer leaf (either
+    /// proved it infeasible or evaluated/solved its exact completion).
+    pub leaf_resolved: bool,
 }
 
 /// Thread-safe lazy-cut callback (internal, not part of the public API).
@@ -312,6 +315,7 @@ impl Options {
     }
     /// Relative MIP gap at which to stop.
     pub fn mip_gap(mut self, gap: f64) -> Self {
+        assert!(gap >= 0.0 && gap.is_finite(), "mip_gap must be finite and non-negative");
         self.mip_gap = gap;
         self
     }
@@ -337,7 +341,11 @@ impl Options {
     }
     /// Only look for solutions better than this objective value.
     pub fn objective_cutoff(mut self, value: impl Into<Option<f64>>) -> Self {
-        self.objective_cutoff = value.into();
+        let v = value.into();
+        if let Some(c) = v {
+            assert!(c.is_finite(), "objective_cutoff must be finite");
+        }
+        self.objective_cutoff = v;
         self
     }
     /// Ignore integrality and solve the LP relaxation.
@@ -372,6 +380,9 @@ impl Options {
     }
     /// Feasibility, optimality and integrality tolerances.
     pub fn tolerances(mut self, primal: f64, dual: f64, integrality: f64) -> Self {
+        assert!(primal >= 0.0 && primal.is_finite(), "primal tolerance must be finite and non-negative");
+        assert!(dual >= 0.0 && dual.is_finite(), "dual tolerance must be finite and non-negative");
+        assert!(integrality >= 0.0 && integrality.is_finite(), "integrality tolerance must be finite and non-negative");
         self.primal_tol = primal;
         self.dual_tol = dual;
         self.int_tol = integrality;
@@ -552,14 +563,29 @@ impl Solution {
         self.activities[c.0]
     }
 
+    /// Activities of all constraints, indexed by [`Constr::index`].
+    pub fn activities(&self) -> &[f64] {
+        &self.activities
+    }
+
     /// Dual value (shadow price) of a constraint; `None` for MIP solutions.
     pub fn dual(&self, c: Constr) -> Option<f64> {
         self.duals.as_ref().map(|d| d[c.0])
     }
 
+    /// Dual values (shadow prices) of all constraints; `None` for MIP solutions.
+    pub fn duals(&self) -> Option<&[f64]> {
+        self.duals.as_deref()
+    }
+
     /// Reduced cost of a variable; `None` for MIP solutions.
     pub fn reduced_cost(&self, v: Var) -> Option<f64> {
         self.reduced_costs.as_ref().map(|d| d[v.0])
+    }
+
+    /// Reduced costs of all variables; `None` for MIP solutions.
+    pub fn reduced_costs(&self) -> Option<&[f64]> {
+        self.reduced_costs.as_deref()
     }
 
     /// Optimal basis (LP only).
