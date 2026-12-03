@@ -1,0 +1,257 @@
+.TH FEASIBLE-FORMATS 5 "2026-12-03" "feasible 0.3.2" "File Formats Manual"
+.SH NAME
+feasible\-formats \- model, solution, and output formats used by feasible
+.SH DESCRIPTION
+.BR feasible (1)
+reads and writes optimization models in CPLEX LP and MPS (free and fixed)
+formats, with transparent gzip decompression detected by magic bytes
+.RB ( "0x1f 0x8b" )
+regardless of filename.
+When reading from disk, files ending in
+.B .lp
+or
+.B .lp.gz
+(case\-insensitive) are parsed as CPLEX LP; all other files are parsed as MPS.
+When reading from standard input
+.RB ( \- ),
+MPS vs. CPLEX LP is auto\-detected unless
+.B \-\-fixed\-mps
+is passed.
+.SH CPLEX LP FORMAT
+CPLEX LP is a human\-readable algebraic format.
+Comments begin with
+.B \e
+and extend to the end of the line.
+Section keywords are recognized at the start of a line (case\-insensitive).
+.SS Sections
+.TP
+.B Minimize / Maximize
+Objective sense (aliases:
+.BR Min ,
+.BR Minimum ,
+.BR Max ,
+.BR Maximum ),
+followed by an optional label
+.RI ( name: ),
+a linear expression with an optional constant term, and an optional convex
+quadratic block
+.BI "[ " terms " ] / 2"
+using
+.IB var " ^ 2"
+and
+.IB var1 " * " var2
+terms.
+.TP
+.B Subject To
+Linear constraints (aliases:
+.BR "Such That" ,
+.BR s.t. ,
+.BR st ).
+Each constraint has an optional label
+.RI ( name: )
+and supports
+.BR <= ,
+.BR >= ,
+.BR = ,
+and ranged bounds
+.IB lb " <= " expr " <= " ub .
+.TP
+.B Bounds
+Variable bounds.
+Variables default to
+.B "0 <= x < +inf"
+unless listed here.
+Supported forms include
+.IB l " <= " x " <= " u ,
+one\-sided inequalities,
+.IB x " = " v ,
+.IB x " free" ,
+and
+.BR inf / \-inf / +inf / infinity .
+.TP
+.B Generals
+Whitespace\-separated list of general integer variables (aliases:
+.BR General ,
+.BR Gen ,
+.BR Integer ,
+.BR Integers ).
+.TP
+.B Binaries
+Whitespace\-separated list of 0/1 integer variables (aliases:
+.BR Binary ,
+.BR Bin ).
+.TP
+.B End
+Terminates the model.
+.SS Example
+.RS
+.EX
+\e Simple MIP in CPLEX LP format
+Maximize
+  obj: 5 x + 8 y + 10
+Subject To
+  c1: x + y <= 6
+  c2: 1 <= 5 x + 9 y <= 45
+Bounds
+  x >= 0
+  y free
+Generals
+  x
+End
+.EE
+.RE
+.SH MPS FORMAT
+MPS is a column\-oriented archival format.
+Comment lines begin with
+.B *
+in column 1; blank lines are ignored.
+Section headers start in column 1; data lines are indented.
+.PP
+In
+.B free MPS
+(the default), fields are separated by whitespace and names may not contain
+spaces.
+In
+.B fixed MPS
+.RB ( \-\-fixed\-mps ),
+fields occupy fixed 1\-based column spans:
+.BR 2\-3 ,
+.BR 5\-12 ,
+.BR 15\-22 ,
+.BR 25\-36 ,
+.BR 40\-47 ,
+and
+.BR 50\-61 ,
+allowing spaces inside names.
+.SS Sections
+.TP
+.B NAME
+Optional model name.
+.TP
+.B OBJSENSE
+Optional objective direction
+.RB ( MIN / MINIMIZE
+or
+.BR MAX / MAXIMIZE ,
+on the same line or the following line; defaults to minimize).
+.TP
+.B ROWS
+Row type and row name:
+.B N
+(free; the first
+.B N
+row is the objective),
+.B L
+.RB ( <= ),
+.B G
+.RB ( >= ),
+and
+.B E
+.RB ( = ).
+.TP
+.B COLUMNS
+Non\-zero matrix and objective coefficients as
+.I col row value [row2 value2]
+entries.
+Integer variable blocks are bracketed by
+.B 'MARKER' 'INTORG'
+and
+.B 'MARKER' 'INTEND'
+lines.
+.TP
+.B RHS
+Right\-hand sides (only the first RHS vector is used).
+An RHS entry on the objective row sets the negated objective constant
+(standard MPS convention).
+.TP
+.B RANGES
+Optional range widths converting
+.BR L / G / E
+rows into double\-bounded constraints (only the first RANGES vector is used).
+.TP
+.B BOUNDS
+Optional variable bounds (only the first BOUNDS vector is used).
+Supported bound types:
+.BR LO " (lower),"
+.BR UP " (upper),"
+.BR FX " (fixed),"
+.BR FR " (free),"
+.BR MI " (lower \-inf),"
+.BR PL " (upper +inf),"
+.BR BV " (binary 0/1),"
+.BR LI " (integer lower),"
+and
+.BR UI " (integer upper)."
+.TP
+.B QUADOBJ / QMATRIX
+Optional quadratic objective Hessian entries
+.IR "col1 col2 value" .
+.TP
+.B ENDATA
+Terminates the MPS document.
+.SH SOLUTION AND MIP START FILES
+Both
+.B \-\-output
+and
+.B \-\-start
+use a plain\-text line\-oriented format:
+.PP
+.RS
+.EX
+# feasible 0.3.2
+# status optimal
+# objective 4.00000000000000000e1
+x 0.00000000000000000e0
+y 5.00000000000000000e0
+.EE
+.RE
+.PP
+Lines starting with
+.B #
+and non\-matching lines are ignored when reading
+.BR \-\-start .
+Any model variable omitted from a start file defaults to
+.BR 0 .
+.SH RESULT OUTPUT FORMATS
+Controlled by
+.BR \-f / \-\-format :
+.TP
+.B human
+Styled summary for interactive terminals (default when stdout is a TTY;
+honors
+.BR NO_COLOR ).
+.TP
+.B kv
+Line\-oriented
+.I key: value
+pairs (default when stdout is piped):
+.BR status ,
+.BR objective ,
+.BR iterations ,
+.BR nodes ,
+.BR time ,
+and
+.BR parse_time
+(plus
+.B message
+on error).
+.TP
+.B json
+Single\-line JSON object containing
+.BR status ,
+.BR time ,
+and
+.BR parse_time ,
+plus
+.BR objective ,
+.BR bound ,
+.BR iterations ,
+and
+.B nodes
+when a feasible solution is available, or
+.B message
+on error.
+.SH SEE ALSO
+.BR feasible (1),
+.BR feasible\-mcp (1),
+.BR feasible\-examples (7)

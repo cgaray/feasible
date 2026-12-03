@@ -73,7 +73,7 @@ jobs:
           dir="feasible-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
           mkdir -p "$dir/man" "$dir/completions" dist
           cp README.md LICENSE-MIT LICENSE-APACHE "target/${{ matrix.target }}/release/feasible${{ matrix.ext }}" "$dir/"
-          cp man/feasible.1 "$dir/man/"
+          cp man/feasible.1 man/feasible-mcp.1 man/feasible-formats.5 man/feasible-examples.7 "$dir/man/"
           cp completions/_feasible completions/feasible.bash completions/feasible.fish "$dir/completions/"
       - name: Package (tar.gz)
         if: matrix.archive == 'tar.gz'
@@ -139,7 +139,9 @@ jobs:
 
             def install
               bin.install "feasible"
-              man1.install "man/feasible.1"
+              man1.install "man/feasible.1", "man/feasible-mcp.1"
+              man5.install "man/feasible-formats.5"
+              man7.install "man/feasible-examples.7"
               bash_completion.install "completions/feasible.bash" => "feasible"
               zsh_completion.install "completions/_feasible"
               fish_completion.install "completions/feasible.fish"

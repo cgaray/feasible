@@ -1,0 +1,200 @@
+.TH FEASIBLE-MCP 1 "2026-12-03" "feasible 0.3.2" "User Commands"
+.SH NAME
+feasible\-mcp \- Model Context Protocol (MCP) stdio server for feasible
+.SH SYNOPSIS
+.B feasible mcp
+.SH DESCRIPTION
+.B feasible mcp
+starts a built\-in Model Context Protocol (MCP) server speaking
+newline\-delimited JSON\-RPC 2.0 over standard input and standard output.
+It exposes
+.BR feasible (1)'s
+LP, QP, MIP, MIQP, IIS, and format conversion capabilities as structured tools
+for AI agents and MCP\-compatible editors.
+.PP
+Supported JSON\-RPC methods are
+.BR initialize ,
+.BR ping ,
+.BR tools/list ,
+and
+.BR tools/call .
+JSON\-RPC notifications (messages without an
+.BR id )
+are accepted silently.
+Individual request lines are capped at 64 MiB.
+.SH CLIENT CONFIGURATION
+Add
+.B feasible
+to Claude Desktop, Cursor, or any MCP host that launches stdio servers:
+.PP
+.RS
+.EX
+{
+  "mcpServers": {
+    "feasible": {
+      "command": "feasible",
+      "args": ["mcp"]
+    }
+  }
+}
+.EE
+.RE
+.SH TOOLS
+All tools return JSON text inside an MCP
+.B content
+array with
+.BR isError .
+.SS solve_lp_text
+Solve an inline LP, QP, MIP, or MIQP model.
+.TP
+.B model
+(string, required) Model text in CPLEX LP or MPS format.
+.TP
+.B format
+(string, optional)
+.B lp
+(default),
+.BR mps ,
+or
+.BR fixed_mps .
+.PP
+Also accepts the common solve options below.
+.SS solve_file
+Solve a model file on disk
+.RB ( .lp ", " .mps ", " .lp.gz ", " .mps.gz ).
+.TP
+.B path
+(string, required) Path to the model file.
+.TP
+.B fixed_mps
+(boolean, optional) Parse an MPS file in fixed\-column format (default false).
+.PP
+Also accepts the common solve options below.
+.SS Common Solve Options
+Accepted by both
+.B solve_lp_text
+and
+.BR solve_file :
+.TP
+.B time_limit
+(number, default 30) Time limit in seconds.
+.TP
+.B mip_gap
+(number, default 1e\-6) Relative MIP optimality gap tolerance.
+.TP
+.B node_limit
+(integer) Maximum MIP branch\-and\-bound nodes.
+.TP
+.B relax
+(boolean) Ignore integrality and solve the LP relaxation.
+.TP
+.B method
+(string) LP method:
+.BR auto ,
+.BR simplex ,
+.BR primal ,
+.BR barrier ,
+or
+.BR pdlp .
+.TP
+.B threads
+(integer) Thread budget
+.RB ( 0
+uses all cores).
+.TP
+.B presolve
+(boolean, default true) Enable presolve model reductions.
+.SS Solve Response Shape
+Returns
+.BR status ,
+.BR time_sec ,
+and when a solution exists:
+.BR objective ,
+.BR bound
+(if finite),
+.BR iterations ,
+.BR nodes ,
+.B values
+(variable name to primal value; omits values with
+.I |x| <= 1e\-12
+when the model has more than 50 variables), and
+.B duals
+(constraint name to shadow price for continuous LPs and relaxations).
+.SS model_info
+Inspect a model's dimensions and structure.
+Accepts either
+.B path
+(with optional
+.BR fixed_mps )
+or inline
+.B model
+(with optional
+.BR format ).
+Returns
+.BR name ,
+.BR sense ,
+.BR num_vars ,
+.BR num_integer ,
+.BR num_binary ,
+.BR num_constrs ,
+.BR num_nonzeros ,
+.BR has_quadratic ,
+.BR num_quad_nonzeros ,
+and
+.B row_types
+.RB ( eq , " le" , " ge" , " ranged" , " free" ).
+.SS explain_infeasible
+Compute an Irreducible Inconsistent Subsystem (IIS) for an infeasible model.
+Accepts
+.B path
+or
+.B model
+(with
+.BR format / fixed_mps )
+and optional
+.B time_limit
+(default 30 seconds).
+Returns
+.BR infeasible ,
+.BR minimal ,
+.BR time_sec ,
+and
+.B members
+(array of conflicting constraints, lower bounds, and upper bounds).
+.SS convert_model
+Convert between CPLEX LP and MPS formats.
+Accepts
+.B model
+(with optional
+.BR input_format )
+or
+.B input_path
+(with optional
+.BR fixed_mps ),
+required
+.B output_format
+.RB ( lp , " mps" , " fixed_mps" ),
+and optional
+.BR output_path .
+If
+.B output_path
+is omitted, returns the converted model text directly.
+.SH EXAMPLES
+Verify the server responds to
+.B initialize
+and
+.B tools/list
+from a terminal:
+.PP
+.RS
+.EX
+printf '%s\en' \e
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \e
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \e
+  | feasible mcp
+.EE
+.RE
+.SH SEE ALSO
+.BR feasible (1),
+.BR feasible\-formats (5),
+.BR feasible\-examples (7)
