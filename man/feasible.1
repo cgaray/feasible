@@ -1,0 +1,239 @@
+.TH FEASIBLE 1 "2026-12-03" "feasible 0.3.2" "User Commands"
+.SH NAME
+feasible \- solve, inspect, and convert LP, QP, MIP, and MIQP models
+.SH SYNOPSIS
+.B feasible
+.RI [ solve ]
+.I FILE
+.RI [ OPTIONS ]
+.br
+.B feasible info
+.I FILE
+.br
+.B feasible iis
+.I FILE
+.RB [ \-t | \-\-time\-limit
+.IR SECS ]
+.br
+.B feasible convert
+.I IN
+.I OUT
+.RB [ \-\-fixed\-mps ]
+.br
+.B feasible mcp
+.SH DESCRIPTION
+.B feasible
+is a fast, pure\-Rust solver for linear programming (LP), convex quadratic
+programming (QP), mixed\-integer linear programming (MIP), and convex
+mixed\-integer quadratic programming (MIQP).
+.PP
+Input files may be in free or fixed MPS format or CPLEX LP format, with
+transparent gzip decompression detected by content
+.RB ( .mps ", " .lp ", " .mps.gz ", " .lp.gz ).
+.SH COMMANDS
+.TP
+.BI [solve]\  FILE\  [OPTIONS]
+Solve an optimization model (the default subcommand when omitted).
+Prints a live progress table on a terminal and reports the solve status,
+objective value, proven bound, and timing.
+.TP
+.BI info\  FILE
+Print model dimensions, variable types, objective sense, row classification,
+and coefficient magnitude ranges.
+.TP
+.BI iis\  FILE\  [ \-t | \-\-time\-limit\  SECS ]
+Compute an Irreducible Inconsistent Subsystem (IIS) explaining an infeasible
+model as a minimal conflicting subset of constraints and variable bounds.
+.TP
+.BI convert\  IN\  OUT\  [ \-\-fixed\-mps ]
+Convert a model between MPS and CPLEX LP formats, choosing the output format
+from the extension of
+.IR OUT .
+Pass
+.B \-\-fixed\-mps
+when reading a fixed\-column MPS file.
+.TP
+.B mcp
+Run a built\-in Model Context Protocol (MCP) JSON\-RPC 2.0 server over stdio
+exposing
+.BR solve_lp_text ,
+.BR solve_file ,
+.BR model_info ,
+.BR explain_infeasible ,
+and
+.BR convert_model .
+.SH SOLVE OPTIONS
+.TP
+.BI \-t ", " \-\-time\-limit\  SECS
+Stop after
+.I SECS
+seconds and report the best feasible solution found so far.
+.TP
+.BI \-j ", " \-\-threads\  N
+Number of threads to use.
+The default
+.RB ( 0 )
+uses all available cores;
+.B 1
+runs fully serially.
+.TP
+.BI \-\-mip\-gap\  GAP
+Relative MIP optimality gap at which the search stops (default
+.BR 1e\-6 ).
+.TP
+.BI \-\-node\-limit\  N
+Stop the MIP branch\-and\-bound search after
+.I N
+nodes.
+.TP
+.BI \-o ", " \-\-output\  FILE
+Write the primal solution to
+.I FILE
+as
+.I name value
+lines.
+.TP
+.BI \-\-start\  FILE
+Provide an initial MIP start solution from
+.I FILE
+(in the same
+.I name value
+format written by
+.BR \-\-output ;
+unlisted variables default to 0).
+.TP
+.BI \-f ", " \-\-format\  FORMAT
+Result output format:
+.BR human ,
+.BR kv ,
+or
+.B json
+(default:
+.B human
+on a terminal,
+.B kv
+when piped).
+.TP
+.BR \-q ", " \-\-quiet
+Suppress the live progress table.
+.TP
+.B \-\-relax
+Ignore integrality constraints and solve the continuous relaxation.
+.TP
+.B \-\-barrier
+Solve LPs with the interior\-point (barrier) method followed by crossover.
+.TP
+.B \-\-pdlp
+Retained for CLI compatibility; delegates to the interior\-point / automatic
+LP solver.
+.TP
+.B \-\-no\-presolve
+Disable presolve model reductions.
+.TP
+.B \-\-no\-concurrent
+Disable parallel racing of LP algorithms.
+.TP
+.B \-\-no\-symmetry
+Disable MIP symmetry detection and breaking.
+.TP
+.B \-\-exact
+Solve an LP exactly in arbitrary\-precision rational arithmetic and verify the
+optimal basis or infeasibility/unboundedness certificate (requires a binary
+built with the
+.B exact
+Cargo feature).
+.TP
+.BI \-\-certificate\  FILE
+Write a VIPR exact verification certificate of an optimal or infeasible MIP
+result to
+.I FILE
+(requires the
+.B exact
+Cargo feature).
+.TP
+.B \-\-fixed\-mps
+Read the input file as fixed\-format MPS.
+.TP
+.B \-\-print\-solution
+Print non\-zero primal variable values to stdout.
+.TP
+.B \-\-check
+Compute and print primal, dual, and bound violations measured on the original
+unscaled model.
+.TP
+.B \-\-verbose
+Print detailed solver logs to stderr.
+.TP
+.BR \-h ", " \-\-help
+Print usage summary and exit.
+.TP
+.BR \-V ", " \-\-version
+Print version information and exit.
+.SH SIGNALS
+.TP
+.B SIGINT
+The first
+.B Ctrl\-C
+gracefully stops the solve and reports the best feasible solution found so far.
+A second
+.B Ctrl\-C
+exits immediately.
+.SH EXIT STATUS
+.TP
+.B 0
+The solver completed normally (optimal, infeasible, unbounded, or stopped at a
+configured limit).
+.TP
+.B 1
+An I/O, parse, or solver runtime error occurred.
+.TP
+.B 2
+Invalid command\-line arguments.
+.SH EXAMPLES
+Solve a gzip\-compressed MPS model with a 60\-second time limit:
+.PP
+.RS
+.EX
+feasible model.mps.gz --time-limit 60
+.EE
+.RE
+.PP
+Solve an LP, write the solution, and verify violations on the unscaled model:
+.PP
+.RS
+.EX
+feasible model.lp --output model.sol --check
+.EE
+.RE
+.PP
+Explain why an infeasible model has no solution:
+.PP
+.RS
+.EX
+feasible iis infeasible.lp
+.EE
+.RE
+.PP
+Emit machine\-readable JSON output:
+.PP
+.RS
+.EX
+feasible model.mps --format json
+.EE
+.RE
+.PP
+Convert an MPS model to CPLEX LP format:
+.PP
+.RS
+.EX
+feasible convert model.mps model.lp
+.EE
+.RE
+.SH SEE ALSO
+Project homepage:
+.I https://github.com/cgaray/feasible
+.br
+Rust API documentation:
+.I https://docs.rs/feasible
+.SH AUTHORS
+Christopher Garay
