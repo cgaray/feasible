@@ -99,32 +99,40 @@ fn propagate_single_row(
     if !r.lb.is_finite() && !r.ub.is_finite() {
         return true;
     }
-    let (mut min_act, mut max_act) = (0.0, 0.0);
+    let (mut min_act, mut max_act, mut mag) = (0.0, 0.0, 0.0f64);
     let (mut min_inf, mut max_inf) = (0usize, 0usize);
     let (mut min_inf_j, mut max_inf_j) = (0usize, 0usize);
     for &(j, a) in entries {
         let (lo, hi) = if a > 0.0 { (lb[j], ub[j]) } else { (ub[j], lb[j]) };
         if lo.is_finite() {
-            min_act += a * lo;
+            let p = a * lo;
+            min_act += p;
+            mag += p.abs();
         } else {
             min_inf += 1;
             min_inf_j = j;
         }
         if hi.is_finite() {
-            max_act += a * hi;
+            let p = a * hi;
+            max_act += p;
+            mag += p.abs();
         } else {
             max_inf += 1;
             max_inf_j = j;
         }
     }
-    if min_inf == 0 && r.ub.is_finite() && min_act > r.ub + 1e-7 * (1.0 + r.ub.abs()) {
+    let err = 64.0 * f64::EPSILON * mag;
+    if min_inf == 0 && r.ub.is_finite() && min_act > r.ub + 1e-7 * (1.0 + r.ub.abs()) + err {
         return false;
     }
-    if max_inf == 0 && r.lb.is_finite() && max_act < r.lb - 1e-7 * (1.0 + r.lb.abs()) {
+    if max_inf == 0 && r.lb.is_finite() && max_act < r.lb - 1e-7 * (1.0 + r.lb.abs()) - err {
         return false;
     }
     if r.ub.is_finite() && min_inf <= 1 {
         for &(j, a) in entries {
+            if a.abs() < 1e-9 || err / a.abs() > 1e-3 {
+                continue;
+            }
             let rest = if min_inf == 0 {
                 min_act - a * if a > 0.0 { lb[j] } else { ub[j] }
             } else if min_inf_j == j {
@@ -132,7 +140,7 @@ fn propagate_single_row(
             } else {
                 continue;
             };
-            let Some(bound) = safe_div_bound(r.ub - rest, a) else { continue };
+            let Some(bound) = safe_div_bound(r.ub + err - rest, a) else { continue };
             if !tighten_propagated_bound(prob.cols[j].integer, a > 0.0, bound, &mut lb[j], &mut ub[j], changed, bound_tol) {
                 return false;
             }
@@ -140,6 +148,9 @@ fn propagate_single_row(
     }
     if r.lb.is_finite() && max_inf <= 1 {
         for &(j, a) in entries {
+            if a.abs() < 1e-9 || err / a.abs() > 1e-3 {
+                continue;
+            }
             let rest = if max_inf == 0 {
                 max_act - a * if a > 0.0 { ub[j] } else { lb[j] }
             } else if max_inf_j == j {
@@ -147,7 +158,7 @@ fn propagate_single_row(
             } else {
                 continue;
             };
-            let Some(bound) = safe_div_bound(r.lb - rest, a) else { continue };
+            let Some(bound) = safe_div_bound(r.lb - err - rest, a) else { continue };
             if !tighten_propagated_bound(prob.cols[j].integer, a < 0.0, bound, &mut lb[j], &mut ub[j], changed, bound_tol) {
                 return false;
             }
@@ -479,7 +490,8 @@ impl Work {
             };
             let mut rhs = rhs;
             let act = activity(&self.rows[i], &self.lb, &self.ub);
-            // max activity of sign * row
+            // max activity of sign * row, padded by cancellation error `err`
+            let err = 1e-12 * act.mag;
             let (mut maxact, inf) = if sign > 0.0 { (act.max, act.max_inf) } else { (-act.min, act.min_inf) };
             if inf > 0 {
                 continue;
@@ -489,20 +501,20 @@ impl Work {
                 if !self.is_binary(j, &self.lb, &self.ub) {
                     continue;
                 }
-                let eps = 1e-9 * (1.0 + rhs.abs());
+                let eps = 1e-9 * (1.0 + rhs.abs()) + err;
                 if maxact <= rhs + eps {
                     break; // redundant row
                 }
                 let a = sign * a0;
                 let (new_a, new_rhs) = if a > 0.0 {
-                    let rest = maxact - a;
+                    let rest = maxact - a + err;
                     if rest >= rhs - 1e-7 * (1.0 + rhs.abs()) {
                         continue;
                     }
                     let d = rhs - rest;
                     (a - d, rhs - d)
                 } else {
-                    let rest = maxact + a;
+                    let rest = maxact + a + err;
                     if rest >= rhs - 1e-7 * (1.0 + rhs.abs()) {
                         continue;
                     }
