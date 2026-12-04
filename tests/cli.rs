@@ -89,8 +89,28 @@ fn json_check_print_solution_and_subcommand_help() {
     assert!(json["check"]["int_viol"].as_f64().unwrap() <= 1e-6);
     assert!(json["solution"].is_object());
 
-    for sub in ["solve", "info", "iis", "convert", "mcp", "completions"] {
+    for sub in ["solve", "info", "iis", "convert", "verify", "mcp", "completions"] {
         let h = run_cli(&[sub, "--help"], None);
         assert!(h.status.success(), "{sub} --help exited with {:?}", h.status.code());
     }
+
+    // LP sensitivity & MIP solution pool via CLI JSON output
+    let sens_lp = b"Maximize\n obj: 3 x + 2 y\nSubject To\n c1: x + y <= 4\n c2: 2 x + y <= 6\nEnd\n";
+    let sens_out = run_cli(&["-", "--format", "json", "--sensitivity"], Some(sens_lp));
+    assert!(sens_out.status.success(), "stderr: {}", String::from_utf8_lossy(&sens_out.stderr));
+    let sens_json: serde_json::Value = serde_json::from_slice(&sens_out.stdout).expect("valid JSON");
+    assert_eq!(sens_json["status"], "optimal");
+    assert!((sens_json["objective"].as_f64().unwrap() - 10.0).abs() < 1e-6);
+    // For optimal basis {x=2, y=2}, x's objective range is [2, 4] and c1's RHS range is [3, 6].
+    let x_rng = sens_json["sensitivity"]["obj_range"]["x"].as_array().unwrap();
+    assert!((x_rng[0].as_f64().unwrap() - 2.0).abs() < 1e-6 && (x_rng[1].as_f64().unwrap() - 4.0).abs() < 1e-6);
+    let c1_rng = sens_json["sensitivity"]["constr_range"]["c1"].as_array().unwrap();
+    assert!((c1_rng[0].as_f64().unwrap() - 3.0).abs() < 1e-6 && (c1_rng[1].as_f64().unwrap() - 6.0).abs() < 1e-6);
+
+    let pool_lp = b"Maximize\n obj: x + y\nSubject To\n c1: x + y <= 1\nBinary\n x y\nEnd\n";
+    let pool_out = run_cli(&["-", "--format", "json", "--pool-limit", "3", "--print-solution"], Some(pool_lp));
+    assert!(pool_out.status.success(), "stderr: {}", String::from_utf8_lossy(&pool_out.stderr));
+    let pool_json: serde_json::Value = serde_json::from_slice(&pool_out.stdout).expect("valid JSON");
+    let pool_arr = pool_json["pool"].as_array().unwrap();
+    assert_eq!(pool_arr.len(), 3, "expected all 3 feasible binary solutions (1,0), (0,1), (0,0)");
 }

@@ -1,6 +1,6 @@
-.TH FEASIBLE 1 "2026-12-03" "feasible 0.3.3" "User Commands"
+.TH FEASIBLE 1 "2026-12-04" "feasible 0.4.0" "User Commands"
 .SH NAME
-feasible \- solve, inspect, and convert LP, QP, MIP, and MIQP models
+feasible \- solve, inspect, verify, and convert LP, QP, QCP, MIP, and MIQP models
 .SH SYNOPSIS
 .B feasible
 .RI [ solve ]
@@ -20,6 +20,11 @@ feasible \- solve, inspect, and convert LP, QP, MIP, and MIQP models
 .I OUT
 .RB [ \-\-fixed\-mps ]
 .br
+.B feasible verify
+.I FILE
+.RB [ \-f | \-\-format
+.IR FORMAT ]
+.br
 .B feasible mcp
 .br
 .B feasible completions
@@ -27,8 +32,9 @@ feasible \- solve, inspect, and convert LP, QP, MIP, and MIQP models
 .SH DESCRIPTION
 .B feasible
 is a fast, pure\-Rust solver for linear programming (LP), convex quadratic
-programming (QP), mixed\-integer linear programming (MIP), and convex
-mixed\-integer quadratic programming (MIQP).
+programming (QP), quadratically constrained and second\-order cone programming
+(QCP / SOCP), mixed\-integer linear programming (MIP), and convex
+mixed\-integer quadratic programming (MIQP / MIQCP).
 .PP
 Input files may be in free or fixed MPS format or CPLEX LP format, with
 transparent gzip decompression detected by content
@@ -66,15 +72,25 @@ Pass
 .B \-\-fixed\-mps
 when reading a fixed\-column MPS file.
 .TP
+.BI verify\  FILE\  [ \-f | \-\-format\  FORMAT ]
+Independently verify a VIPR 1.0 proof certificate in exact rational arithmetic
+(requires the
+.B exact
+Cargo feature; pass
+.B \-
+to read from standard input).
+.TP
 .B mcp
 Run a built\-in Model Context Protocol (MCP) JSON\-RPC 2.0 server over stdio
 exposing
 .BR solve_lp_text ,
 .BR solve_file ,
 .BR model_info ,
+.BR sensitivity_analysis ,
 .BR explain_infeasible ,
+.BR convert_model ,
 and
-.BR convert_model .
+.BR verify_certificate .
 .TP
 .BI completions\  SHELL
 Print a shell completion script to stdout for
@@ -105,6 +121,11 @@ Relative MIP optimality gap at which the search stops (default
 Stop the MIP branch\-and\-bound search after
 .I N
 nodes.
+.TP
+.BI \-\-pool\-limit\  N
+Retain up to
+.I N
+distinct feasible MIP incumbents ordered by objective quality.
 .TP
 .BI \-o ", " \-\-output\  FILE
 Write the primal solution to
@@ -144,8 +165,8 @@ Ignore integrality constraints and solve the continuous relaxation.
 Solve LPs with the interior\-point (barrier) method followed by crossover.
 .TP
 .B \-\-pdlp
-Retained for CLI compatibility; delegates to the interior\-point / automatic
-LP solver.
+Solve LPs with the restarted Halpern PDLP first\-order method followed by
+simplex crossover.
 .TP
 .B \-\-no\-presolve
 Disable presolve model reductions.
@@ -156,10 +177,14 @@ Disable parallel racing of LP algorithms.
 .B \-\-no\-symmetry
 Disable MIP symmetry detection and breaking.
 .TP
+.B \-\-sensitivity
+Compute and report LP objective\-coefficient and constraint\-RHS stability
+intervals from the optimal simplex basis.
+.TP
 .B \-\-exact
-Solve an LP exactly in arbitrary\-precision rational arithmetic and verify the
-optimal basis or infeasibility/unboundedness certificate (requires a binary
-built with the
+Solve an LP or MIP exactly in arbitrary\-precision rational arithmetic and
+verify the optimal solution or infeasibility/unboundedness certificate
+(requires a binary built with the
 .B exact
 Cargo feature).
 .TP

@@ -1,4 +1,4 @@
-.TH FEASIBLE-EXAMPLES 7 "2026-12-03" "feasible 0.3.3" "Miscellaneous Information Manual"
+.TH FEASIBLE-EXAMPLES 7 "2026-12-04" "feasible 0.4.0" "Miscellaneous Information Manual"
 .SH NAME
 feasible\-examples \- getting started and cookbook for feasible
 .SH DESCRIPTION
@@ -140,21 +140,23 @@ feasible model.mps --check
 .SH EXACT RATIONAL SOLVING AND VIPR PROOFS
 For binaries built with the
 .B exact
-feature (including GitHub Release and Homebrew builds), solve an LP in exact
-arbitrary\-precision rational arithmetic:
+feature (including GitHub Release and Homebrew builds), solve an LP or MIP in
+exact arbitrary\-precision rational arithmetic:
 .PP
 .RS
 .EX
 feasible lp.mps --exact
+feasible mip.mps --exact
 .EE
 .RE
 .PP
-Generate an independently checkable VIPR proof certificate for an optimal or
+Generate and independently verify a VIPR proof certificate for an optimal or
 infeasible MIP:
 .PP
 .RS
 .EX
 feasible mip.mps --certificate mip.vipr
+feasible verify mip.vipr
 python3 tools/vipr_check.py mip.vipr
 .EE
 .RE

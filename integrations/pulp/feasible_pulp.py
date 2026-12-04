@@ -21,19 +21,43 @@ class FEASIBLE(LpSolver_CMD):
 
     name = "FEASIBLE"
 
-    def __init__(self, mip=True, msg=True, timeLimit=None, gapRel=None, threads=None, path=None, keepFiles=False, options=None):
+    def __init__(
+        self,
+        mip=True,
+        msg=True,
+        timeLimit=None,
+        gapRel=None,
+        threads=None,
+        method=None,
+        exact=False,
+        path=None,
+        keepFiles=False,
+        options=None,
+    ):
         """
         :param bool mip: if False, solve the LP relaxation
         :param bool msg: show the solver's progress
         :param float timeLimit: seconds before stopping with the best solution found
         :param float gapRel: relative MIP gap at which to stop
         :param int threads: threads to use (default: all cores)
+        :param str method: LP method ('auto', 'barrier', 'pdlp')
+        :param bool exact: if True, solve in exact rational arithmetic (`--exact`)
         :param str path: the feasible executable (default: `feasible` on the PATH)
         :param list options: further command-line options, e.g. ["--no-presolve"]
         """
         LpSolver_CMD.__init__(
-            self, mip=mip, msg=msg, timeLimit=timeLimit, gapRel=gapRel, threads=threads, path=path, keepFiles=keepFiles, options=options
+            self,
+            mip=mip,
+            msg=msg,
+            timeLimit=timeLimit,
+            gapRel=gapRel,
+            threads=threads,
+            path=path,
+            keepFiles=keepFiles,
+            options=options,
         )
+        self.method = method
+        self.exact = exact
 
     def defaultPath(self):
         return self.executableExtension("feasible")
@@ -61,6 +85,12 @@ class FEASIBLE(LpSolver_CMD):
                 cmd += ["--threads", str(self.optionsDict["threads"])]
             if not self.mip:
                 cmd += ["--relax"]
+            if self.method == "barrier":
+                cmd += ["--barrier"]
+            elif self.method == "pdlp":
+                cmd += ["--pdlp"]
+            if self.exact:
+                cmd += ["--exact"]
             cmd += list(self.options)
             # the progress table goes to stderr; the result lines to stdout
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=None if self.msg else subprocess.PIPE, text=True)

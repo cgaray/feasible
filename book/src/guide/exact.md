@@ -1,9 +1,9 @@
 # Exact solving
 
-Floating-point arithmetic rounds. For almost all models that does not matter, but some LPs are so ill-conditioned that an ordinary solver reports a wrong optimum, or calls a feasible model infeasible. With the `exact` feature, `Model::solve_exact` returns the **exact rational** optimum, proven.
+Floating-point arithmetic rounds. For almost all models that does not matter, but some LPs and MIPs are so ill-conditioned that an ordinary solver reports a wrong optimum, or calls a feasible model infeasible. With the `exact` feature, `Model::solve_exact` returns the **exact rational** LP or MIP optimum, proven.
 
 ```toml
-feasible = { version = "0.1", features = ["exact"] }
+feasible = { version = "0.4", features = ["exact"] }
 ```
 
 ```rust,noplayground
@@ -26,6 +26,6 @@ On the 93 Netlib LPs this is typically 2 to 5 times slower than the floating-poi
 
 ## Limitations
 
-- LPs only. A MIP returns `Error::Unsupported`, unless `relax_integrality` is set (then its LP relaxation is solved exactly).
+- Linear and mixed-integer linear programs only. Models with quadratic objectives or quadratic/conic constraints return `Error::Unsupported`.
 - The model's data are the `f64` values you pass. Decimal data such as `0.1` are not exact in binary; reproducing a decimal model digit for digit would need rational input.
-- `time_limit` is not checked inside the exact linear algebra.
+- `time_limit` is checked between refinement rounds and branch-and-bound nodes, not inside a single exact LU factorization.

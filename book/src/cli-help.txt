@@ -6,6 +6,7 @@ USAGE:
     feasible iis FILE                   explain an infeasible model: a minimal set
                                         of constraints and bounds that conflict
     feasible convert IN OUT             convert between MPS and LP files
+    feasible verify CERT.vipr           verify a VIPR 1.0 certificate in exact arithmetic
     feasible mcp                        run an MCP (Model Context Protocol) server over stdio
     feasible completions SHELL          print shell completions (bash, zsh, fish)
 
@@ -18,6 +19,7 @@ SOLVE OPTIONS:
     -j, --threads N         threads to use (default: all cores; 1 = fully serial)
         --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)
         --node-limit N      stop the MIP search after N nodes
+        --pool-limit N      collect up to N distinct feasible MIP solutions
     -o, --output FILE       write the solution to FILE (`name value` lines)
         --start FILE        start a MIP from the solution in FILE (`name value`
                             lines, as written by --output; others are 0)
@@ -30,13 +32,14 @@ SOLVE OPTIONS:
         --no-presolve       do not simplify the model before solving
         --no-concurrent     do not race LP methods in parallel
         --no-symmetry       do not detect and exploit MIP symmetry
-        --exact             solve an LP exactly in rational arithmetic
+        --exact             solve an LP or MIP exactly in rational arithmetic
                             (binaries built with the `exact` feature)
         --certificate FILE  write a VIPR proof of the result (optimal or
-                            infeasible) that tools/vipr_check.py verifies
+                            infeasible) that `feasible verify` checks
                             (binaries built with the `exact` feature)
         --fixed-mps         read FILE as fixed-format MPS
         --print-solution    print the non-zero variable values
+        --sensitivity       print LP objective and RHS stability intervals
         --check             print constraint and bound violations of the solution
         --verbose           print the solver's internal log to stderr
     -h, --help              print this help
