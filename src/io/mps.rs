@@ -99,11 +99,11 @@ struct ColInfo {
     ub_set: bool,
 }
 
-/// Split a fixed-format data line into its six fields.
+/// Split a fixed-format data line into its six fields (handling `$` inline comments).
 fn fixed_fields(line: &str) -> Vec<String> {
     const SPANS: [(usize, usize); 6] = [(1, 3), (4, 12), (14, 22), (24, 36), (39, 47), (49, 61)];
     let chars: Vec<char> = line.chars().collect();
-    SPANS
+    let mut fields: Vec<String> = SPANS
         .iter()
         .map(|&(a, b)| {
             if a >= chars.len() {
@@ -112,7 +112,21 @@ fn fixed_fields(line: &str) -> Vec<String> {
                 chars[a..b.min(chars.len())].iter().collect::<String>().trim().to_string()
             }
         })
-        .collect()
+        .collect();
+    if fields[0].starts_with('$') || fields[1].starts_with('$') {
+        for f in &mut fields {
+            f.clear();
+        }
+    } else if fields[2].starts_with('$') {
+        for f in &mut fields[2..] {
+            f.clear();
+        }
+    } else if fields[4].starts_with('$') {
+        for f in &mut fields[4..] {
+            f.clear();
+        }
+    }
+    fields
 }
 
 /// Parse an MPS document.
@@ -168,7 +182,7 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                 "NAME" => {
                     name = match format {
                         MpsFormat::Free => rest.join(" "),
-                        MpsFormat::Fixed => line.get(14..).unwrap_or("").trim().to_string(),
+                        MpsFormat::Fixed => line.chars().skip(14).collect::<String>().trim().to_string(),
                     };
                     if name.is_empty() {
                         name = rest.join(" ");
@@ -216,9 +230,18 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
         let f: Vec<&str> = match format {
             MpsFormat::Fixed => {
                 fixed_buf = fixed_fields(line);
+                if fixed_buf.iter().all(String::is_empty) {
+                    continue;
+                }
                 fixed_buf.iter().map(String::as_str).collect()
             }
-            MpsFormat::Free => line.split_whitespace().collect(),
+            MpsFormat::Free => {
+                let v: Vec<&str> = line.split_whitespace().take_while(|t| !t.starts_with('$')).collect();
+                if v.is_empty() {
+                    continue;
+                }
+                v
+            }
         };
         let field = |i: usize| f.get(i).copied().unwrap_or("");
 
@@ -284,7 +307,10 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                     }
                     let v = num(pair[1], ln)?;
                     if obj_row.as_deref() == Some(pair[0]) {
-                        cols[j].obj = v;
+                        cols[j].obj += v;
+                        if !cols[j].obj.is_finite() {
+                            return parse_err(ln, "non-finite objective coefficient");
+                        }
                     } else if let Some(&i) = row_ix.get(pair[0]) {
                         cols[j].coefs.push((i, v));
                     } else {
@@ -306,6 +332,7 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                 let chosen = if section == Section::Rhs { &mut rhs_set } else { &mut rng_set };
                 match chosen {
                     None => *chosen = Some(set.to_string()),
+                    Some(_) if format == MpsFormat::Free && set.is_empty() => {}
                     Some(s) if s != set => continue,
                     _ => {}
                 }
@@ -340,21 +367,35 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
             }
             Section::Bounds => {
                 let typ = field(0).to_ascii_uppercase();
-                let needs_value = matches!(typ.as_str(), "UP" | "LO" | "FX" | "LI" | "UI");
+                let known_no_val = matches!(typ.as_str(), "FR" | "MI" | "PL" | "BV");
+                let needs_value = !known_no_val;
                 let (set, cname, val): (&str, &str, &str) = match format {
                     MpsFormat::Fixed => (field(1), field(2), field(3)),
                     MpsFormat::Free => match (f.len(), needs_value) {
                         (4, _) => (field(1), field(2), field(3)),
                         (3, true) => ("", field(1), field(2)),
-                        (3, false) => (field(1), field(2), ""),
+                        (3, false) => {
+                            if (bnd_set.as_deref() == Some("") || !col_ix.contains_key(field(2)))
+                                && col_ix.contains_key(field(1))
+                                && field(2).parse::<f64>().is_ok()
+                            {
+                                ("", field(1), "")
+                            } else {
+                                (field(1), field(2), "")
+                            }
+                        }
                         (2, false) => ("", field(1), ""),
                         _ => return parse_err(ln, "invalid BOUNDS line"),
                     },
                 };
                 match &bnd_set {
                     None => bnd_set = Some(set.to_string()),
+                    Some(_) if format == MpsFormat::Free && set.is_empty() => {}
                     Some(s) if s != set => continue,
                     _ => {}
+                }
+                if !matches!(typ.as_str(), "UP" | "UI" | "LO" | "LI" | "FX" | "FR" | "MI" | "PL" | "BV") {
+                    return parse_err(ln, format!("unsupported bound type '{typ}'"));
                 }
                 let Some(&j) = col_ix.get(cname) else {
                     return parse_err(ln, format!("unknown column '{cname}'"));
@@ -377,6 +418,10 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                         c.lb_set = true;
                         if typ == "LI" {
                             c.int = true;
+                            if !c.ub_set {
+                                c.ub = f64::INFINITY;
+                                c.ub_set = true;
+                            }
                         }
                     }
                     "FX" => {
@@ -474,11 +519,14 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
             ('E', Some(rg)) => (r + rg, r),
             _ => unreachable!(),
         };
+        if l.is_nan() || u.is_nan() || l == f64::INFINITY || u == f64::NEG_INFINITY || l > u {
+            return parse_err(0, format!("invalid bounds on row '{rname}'"));
+        }
         let c = p.add_constr(LinExpr::new(), (l, u));
         nm.constr_names.insert(c.0, rname.clone());
     }
     for mut c in cols {
-        if c.int && !c.lb_set && !c.ub_set {
+        if c.int && !c.ub_set && c.lb <= 1.0 {
             c.ub = 1.0;
         }
         if c.lb > c.ub {
@@ -513,7 +561,13 @@ fn parse_sense(s: &str, ln: usize) -> Result<Sense, Error> {
 /// Names used when writing: the stored name if usable, else a generated one.
 fn names(stored: impl Iterator<Item = Option<String>>, prefix: char, fixed: bool) -> Vec<String> {
     let stored: Vec<Option<String>> = stored.collect();
-    let ok = |s: &str| !s.is_empty() && !s.contains(char::is_whitespace) && (!fixed || s.len() <= 8);
+    let ok = |s: &str| {
+        !s.is_empty()
+            && !s.contains(char::is_whitespace)
+            && !s.starts_with('$')
+            && !s.eq_ignore_ascii_case("'MARKER'")
+            && (!fixed || s.chars().count() <= 8)
+    };
     let mut seen = std::collections::HashSet::with_capacity(stored.len());
     let all_ok = stored.iter().all(|s| s.as_deref().is_some_and(|n| ok(n) && seen.insert(n)));
     stored
@@ -550,15 +604,18 @@ impl Writer {
     fn line(&mut self, fields: &[&str]) {
         if self.fixed {
             let mut l = String::new();
+            let mut char_len = 0usize;
             const STARTS: [usize; 6] = [1, 4, 14, 24, 39, 49];
             for (k, fv) in fields.iter().enumerate() {
                 if fv.is_empty() {
                     continue;
                 }
-                while l.len() < STARTS[k] {
+                while char_len < STARTS[k] {
                     l.push(' ');
+                    char_len += 1;
                 }
                 l.push_str(fv);
+                char_len += fv.chars().count();
             }
             self.out.push_str(l.trim_end());
         } else {
@@ -586,12 +643,35 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
     let cnames = names((0..p.num_vars()).map(|j| nm.var_names.get(&j).cloned()), 'C', fixed);
     let rname_set: HashSet<&str> = rnames.iter().map(String::as_str).collect();
     let mut obj = nm.obj_name.as_deref().filter(|s| !s.is_empty()).unwrap_or("OBJ").to_string();
-    if (fixed && obj.len() > 8) || obj.contains(char::is_whitespace) || rname_set.contains(obj.as_str()) {
+    if (fixed && obj.chars().count() > 8)
+        || obj.contains(char::is_whitespace)
+        || obj.starts_with('$')
+        || obj.eq_ignore_ascii_case("'MARKER'")
+        || rname_set.contains(obj.as_str())
+    {
         obj = "OBJ".to_string();
         let mut k = 0usize;
         while rname_set.contains(obj.as_str()) {
             obj = if fixed && k >= 100_000 { format!("O{k}") } else { format!("OBJ{k}") };
             k += 1;
+        }
+    }
+
+    let mut split_upper: Vec<Option<String>> = vec![None; p.num_constrs()];
+    let mut used_rnames: HashSet<String> = rnames.iter().cloned().collect();
+    used_rnames.insert(obj.clone());
+    let mut next_split = 1usize;
+    for i in 0..p.num_constrs() {
+        if let Bnd::Double(l, u) = classify(p.rows[i].lb, p.rows[i].ub)
+            && !(u - l).is_finite()
+        {
+            let mut cand = format!("U{next_split}");
+            while !used_rnames.insert(cand.clone()) {
+                next_split += 1;
+                cand = format!("U{next_split}");
+            }
+            next_split += 1;
+            split_upper[i] = Some(cand);
         }
     }
 
@@ -613,6 +693,9 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
             Bnd::Fixed(_) => "E",
         };
         w.line(&[t, &rnames[i]]);
+        if let Some(ref u_name) = split_upper[i] {
+            w.line(&["L", u_name]);
+        }
     }
 
     w.out.push_str("COLUMNS\n");
@@ -634,6 +717,9 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
         }
         for &(i, a) in &p.cols[j].coefs {
             entries.push((&rnames[i], a));
+            if let Some(ref u_name) = split_upper[i] {
+                entries.push((u_name, a));
+            }
         }
         if entries.is_empty() {
             entries.push((&obj, 0.0));
@@ -663,11 +749,18 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
         let (rhs, range) = match classify(p.rows[i].lb, p.rows[i].ub) {
             Bnd::Free => continue,
             Bnd::Lower(v) | Bnd::Upper(v) | Bnd::Fixed(v) => (v, None),
+            Bnd::Double(l, _) if split_upper[i].is_some() => (l, None),
             Bnd::Double(l, u) => (l, Some(u - l)),
         };
         if rhs != 0.0 {
             let v = w.num(rhs);
             w.line(&["", "RHS", &rnames[i], &v]);
+        }
+        if let Some(ref u_name) = split_upper[i]
+            && p.rows[i].ub != 0.0
+        {
+            let vu = w.num(p.rows[i].ub);
+            w.line(&["", "RHS", u_name, &vu]);
         }
         if let Some(r) = range {
             ranges.push((i, r));
@@ -695,6 +788,9 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
             Bnd::Lower(v) => {
                 let s = w.num(v);
                 w.line(&["LO", "BND", c, &s]);
+                if p.cols[j].integer {
+                    w.line(&["PL", "BND", c]);
+                }
             }
             Bnd::Free => w.line(&["FR", "BND", c]),
             Bnd::Fixed(v) => {
