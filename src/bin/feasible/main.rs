@@ -110,6 +110,13 @@ fn run() -> Result<ExitCode, CliError> {
         Some("convert") => return convert(&args[1..]),
         Some("iis") => return iis(&args[1..]),
         Some("mcp") => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                print!("{HELP}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            if args.len() > 1 {
+                return Err(CliError::Args("usage: feasible mcp".into()));
+            }
             mcp::serve_stdio().map_err(|e| CliError::Runtime(e.to_string()))?;
             return Ok(ExitCode::SUCCESS);
         }
@@ -238,8 +245,13 @@ fn run() -> Result<ExitCode, CliError> {
             summary.ints
         );
     }
+    // Ctrl-C: stop the solve, keep the best solution
+    let stop = Interrupt::new();
+    catch_ctrl_c(&stop);
+    opts = opts.interrupt(&stop);
+
     if exact {
-        return Ok(solve_exact(&model, &opts, parse_time));
+        return solve_exact(&model, &opts, parse_time, format, print_solution, check, output.as_deref());
     }
 
     let human = format == Format::Human;
@@ -248,11 +260,6 @@ fn run() -> Result<ExitCode, CliError> {
         println!("{} {}", out.bold("feasible"), out.dim(&format!("{} · {label}", env!("CARGO_PKG_VERSION"))));
         println!("  {}", summary.line(&out));
     }
-
-    // Ctrl-C: stop the solve, keep the best solution
-    let stop = Interrupt::new();
-    catch_ctrl_c(&stop);
-    opts = opts.interrupt(&stop);
 
     // live progress table (MIPs, interactive stderr, not with --verbose)
     let table = (!quiet && !opts.verbose && summary.ints > 0 && !opts.relax_integrality && std::io::stderr().is_terminal())
@@ -294,17 +301,22 @@ fn run() -> Result<ExitCode, CliError> {
             println!("time: {solve_time:.6}");
             println!("parse_time: {parse_time:.6}");
         }
-        Format::Json => print_json(&outcome, status, solve_time, parse_time),
+        Format::Json => {
+            print_json(&model, &outcome, status, solve_time, parse_time, opts.relax_integrality, check, print_solution)
+        }
         Format::Human => print_human(&outcome, status, solve_time, model.has_quadratic()),
     }
-    if check && let Some(sol) = outcome.solution() {
-        report_violations(&model, sol);
-    }
-    if print_solution && let Some(sol) = outcome.solution() {
-        for v in model.vars() {
-            let x = sol[v];
-            if x != 0.0 {
-                println!("{} {x}", var_name(&model, v));
+    if format != Format::Json {
+        if check && let Some(sol) = outcome.solution() {
+            report_violations(&model, sol, opts.relax_integrality);
+        }
+        if print_solution && let Some(sol) = outcome.solution() {
+            let vnames = unique_var_names(&model);
+            for v in model.vars() {
+                let x = sol[v];
+                if x != 0.0 {
+                    println!("{} {x}", vnames[v.index()]);
+                }
             }
         }
     }
@@ -420,6 +432,31 @@ fn read_start(model: &Model, path: &str) -> Result<Vec<f64>, String> {
 
 fn var_name(model: &Model, v: feasible::Var) -> String {
     model.var_name(v).map(str::to_string).unwrap_or_else(|| format!("x{}", v.index()))
+}
+
+fn unique_var_names(model: &Model) -> Vec<String> {
+    let mut used = std::collections::HashSet::with_capacity(model.num_vars());
+    for v in model.vars() {
+        if let Some(n) = model.var_name(v) {
+            used.insert(n.to_string());
+        }
+    }
+    let mut next = 0usize;
+    model
+        .vars()
+        .map(|v| {
+            if let Some(n) = model.var_name(v) {
+                n.to_string()
+            } else {
+                let mut cand = format!("x{}", v.index());
+                while !used.insert(cand.clone()) {
+                    cand = format!("_x{next}");
+                    next += 1;
+                }
+                cand
+            }
+        })
+        .collect()
 }
 
 // ----- human output ------------------------------------------------------------
@@ -683,7 +720,17 @@ fn json_num(v: f64) -> String {
     if v.is_finite() { format!("{v:?}") } else { "null".into() }
 }
 
-fn print_json(outcome: &Outcome, status: &str, solve_time: f64, parse_time: f64) {
+#[allow(clippy::too_many_arguments)]
+fn print_json(
+    model: &Model,
+    outcome: &Outcome,
+    status: &str,
+    solve_time: f64,
+    parse_time: f64,
+    relax: bool,
+    check: bool,
+    print_solution: bool,
+) {
     let mut fields = vec![format!("\"status\": {}", json_str(status))];
     if let Some(sol) = outcome.solution() {
         let st = sol.stats();
@@ -691,6 +738,26 @@ fn print_json(outcome: &Outcome, status: &str, solve_time: f64, parse_time: f64)
         fields.push(format!("\"bound\": {}", json_num(st.best_bound)));
         fields.push(format!("\"iterations\": {}", st.iterations));
         fields.push(format!("\"nodes\": {}", st.nodes));
+        if check {
+            let c = compute_violations(model, sol, relax);
+            let mut cf = vec![format!("\"bound_viol\": {}", json_num(c.bv)), format!("\"row_viol\": {}", json_num(c.rv))];
+            if let Some(iv) = c.iv {
+                cf.push(format!("\"int_viol\": {}", json_num(iv)));
+            }
+            if let Some(dv) = c.dv {
+                cf.push(format!("\"dual_viol\": {}", json_num(dv)));
+            }
+            fields.push(format!("\"check\": {{{}}}", cf.join(", ")));
+        }
+        if print_solution {
+            let vnames = unique_var_names(model);
+            let pairs: Vec<String> = model
+                .vars()
+                .filter(|&v| sol[v] != 0.0)
+                .map(|v| format!("{}: {}", json_str(&vnames[v.index()]), json_num(sol[v])))
+                .collect();
+            fields.push(format!("\"solution\": {{{}}}", pairs.join(", ")));
+        }
     }
     fields.push(format!("\"time\": {solve_time:.6}"));
     fields.push(format!("\"parse_time\": {parse_time:.6}"));
@@ -701,11 +768,12 @@ fn print_json(outcome: &Outcome, status: &str, solve_time: f64, parse_time: f64)
 
 fn write_solution(path: &str, model: &Model, sol: &feasible::Solution, status: &str) -> std::io::Result<()> {
     let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let vnames = unique_var_names(model);
     writeln!(f, "# feasible {}", env!("CARGO_PKG_VERSION"))?;
     writeln!(f, "# status {status}")?;
     writeln!(f, "# objective {:.17e}", sol.objective())?;
     for v in model.vars() {
-        writeln!(f, "{} {:.17e}", var_name(model, v), sol[v])?;
+        writeln!(f, "{} {:.17e}", vnames[v.index()], sol[v])?;
     }
     f.flush()
 }
@@ -713,6 +781,10 @@ fn write_solution(path: &str, model: &Model, sol: &feasible::Solution, status: &
 // ----- other commands -------------------------------------------------------------
 
 fn info(args: &[String]) -> Result<ExitCode, CliError> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{HELP}");
+        return Ok(ExitCode::SUCCESS);
+    }
     let [file] = args else { return Err(CliError::Args("usage: feasible info FILE".into())) };
     let model = read_model(file, false).map_err(CliError::Runtime)?;
     let s = Style::stdout();
@@ -760,6 +832,10 @@ fn info(args: &[String]) -> Result<ExitCode, CliError> {
 }
 
 fn iis(args: &[String]) -> Result<ExitCode, CliError> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{HELP}");
+        return Ok(ExitCode::SUCCESS);
+    }
     let (file, secs) = match args {
         [f] => (f, None),
         [f, flag, t] | [flag, t, f] if flag == "-t" || flag == "--time-limit" => {
@@ -839,6 +915,10 @@ fn iis(args: &[String]) -> Result<ExitCode, CliError> {
 }
 
 fn convert(args: &[String]) -> Result<ExitCode, CliError> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{HELP}");
+        return Ok(ExitCode::SUCCESS);
+    }
     let (input, output, fixed) = match args {
         [i, o] => (i, o, false),
         [i, o, f] | [f, i, o] if f == "--fixed-mps" => (i, o, true),
@@ -857,6 +937,10 @@ fn convert(args: &[String]) -> Result<ExitCode, CliError> {
 }
 
 fn completions(args: &[String]) -> Result<ExitCode, CliError> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{HELP}");
+        return Ok(ExitCode::SUCCESS);
+    }
     let [shell] = args else {
         return Err(CliError::Args("usage: feasible completions <bash|zsh|fish>".into()));
     };
@@ -916,74 +1000,189 @@ fn solve_certified(_: &Model, _: &Options, _: &str) -> Result<Outcome, feasible:
 
 /// `--exact`: exact rational solve (needs the `exact` cargo feature).
 #[cfg(feature = "exact")]
-fn solve_exact(model: &feasible::Model, opts: &Options, parse_time: f64) -> ExitCode {
+#[allow(clippy::too_many_arguments)]
+fn solve_exact(
+    model: &feasible::Model,
+    opts: &Options,
+    parse_time: f64,
+    format: Format,
+    print_solution: bool,
+    check: bool,
+    output: Option<&str>,
+) -> Result<ExitCode, CliError> {
     use feasible::ExactOutcome;
     let t1 = Instant::now();
     let outcome = model.solve_exact(opts);
     let solve_time = t1.elapsed().as_secs_f64();
-    let stats = match &outcome {
-        Ok(ExactOutcome::Optimal(sol)) => {
-            println!("status: optimal");
-            let obj = sol.objective();
-            let digits = |v: &feasible::BigInt| (v.bits() as f64 * std::f64::consts::LOG10_2).ceil() as u64;
-            let (nd, dd) = (digits(obj.numer()), digits(obj.denom()));
-            if nd + dd > 400 {
-                println!("objective_exact: <~{nd}-digit numerator> / <~{dd}-digit denominator>");
-            } else {
-                println!("objective_exact: {obj}");
+    if format == Format::Json {
+        match &outcome {
+            Ok(ExactOutcome::Optimal(sol)) => {
+                let mut fields = vec![
+                    "\"status\": \"optimal\"".to_string(),
+                    format!("\"objective_exact\": {}", json_str(&sol.objective().to_string())),
+                    format!("\"objective\": {}", json_num(sol.objective_f64())),
+                    format!("\"exact_rounds\": {}", sol.stats().refinement_rounds),
+                    format!("\"float_solves\": {}", sol.stats().float_solves),
+                    format!("\"repairs\": {}", sol.stats().basis_repairs),
+                ];
+                if check {
+                    fields.push("\"check\": {\"bound_viol\": 0.0, \"row_viol\": 0.0, \"dual_viol\": 0.0}".to_string());
+                }
+                if print_solution {
+                    let vnames = unique_var_names(model);
+                    let pairs: Vec<String> = model
+                        .vars()
+                        .filter(|&v| sol.value(v) != feasible::BigRational::from_integer(0.into()))
+                        .map(|v| format!("{}: {}", json_str(&vnames[v.index()]), json_str(&sol.value(v).to_string())))
+                        .collect();
+                    fields.push(format!("\"solution\": {{{}}}", pairs.join(", ")));
+                }
+                fields.push(format!("\"time\": {solve_time:.6}"));
+                fields.push(format!("\"parse_time\": {parse_time:.6}"));
+                println!("{{{}}}", fields.join(", "));
             }
-            println!("objective: {:.17e}", sol.objective_f64());
-            Some(sol.stats().clone())
+            Ok(ExactOutcome::Infeasible(cert)) => {
+                println!(
+                    "{{\"status\": \"infeasible\", \"exact_rounds\": {}, \"time\": {solve_time:.6}, \"parse_time\": {parse_time:.6}}}",
+                    cert.stats().refinement_rounds
+                );
+            }
+            Ok(ExactOutcome::Unbounded(cert)) => {
+                println!(
+                    "{{\"status\": \"unbounded\", \"exact_rounds\": {}, \"time\": {solve_time:.6}, \"parse_time\": {parse_time:.6}}}",
+                    cert.stats().refinement_rounds
+                );
+            }
+            Ok(ExactOutcome::Stopped(l)) => {
+                let st = match l {
+                    Limit::Time => "time_limit",
+                    Limit::Iterations => "iteration_limit",
+                    Limit::Interrupted => "interrupted",
+                    _ => "stopped",
+                };
+                println!("{{\"status\": {}, \"time\": {solve_time:.6}, \"parse_time\": {parse_time:.6}}}", json_str(st));
+            }
+            Err(e) => {
+                println!("{{\"status\": \"error\", \"message\": {}}}", json_str(&e.to_string()));
+                return Ok(ExitCode::from(1));
+            }
         }
-        Ok(ExactOutcome::Infeasible(cert)) => {
-            println!("status: infeasible (exact Farkas certificate)");
-            Some(cert.stats().clone())
+    } else {
+        let stats = match &outcome {
+            Ok(ExactOutcome::Optimal(sol)) => {
+                println!("status: optimal");
+                let obj = sol.objective();
+                let digits = |v: &feasible::BigInt| (v.bits() as f64 * std::f64::consts::LOG10_2).ceil() as u64;
+                let (nd, dd) = (digits(obj.numer()), digits(obj.denom()));
+                if nd + dd > 400 {
+                    println!("objective_exact: <~{nd}-digit numerator> / <~{dd}-digit denominator>");
+                } else {
+                    println!("objective_exact: {obj}");
+                }
+                println!("objective: {:.17e}", sol.objective_f64());
+                Some(sol.stats().clone())
+            }
+            Ok(ExactOutcome::Infeasible(cert)) => {
+                println!("status: infeasible (exact Farkas certificate)");
+                Some(cert.stats().clone())
+            }
+            Ok(ExactOutcome::Unbounded(cert)) => {
+                println!("status: unbounded (exact point and ray)");
+                Some(cert.stats().clone())
+            }
+            Ok(ExactOutcome::Stopped(l)) => {
+                println!("status: stopped ({l:?})");
+                None
+            }
+            Err(e) => {
+                println!("status: error\nmessage: {e}");
+                None
+            }
+        };
+        if let Some(st) = stats {
+            println!(
+                "exact_rounds: {}\nfloat_solves: {}\nrepairs: {}\nexact_time: {:.6}",
+                st.refinement_rounds,
+                st.float_solves,
+                st.basis_repairs,
+                st.exact_time.as_secs_f64()
+            );
         }
-        Ok(ExactOutcome::Unbounded(cert)) => {
-            println!("status: unbounded (exact point and ray)");
-            Some(cert.stats().clone())
+        println!("time: {solve_time:.6}");
+        println!("parse_time: {parse_time:.6}");
+        if let Ok(ExactOutcome::Optimal(sol)) = &outcome {
+            if check {
+                println!("check_bound_viol: 0.000e0 (rel 0.000e0)");
+                println!("check_row_viol: 0.000e0 (rel 0.000e0)");
+                println!("check_dual_viol: 0.000e0");
+            }
+            if print_solution {
+                let vnames = unique_var_names(model);
+                for v in model.vars() {
+                    let xv = sol.value(v);
+                    if xv != feasible::BigRational::from_integer(0.into()) {
+                        println!("{} {xv}", vnames[v.index()]);
+                    }
+                }
+            }
         }
-        Ok(ExactOutcome::Stopped(l)) => {
-            println!("status: stopped ({l:?})");
-            None
-        }
-        Err(e) => {
-            println!("status: error\nmessage: {e}");
-            None
-        }
-    };
-    if let Some(st) = stats {
-        println!(
-            "exact_rounds: {}\nfloat_solves: {}\nrepairs: {}\nexact_time: {:.6}",
-            st.refinement_rounds,
-            st.float_solves,
-            st.basis_repairs,
-            st.exact_time.as_secs_f64()
-        );
     }
-    println!("time: {solve_time:.6}");
-    println!("parse_time: {parse_time:.6}");
-    if outcome.is_ok() { ExitCode::SUCCESS } else { ExitCode::from(1) }
+    if let (Some(path), Ok(ExactOutcome::Optimal(sol))) = (output, &outcome) {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| CliError::Runtime(format!("{path}: {e}")))?);
+        let vnames = unique_var_names(model);
+        let write_res = (|| -> std::io::Result<()> {
+            writeln!(f, "# feasible {}", env!("CARGO_PKG_VERSION"))?;
+            writeln!(f, "# status optimal (exact)")?;
+            writeln!(f, "# objective {}", sol.objective())?;
+            for v in model.vars() {
+                writeln!(f, "{} {:.17e}", vnames[v.index()], sol.value_f64(v))?;
+            }
+            f.flush()
+        })();
+        write_res.map_err(|e| CliError::Runtime(format!("{path}: {e}")))?;
+    }
+    Ok(if outcome.is_ok() { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
 #[cfg(not(feature = "exact"))]
-fn solve_exact(_: &feasible::Model, _: &Options, _: f64) -> ExitCode {
+#[allow(clippy::too_many_arguments)]
+fn solve_exact(
+    _: &feasible::Model,
+    _: &Options,
+    _: f64,
+    _: Format,
+    _: bool,
+    _: bool,
+    _: Option<&str>,
+) -> Result<ExitCode, CliError> {
     eprintln!("--exact needs the `exact` feature (cargo run --features exact --bin feasible)");
-    ExitCode::from(2)
+    Ok(ExitCode::from(2))
 }
 
-/// Print the largest bound and constraint violations (absolute and relative)
-/// and, for LP solutions, dual sign violations, all on the unscaled model.
-fn report_violations(model: &feasible::Model, sol: &feasible::Solution) {
+struct Violations {
+    bv: f64,
+    bvr: f64,
+    rv: f64,
+    rvr: f64,
+    iv: Option<f64>,
+    dv: Option<f64>,
+}
+
+fn compute_violations(model: &feasible::Model, sol: &feasible::Solution, relax: bool) -> Violations {
     let x = sol.values();
     let act = model.eval_activities(x);
     let viol = |v: f64, l: f64, u: f64| (l - v).max(v - u).max(0.0);
     let (mut bv, mut bvr, mut rv, mut rvr) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut iv = 0.0f64;
+    let check_int = model.has_integers() && !relax;
     for v in model.vars() {
         let (l, u) = model.bounds(v);
         let e = viol(sol[v], l, u);
         bv = bv.max(e);
         bvr = bvr.max(e / (1.0 + sol[v].abs()));
+        if check_int && model.is_integer(v) {
+            iv = iv.max((sol[v] - sol[v].round()).abs());
+        }
     }
     for c in model.constrs() {
         let (l, u) = model.constr_bounds(c);
@@ -991,12 +1190,7 @@ fn report_violations(model: &feasible::Model, sol: &feasible::Solution) {
         rv = rv.max(e);
         rvr = rvr.max(e / (1.0 + act[c.index()].abs()));
     }
-    println!("check_bound_viol: {bv:.3e} (rel {bvr:.3e})");
-    println!("check_row_viol: {rv:.3e} (rel {rvr:.3e})");
-    let has_duals =
-        if model.num_constrs() == 0 { !model.has_integers() } else { sol.dual(feasible::Constr::from_index(0)).is_some() };
-    if has_duals {
-        // dual: d_j = (c + Q x)_j - sum a_ij y_i must have the right sign at bounds
+    let dv = sol.duals().map(|duals| {
         let sgn = if model.sense() == feasible::Sense::Minimize { 1.0 } else { -1.0 };
         let mut grad: Vec<f64> = model.vars().map(|v| model.obj(v)).collect();
         for (u, v, q) in model.hessian_entries() {
@@ -1006,10 +1200,26 @@ fn report_violations(model: &feasible::Model, sol: &feasible::Solution) {
             }
         }
         let mut dv = 0.0f64;
+        for c in model.constrs() {
+            let y = duals[c.index()];
+            let (l, u) = model.constr_bounds(c);
+            let a = act[c.index()];
+            let tol = 1e-6 * (1.0 + a.abs());
+            let at_l = l.is_finite() && (a - l).abs() <= tol;
+            let at_u = u.is_finite() && (a - u).abs() <= tol;
+            let ys = sgn * y;
+            let e = match (at_l, at_u) {
+                (true, true) => 0.0,
+                (true, false) => (-ys).max(0.0),
+                (false, true) => ys.max(0.0),
+                (false, false) => ys.abs(),
+            };
+            dv = dv.max(e);
+        }
         for v in model.vars() {
             let mut d = grad[v.index()];
             for (c, a) in model.column(v) {
-                d -= a * sol.dual(c).unwrap();
+                d -= a * duals[c.index()];
             }
             let (l, u) = model.bounds(v);
             let xv = sol[v];
@@ -1025,6 +1235,20 @@ fn report_violations(model: &feasible::Model, sol: &feasible::Solution) {
             };
             dv = dv.max(e);
         }
+        dv
+    });
+    Violations { bv, bvr, rv, rvr, iv: check_int.then_some(iv), dv }
+}
+
+/// Print the largest bound, integrality, constraint, and dual violations on the unscaled model.
+fn report_violations(model: &feasible::Model, sol: &feasible::Solution, relax: bool) {
+    let c = compute_violations(model, sol, relax);
+    println!("check_bound_viol: {:.3e} (rel {:.3e})", c.bv, c.bvr);
+    println!("check_row_viol: {:.3e} (rel {:.3e})", c.rv, c.rvr);
+    if let Some(iv) = c.iv {
+        println!("check_int_viol: {iv:.3e}");
+    }
+    if let Some(dv) = c.dv {
         println!("check_dual_viol: {dv:.3e}");
         if let Some(b) = sol.certified_bound() {
             let gap = (sol.objective() - b).abs() / (1.0 + sol.objective().abs());

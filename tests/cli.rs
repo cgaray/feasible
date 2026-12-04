@@ -78,3 +78,19 @@ fn completions_subcommand() {
     let bad = run_cli(&["completions", "tcsh"], None);
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[test]
+fn json_check_print_solution_and_subcommand_help() {
+    let lp = b"Maximize\n obj: 5 x + 8 y\nSubject To\n c1: x + y <= 6\n c2: 5 x + 9 y <= 45\nGenerals\n x y\nEnd\n";
+    let out = run_cli(&["-", "--format", "json", "--check", "--print-solution"], Some(lp));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout must stay valid JSON");
+    assert_eq!(json["status"], "optimal");
+    assert!(json["check"]["int_viol"].as_f64().unwrap() <= 1e-6);
+    assert!(json["solution"].is_object());
+
+    for sub in ["solve", "info", "iis", "convert", "mcp", "completions"] {
+        let h = run_cli(&[sub, "--help"], None);
+        assert!(h.status.success(), "{sub} --help exited with {:?}", h.status.code());
+    }
+}

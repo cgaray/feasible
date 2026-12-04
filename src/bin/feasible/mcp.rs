@@ -23,23 +23,35 @@ pub fn serve_stdio() -> io::Result<()> {
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut out = stdout.lock();
-    let mut buf = String::new();
+    let mut buf: Vec<u8> = Vec::new();
     loop {
         buf.clear();
-        let n = (&mut reader).take(MAX_LINE_BYTES + 1).read_line(&mut buf)?;
+        let n = (&mut reader).take(MAX_LINE_BYTES + 1).read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
         }
-        if n as u64 > MAX_LINE_BYTES && !buf.ends_with('\n') {
-            let mut discard = Vec::new();
-            let _ = reader.read_until(b'\n', &mut discard);
+        if n as u64 > MAX_LINE_BYTES && !buf.ends_with(b"\n") {
+            let mut chunk = [0u8; 8192];
+            loop {
+                let r = reader.read(&mut chunk)?;
+                if r == 0 || chunk[..r].contains(&b'\n') {
+                    break;
+                }
+            }
             let resp = rpc_error(&Value::Null, -32600, "Invalid Request: message exceeds 64 MiB limit");
             out.write_all(resp.as_bytes())?;
             out.write_all(b"\n")?;
             out.flush()?;
             continue;
         }
-        let trimmed = buf.trim();
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            let resp = rpc_error(&Value::Null, -32700, "Parse error: invalid UTF-8");
+            out.write_all(resp.as_bytes())?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+            continue;
+        };
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -72,9 +84,16 @@ pub fn handle_message(line: &str) -> Option<String> {
     let Some(obj) = msg.as_object() else {
         return Some(rpc_error(&Value::Null, -32600, "Invalid Request: expected JSON object"));
     };
-    let id = obj.get("id").cloned();
+    let id = match obj.get("id") {
+        None => None,
+        Some(v @ (Value::Null | Value::Number(_) | Value::String(_))) => Some(v.clone()),
+        Some(_) => return Some(rpc_error(&Value::Null, -32600, "Invalid Request: invalid id")),
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(rpc_error(id.as_ref().unwrap_or(&Value::Null), -32600, "Invalid Request: expected jsonrpc '2.0'"));
+    }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return id.as_ref().map(|i| rpc_error(i, -32600, "Invalid Request: missing method"));
+        return Some(rpc_error(id.as_ref().unwrap_or(&Value::Null), -32600, "Invalid Request: missing method"));
     };
     let params = obj.get("params");
 
@@ -83,13 +102,14 @@ pub fn handle_message(line: &str) -> Option<String> {
 
     match method {
         "initialize" => {
-            let client_ver = params
-                .and_then(Value::as_object)
-                .and_then(|p| p.get("protocolVersion"))
-                .and_then(Value::as_str)
-                .unwrap_or("2024-11-05");
+            const SUPPORTED: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+            let client_ver = params.and_then(Value::as_object).and_then(|p| p.get("protocolVersion")).and_then(Value::as_str);
+            let proto_ver = match client_ver {
+                Some(v) if SUPPORTED.contains(&v) => v,
+                _ => "2024-11-05",
+            };
             let result = json!({
-                "protocolVersion": client_ver,
+                "protocolVersion": proto_ver,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "feasible", "version": env!("CARGO_PKG_VERSION") },
             });
@@ -400,23 +420,55 @@ fn solve_model(model: &Model, args: &JsonObj) -> Result<Value, String> {
         out.insert("nodes".into(), json!(st.nodes));
 
         let include_zeros = model.num_vars() <= 50;
+        let mut used_vnames = std::collections::HashSet::with_capacity(model.num_vars());
+        for v in model.vars() {
+            if let Some(n) = model.var_name(v) {
+                used_vnames.insert(n.to_string());
+            }
+        }
+        let mut next_v = 0usize;
         let mut vals = Map::new();
         for v in model.vars() {
             let val = sol.value(v);
             if include_zeros || val.abs() > 1e-12 {
-                let name = model.var_name(v).map(str::to_string).unwrap_or_else(|| format!("x{}", v.index()));
+                let name = if let Some(n) = model.var_name(v) {
+                    n.to_string()
+                } else {
+                    let mut cand = format!("x{}", v.index());
+                    while !used_vnames.insert(cand.clone()) {
+                        cand = format!("_x{next_v}");
+                        next_v += 1;
+                    }
+                    cand
+                };
                 vals.insert(name, json!(val));
             }
         }
         out.insert("values".into(), Value::Object(vals));
 
-        if !model.has_integers() || opts.relax_integrality {
+        if sol.duals().is_some() {
+            let mut used_cnames = std::collections::HashSet::with_capacity(model.num_constrs());
+            for c in model.constrs() {
+                if let Some(n) = model.constr_name(c) {
+                    used_cnames.insert(n.to_string());
+                }
+            }
+            let mut next_c = 0usize;
             let mut duals = Map::new();
             for c in model.constrs() {
                 if let Some(d) = sol.dual(c)
                     && (model.num_constrs() <= 50 || d.abs() > 1e-12)
                 {
-                    let name = model.constr_name(c).map(str::to_string).unwrap_or_else(|| format!("c{}", c.index()));
+                    let name = if let Some(n) = model.constr_name(c) {
+                        n.to_string()
+                    } else {
+                        let mut cand = format!("c{}", c.index());
+                        while !used_cnames.insert(cand.clone()) {
+                            cand = format!("_c{next_c}");
+                            next_c += 1;
+                        }
+                        cand
+                    };
                     duals.insert(name, json!(d));
                 }
             }
