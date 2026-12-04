@@ -8,8 +8,8 @@ use crate::mip;
 use crate::model::Model;
 use crate::presolve;
 use crate::presolve::mip as mip_presolve;
-use crate::problem::{Problem, Sense};
-use crate::solution::{Basis, Error, Internal, Limit, Options, Outcome, Solution, Stats};
+use crate::problem::Problem;
+use crate::solution::{Basis, Error, Internal, Limit, ObjTransform, Options, Outcome, Solution, Stats};
 
 impl Model {
     /// Solve the model (LP, QP, MIP, or MIQP).
@@ -73,10 +73,13 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     }
     let threads = crate::time::worker_threads(opts.threads, 16);
     let is_lp = !prob.has_integers() || opts.relax_integrality;
+    let valid_warm = is_lp
+        && opts.warm_start.as_ref().is_some_and(|b| b.constrs.len() == prob.num_constrs() && b.vars.len() == prob.num_vars());
     if !is_lp
         && opts.mip_start.is_none()
         && opts.objective_cutoff.is_none()
         && opts.internal.tree.is_none()
+        && opts.internal.master.allows_linear_dual_reductions()
         && is_network_tu(prob)
     {
         if opts.verbose {
@@ -111,7 +114,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     if !is_lp && let Some(start) = opts.mip_start.as_ref() {
         return solve_from_start(prob, start, opts);
     }
-    if opts.presolve && opts.warm_start.is_none() {
+    if opts.presolve && !valid_warm {
         let start = Instant::now();
         let remaining = || opts.time_limit.map(|t| t.saturating_sub(start.elapsed()));
         if is_lp {
@@ -247,8 +250,8 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
                         stats,
                     }
                 };
-                let beats_cutoff =
-                    |z: f64| opts.objective_cutoff.is_none_or(|c| if prob.sense == Sense::Minimize { z < c } else { z > c });
+                let tf = ObjTransform::of(prob);
+                let beats_cutoff = |z: f64| opts.objective_cutoff.is_none_or(|c| tf.beats_cutoff(z, c, 0.0));
                 match solve_problem(&reduced, &sub) {
                     Ok(Outcome::Optimal(sol)) => {
                         let sol = restore(sol);
@@ -274,7 +277,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
         && opts.method == crate::Method::Auto
         && is_lp
         && threads > 1
-        && opts.warm_start.is_none()
+        && !valid_warm
         && prob.num_constrs() + prob.num_vars() >= 1000
     {
         // dual simplex vs barrier + crossover on the (already presolved) model
@@ -340,8 +343,8 @@ fn solve_from_start(prob: &Problem, start: &[f64], opts: &Options) -> Result<Out
                 return solve_problem(prob, &base);
             }
             let (l, u) = prob.bounds(v);
-            let il = l.ceil();
-            let iu = u.floor();
+            let il = (l - opts.primal_tol * (1.0 + l.abs())).ceil();
+            let iu = (u + opts.primal_tol * (1.0 + u.abs())).floor();
             if il > iu {
                 return solve_problem(prob, &base);
             }
@@ -353,14 +356,12 @@ fn solve_from_start(prob: &Problem, start: &[f64], opts: &Options) -> Result<Out
         Outcome::Optimal(sol) => sol,
         _ => return solve_problem(prob, &Options { time_limit: remaining(), ..base }), // infeasible start: ignore it
     };
+    let tf = ObjTransform::of(prob);
     let obj = start_sol.objective();
     if let Some(uc) = opts.objective_cutoff {
         let tol = 1e-9 * (1.0 + uc.abs());
-        let violates = match prob.sense() {
-            Sense::Minimize => obj > uc + tol,
-            Sense::Maximize => obj < uc - tol,
-        };
-        if violates {
+        // `objective_cutoff` requires strictly better solutions (`< uc` for Min, `> uc` for Max).
+        if !tf.beats_cutoff(obj, uc, -tol) {
             return solve_problem(prob, &Options { time_limit: remaining(), ..base });
         }
     }
@@ -369,15 +370,11 @@ fn solve_from_start(prob: &Problem, start: &[f64], opts: &Options) -> Result<Out
     start_sol.reduced_costs = None;
     start_sol.basis = None;
     start_sol.certified = None;
-    let cutoff = match (opts.objective_cutoff, prob.sense()) {
-        (Some(uc), Sense::Minimize) => obj.min(uc),
-        (Some(uc), Sense::Maximize) => obj.max(uc),
-        (None, _) => obj,
+    let cutoff = match opts.objective_cutoff {
+        Some(uc) => tf.clamp_bound_to_incumbent(uc, obj),
+        None => obj,
     };
-    let init_bound = match prob.sense() {
-        Sense::Minimize => f64::NEG_INFINITY,
-        Sense::Maximize => f64::INFINITY,
-    };
+    let init_bound = -tf.empty_pruned_user_bound();
     let bound_slot = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(init_bound.to_bits()));
     let search = Options {
         objective_cutoff: Some(cutoff),
@@ -387,20 +384,24 @@ fn solve_from_start(prob: &Problem, start: &[f64], opts: &Options) -> Result<Out
     };
     Ok(match solve_problem(prob, &search)? {
         Outcome::Infeasible => {
+            let b = f64::from_bits(bound_slot.load(std::sync::atomic::Ordering::SeqCst));
+            start_sol.stats.best_bound = if b.is_finite() { tf.clamp_bound_to_incumbent(b, obj) } else { obj };
             start_sol.stats.solve_time = t0.elapsed();
             Outcome::Optimal(start_sol)
         }
         Outcome::Stopped { limit, best: None } => {
             let b = f64::from_bits(bound_slot.load(std::sync::atomic::Ordering::SeqCst));
-            start_sol.stats.best_bound = match prob.sense() {
-                Sense::Minimize => b.min(obj),
-                Sense::Maximize => b.max(obj),
-            };
+            start_sol.stats.best_bound = tf.clamp_bound_to_incumbent(b, obj);
             start_sol.stats.solve_time = t0.elapsed();
             Outcome::Stopped { limit, best: Some(start_sol) }
         }
         other => other,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONCURRENT_TLA_TRACE: std::cell::RefCell<Option<Vec<Vec<String>>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Race LP variants in parallel; the first finished result wins and the
@@ -416,25 +417,21 @@ fn solve_concurrent(prob: &Problem, opts: &Options, k: usize) -> Result<Outcome,
     let barrier_threads = avail.saturating_sub(1).clamp(1, 4);
     let simplex_threads = avail.saturating_sub(barrier_threads).max(1);
     let variants: Vec<Options> = (0..k)
-        .map(|v| Options {
-            concurrent: false,
-            method: if v == 1 { crate::Method::Barrier } else { opts.method },
-            // partition the cores: the barrier uses up to 4 threads for
-            // its dense updates, the simplex (PAMI) gets the rest, so the
-            // racers never oversubscribe the machine
-            presolve: if v == 2 { false } else { opts.presolve },
-            seed: seeds[v % seeds.len()],
-            threads: 1,
-            internal: Internal {
-                lp_threads: Some(if v == 1 { barrier_threads } else { simplex_threads }),
-                interrupt: Some(flag.clone()),
-                ..opts.internal.clone()
-            },
-            ..opts.clone()
+        .map(|v| {
+            let method = if v == 1 { crate::Method::Barrier } else { opts.method };
+            let lp_threads = if v == 1 { barrier_threads } else { simplex_threads };
+            let mut r = opts.for_concurrent_racer(method, lp_threads, seeds[v % seeds.len()], flag.clone());
+            r.threads = 1;
+            if v == 2 {
+                r.presolve = false;
+            }
+            r.verbose = opts.verbose && v == 0;
+            r
         })
         .collect();
+    let t0 = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
+    let res = std::thread::scope(|scope| {
         for (v, o) in variants.iter().enumerate() {
             let tx = tx.clone();
             scope.spawn(move || {
@@ -443,18 +440,51 @@ fn solve_concurrent(prob: &Problem, opts: &Options, k: usize) -> Result<Outcome,
         }
         drop(tx);
         let mut first: Option<Result<Outcome, Error>> = None;
-        let mut fallback: Option<Result<Outcome, Error>> = None;
-        for (_, r) in rx.iter() {
-            let interrupted = matches!(r, Ok(Outcome::Stopped { limit: crate::Limit::Time, .. })) && flag.load(Ordering::SeqCst);
-            if first.is_none() && !interrupted && r.is_ok() {
+        let mut stopped_fallback: Option<Result<Outcome, Error>> = None;
+        let mut err_fallback: Option<Result<Outcome, Error>> = None;
+        #[cfg(test)]
+        let mut trace_lines: Option<Vec<String>> = CONCURRENT_TLA_TRACE.with(|t| t.borrow().is_some()).then(Vec::new);
+        #[cfg(test)]
+        let mut received_cnt = 0usize;
+        for (_v, r) in rx.iter() {
+            let cancelled = matches!(r, Ok(Outcome::Stopped { limit: crate::Limit::Time, .. })) && flag.load(Ordering::SeqCst);
+            let conclusive = matches!(
+                r,
+                Ok(Outcome::Optimal(_) | Outcome::Infeasible | Outcome::Unbounded)
+                    | Ok(Outcome::Stopped { limit: crate::Limit::Time | crate::Limit::Interrupted, .. })
+            );
+            if first.is_none() && !cancelled && conclusive {
                 flag.store(true, Ordering::SeqCst);
                 first = Some(r);
-            } else if fallback.is_none() {
-                fallback = Some(r);
+            } else if !cancelled && r.is_ok() && stopped_fallback.is_none() {
+                stopped_fallback = Some(r);
+            } else if err_fallback.is_none() {
+                err_fallback = Some(r);
+            }
+            #[cfg(test)]
+            if let Some(lines) = &mut trace_lines {
+                received_cnt += 1;
+                let fl = flag.load(Ordering::SeqCst);
+                let hf = first.is_some();
+                let hs = stopped_fallback.is_some();
+                lines.push(format!(
+                    "{{\"action\":\"CoordReceive\",\"params\":[{_v}],\"state\":{{\"received_cnt\":{received_cnt},\"flag\":{fl},\"has_first\":{hf},\"has_stopped\":{hs}}}}}"
+                ));
             }
         }
-        first.or(fallback).expect("at least one variant")
-    })
+        #[cfg(test)]
+        if let Some(lines) = trace_lines {
+            CONCURRENT_TLA_TRACE.with(|t| t.borrow_mut().as_mut().unwrap().push(lines));
+        }
+        first.or(stopped_fallback).or(err_fallback).expect("at least one variant")
+    });
+    if res.is_err() && opts.interrupt.as_ref().is_none_or(|i| !i.is_triggered()) {
+        // Both racers errored (e.g. Barrier abandoned on flop cap while Simplex
+        // hit a single-seed numerical issue): retry sequentially with full fallbacks.
+        let rem = opts.time_limit.map(|t| t.saturating_sub(t0.elapsed()));
+        return solve_problem(prob, &Options { concurrent: false, time_limit: rem, ..opts.clone() });
+    }
+    res
 }
 
 pub(crate) fn lp_params(opts: &Options, start: Instant) -> LpParams {
@@ -697,5 +727,55 @@ mod tests {
         m.add_constr(x - y, ..=1.5);
         m.add_constr(x + y, ..=3.5);
         assert!(!is_network_tu(&m.prob));
+    }
+
+    #[test]
+    fn concurrent_lp_trace_conforms_to_tla_spec() {
+        // Build a 600x600 sparse LP (m + n = 1200 >= 1000) to trigger 2-way `solve_concurrent`.
+        let mut m = Model::new(Sense::Minimize);
+        let n = 600;
+        let x: Vec<_> = (0..n).map(|j| m.add_var(0.0..=10.0, ((j * 7 + 3) % 19) as f64 - 5.0)).collect();
+        for i in 0..n {
+            m.add_constr(x[i] + 0.5 * x[(i + 1) % n] + 0.25 * x[(i * 3 + 5) % n], 1.0..=8.0);
+        }
+
+        super::CONCURRENT_TLA_TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
+        let out_opt = m.solve(&Options::default().concurrent(true).presolve(false).threads(2)).unwrap();
+        assert!(matches!(out_opt, Outcome::Optimal(_)));
+
+        let out_lim = m.solve(&Options::default().concurrent(true).presolve(false).iteration_limit(1).threads(2)).unwrap();
+        assert!(matches!(out_lim, Outcome::Stopped { limit: crate::Limit::Iterations, .. } | Outcome::Optimal(_)));
+
+        let traces = super::CONCURRENT_TLA_TRACE.with(|t| t.borrow_mut().take().unwrap());
+        assert_eq!(traces.len(), 2, "expected 2 recorded concurrent LP traces");
+        for lines in &traces {
+            assert_eq!(lines.len(), 2, "expected 2 CoordReceive events per 2-racer run");
+        }
+
+        if std::process::Command::new("everystate").arg("--help").output().is_err() {
+            return;
+        }
+        let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("specs/ConcurrentLPTrace.tla");
+        if !spec.exists() {
+            return;
+        }
+        for (idx, lines) in traces.iter().enumerate() {
+            let path = std::env::temp_dir().join(format!("feasible-conc-lp-trace-{}-{idx}.jsonl", std::process::id()));
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            let out = std::process::Command::new("everystate")
+                .args(["conform", "-hidden", "1", "-trace"])
+                .arg(&path)
+                .arg(&spec)
+                .output()
+                .expect("failed to run everystate conform");
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                out.status.success(),
+                "concurrent LP trace {idx} failed everystate conform (status {:?}):\nstdout: {}\nstderr: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
     }
 }

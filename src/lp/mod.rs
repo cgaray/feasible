@@ -32,7 +32,7 @@ pub(crate) fn solve_lp(
     basis: Option<&[VarStatus]>,
     cutoff: f64,
 ) -> Result<LpResult, Error> {
-    if params.method == Method::Barrier && basis.is_none() && cutoff == f64::INFINITY {
+    if matches!(params.method, Method::Barrier | Method::Pdlp) && basis.is_none() && cutoff == f64::INFINITY {
         return ipm::solve(data, params, col_bounds);
     }
     if params.method == Method::Primal {
@@ -141,7 +141,19 @@ fn try_solve_dualized(data: &LpData, params: &LpParams) -> Option<LpResult> {
 
     for i in 0..m0 {
         let free = data.lb[i] == f64::NEG_INFINITY && data.ub[i] == f64::INFINITY;
-        if cnt[i] == 0 || free {
+        if free {
+            continue;
+        }
+        if cnt[i] == 0 {
+            let ri = data.row_scale[i];
+            let act_u = contrib[i] / ri;
+            let lb_u = data.lb[i] / ri;
+            let ub_u = data.ub[i] / ri;
+            if (lb_u.is_finite() && act_u < lb_u - params.tol_bnd * (1.0 + lb_u.abs()))
+                || (ub_u.is_finite() && act_u > ub_u + params.tol_bnd * (1.0 + ub_u.abs()))
+            {
+                return None;
+            }
             continue;
         }
         entries.clear();
@@ -205,7 +217,12 @@ fn try_solve_dualized(data: &LpData, params: &LpParams) -> Option<LpResult> {
 
     let mut e = Engine::new(&dual_data, params, LuFactor::new(), None, None);
     let t0 = crate::time::Instant::now();
-    let status = e.run(f64::INFINITY).ok()?;
+    let status = match e.run(f64::INFINITY) {
+        Ok(s) => s,
+        Err(Stop::IterationLimit) => return Some(e.into_result(LpStatus::IterationLimit)),
+        Err(Stop::TimeLimit) => return Some(e.into_result(LpStatus::TimeLimit)),
+        Err(Stop::Numerical) => return None,
+    };
     if std::env::var_os("FEASIBLE_DEBUG").is_some() {
         eprintln!("dualized: {md}x{nd} -> {status:?} in {:.3}s ({} iters)", t0.elapsed().as_secs_f64(), e.iterations());
     }
@@ -237,12 +254,16 @@ fn try_solve_dualized(data: &LpData, params: &LpParams) -> Option<LpResult> {
                 stat[m0 + j] = VarStatus::AtUpper;
             } else if dres.stat[r] == VarStatus::Basic {
                 let (cl, cu) = (data.lb[m0 + j], data.ub[m0 + j]);
-                if cl.is_finite() && (xj - cl).abs() <= 1e-6 * (1.0 + cl.abs()) {
+                let sj = data.col_scale[j];
+                let ptol = params.tol_bnd;
+                if cl.is_finite() && ((xj - cl) * sj).abs() <= ptol * (1.0 + (cl * sj).abs()) {
                     stat[m0 + j] = VarStatus::AtLower;
-                } else if cu.is_finite() && (xj - cu).abs() <= 1e-6 * (1.0 + cu.abs()) {
+                } else if cu.is_finite() && ((xj - cu) * sj).abs() <= ptol * (1.0 + (cu * sj).abs()) {
                     stat[m0 + j] = VarStatus::AtUpper;
-                } else {
+                } else if !cl.is_finite() && !cu.is_finite() {
                     stat[m0 + j] = VarStatus::Free;
+                } else {
+                    return None;
                 }
             } else {
                 stat[m0 + j] = VarStatus::Basic;
@@ -302,41 +323,45 @@ fn try_solve_dualized(data: &LpData, params: &LpParams) -> Option<LpResult> {
         }
         return None;
     }
-    let ptol = 1e-6;
-    let dtol = 1e-6;
+    let ptol = params.tol_bnd;
+    let dtol = params.tol_dj;
     for k in 0..m0 + n0 {
-        let (l, u) = (data.lb[k], data.ub[k]);
-        let xk = x[k];
-        if l.is_finite() && xk < l - ptol * (1.0 + l.abs()) {
+        let (xk_u, l_u, u_u, dk_u, c_u) = if k < m0 {
+            let ri = data.row_scale[k];
+            (x[k] / ri, data.lb[k] / ri, data.ub[k] / ri, d[k] * ri, 0.0)
+        } else {
+            let sj = data.col_scale[k - m0];
+            (x[k] * sj, data.lb[k] * sj, data.ub[k] * sj, d[k] / sj, data.c[k] / sj)
+        };
+        if l_u.is_finite() && xk_u < l_u - ptol * (1.0 + l_u.abs()) {
             if dbg {
-                eprintln!("dualized reject: lb viol k={k} x={xk} l={l}");
+                eprintln!("dualized reject: lb viol k={k} x={xk_u} l={l_u}");
             }
             return None;
         }
-        if u.is_finite() && xk > u + ptol * (1.0 + u.abs()) {
+        if u_u.is_finite() && xk_u > u_u + ptol * (1.0 + u_u.abs()) {
             if dbg {
-                eprintln!("dualized reject: ub viol k={k} x={xk} u={u}");
+                eprintln!("dualized reject: ub viol k={k} x={xk_u} u={u_u}");
             }
             return None;
         }
-        let dk = d[k];
-        let scale = 1.0 + data.c[k].abs();
+        let scale = 1.0 + c_u.abs();
         match stat[k] {
-            VarStatus::AtLower if dk < -dtol * scale => {
+            VarStatus::AtLower if dk_u < -dtol * scale => {
                 if dbg {
-                    eprintln!("dualized reject: AtLower d viol k={k} d={dk}");
+                    eprintln!("dualized reject: AtLower d viol k={k} d={dk_u}");
                 }
                 return None;
             }
-            VarStatus::AtUpper if dk > dtol * scale => {
+            VarStatus::AtUpper if dk_u > dtol * scale => {
                 if dbg {
-                    eprintln!("dualized reject: AtUpper d viol k={k} d={dk}");
+                    eprintln!("dualized reject: AtUpper d viol k={k} d={dk_u}");
                 }
                 return None;
             }
-            VarStatus::Basic | VarStatus::Free if k >= m0 && dk.abs() > dtol * scale => {
+            VarStatus::Basic | VarStatus::Free if k >= m0 && dk_u.abs() > dtol * scale => {
                 if dbg {
-                    eprintln!("dualized reject: Basic/Free d viol k={k} d={dk}");
+                    eprintln!("dualized reject: Basic/Free d viol k={k} d={dk_u}");
                 }
                 return None;
             }

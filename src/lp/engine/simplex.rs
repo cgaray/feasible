@@ -30,16 +30,18 @@ impl<F: Factor> Engine<'_, F> {
             if self.iterations.is_multiple_of(obj_every) {
                 let mut obj = self.objective();
                 // The dual objective is a valid bound only for the true costs.
-                let cutoff_tol = 1e-9 * (1.0 + cutoff.abs());
-                if cutoff.is_finite() && !self.perturbed && obj > cutoff + cutoff_tol {
-                    if !self.fresh {
-                        self.refresh();
-                        seen_refactors = self.recomputes;
-                        self.repair_dual();
-                        obj = self.objective();
-                    }
-                    if !self.perturbed && obj > cutoff + cutoff_tol && !(0..self.nt).any(|k| self.dual_infeasible(k)) {
-                        return Ok(End::Cutoff);
+                if cutoff < f64::MAX {
+                    let cutoff_tol = 1e-9 * (1.0 + cutoff.abs());
+                    if !self.perturbed && obj > cutoff + cutoff_tol {
+                        if !self.fresh {
+                            self.refresh();
+                            seen_refactors = self.recomputes;
+                            self.repair_dual();
+                            obj = self.objective();
+                        }
+                        if !self.perturbed && obj > cutoff + cutoff_tol && !(0..self.nt).any(|k| self.dual_infeasible(k)) {
+                            return Ok(End::Cutoff);
+                        }
                     }
                 }
                 if obj > best_obj + 1e-9 * (1.0 + obj.abs()) {
@@ -940,7 +942,7 @@ impl<F: Factor> Engine<'_, F> {
         }
         // Polish: tighten the dual tolerance so that tiny reduced costs on
         // wide-ranging variables do not leave a visible objective gap.
-        if cutoff.is_infinite() {
+        if cutoff.is_infinite() || self.force_polish {
             for t in self.dtol.iter_mut() {
                 *t *= 0.01;
             }
@@ -1151,29 +1153,70 @@ impl<F: Factor> Engine<'_, F> {
     /// problem is infeasible if that sum cannot be zero within the bounds.
     fn verify_infeasible(&self) -> bool {
         let y = &self.rho.val;
-        let g: Vec<f64> = (0..self.nt).map(|k| self.dot_col(y, k)).collect();
-        let gmax = g.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-        if gmax == 0.0 {
+        let ymax = y.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        if ymax == 0.0 || !ymax.is_finite() {
             return false;
         }
-        let (mut lo, mut hi, mut mag) = (0.0f64, 0.0f64, 0.0f64);
-        for k in 0..self.nt {
-            let gk = g[k];
-            if gk.abs() <= 1e-12 * gmax {
+        // Check both signs `s in {+1, -1}` to prove `sum_k (s * g_k) x_k <= hi < 0`.
+        // Clamping tiny wrong-sign entries on infinite-bound rows produces an exact
+        // modified multiplier `yc` for which `yc^T [I -A] x = 0` still holds.
+        let mut yc = vec![0.0; self.m];
+        for s in [1.0f64, -1.0f64] {
+            let mut any_nz = false;
+            for i in 0..self.m {
+                let yi = s * y[i];
+                let bad_inf = (yi > 0.0 && !self.ub[i].is_finite()) || (yi < 0.0 && !self.lb[i].is_finite());
+                yc[i] = if bad_inf && yi.abs() <= 1e-12 * ymax { 0.0 } else { yi };
+                any_nz |= yc[i] != 0.0;
+            }
+            if !any_nz {
                 continue;
             }
-            let (l, u) = (self.lb[k], self.ub[k]);
-            let (a, b) = if gk > 0.0 { (gk * l, gk * u) } else { (gk * u, gk * l) };
-            lo += a;
-            hi += b;
-            for v in [l, u] {
-                if v.is_finite() {
-                    mag = mag.max((gk * v).abs());
+            let (mut hi, mut mag) = (0.0f64, 0.0f64);
+            let mut ok = true;
+            for k in 0..self.nt {
+                let (gk, col_mag) = if k < self.m {
+                    (yc[k], yc[k].abs())
+                } else {
+                    let j = k - self.m;
+                    let (mut sum, mut cm) = (0.0f64, 0.0f64);
+                    for p in self.data.col_start[j]..self.data.col_start[j + 1] {
+                        let term = -yc[self.data.row_idx[p]] * self.data.vals[p];
+                        sum += term;
+                        cm += term.abs();
+                    }
+                    (sum, cm)
+                };
+                // Only drop genuine multi-term dot-product cancellation noise, never
+                // an uncancelled small matrix entry (where `|gk| == col_mag`).
+                if gk == 0.0 || gk.abs() <= 1e-13 * col_mag {
+                    if self.lb[k].is_finite() && self.ub[k].is_finite() {
+                        let err = 1e-13 * col_mag * self.lb[k].abs().max(self.ub[k].abs());
+                        hi += err;
+                        mag = mag.max(err);
+                    }
+                    continue;
+                }
+                let (l, u) = (self.lb[k], self.ub[k]);
+                let b = if gk > 0.0 { gk * u } else { gk * l };
+                if !b.is_finite() && b > 0.0 {
+                    ok = false;
+                    break;
+                }
+                let err = 1e-13 * col_mag * (if gk > 0.0 { u.abs() } else { l.abs() });
+                hi += b + if err.is_finite() { err } else { 0.0 };
+                for v in [l, u] {
+                    if v.is_finite() {
+                        mag = mag.max((gk * v).abs());
+                    }
                 }
             }
+            let tol = self.params.tol_bnd * (1.0 + 1e-2 * mag);
+            if ok && hi < -tol {
+                return true;
+            }
         }
-        let tol = self.params.tol_bnd * (1.0 + 1e-2 * mag);
-        hi < -tol || lo > tol
+        false
     }
 
     /// Certificate check for unboundedness along the ray where variable `q`
@@ -1185,25 +1228,37 @@ impl<F: Factor> Engine<'_, F> {
         r[q] = dir;
         self.col.for_each(|i, a| r[self.head[i]] = -dir * a);
         let rmax = r.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-        let small = 1e-9 * rmax;
+        if rmax == 0.0 || !rmax.is_finite() {
+            return false;
+        }
+        let small = 1e-13 * rmax;
         for k in 0..self.nt {
+            let blocked = (r[k] > 0.0 && self.ub[k].is_finite()) || (r[k] < 0.0 && self.lb[k].is_finite());
             if r[k].abs() <= small {
                 r[k] = 0.0;
-            } else if (r[k] > 0.0 && self.ub[k].is_finite()) || (r[k] < 0.0 && self.lb[k].is_finite()) {
+            } else if blocked {
                 return false;
             }
         }
-        // residual of [I -A] r
+        // Homogeneous per-row residual of `[I -A] r = 0`: every touched row
+        // must cancel relative to its own term magnitude `row_mag[i]`, so a
+        // small uncancelled entry (e.g. `2e-15 * x_q`) is never masked by `rmax`.
         let mut res = vec![0.0; self.m];
+        let mut row_mag = vec![0.0; self.m];
         for k in 0..self.nt {
             if r[k] != 0.0 {
                 let rk = r[k];
-                self.for_col(k, |i, a| res[i] += a * rk);
+                self.for_col(k, |i, a| {
+                    let t = a * rk;
+                    res[i] += t;
+                    row_mag[i] += t.abs();
+                });
             }
         }
-        let resmax = res.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-        if resmax > 1e-9 * (1.0 + rmax) {
-            return false;
+        for i in 0..self.m {
+            if res[i].abs() > 1e-11 * row_mag[i] {
+                return false;
+            }
         }
         let (mut cr, mut cmag) = (0.0, 0.0);
         for k in 0..self.nt {

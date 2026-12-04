@@ -57,6 +57,7 @@ enum Tok {
     Colon,
     LBracket,
     RBracket,
+    Slash,
     Star,
     Caret,
     Cmp(Cmp),
@@ -135,6 +136,9 @@ fn tokenize(text: &str) -> Result<Vec<Token>, Error> {
                     Ok(v) if v.is_finite() => Tok::Num(v),
                     _ => return parse_err(line, format!("invalid number '{s}'")),
                 }
+            } else if c == '/' && out.last().is_some_and(|t: &Token| t.tok == Tok::RBracket) {
+                i += 1;
+                Tok::Slash
             } else if is_name_start(c) {
                 while i < chars.len() && is_name_char(chars[i]) {
                     i += 1;
@@ -178,6 +182,10 @@ struct Parser {
     p: Problem,
     names: Names,
     cols: HashMap<String, usize>,
+    col_lb: Vec<Option<f64>>,
+    col_ub: Vec<Option<f64>>,
+    col_bin: Vec<bool>,
+    seen_obj: bool,
 }
 
 impl Parser {
@@ -205,9 +213,7 @@ impl Parser {
             Some(Tok::Name(n)) if self.toks[self.pos + 1].line == t.line => n.to_ascii_lowercase(),
             _ => String::new(),
         };
-        // A keyword followed by ':' is a label, except for the objective sense.
-        let colon_next = matches!(self.peek_at(1), Some(Tok::Colon));
-        let kw = match w.as_str() {
+        let (kw, base_len) = match w.as_str() {
             "minimize" | "minimum" | "min" => (Keyword::Minimize, 1),
             "maximize" | "maximum" | "max" => (Keyword::Maximize, 1),
             "subject" if next == "to" => (Keyword::SubjectTo, 2),
@@ -219,10 +225,24 @@ impl Parser {
             "end" => (Keyword::End, 1),
             _ => return None,
         };
-        if colon_next && !matches!(kw.0, Keyword::Minimize | Keyword::Maximize) {
-            return None;
+        if matches!(self.peek_at(base_len), Some(Tok::Colon))
+            && self.toks.get(self.pos + base_len).is_some_and(|c| c.line == t.line)
+        {
+            // A trailing ':' with more tokens on the same line is a row/objective
+            // label (e.g. `min: x + y <= 1`). A standalone header line like
+            // `Subject To:` or `Bounds:` (nothing else on that line) is a section
+            // header with an optional colon.
+            let more_on_line = self.toks.get(self.pos + base_len + 1).is_some_and(|after| after.line == t.line);
+            if more_on_line || (self.seen_obj && matches!(kw, Keyword::Minimize | Keyword::Maximize)) {
+                return None;
+            }
+            return Some((kw, base_len + 1));
         }
-        Some(kw)
+        Some((kw, base_len))
+    }
+
+    fn is_reserved_var(name: &str) -> bool {
+        Self::is_inf(name) || name.eq_ignore_ascii_case("free") || name.eq_ignore_ascii_case("end")
     }
 
     fn col(&mut self, name: &str) -> usize {
@@ -232,6 +252,9 @@ impl Parser {
         let v = self.p.add_var(0.0.., 0.0);
         self.names.var_names.insert(v.0, name.to_string());
         self.cols.insert(name.to_string(), v.0);
+        self.col_lb.push(None);
+        self.col_ub.push(None);
+        self.col_bin.push(false);
         v.0
     }
 
@@ -309,7 +332,7 @@ impl Parser {
                 self.pos += 1;
             }
             let name = match self.peek() {
-                Some(Tok::Name(n)) if !Self::is_inf(n) && !matches!(self.peek_at(1), Some(Tok::Colon)) => {
+                Some(Tok::Name(n)) if !Self::is_reserved_var(n) && !matches!(self.peek_at(1), Some(Tok::Colon)) => {
                     // a name at line start that begins a new section ends the expression
                     if self.keyword().is_some() { None } else { Some(n.clone()) }
                 }
@@ -321,11 +344,13 @@ impl Parser {
                     let j = self.col(&n);
                     terms.push((j, coef));
                 }
-                None if saw_num => constant += coef,
-                None if matches!(self.peek(), Some(Tok::LBracket)) => {
+                None if matches!(self.peek(), Some(Tok::LBracket))
+                    || (saw_num && matches!(self.peek(), Some(Tok::Star)) && matches!(self.peek_at(1), Some(Tok::LBracket))) =>
+                {
                     self.pos = save;
                     break;
                 }
+                None if saw_num => constant += coef,
                 None if saw_sign => return parse_err(self.line(), "term expected after sign"),
                 None => {
                     self.pos = save;
@@ -376,6 +401,9 @@ impl Parser {
             let Some(Tok::Name(n1)) = self.peek().cloned() else {
                 return parse_err(line, "variable name expected in quadratic term");
             };
+            if Self::is_reserved_var(&n1) {
+                return parse_err(line, format!("reserved word '{n1}' cannot be used as a variable name"));
+            }
             self.pos += 1;
             let j1 = self.col(&n1);
             let j2 = match self.peek() {
@@ -394,6 +422,9 @@ impl Parser {
                     let Some(Tok::Name(n2)) = self.peek().cloned() else {
                         return parse_err(self.line(), "variable name expected after '*'");
                     };
+                    if Self::is_reserved_var(&n2) {
+                        return parse_err(self.line(), format!("reserved word '{n2}' cannot be used as a variable name"));
+                    }
                     self.pos += 1;
                     self.col(&n2)
                 }
@@ -407,7 +438,14 @@ impl Parser {
         self.pos += 1; // consume ']'
         // Optional `/ divisor` (standard CPLEX LP writes `] / 2` or `]/2`).
         let mut divisor = 1.0;
-        if let Some(Tok::Name(s)) = self.peek().cloned()
+        if matches!(self.peek(), Some(Tok::Slash)) {
+            self.pos += 1;
+            let d = self.number()?;
+            if !d.is_finite() || d == 0.0 {
+                return parse_err(self.line(), "invalid quadratic divisor");
+            }
+            divisor = d;
+        } else if let Some(Tok::Name(s)) = self.peek().cloned()
             && let Some(rest) = s.strip_prefix('/')
         {
             self.pos += 1;
@@ -455,7 +493,7 @@ impl Parser {
                     return parse_err(line, "non-finite objective coefficient");
                 }
             }
-            // Check for an optional `[ ... ] / 2` quadratic block (possibly preceded by +/-).
+            // Check for an optional `[ ... ] / 2` quadratic block (possibly preceded by `[+/-] [num [*]]`).
             let save = self.pos;
             let mut block_sign = 1.0;
             while let Some(t) = self.peek() {
@@ -466,7 +504,17 @@ impl Parser {
                 }
                 self.pos += 1;
             }
+            if let Some(Tok::Num(v)) = self.peek() {
+                block_sign *= *v;
+                self.pos += 1;
+                if matches!(self.peek(), Some(Tok::Star)) {
+                    self.pos += 1;
+                }
+            }
             if matches!(self.peek(), Some(Tok::LBracket)) {
+                if !block_sign.is_finite() {
+                    return parse_err(self.line(), "non-finite quadratic multiplier");
+                }
                 self.quad_block(block_sign)?;
                 continue;
             }
@@ -531,6 +579,17 @@ impl Parser {
             };
             match (lead, tail) {
                 (None, None) => return parse_err(line, "comparison operator expected"),
+                (Some((v1, c1)), Some((c2, v2))) => match (c1, c2) {
+                    (Cmp::Le, Cmp::Le) => {
+                        lo = v1;
+                        hi = v2;
+                    }
+                    (Cmp::Ge, Cmp::Ge) => {
+                        lo = v2;
+                        hi = v1;
+                    }
+                    _ => return parse_err(line, "invalid chained constraint"),
+                },
                 (lead, tail) => {
                     if let Some((v, c)) = lead {
                         apply(c, v, false);
@@ -539,6 +598,9 @@ impl Parser {
                         apply(c, v, true);
                     }
                 }
+            }
+            if matches!(self.peek(), Some(Tok::Cmp(_))) {
+                return parse_err(line, "unexpected extra comparison operator");
             }
             if lo.is_nan() || hi.is_nan() || lo == f64::INFINITY || hi == f64::NEG_INFINITY || lo > hi {
                 return parse_err(line, "inconsistent constraint bounds");
@@ -573,28 +635,34 @@ impl Parser {
                 let Some(Tok::Name(n)) = self.peek().cloned() else {
                     return parse_err(line, "variable name expected");
                 };
+                if Self::is_reserved_var(&n) {
+                    return parse_err(line, format!("reserved word '{n}' cannot be used as a variable name"));
+                }
                 self.pos += 1;
                 let j = self.col(&n);
-                let (mut lb, mut ub) = (None, None);
-                match c1 {
-                    Cmp::Le => lb = Some(v),
-                    Cmp::Ge => ub = Some(v),
-                    Cmp::Eq => {
-                        lb = Some(v);
-                        ub = Some(v);
-                    }
-                }
-                if let Some(Tok::Cmp(_)) = self.peek() {
+                let (lb, ub) = if let Some(Tok::Cmp(_)) = self.peek() {
                     let c2 = self.cmp()?;
                     let w = self.number()?;
-                    match c2 {
-                        Cmp::Le => ub = Some(w),
-                        Cmp::Ge => lb = Some(w),
-                        Cmp::Eq => return parse_err(line, "invalid bound"),
+                    match (c1, c2) {
+                        (Cmp::Le, Cmp::Le) => (Some(v), Some(w)),
+                        (Cmp::Ge, Cmp::Ge) => (Some(w), Some(v)),
+                        _ => return parse_err(line, "invalid bound"),
                     }
+                } else {
+                    match c1 {
+                        Cmp::Le => (Some(v), None),
+                        Cmp::Ge => (None, Some(v)),
+                        Cmp::Eq => (Some(v), Some(v)),
+                    }
+                };
+                if matches!(self.peek(), Some(Tok::Cmp(_))) {
+                    return parse_err(line, "invalid bound");
                 }
                 lbub = Some((j, lb, ub));
             } else if let Some(Tok::Name(n)) = self.peek().cloned() {
+                if Self::is_reserved_var(&n) {
+                    return parse_err(line, format!("reserved word '{n}' cannot be used as a variable name"));
+                }
                 self.pos += 1;
                 let j = self.col(&n);
                 match self.peek().cloned() {
@@ -605,6 +673,9 @@ impl Parser {
                     Some(Tok::Cmp(c)) => {
                         self.pos += 1;
                         let v = self.number()?;
+                        if matches!(self.peek(), Some(Tok::Cmp(_))) {
+                            return parse_err(line, "invalid bound");
+                        }
                         lbub = Some(match c {
                             Cmp::Le => (j, None, Some(v)),
                             Cmp::Ge => (j, Some(v), None),
@@ -617,13 +688,23 @@ impl Parser {
             let Some((j, lb, ub)) = lbub else {
                 return parse_err(line, "invalid bound");
             };
-            let (cur_lb, cur_ub) = self.p.bounds(Var(j));
-            let lb = lb.unwrap_or(cur_lb);
-            let ub = ub.unwrap_or(cur_ub);
-            if lb == f64::INFINITY || ub == f64::NEG_INFINITY || lb > ub {
+            if let Some(l) = lb {
+                if l.is_nan() || l == f64::INFINITY {
+                    return parse_err(line, "inconsistent bounds");
+                }
+                self.col_lb[j] = Some(l);
+            }
+            if let Some(u) = ub {
+                if u.is_nan() || u == f64::NEG_INFINITY {
+                    return parse_err(line, "inconsistent bounds");
+                }
+                self.col_ub[j] = Some(u);
+            }
+            if let (Some(l), Some(u)) = (lb, ub)
+                && l > u
+            {
                 return parse_err(line, "inconsistent bounds");
             }
-            self.p.set_bounds(Var(j), (lb, ub));
         }
         Ok(())
     }
@@ -634,17 +715,14 @@ impl Parser {
             let Some(Tok::Name(n)) = self.peek().cloned() else {
                 return parse_err(line, "variable name expected");
             };
+            if Self::is_reserved_var(&n) {
+                return parse_err(line, format!("reserved word '{n}' cannot be used as a variable name"));
+            }
             self.pos += 1;
             let j = self.col(&n);
             self.p.set_integer(Var(j), true);
             if binary {
-                let (l, u) = self.p.bounds(Var(j));
-                let nl = l.max(0.0);
-                let nu = u.min(1.0);
-                if nl > nu {
-                    return parse_err(line, format!("inconsistent bounds for binary variable '{n}'"));
-                }
-                self.p.set_bounds(Var(j), (nl, nu));
+                self.col_bin[j] = true;
             }
         }
         Ok(())
@@ -659,8 +737,17 @@ pub fn parse(text: &str) -> Result<Model, Error> {
 
 pub(crate) fn parse_problem(text: &str) -> Result<(Problem, Names), Error> {
     let toks = tokenize(text)?;
-    let mut ps = Parser { toks, pos: 0, p: Problem::new(Sense::Minimize), names: Names::default(), cols: HashMap::new() };
-    let mut seen_obj = false;
+    let mut ps = Parser {
+        toks,
+        pos: 0,
+        p: Problem::new(Sense::Minimize),
+        names: Names::default(),
+        cols: HashMap::new(),
+        col_lb: Vec::new(),
+        col_ub: Vec::new(),
+        col_bin: Vec::new(),
+        seen_obj: false,
+    };
     while ps.pos < ps.toks.len() {
         let Some((kw, len)) = ps.keyword() else {
             let t = &ps.toks[ps.pos];
@@ -675,10 +762,10 @@ pub(crate) fn parse_problem(text: &str) -> Result<(Problem, Names), Error> {
         ps.pos += len;
         match kw {
             Keyword::Minimize | Keyword::Maximize => {
-                if seen_obj {
+                if ps.seen_obj {
                     return parse_err(ps.line(), "duplicate objective section");
                 }
-                seen_obj = true;
+                ps.seen_obj = true;
                 ps.p.set_sense(if kw == Keyword::Maximize { Sense::Maximize } else { Sense::Minimize });
                 ps.objective()?;
             }
@@ -689,8 +776,26 @@ pub(crate) fn parse_problem(text: &str) -> Result<(Problem, Names), Error> {
             Keyword::End => break,
         }
     }
-    if !seen_obj {
+    if !ps.seen_obj {
         return parse_err(1, "objective section missing");
+    }
+    for j in 0..ps.p.num_vars() {
+        let (l, u) = if ps.col_bin[j] {
+            (ps.col_lb[j].unwrap_or(0.0).max(0.0), ps.col_ub[j].unwrap_or(1.0).min(1.0))
+        } else {
+            match (ps.col_lb[j], ps.col_ub[j]) {
+                (Some(l), Some(u)) => (l, u),
+                (Some(l), None) => (l, f64::INFINITY),
+                (None, Some(u)) if u < 0.0 => (f64::NEG_INFINITY, u),
+                (None, Some(u)) => (0.0, u),
+                (None, None) => (0.0, f64::INFINITY),
+            }
+        };
+        if l.is_nan() || u.is_nan() || l == f64::INFINITY || u == f64::NEG_INFINITY || l > u {
+            let vname = ps.names.var_names.get(&j).map_or("?", String::as_str);
+            return parse_err(ps.line(), format!("inconsistent bounds for variable '{vname}'"));
+        }
+        ps.p.set_bounds(Var(j), (l, u));
     }
     Ok((ps.p, ps.names))
 }
@@ -765,6 +870,19 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
     let obj_name = nm.obj_name.as_deref().filter(|s| valid_name(s)).unwrap_or("obj");
     let obj_terms: Vec<(String, f64)> =
         (0..n).filter(|&j| p.cols[j].obj != 0.0).map(|j| (cn[j].clone(), p.cols[j].obj)).collect();
+    let mut referenced = vec![false; n];
+    for j in 0..n {
+        if p.cols[j].obj != 0.0 || p.cols[j].integer || !p.cols[j].coefs.is_empty() {
+            referenced[j] = true;
+        }
+    }
+    for &(i, j, _) in &p.quad {
+        referenced[i] = true;
+        referenced[j] = true;
+    }
+    if obj_terms.is_empty() && n > 0 {
+        referenced[0] = true;
+    }
     let mut line = format!(" {obj_name}:");
     write_terms(&mut out, &mut line, &obj_terms, cn.first());
     if p.obj_offset() != 0.0 {
@@ -811,9 +929,15 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
             row_terms[i].push((cn[j].clone(), a));
         }
     }
-    let mut slacks: Vec<(String, f64)> = Vec::new();
+    let mut slacks: Vec<(String, f64, f64)> = Vec::new();
     let mut next_slack = 1usize;
     for i in 0..m {
+        if row_terms[i].is_empty() && n == 0 && p.rows[i].lb <= 0.0 && 0.0 <= p.rows[i].ub {
+            continue;
+        }
+        if row_terms[i].is_empty() && n > 0 {
+            referenced[0] = true;
+        }
         let (op, rhs) = match classify(p.rows[i].lb, p.rows[i].ub) {
             Bnd::Free => continue,
             Bnd::Lower(v) => (">=", v),
@@ -826,8 +950,8 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
                     next_slack += 1;
                 }
                 row_terms[i].push((s.clone(), -1.0));
-                slacks.push((s, u - l));
-                ("=", l)
+                slacks.push((s, l, u));
+                ("=", 0.0)
             }
         };
         let mut line = format!(" {}:", rn[i]);
@@ -838,13 +962,13 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
     }
 
     let mut bounds = String::new();
-    for (s, r) in &slacks {
-        let _ = writeln!(bounds, " 0 <= {s} <= {}", fmt_num(*r));
+    for (s, l, u) in &slacks {
+        let _ = writeln!(bounds, " {} <= {s} <= {}", fmt_num(*l), fmt_num(*u));
     }
     for j in 0..n {
         let c = &cn[j];
         let _ = match classify(p.cols[j].lb, p.cols[j].ub) {
-            Bnd::Lower(0.0) => Ok(()),
+            Bnd::Lower(0.0) if referenced[j] => Ok(()),
             Bnd::Lower(v) => writeln!(bounds, " {c} >= {}", fmt_num(v)),
             Bnd::Upper(v) => writeln!(bounds, " -inf <= {c} <= {}", fmt_num(v)),
             Bnd::Double(l, u) => writeln!(bounds, " {} <= {c} <= {}", fmt_num(l), fmt_num(u)),

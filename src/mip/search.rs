@@ -155,25 +155,28 @@ impl<'a> Worker<'a> {
         z: f64,
         branch_path: &[(usize, u8)],
         rc_fixed: bool,
-    ) -> Result<(usize, [f64; 2], Vec<(usize, u8)>), Error> {
+    ) -> Result<(usize, f64, [f64; 2], Vec<(usize, u8)>), Error> {
         // gains not measured (no strong branching on the chosen column)
         let none = [f64::NAN; 2];
         match self.opts.branching {
-            Branching::FirstFractional => return Ok((frac[0], none, Vec::new())),
-            Branching::LastFractional => return Ok((*frac.last().unwrap(), none, Vec::new())),
+            Branching::FirstFractional => {
+                let j = frac[0];
+                return Ok((j, split_floor(x[j], lb[j], ub[j]), none, Vec::new()));
+            }
+            Branching::LastFractional => {
+                let j = *frac.last().unwrap();
+                return Ok((j, split_floor(x[j], lb[j], ub[j]), none, Vec::new()));
+            }
             Branching::MostFractional => {
-                return Ok((
-                    *frac
-                        .iter()
-                        .min_by(|&&a, &&b| {
-                            let fa = (x[a] - x[a].floor() - 0.5).abs();
-                            let fb = (x[b] - x[b].floor() - 0.5).abs();
-                            fa.total_cmp(&fb)
-                        })
-                        .unwrap(),
-                    none,
-                    Vec::new(),
-                ));
+                let j = *frac
+                    .iter()
+                    .min_by(|&&a, &&b| {
+                        let fa = (x[a] - x[a].floor() - 0.5).abs();
+                        let fb = (x[b] - x[b].floor() - 0.5).abs();
+                        fa.total_cmp(&fb)
+                    })
+                    .unwrap();
+                return Ok((j, split_floor(x[j], lb[j], ub[j]), none, Vec::new()));
             }
             Branching::Pseudocost => {}
         }
@@ -206,7 +209,8 @@ impl<'a> Worker<'a> {
         let sb_offset = if self.zero_obj { SB_WORK_OFFSET } else { SB_WORK_OFFSET.max(20.0 * self.m as f64) };
         let over_budget = sb_total > SB_WORK_QUOT * lp_total + sb_offset;
         if over_budget {
-            return Ok((scored[0].0, none, Vec::new()));
+            let j = scored[0].0;
+            return Ok((j, split_floor(x[j], lb[j], ub[j]), none, Vec::new()));
         }
         let mut best: Option<usize> = None;
         let mut best_score = scored.iter().filter(|c| c.2).map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
@@ -214,6 +218,7 @@ impl<'a> Worker<'a> {
             best = scored.iter().find(|c| c.2 && c.1 == best_score).map(|c| c.0);
         }
         let mut best_gains = none;
+        let mut best_k_split = best.map(|j| split_floor(x[j], lb[j], ub[j])).unwrap_or(0.0);
         // strong branching on the most promising unreliable candidates, with
         // look-ahead and an iteration limit relative to the average node LP
         let nodes = self.sh.nodes.load(AO::Relaxed).max(1);
@@ -247,20 +252,20 @@ impl<'a> Worker<'a> {
             }
             evaluated += 1;
             since_improve += 1;
-            let f = x[j] - x[j].floor();
-            let is_bin_j =
-                self.data.lb[self.m + j] == 0.0 && self.data.ub[self.m + j] == 1.0 && x[j].floor() == 0.0 && x[j].ceil() == 1.0;
+            let k_split = split_floor(x[j], lb[j], ub[j]);
+            let f = (x[j] - k_split).clamp(0.0, 1.0);
+            let is_bin_j = self.data.lb[self.m + j] == 0.0 && self.data.ub[self.m + j] == 1.0 && k_split == 0.0;
             let mut gains = [0.0f64; 2];
             let mut lb_gains = [0.0f64; 2];
             for (k, up) in [false, true].into_iter().enumerate() {
                 plb.copy_from_slice(lb);
                 pub_.copy_from_slice(ub);
                 let child_b = if up {
-                    let b = x[j].ceil();
+                    let b = k_split + 1.0;
                     plb[j] = b;
                     b
                 } else {
-                    let b = x[j].floor();
+                    let b = k_split;
                     pub_[j] = b;
                     b
                 };
@@ -375,10 +380,10 @@ impl<'a> Worker<'a> {
                     self.plb = plb;
                     self.pub_ = pub_;
                     self.sb_trail = sb_t;
-                    return Ok((j, lb_gains, sb_decisions)); // both children will be pruned
+                    return Ok((j, k_split, lb_gains, sb_decisions)); // both children will be pruned
                 }
                 (true, false) => {
-                    lb[j] = x[j].ceil();
+                    lb[j] = k_split + 1.0;
                     sb_fixed = true;
                     if is_bin_j {
                         cur_path.push((j, 2));
@@ -388,11 +393,11 @@ impl<'a> Worker<'a> {
                         self.plb = plb;
                         self.pub_ = pub_;
                         self.sb_trail = sb_t;
-                        return Ok((j, [f64::INFINITY, f64::INFINITY], sb_decisions));
+                        return Ok((j, k_split, [f64::INFINITY, f64::INFINITY], sb_decisions));
                     }
                 }
                 (false, true) => {
-                    ub[j] = x[j].floor();
+                    ub[j] = k_split;
                     sb_fixed = true;
                     if is_bin_j {
                         cur_path.push((j, 1));
@@ -403,14 +408,14 @@ impl<'a> Worker<'a> {
                             self.plb = plb;
                             self.pub_ = pub_;
                             self.sb_trail = sb_t;
-                            return Ok((j, [f64::INFINITY, f64::INFINITY], sb_decisions));
+                            return Ok((j, k_split, [f64::INFINITY, f64::INFINITY], sb_decisions));
                         }
                     }
                     if !self.propagate(lb, ub) {
                         self.plb = plb;
                         self.pub_ = pub_;
                         self.sb_trail = sb_t;
-                        return Ok((j, [f64::INFINITY, f64::INFINITY], sb_decisions));
+                        return Ok((j, k_split, [f64::INFINITY, f64::INFINITY], sb_decisions));
                     }
                 }
                 _ => {}
@@ -419,6 +424,7 @@ impl<'a> Worker<'a> {
             if s > best_score {
                 best_score = s;
                 best = Some(j);
+                best_k_split = k_split;
                 best_gains = lb_gains;
                 since_improve = 0;
             }
@@ -426,10 +432,14 @@ impl<'a> Worker<'a> {
         self.plb = plb;
         self.pub_ = pub_;
         self.sb_trail = sb_t;
-        let chosen = best.unwrap_or(scored[0].0);
+        let fallback_j = scored[0].0;
+        let (chosen, chosen_k) = match best {
+            Some(j) => (j, best_k_split),
+            None => (fallback_j, split_floor(x[fallback_j], lb[fallback_j], ub[fallback_j])),
+        };
         // Only optimal/infeasible/cutoff strong-branching results give proven
         // child lower bounds.
-        Ok((chosen, if best_gains.iter().any(|g| *g > 0.0) { best_gains } else { none }, sb_decisions))
+        Ok((chosen, chosen_k, if best_gains.iter().any(|g| *g > 0.0) { best_gains } else { none }, sb_decisions))
     }
 
     // ----- cuts at tree nodes ----------------------------------------------------------
@@ -756,6 +766,7 @@ impl<'a> Worker<'a> {
             let cutoff = self.z_inc() - self.prune_tol();
             while let Some(n) = p.pop() {
                 if n.bound >= cutoff {
+                    self.sh.record_pruned_bound(n.bound);
                     self.ev(Ev::PrunePop);
                     if !p.depth_first {
                         // Min-heap ordered by bound: every remaining node is also pruned.
@@ -813,6 +824,7 @@ impl<'a> Worker<'a> {
 
     pub(super) fn push(&self, n: Node) {
         if self.opts.internal.tree.is_none() && n.bound >= self.z_inc() - self.prune_tol() {
+            self.sh.record_pruned_bound(n.bound);
             self.ev(Ev::PruneBound);
             return;
         }
@@ -1046,7 +1058,7 @@ impl<'a> Worker<'a> {
             || self.opts.internal.restart_depth >= MAX_RESTARTS
             || self.opts.internal.heuristic_depth != 0
             || self.sym.is_some()
-            || self.opts.internal.lazy_cuts.is_some()
+            || !self.opts.internal.master.allows_linear_dual_reductions()
         {
             return false;
         }
@@ -1077,6 +1089,7 @@ impl<'a> Worker<'a> {
     /// Process one node; returns the child to continue with (plunging).
     pub(super) fn process(&mut self, node: Node, lb: &mut [f64], ub: &mut [f64]) -> Result<Option<Node>, Error> {
         if node.bound >= self.z_inc() - self.prune_tol() {
+            self.sh.record_pruned_bound(node.bound);
             self.ev(Ev::PrunePop);
             return Ok(None);
         }
@@ -1141,7 +1154,7 @@ impl<'a> Worker<'a> {
                     // At an integer leaf with lazy cuts (e.g. MIQP outer approximation),
                     // the callback can evaluate the exact fixed-integer continuous
                     // completion directly even when the master LP hits dual degeneracy.
-                    if let Some(lazy_cb) = self.opts.internal.lazy_cuts.clone() {
+                    if let Some(lazy_cb) = self.opts.internal.master.lazy_callback().cloned() {
                         let mut x_model = vec![0.0; self.n];
                         for &j in &self.int_cols {
                             x_model[j] = (lb[j] * self.data.col_scale[j]).round();
@@ -1192,6 +1205,7 @@ impl<'a> Worker<'a> {
         let mut pool_pulls = 0usize;
         let mut lazy_rounds = 0usize;
         let mut frac_lazy_rounds = 0usize;
+        let mut force_branch_unfixed = false;
         loop {
             match r.status {
                 LpStatus::TimeLimit => {
@@ -1232,7 +1246,7 @@ impl<'a> Worker<'a> {
             // When lazy cuts are active (e.g. single-tree MIQP outer approximation),
             // pull any violated cuts from the global pool at every node so every
             // branch immediately benefits from cuts separated elsewhere in the tree.
-            if self.opts.internal.lazy_cuts.is_some() && pool_pulls < 2 {
+            if self.opts.internal.master.lazy_callback().is_some() && pool_pulls < 2 {
                 let x = &r.x[self.cur.m..];
                 let mut violated = {
                     let in_lp: std::collections::HashSet<u32> = self.active.iter().map(|c| c.id).collect();
@@ -1258,7 +1272,7 @@ impl<'a> Worker<'a> {
             // - At integer-feasible nodes: query exact separation + primal polishing.
             // - At fractional nodes: query cheap globally valid gradient cuts to tighten
             //   the LP epigraph relaxation toward the continuous QP bound without QP solves.
-            if let Some(lazy_cb) = self.opts.internal.lazy_cuts.clone() {
+            if let Some(lazy_cb) = self.opts.internal.master.lazy_callback().cloned() {
                 let is_int_sol = self.fractional(&r.x[self.cur.m..]).is_empty();
                 if is_int_sol && lazy_rounds < 32 {
                     let x = &r.x[self.cur.m..];
@@ -1268,7 +1282,7 @@ impl<'a> Worker<'a> {
                         x_model[j] = if self.is_int[j] { v.round() } else { v };
                     }
                     let res = (lazy_cb.0)(&x_model, true);
-                    if let Some(xp) = res.polished {
+                    if let Some(ref xp) = res.polished {
                         let xp_int: Vec<f64> = (0..self.n).map(|j| xp[j] / self.data.col_scale[j]).collect();
                         self.accept_incumbent(&xp_int);
                     }
@@ -1279,12 +1293,10 @@ impl<'a> Worker<'a> {
                             let mut pool = self.sh.cut_pool.write().unwrap();
                             for (coefs, rhs) in res.cuts {
                                 let cut = super::cuts::Cut { coefs, rhs, efficacy: 1.0, split: None };
-                                let pc = if let Some(pc) = pool.add(&cut, &self.data.col_scale) {
-                                    Some(pc)
-                                } else {
+                                let pc = pool.add(&cut, &self.data.col_scale).or_else(|| {
                                     let id = self.sh.next_local_cut_id.fetch_add(1, AO::Relaxed);
-                                    super::pool::PoolCut::from_cut(id, &cut, &self.data.col_scale, true)
-                                };
+                                    super::pool::PoolCut::from_lazy_cut(id, &cut, &self.data.col_scale, true)
+                                });
                                 if let Some(pc) = pc
                                     && !self.active.iter().any(|c| c.hash == pc.hash)
                                 {
@@ -1306,10 +1318,18 @@ impl<'a> Worker<'a> {
                             self.set_active(prev_active);
                         }
                     }
-                    // No violated lazy cuts: integer-feasible point satisfies all lazy constraints!
+                    // No violated lazy cuts: only accept raw `r.x` when the callback
+                    // did not already evaluate/polish the exact leaf completion!
                     if !had_cuts {
-                        self.accept_incumbent(&r.x[self.cur.m..]);
-                        return Ok(None);
+                        if res.polished.is_none() && !res.leaf_resolved {
+                            self.accept_incumbent(&r.x[self.cur.m..]);
+                            return Ok(None);
+                        }
+                        if res.polished.is_some() || self.int_cols.iter().all(|&j| lb[j] >= ub[j]) {
+                            return Ok(None);
+                        }
+                        force_branch_unfixed = true;
+                        break;
                     }
                     // If all integer variables are already fixed, the callback's polished
                     // solution already evaluated the exact continuous completion for this
@@ -1318,6 +1338,7 @@ impl<'a> Worker<'a> {
                     if self.int_cols.iter().all(|&j| lb[j] >= ub[j]) {
                         return Ok(None);
                     }
+                    force_branch_unfixed = true;
                     break;
                 } else if !is_int_sol && frac_lazy_rounds < 4 && r.obj < self.cutoff() {
                     let x = &r.x[self.cur.m..];
@@ -1332,11 +1353,11 @@ impl<'a> Worker<'a> {
                                 let mut pool = self.sh.cut_pool.write().unwrap();
                                 pool.add(&cut, &self.data.col_scale).or_else(|| {
                                     let id = self.sh.next_local_cut_id.fetch_add(1, AO::Relaxed);
-                                    super::pool::PoolCut::from_cut(id, &cut, &self.data.col_scale, true)
+                                    super::pool::PoolCut::from_lazy_cut(id, &cut, &self.data.col_scale, true)
                                 })
                             } else {
                                 let id = self.sh.next_local_cut_id.fetch_add(1, AO::Relaxed);
-                                super::pool::PoolCut::from_cut(id, &cut, &self.data.col_scale, true)
+                                super::pool::PoolCut::from_lazy_cut(id, &cut, &self.data.col_scale, true)
                             };
                             if let Some(pc) = pc
                                 && !self.active.iter().any(|c| c.hash == pc.hash)
@@ -1386,6 +1407,7 @@ impl<'a> Worker<'a> {
         // proven lower bound never weakens even if cuts were dropped on jump.
         let z = lp_z.max(node.bound);
         if z >= self.z_inc() - self.prune_tol() {
+            self.sh.record_pruned_bound(z);
             self.ev(Ev::PruneBound);
             if lp_z >= self.z_inc() - self.prune_tol() {
                 self.learn_cutoff(&r, lb, ub);
@@ -1402,14 +1424,22 @@ impl<'a> Worker<'a> {
             self.propagate_global();
         }
 
-        let frac = self.fractional(x);
+        let mut frac = self.fractional(x);
         if frac.is_empty() {
-            self.try_incumbent(x);
-            return Ok(None);
+            if !force_branch_unfixed {
+                self.try_incumbent(x);
+                return Ok(None);
+            }
+            if let Some(&j) = self.branch_cols.iter().find(|&&j| lb[j] < ub[j]) {
+                frac.push(j);
+            } else {
+                return Ok(None);
+            }
         }
         self.run_node_heuristics(is_root, z, x, &frac, &r.stat, lb, ub);
         // heuristics may have found an incumbent that prunes this node
         if z >= self.z_inc() - self.prune_tol() {
+            self.sh.record_pruned_bound(z);
             return Ok(None);
         }
         if self.should_restart(is_root, z) {
@@ -1437,9 +1467,36 @@ impl<'a> Worker<'a> {
         // If reduced-cost fixing + propagation already tightened some fractional
         // variables, prefer branching on a variable that is still unfixed.
         let unfixed_frac: Vec<usize> = frac.iter().copied().filter(|&k| lb[k] < ub[k]).collect();
-        let branch_cands = if unfixed_frac.is_empty() { &frac[..] } else { &unfixed_frac[..] };
-        let (j, sb_gains, sb_decisions) = self.select_branch(branch_cands, x, lb, ub, &r.stat, r.obj, &branch_path, rc_fixed)?;
+        if unfixed_frac.is_empty() {
+            // Reduced-cost fixing + propagation fixed every candidate integer variable:
+            // push a single tightened leaf so its exact LP/lazy completion is checked.
+            let mut ch = node.changes.clone();
+            for &k in &self.int_cols {
+                if lb[k] > self.lb0[k] || ub[k] < self.ub0[k] {
+                    let bound = (
+                        k,
+                        if lb[k] > self.lb0[k] { lb[k] } else { f64::NEG_INFINITY },
+                        if ub[k] < self.ub0[k] { ub[k] } else { f64::INFINITY },
+                    );
+                    ch = Some(std::sync::Arc::new(Path { bound, kind: 3, parent: ch }));
+                }
+            }
+            return Ok(Some(Node {
+                id: self.new_id(),
+                changes: ch,
+                basis: Some(std::sync::Arc::new(r.stat)),
+                cuts: self.active.clone(),
+                bound: z,
+                depth: node.depth + 1,
+                branch: None,
+                ntight,
+            }));
+        }
+        let branch_cands = &unfixed_frac[..];
+        let (j, k_split, sb_gains, sb_decisions) =
+            self.select_branch(branch_cands, x, lb, ub, &r.stat, r.obj, &branch_path, rc_fixed)?;
         if z >= self.z_inc() - self.prune_tol() {
+            self.sh.record_pruned_bound(z);
             return Ok(None);
         }
         let mut changes = node.changes.clone();
@@ -1473,9 +1530,9 @@ impl<'a> Worker<'a> {
             return Ok(None);
         }
         self.ev(Ev::Branched);
-        let v = x[j];
-        let f = v - v.floor();
-        let is_bin_j = self.data.lb[self.m + j] == 0.0 && self.data.ub[self.m + j] == 1.0 && v.floor() == 0.0 && v.ceil() == 1.0;
+        let k_up = k_split + 1.0;
+        let f = (x[j] - k_split).clamp(0.0, 1.0);
+        let is_bin_j = self.data.lb[self.m + j] == 0.0 && self.data.ub[self.m + j] == 1.0 && k_split == 0.0;
         let stat = match self.age_cuts(&r.stat) {
             Some(b) => b,
             None => r.stat.clone(),
@@ -1541,17 +1598,17 @@ impl<'a> Worker<'a> {
             None if self.opts.internal.tree.is_none() && (down_dead || up_dead) => {
                 // Strong branching proved one child infeasible/cut off: emit only the live child.
                 let live = if down_dead {
-                    child((j, v.ceil(), f64::INFINITY), true, self.new_id())
+                    child((j, k_up, f64::INFINITY), true, self.new_id())
                 } else {
-                    child((j, f64::NEG_INFINITY, v.floor()), false, self.new_id())
+                    child((j, f64::NEG_INFINITY, k_split), false, self.new_id())
                 };
                 (live, None)
             }
             None => {
                 let ids = (self.new_id(), self.new_id());
-                self.record_split(TreeSplit { node: node.id, col: j, k: v.floor(), down: ids.0, up: ids.1 });
-                let down = child((j, f64::NEG_INFINITY, v.floor()), false, ids.0);
-                let up = child((j, v.ceil(), f64::INFINITY), true, ids.1);
+                self.record_split(TreeSplit { node: node.id, col: j, k: k_split, down: ids.0, up: ids.1 });
+                let down = child((j, f64::NEG_INFINITY, k_split), false, ids.0);
+                let up = child((j, k_up, f64::INFINITY), true, ids.1);
                 if f > 0.5 { (up, Some(down)) } else { (down, Some(up)) }
             }
         };
@@ -1604,4 +1661,20 @@ impl<'a> Worker<'a> {
             }
         })
     }
+}
+
+/// Floor split point `k` guaranteed to partition `[lb, ub]` strictly (`k >= lb` and `k + 1 <= ub`)
+/// whenever `lb < ub`.
+#[inline]
+fn split_floor(v: f64, lb: f64, ub: f64) -> f64 {
+    let mut k = v.floor();
+    if lb < ub {
+        if lb.is_finite() && k < lb {
+            k = lb;
+        }
+        if ub.is_finite() && k >= ub {
+            k = ub - 1.0;
+        }
+    }
+    k
 }

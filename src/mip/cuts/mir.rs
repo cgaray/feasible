@@ -586,7 +586,7 @@ pub(super) fn zerohalf_cuts_rows(
 ) -> Vec<Cut> {
     let n = model.cols.len();
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
-    let integral = |v: f64| v.is_finite() && v.abs() < 1e15 && (v - v.round()).abs() <= 1e-12 * (1.0 + v.abs());
+    let integral = |v: f64| v.is_finite() && v.abs() < 1e15 && (v - v.round()).abs() <= 1e-12;
     let bound_ok = |v: f64| !v.is_finite() || integral(v);
     // Bound distance (cost of making an odd integer coefficient even) and
     // parity of the closer bound (even-izing with an odd bound flips RHS parity).
@@ -651,7 +651,7 @@ pub(super) fn zerohalf_cuts_rows(
             if !b_eff.is_finite() || b_eff.abs() >= 1e15 {
                 continue;
             }
-            let b_int = (b_eff + 1e-9 * (1.0 + b_eff.abs())).floor();
+            let b_int = (b_eff + 1e-9 * (1.0 + b_eff.abs().min(1e3))).floor();
             let slack = (b_int - int_act).max(0.0);
             if slack < 1.0 - 1e-3 {
                 cand.push((i, sign, b_int, slack));

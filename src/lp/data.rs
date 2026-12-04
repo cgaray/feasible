@@ -213,6 +213,26 @@ impl LpData {
         if spread(&r, &s, self) >= initial {
             return;
         }
+        // Abort scaling if any finite entry, bound, or cost would overflow to ±inf.
+        let finite_ok = |old: f64, new: f64| !old.is_finite() || new.is_finite();
+        for j in 0..n {
+            if !finite_ok(self.lb[m + j], self.lb[m + j] / s[j])
+                || !finite_ok(self.ub[m + j], self.ub[m + j] / s[j])
+                || !finite_ok(self.c[m + j], self.c[m + j] * s[j])
+            {
+                return;
+            }
+            for p in self.col_start[j]..self.col_start[j + 1] {
+                if !(self.vals[p] * r[self.row_idx[p]] * s[j]).is_finite() {
+                    return;
+                }
+            }
+        }
+        for i in 0..m {
+            if !finite_ok(self.lb[i], self.lb[i] * r[i]) || !finite_ok(self.ub[i], self.ub[i] * r[i]) {
+                return;
+            }
+        }
         // apply
         for j in 0..n {
             for p in self.col_start[j]..self.col_start[j + 1] {

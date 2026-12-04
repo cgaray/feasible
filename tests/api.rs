@@ -85,3 +85,42 @@ fn relaxation_ignores_integrality_in_presolve() {
     let Outcome::Optimal(sol) = relaxed else { panic!("{relaxed:?}") };
     assert!((sol.objective() - 0.5).abs() < 1e-9, "relaxation {}", sol.objective());
 }
+
+#[test]
+fn fallible_builders_and_model_violations_contract() {
+    use feasible::Error;
+
+    let mut m = Model::new(Sense::Minimize);
+    assert!(matches!(m.try_add_var(5.0..=2.0, 1.0), Err(Error::InvalidModel(_))));
+    assert!(matches!(m.try_add_var(0.0.., f64::NAN), Err(Error::InvalidModel(_))));
+
+    let x = m.try_add_int_var(0.0..=10.0, -4.0).unwrap();
+    let y = m.try_add_var(0.0..=10.0, -2.0).unwrap();
+    let mut overflow_expr = LinExpr::new();
+    overflow_expr.add_term(x, 1e308).add_term(x, 1e308);
+    assert!(matches!(m.try_add_constr(overflow_expr, ..=1.0), Err(Error::InvalidModel(_))));
+
+    m.try_add_quad_term(x, x, 1.0).unwrap();
+    m.try_add_quad_term(y, y, 1.0).unwrap();
+    assert!(matches!(m.try_add_hessian_entry(x, x, 1e308), Ok(())));
+    assert!(matches!(m.try_add_hessian_entry(x, x, 1e308), Err(Error::InvalidModel(_))));
+    m.clear_quadratic();
+    m.try_add_quad_term(x, x, 1.0).unwrap();
+    m.try_add_quad_term(y, y, 1.0).unwrap();
+    m.try_add_constr(x + y, ..=3.0).unwrap();
+    m.validate().unwrap();
+
+    // Continuous relaxation has duals -> `dual` residual is reported and `integrality` is None.
+    let rel_sol = m.solve(&Options::default().relax_integrality(true)).unwrap().into_optimal().unwrap();
+    let v_rel = m.violations(&rel_sol, true);
+    assert!(v_rel.max_primal() <= 1e-6);
+    assert!(v_rel.integrality.is_none());
+    assert!(v_rel.dual.unwrap() <= 1e-6, "dual={:?}", v_rel.dual);
+
+    // Integer solve reports `integrality` residual and no `dual`.
+    let int_sol = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    let v_int = m.violations(&int_sol, false);
+    assert!(v_int.max_primal() <= 1e-6);
+    assert!(v_int.integrality.unwrap() <= 1e-6);
+    assert!(v_int.dual.is_none());
+}

@@ -441,3 +441,193 @@ fn mip_unbounded_or_infeasible_with_implied_int_and_cutoff() {
     let _z = u.add_int_var(0.0.., -1.0);
     assert!(matches!(u.solve(&Options::default().presolve(false).objective_cutoff(-1.0)).unwrap(), Outcome::Unbounded));
 }
+
+#[test]
+fn primal_simplex_small_uniform_coefs_and_farkas_tiny_entry() {
+    // 1. Uniform 5e-8 coefficients in primal simplex: bounded LP with unique
+    //    optimum -2e7 must not drop pivot column entries as noise and claim Unbounded.
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0.., -1.0);
+    let y = m.add_var(0.0.., -1.0);
+    m.add_constr(5e-8 * x + 5e-8 * y, ..=1.0);
+    let sol = m
+        .solve(&Options::default().method(Method::Primal).presolve(false).threads(1))
+        .unwrap()
+        .into_optimal()
+        .expect("bounded small-coef LP must be Optimal");
+    assert!((sol.objective() - (-2e7)).abs() <= 1e-5 * 2e7, "obj={}", sol.objective());
+    assert!(5e-8 * sol[x] + 5e-8 * sol[y] <= 1.0 + 1e-9);
+
+    // 2. Tiny uncancelled -1e-13 coefficient with huge variable upper bound:
+    //    x = 0, x + 1e-13 y >= 1, 0 <= y <= 1e14 is feasible (y = 1e13, obj = 1e13),
+    //    so verify_infeasible must not drop the 1e-13 entry and claim Infeasible.
+    let mut f = Model::new(Sense::Minimize);
+    let fx = f.add_var(0.0..=0.0, 0.0);
+    let fy = f.add_var(0.0..=1e14, 1.0);
+    f.add_constr(fx + 1e-13 * fy, 1.0..);
+    let fsol = f
+        .solve(&Options::default().presolve(false).threads(1))
+        .unwrap()
+        .into_optimal()
+        .expect("feasible tiny-coef LP must be Optimal");
+    assert!((fsol.objective() - 1e13).abs() <= 1e-4 * 1e13, "obj={}", fsol.objective());
+}
+
+#[test]
+fn extreme_scale_lp_and_presolve_domain_costs() {
+    // 1. Extreme 1e305 coefficients must not overflow to +/-Inf during geometric equilibration.
+    let mut big = Model::new(Sense::Minimize);
+    let bx = big.add_var(0.0..=10.0, 1.0);
+    big.add_constr(1e305 * bx, 1e305..);
+    let bsol = big.solve(&Options::default().presolve(false).threads(1)).unwrap().into_optimal().unwrap();
+    assert!((bsol[bx] - 1.0).abs() < 1e-6);
+
+    // 2. Duplicate columns with tiny opposite-sign costs (+4e-13 vs -4e-13) on [0, 1e12]
+    //    with x1 + x2 = 1e12 have optimum x1 = 0, x2 = 1e12 (obj = -0.4) and must not be
+    //    merged into x1 (which would flip the objective to +0.4).
+    let mut dup = Model::new(Sense::Minimize);
+    let x1 = dup.add_var(0.0..=1e12, 4e-13);
+    let x2 = dup.add_var(0.0..=1e12, -4e-13);
+    dup.add_constr(x1 + x2, 1e12);
+    let mut d_opts = Options::default().threads(1);
+    d_opts.dual_tol = 1e-15;
+    let s_pre = dup.solve(&d_opts.clone().presolve(true)).unwrap().into_optimal().unwrap();
+    let s_raw = dup.solve(&d_opts.presolve(false)).unwrap().into_optimal().unwrap();
+    assert!((s_pre.objective() - (-0.4)).abs() < 1e-6, "presolved obj={}", s_pre.objective());
+    assert!((s_pre.objective() - s_raw.objective()).abs() < 1e-6);
+}
+
+#[test]
+fn pdlp_and_barrier_honor_iteration_limit() {
+    let mut m = Model::new(Sense::Minimize);
+    let n = 30;
+    let xs: Vec<_> = (0..n).map(|i| m.add_var(0.0..=10.0, -((i % 7 + 1) as f64))).collect();
+    for i in 0..n {
+        m.add_constr(xs[i] + 2.0 * xs[(i + 1) % n] + 0.5 * xs[(i + 3) % n], ..=12.0);
+    }
+    for method in [Method::Pdlp, Method::Barrier] {
+        let out = m.solve(&Options::default().method(method).presolve(false).iteration_limit(1).threads(1)).unwrap();
+        match out {
+            Outcome::Stopped { limit: feasible::Limit::Iterations, .. } => {}
+            Outcome::Optimal(sol) => assert!(sol.stats().iterations <= 1, "{method:?} exceeded iteration_limit=1"),
+            other => panic!("{method:?}: expected Stopped(Iterations), got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn mip_distinct_large_costs_best_bound_and_primal_tol() {
+    // 1. Nearby large costs (1e7 vs 1e7 + 0.5) are NOT integer multiples of a 1e7 step:
+    //    x + y >= 1 with x, y binary must pick x (1e7) rather than stopping at y (1e7 + 0.5).
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_bin_var(10_000_000.0);
+    let y = m.add_bin_var(10_000_000.5);
+    m.add_constr(x + y, 1.0..);
+    let sol = m
+        .solve(&Options::default().mip_start(vec![0.0, 1.0]).mip_gap(0.0).presolve(false).threads(1))
+        .unwrap()
+        .into_optimal()
+        .unwrap();
+    assert!((sol[x] - 1.0).abs() < 1e-6 && sol[y].abs() < 1e-6, "picked suboptimal binary: x={}, y={}", sol[x], sol[y]);
+
+    // 2. With a loose mip_gap, stats().best_bound must remain a valid global bound (<= true_opt).
+    let mut gm = Model::new(Sense::Minimize);
+    let b0 = gm.add_bin_var(10.0);
+    let b1 = gm.add_bin_var(12.0);
+    let b2 = gm.add_bin_var(15.0);
+    gm.add_constr(b0 + b1 + b2, 2.0..);
+    let true_opt = 22.0;
+    let gsol = gm.solve(&Options::default().mip_gap(0.5).presolve(false).threads(1)).unwrap().into_optimal().unwrap();
+    assert!(
+        gsol.stats().best_bound <= true_opt + 1e-6,
+        "best_bound {} exceeded true optimum {true_opt}",
+        gsol.stats().best_bound
+    );
+
+    // 3. primal_tol > int_tol must terminate cleanly to an integral feasible optimum.
+    let mut pm = Model::new(Sense::Minimize);
+    let px = pm.add_int_var(0.0..=5.0, 1.0);
+    let py = pm.add_int_var(0.0..=5.0, 2.0);
+    pm.add_constr(px + py, 3.0..);
+    let mut p_opts = Options::default().threads(1);
+    p_opts.primal_tol = 1e-4;
+    p_opts.int_tol = 1e-6;
+    let psol = pm.solve(&p_opts).unwrap().into_optimal().unwrap();
+    assert!((psol.objective() - 3.0).abs() < 1e-5);
+}
+
+#[test]
+fn lp_and_mps_parser_and_writer_edge_cases() {
+    // 1. Order-independent negative bounds, `Subject To:` with colon, `min:` row label,
+    //    scalar-multiplied `[ ... ] / 2e-1` quadratic block, and unused [0, +inf) column.
+    let lp_src = "\
+Minimize
+ obj: x + y + 0.5 [ 0.4 x ^ 2 ] / 2e-1
+Subject To:
+ min: x - y <= 0
+Bounds:
+ x <= -5
+ x >= -10
+ y <= -3
+ z >= 0
+End
+";
+    let m = io::lp::parse(lp_src).unwrap();
+    let vx = m.var_by_name("x").unwrap();
+    let vy = m.var_by_name("y").unwrap();
+    assert_eq!(m.bounds(vx), (-10.0, -5.0));
+    assert_eq!(m.bounds(vy), (f64::NEG_INFINITY, -3.0));
+    assert!(m.var_by_name("z").is_some());
+    // 0.5 * (0.4 x^2) / 0.2 = 1.0 * x^2; on x in [-10, -5], y in [-4, -3],
+    // min (x + y + x^2) is attained at x = -5, y = -4 => -5 - 4 + 25 = 16.0.
+    let mut m_bounded = m.clone();
+    m_bounded.set_bounds(vy, -4.0..=-3.0);
+    let sol = m_bounded.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    assert!((sol.objective() - 16.0).abs() < 1e-5, "obj={}", sol.objective());
+
+    // Round-tripping through LP text preserves unused [0, +inf) variable `z`.
+    let m_rt = io::lp::parse(&io::lp::to_string(&m_bounded)).unwrap();
+    assert_eq!(m_rt.num_vars(), m_bounded.num_vars());
+
+    // Malformed chained bounds must be rejected.
+    assert!(io::lp::parse("Minimize\n x\nBounds\n 1 <= x >= 5\nEnd\n").is_err());
+    assert!(io::lp::parse("Minimize\n x\nBounds\n 5 = x <= 10\nEnd\n").is_err());
+
+    // 2. Extreme ranged row [-1e308, 1e308] and integer var with lb = 2, ub = +inf round-trip.
+    let mut ext = Model::new(Sense::Minimize);
+    let ix = ext.add_int_var(2.0.., 1.0);
+    let cx = ext.add_var(0.0..=10.0, 1.0);
+    ext.add_constr(ix + cx, -1e308..=1e308);
+    ext.add_constr(ix, 5.0..); // optimal ix = 5, cx = 0 => obj = 5 (would fail if ub(ix) clamped to 1!)
+
+    let ext_lp = io::lp::parse(&io::lp::to_string(&ext)).unwrap();
+    assert!((ext_lp.solve(&Options::default()).unwrap().into_optimal().unwrap().objective() - 5.0).abs() < 1e-6);
+
+    for fmt in [io::MpsFormat::Free, io::MpsFormat::Fixed] {
+        let ext_mps = io::mps::parse(&io::mps::to_string(&ext, fmt), fmt).unwrap();
+        let msol = ext_mps.solve(&Options::default()).unwrap().into_optimal().unwrap();
+        assert!((msol.objective() - 5.0).abs() < 1e-6, "{fmt:?} obj={}", msol.objective());
+    }
+}
+
+#[test]
+fn iis_ignores_objective_cutoff_and_handles_convex_qp() {
+    // 1. Feasible LP with a strict objective_cutoff is still feasible (IIS must be None).
+    let mut feas = Model::new(Sense::Minimize);
+    let x = feas.add_var(0.0..=10.0, 1.0);
+    feas.add_constr(x, 5.0..);
+    assert!(feas.compute_iis(&Options::default().objective_cutoff(1.0)).unwrap().is_none());
+
+    // 2. Infeasible convex QP: IIS strips quadratic objective and finds minimal linear conflict.
+    let mut inf_qp = Model::new(Sense::Minimize);
+    let qx = inf_qp.add_var(0.0..=10.0, -2.0);
+    inf_qp.add_quad_term(qx, qx, 1.0);
+    let c1 = inf_qp.add_constr(qx, 6.0..);
+    let c2 = inf_qp.add_constr(qx, ..=3.0);
+    let _c_ok = inf_qp.add_constr(qx, ..=9.0);
+    let iis = inf_qp.compute_iis(&Options::default()).unwrap().expect("infeasible QP must yield an IIS");
+    assert!(iis.minimal);
+    assert!(iis.members.contains(&feasible::IisMember::Constr(c1)));
+    assert!(iis.members.contains(&feasible::IisMember::Constr(c2)));
+    assert_eq!(iis.members.len(), 2);
+}

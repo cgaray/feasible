@@ -54,6 +54,14 @@ impl PoolCut {
     /// Normalize a model-space cut (`sum a x_model >= rhs`) into internal
     /// scaled space; returns `None` if empty or numerically unsafe.
     pub(super) fn from_cut(id: u32, cut: &cuts::Cut, col_scale: &[f64], local: bool) -> Option<CutRef> {
+        Self::from_cut_max_dyn(id, cut, col_scale, local, 1e7)
+    }
+
+    pub(super) fn from_lazy_cut(id: u32, cut: &cuts::Cut, col_scale: &[f64], local: bool) -> Option<CutRef> {
+        Self::from_cut_max_dyn(id, cut, col_scale, local, 1e11)
+    }
+
+    fn from_cut_max_dyn(id: u32, cut: &cuts::Cut, col_scale: &[f64], local: bool, max_dyn: f64) -> Option<CutRef> {
         if cut.coefs.is_empty() || !cut.rhs.is_finite() {
             return None;
         }
@@ -64,7 +72,7 @@ impl PoolCut {
         t.sort_by_key(|&(j, _)| j);
         let amax = t.iter().fold(0.0f64, |a, &(_, v)| a.max(v.abs()));
         let amin = t.iter().fold(f64::INFINITY, |a, &(_, v)| a.min(v.abs()));
-        if !(amax.is_finite() && amax / amin <= 1e7) {
+        if !(amax.is_finite() && amax / amin <= max_dyn) {
             return None;
         }
         // power-of-two normalization keeps the coefficients exact

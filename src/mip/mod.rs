@@ -93,21 +93,35 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 /// sole constraint has integer-multiple coefficients and bounds.
 fn compute_obj_step(model: &Problem, is_int: &[bool]) -> f64 {
     let n = model.cols.len();
-    let near_int = |v: f64| !v.is_finite() || (v.abs() <= 1e12 && (v - v.round()).abs() <= 1e-9 * (1.0 + v.abs()));
+    let near_int_scaled = |v: f64, dom: f64| -> bool {
+        if !v.is_finite() {
+            return true;
+        }
+        if v.abs() > 1e12 {
+            return false;
+        }
+        let err = (v - v.round()).abs();
+        if dom.is_finite() {
+            err <= 1e-12 * v.abs().max(1.0) && err * dom.max(1.0) <= 1e-10
+        } else {
+            err <= 4.0 * f64::EPSILON * v.abs().max(1.0)
+        }
+    };
     let mut rows: Option<Vec<Vec<(usize, f64)>>> = None;
-    let mut col_terms: Vec<f64> = Vec::new();
+    let mut col_terms: Vec<(f64, f64)> = Vec::new(); // (|c_eff|, max_abs_domain)
     for j in 0..n {
-        let c = model.cols[j].obj.abs();
+        let col = &model.cols[j];
+        let c = col.obj.abs();
         if c == 0.0 {
             continue;
         }
+        let dom_j = col.lb.abs().max(col.ub.abs());
         if is_int[j] {
-            col_terms.push(c);
+            col_terms.push((c, dom_j));
             continue;
         }
         // Continuous column singleton: check if its sole row forces `s * x_j`
         // to be integral at any optimum for a small decimal scale `s`.
-        let col = &model.cols[j];
         if col.coefs.len() != 1 {
             return 0.0;
         }
@@ -132,11 +146,18 @@ fn compute_obj_step(model: &Problem, is_int: &[bool]) -> f64 {
         let r = &model.rows[i];
         let mut found_s = 0.0;
         for s in [1.0, 10.0, 100.0, 1000.0] {
-            if near_int(s * col.lb)
-                && near_int(s * col.ub)
-                && near_int(s * (r.lb / a))
-                && near_int(s * (r.ub / a))
-                && rows_ref[i].iter().all(|&(k, b)| k == j || near_int(s * (b / a)))
+            if near_int_scaled(s * col.lb, 1.0)
+                && near_int_scaled(s * col.ub, 1.0)
+                && near_int_scaled(s * (r.lb / a), 1.0)
+                && near_int_scaled(s * (r.ub / a), 1.0)
+                && rows_ref[i].iter().all(|&(k, b)| {
+                    if k == j {
+                        true
+                    } else {
+                        let dk = model.cols[k].lb.abs().max(model.cols[k].ub.abs());
+                        near_int_scaled(s * (b / a), dk)
+                    }
+                })
             {
                 found_s = s;
                 break;
@@ -145,19 +166,38 @@ fn compute_obj_step(model: &Problem, is_int: &[bool]) -> f64 {
         if found_s == 0.0 {
             return 0.0;
         }
-        col_terms.push(c / found_s);
+        col_terms.push((c / found_s, dom_j * found_s));
     }
     if col_terms.is_empty() {
         return 0.0;
     }
     for scale in [1u64, 10, 100, 1000, 10_000] {
         let sf = scale as f64;
-        if col_terms.iter().all(|&t| {
+        let mut ok = true;
+        let mut total_dom_err = 0.0f64;
+        for &(t, dom) in &col_terms {
             let v = t * sf;
-            v <= 1e12 && (v - v.round()).abs() <= 1e-9 * (1.0 + v)
-        }) {
+            if !v.is_finite() || v > 1e12 {
+                ok = false;
+                break;
+            }
+            let err = (v - v.round()).abs();
+            // Only accept genuine decimal representation roundoff (`<= 1e-12` relative),
+            // never distinct nearby values such as `1e7` vs `1e7 + 0.009`.
+            if err > 1e-12 * v.max(1.0) {
+                ok = false;
+                break;
+            }
+            if dom.is_finite() {
+                total_dom_err += (err / sf) * dom;
+            } else if err > 4.0 * f64::EPSILON * v.max(1.0) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
             let mut g = 0u64;
-            for &t in &col_terms {
+            for &(t, _) in &col_terms {
                 let v = (t * sf).round() as u64;
                 if v > 0 {
                     g = if g == 0 { v } else { gcd_u64(g, v) };
@@ -165,7 +205,7 @@ fn compute_obj_step(model: &Problem, is_int: &[bool]) -> f64 {
             }
             if g > 0 {
                 let step = g as f64 / sf;
-                if step >= 1e-4 {
+                if step >= 1e-4 && total_dom_err <= 1e-9 * step {
                     return step;
                 }
             }
@@ -247,6 +287,8 @@ struct Shared {
     incumbent: Mutex<Option<Vec<f64>>>,
     /// Incumbent objective (internal), as `f64` bits.
     z_inc: AtomicU64,
+    /// Minimum lower bound among nodes pruned via `mip_gap > 0` (`f64` bits).
+    pruned_bound: AtomicU64,
     /// Global bounds (tightened by reduced-cost fixing).
     bounds: RwLock<(Vec<f64>, Vec<f64>)>,
     pc: Mutex<Pc>,
@@ -301,6 +343,22 @@ struct Shared {
     /// Linearized JSONL trace of pool/worker transitions for TLA+ conformance tests.
     #[cfg(test)]
     trace: Option<Mutex<Vec<String>>>,
+}
+
+impl Shared {
+    #[inline]
+    pub(super) fn record_pruned_bound(&self, b: f64) {
+        if !b.is_finite() {
+            return;
+        }
+        let mut cur = self.pruned_bound.load(AO::Relaxed);
+        while b < f64::from_bits(cur) {
+            match self.pruned_bound.compare_exchange_weak(cur, b.to_bits(), AO::Relaxed, AO::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 }
 
 /// The debug solution named by `FEASIBLE_DEBUG_SOLUTION`, in internal space.
@@ -456,8 +514,12 @@ pub(crate) fn solve(
     let sym = sym.as_ref();
     // simplex iterations of the root cut loop (reported with the search's)
     let mut root_iterations = 0;
-    // implied integers: integral for cuts and propagation, never branched on
-    let implied = {
+    // implied integers: integral for cuts and propagation, never branched on.
+    // Skipped on outer-approximation masters whose continuous variables carry
+    // nonlinear objective curvature via lazy cuts.
+    let implied = if !opts.internal.master.allows_linear_dual_reductions() {
+        None
+    } else {
         let mut m = model.clone();
         (crate::presolve::mip::mark_implied_integers(&mut m) > 0).then_some(m)
     };
@@ -517,7 +579,7 @@ fn root_cuts(
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let obj_vec: Vec<f64> = model.cols.iter().map(|c| c.obj).collect();
     let zero_obj = obj_vec.iter().all(|&c| c == 0.0);
-    let obj_step = if opts.internal.lazy_cuts.is_some() { 0.0 } else { compute_obj_step(model, &is_int) };
+    let obj_step = if !opts.internal.master.allows_linear_dual_reductions() { 0.0 } else { compute_obj_step(model, &is_int) };
     let round_step = |z: f64| -> f64 {
         if obj_step > 0.0 && z.is_finite() {
             let q = z / obj_step;
@@ -845,7 +907,7 @@ fn branch_and_bound(
             }
         }
     }
-    let obj_step = if opts.internal.lazy_cuts.is_some() { 0.0 } else { compute_obj_step(orig, &is_int) };
+    let obj_step = if !opts.internal.master.allows_linear_dual_reductions() { 0.0 } else { compute_obj_step(orig, &is_int) };
     if opts.verbose && obj_step > 0.0 {
         eprintln!("objective granularity: {obj_step}");
     }
@@ -989,11 +1051,8 @@ fn branch_and_bound(
         cv: Condvar::new(),
         incumbent: Mutex::new(None),
         // an objective cutoff (MIP start) acts as the initial incumbent value
-        z_inc: AtomicU64::new(
-            opts.objective_cutoff
-                .map_or(f64::INFINITY, |c| data.sign * (c - model.obj_offset) + 1e-9 * (1.0 + c.abs()))
-                .to_bits(),
-        ),
+        z_inc: AtomicU64::new(opts.objective_cutoff.map_or(f64::INFINITY, |c| data.sign * (c - model.obj_offset)).to_bits()),
+        pruned_bound: AtomicU64::new(f64::INFINITY.to_bits()),
         bounds: RwLock::new((glb, gub)),
         pc: Mutex::new(Pc::new(n, sym.map(|s| s.orbit_of()))),
         root: Mutex::new(None),
@@ -1108,19 +1167,26 @@ fn branch_and_bound(
         return restart(&ctx, &sh);
     }
     let z_inc = f64::from_bits(sh.z_inc.load(AO::SeqCst));
+    let pruned_min = f64::from_bits(sh.pruned_bound.load(AO::SeqCst));
     let incumbent = sh.incumbent.lock().unwrap().clone();
     let stats = Stats { iterations: sh.iterations.load(AO::SeqCst), nodes: sh.nodes.load(AO::SeqCst), ..Stats::default() };
     let make = |x: &[f64], bound: f64| make_solution(&ctx, x, bound, &stats);
+    let tf = crate::solution::ObjTransform::of(ctx.model);
     if let Some(limit) = *sh.stop.lock().unwrap() {
-        let bound = sh.pool.lock().unwrap().min_bound().min(z_inc);
+        let bound = sh.pool.lock().unwrap().min_bound().min(pruned_min).min(z_inc);
         if let Some(slot) = &opts.internal.best_bound_out {
-            let user_b = ctx.data.sign * bound + ctx.model.obj_offset;
-            slot.store(user_b.to_bits(), AO::SeqCst);
+            slot.store(tf.min_to_user(bound).to_bits(), AO::SeqCst);
         }
         return Ok(Outcome::Stopped { limit, best: incumbent.as_deref().map(|x| make(x, bound)) });
     }
+    let proven = pruned_min.min(z_inc);
+    if incumbent.is_none()
+        && let Some(slot) = &opts.internal.best_bound_out
+    {
+        slot.store(tf.min_to_user(proven).to_bits(), AO::SeqCst);
+    }
     Ok(match incumbent {
-        Some(x) => Outcome::Optimal(make(&x, z_inc)),
+        Some(x) => Outcome::Optimal(make(&x, proven)),
         None => Outcome::Infeasible,
     })
 }
@@ -1146,28 +1212,30 @@ fn restart(c: &Ctx, sh: &Shared) -> Result<Outcome, Error> {
     let (nodes, iterations) = (sh.nodes.load(AO::SeqCst), sh.iterations.load(AO::SeqCst));
     let z_inc = f64::from_bits(sh.z_inc.load(AO::SeqCst));
     let incumbent = sh.incumbent.lock().unwrap().clone();
-    let start = incumbent.as_ref().map(|x| (0..c.n).map(|j| x[j] * c.data.col_scale[j]).collect());
     let time_limit = c.params.deadline.map(|d| d.saturating_duration_since(Instant::now()));
     let node_limit = c.opts.node_limit.map(|l| l.saturating_sub(nodes));
     let iteration_limit = c.opts.iteration_limit.map(|l| l.saturating_sub(iterations));
+    let tf = crate::solution::ObjTransform::of(c.model);
     let objective_cutoff = if incumbent.is_some() && z_inc.is_finite() {
-        let inc_obj = c.data.sign * z_inc + c.model.obj_offset;
-        Some(match (c.opts.objective_cutoff, c.orig.sense) {
-            (Some(uc), crate::Sense::Minimize) => inc_obj.min(uc),
-            (Some(uc), crate::Sense::Maximize) => inc_obj.max(uc),
-            (None, _) => inc_obj,
-        })
+        let inc_obj = tf.min_to_user(z_inc);
+        Some(opts_clamp_cutoff(tf, c.opts.objective_cutoff, inc_obj))
     } else {
         c.opts.objective_cutoff
     };
+    let pruned_before = f64::from_bits(sh.pruned_bound.load(AO::SeqCst));
+    let sub_bound_slot = std::sync::Arc::new(AtomicU64::new(tf.empty_pruned_user_bound().to_bits()));
     let opts = Options {
-        mip_start: start,
+        mip_start: None,
         warm_start: None,
         objective_cutoff,
         time_limit,
         node_limit,
         iteration_limit,
-        internal: Internal { restart_depth: c.opts.internal.restart_depth + 1, ..c.opts.internal.clone() },
+        internal: Internal {
+            restart_depth: c.opts.internal.restart_depth + 1,
+            best_bound_out: Some(sub_bound_slot.clone()),
+            ..c.opts.internal.clone()
+        },
         ..c.opts.clone()
     };
     let make_inc = |bound: f64| {
@@ -1183,19 +1251,12 @@ fn restart(c: &Ctx, sh: &Shared) -> Result<Outcome, Error> {
         let sol = Solution { objective: c.orig.eval_objective(&sol.x), activities: c.orig.eval_activities(&sol.x), ..sol };
         if let Some(inc) = incumbent.as_deref() {
             let inc_sol = make_solution(c, inc, z_inc, &sol.stats);
-            let inc_better = match c.orig.sense {
-                crate::Sense::Minimize => inc_sol.objective < sol.objective,
-                crate::Sense::Maximize => inc_sol.objective > sol.objective,
-            };
-            if inc_better {
+            if tf.better_user(inc_sol.objective, sol.objective) {
                 if optimal {
                     return inc_sol;
                 }
                 let mut stats = sol.stats;
-                stats.best_bound = match c.orig.sense {
-                    crate::Sense::Minimize => stats.best_bound.min(inc_sol.objective),
-                    crate::Sense::Maximize => stats.best_bound.max(inc_sol.objective),
-                };
+                stats.best_bound = tf.clamp_bound_to_incumbent(stats.best_bound, inc_sol.objective);
                 stats.solve_time = c.start.elapsed();
                 return Solution { stats, ..inc_sol };
             }
@@ -1211,25 +1272,47 @@ fn restart(c: &Ctx, sh: &Shared) -> Result<Outcome, Error> {
             let best = match best {
                 Some(sol) => Some(fix(sol, false)),
                 None => {
-                    let bound = sh.pool.lock().unwrap().min_bound().min(z_inc);
+                    let sub_u = f64::from_bits(sub_bound_slot.load(AO::SeqCst));
+                    let sub_int = tf.user_to_min(sub_u);
+                    let bound = sh.pool.lock().unwrap().min_bound().min(pruned_before).min(sub_int).min(z_inc);
+                    if let Some(slot) = &c.opts.internal.best_bound_out {
+                        slot.store(tf.min_to_user(bound).to_bits(), AO::SeqCst);
+                    }
                     make_inc(bound)
                 }
             };
             Outcome::Stopped { limit, best }
         }
-        Outcome::Infeasible => match make_inc(z_inc) {
-            Some(sol) => Outcome::Optimal(sol),
-            None => Outcome::Infeasible,
-        },
+        Outcome::Infeasible => {
+            let sub_u = f64::from_bits(sub_bound_slot.load(AO::SeqCst));
+            let sub_int = tf.user_to_min(sub_u);
+            let bound = pruned_before.min(sub_int).min(z_inc);
+            match make_inc(bound) {
+                Some(sol) => Outcome::Optimal(sol),
+                None => {
+                    if let Some(slot) = &c.opts.internal.best_bound_out {
+                        slot.store(tf.min_to_user(bound).to_bits(), AO::SeqCst);
+                    }
+                    Outcome::Infeasible
+                }
+            }
+        }
         other => other,
     })
+}
+
+fn opts_clamp_cutoff(tf: crate::solution::ObjTransform, user_cutoff: Option<f64>, inc_obj: f64) -> f64 {
+    match user_cutoff {
+        Some(uc) => tf.clamp_bound_to_incumbent(uc, inc_obj),
+        None => inc_obj,
+    }
 }
 
 fn make_solution(c: &Ctx, x_int: &[f64], bound: f64, stats: &Stats) -> Solution {
     let x: Vec<f64> = (0..c.n).map(|j| x_int[j] * c.data.col_scale[j]).collect();
     let x = polish(c, x);
     let mut stats = stats.clone();
-    stats.best_bound = c.data.sign * bound + c.model.obj_offset;
+    stats.best_bound = crate::solution::ObjTransform::of(c.model).min_to_user(bound);
     stats.solve_time = c.start.elapsed();
     Solution {
         objective: c.orig.eval_objective(&x),
@@ -1261,7 +1344,7 @@ fn polish(c: &Ctx, mut x: Vec<f64>) -> Vec<f64> {
             continuous = true;
         }
     }
-    if !continuous || c.opts.internal.heuristic_depth > 0 || c.opts.internal.lazy_cuts.is_some() {
+    if !continuous || c.opts.internal.heuristic_depth > 0 || !c.opts.internal.master.allows_linear_dual_reductions() {
         return x;
     }
     let mut fixed = orig.clone();
@@ -1270,17 +1353,7 @@ fn polish(c: &Ctx, mut x: Vec<f64>) -> Vec<f64> {
             fixed.set_bounds(v, x[v.index()]);
         }
     }
-    let opts = Options {
-        relax_integrality: true,
-        mip_start: None,
-        warm_start: None,
-        concurrent: false,
-        threads: 1,
-        verbose: false,
-        progress: None,
-        internal: Internal { lp_threads: None, ..c.opts.internal.clone() },
-        ..c.opts.clone()
-    };
+    let opts = c.opts.for_fixed_int_polish();
     match (c.solve_sub)(&fixed, &opts) {
         Ok(Outcome::Optimal(sol)) => sol.values().to_vec(),
         _ => x,
@@ -1384,7 +1457,7 @@ impl<'a> Worker<'a> {
     }
 
     fn to_user(&self, z: f64) -> f64 {
-        self.data.sign * z + self.model.obj_offset
+        crate::solution::ObjTransform::of(self.model).min_to_user(z)
     }
 
     fn internal_obj(&self, x: &[f64]) -> f64 {
@@ -1423,7 +1496,7 @@ fn unbounded_or_infeasible(
     }
     let mut feas = data.clone();
     feas.c.fill(0.0);
-    let feas_opts = Options { objective_cutoff: None, mip_start: None, ..opts.clone() };
+    let feas_opts = opts.for_feasibility_check(opts.time_limit);
     Ok(match solve(&feas_model, &feas, &feas_opts, params, start, solve_sub)? {
         Outcome::Optimal(_) => Outcome::Unbounded,
         Outcome::Infeasible => Outcome::Infeasible,

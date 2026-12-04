@@ -82,9 +82,6 @@ impl Model {
 }
 
 fn compute_iis_problem(prob: &Problem, opts: &Options) -> Result<Option<Iis>, Error> {
-    if prob.has_quadratic() {
-        return Err(Error::Unsupported("iis does not support quadratic objectives".into()));
-    }
     let start = Instant::now();
     let deadline = opts.time_limit.and_then(|t| start.checked_add(t));
     let all = all_members(prob);
@@ -161,6 +158,7 @@ fn restricted(prob: &Problem, keep: &[IisMember]) -> Problem {
         m.set_obj(v, 0.0);
     }
     m.set_obj_offset(0.0);
+    m.quad.clear();
     m
 }
 
@@ -205,7 +203,7 @@ fn elastic_support(prob: &Problem, opts: &Options) -> Result<Option<Vec<IisMembe
             owner.push(IisMember::Upper(v));
         }
     }
-    let o = Options { relax_integrality: true, mip_start: None, warm_start: None, progress: None, ..opts.clone() };
+    let o = Options { relax_integrality: true, ..opts.for_feasibility_check(opts.time_limit) };
     let Outcome::Optimal(sol) = solve_problem(&e, &o)? else { return Ok(None) };
     if sol.objective() <= 1e-7 {
         return Ok(None);
@@ -230,16 +228,24 @@ struct Oracle<'a> {
 
 impl Oracle<'_> {
     fn feasible(&mut self, keep: &[IisMember]) -> Result<bool, Error> {
-        self.checks += 1;
-        let sub = restricted(self.prob, keep);
-        // a check gets the remaining time, or a few seconds without an
-        // overall limit: with relaxed bounds, an integer-infeasible system
-        // can have an unbounded search tree (2x - 2y = 1 over the integers)
+        if self.opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
+            self.undecided = true;
+            return Ok(true);
+        }
         let time_limit = Some(match self.deadline {
-            Some(d) => d.saturating_duration_since(Instant::now()).max(Duration::from_millis(10)),
+            Some(d) => {
+                let now = Instant::now();
+                if now >= d {
+                    self.undecided = true;
+                    return Ok(true);
+                }
+                d.saturating_duration_since(now)
+            }
             None => CHECK_TIME,
         });
-        let o = Options { time_limit, mip_start: None, warm_start: None, progress: None, verbose: false, ..self.opts.clone() };
+        self.checks += 1;
+        let sub = restricted(self.prob, keep);
+        let o = self.opts.for_feasibility_check(time_limit);
         Ok(match solve_problem(&sub, &o)? {
             Outcome::Infeasible => false,
             Outcome::Optimal(_) | Outcome::Unbounded | Outcome::Stopped { best: Some(_), .. } => true,
@@ -256,6 +262,9 @@ impl Oracle<'_> {
 /// level; `base + cands` is infeasible).
 fn quickxplain(o: &mut Oracle, base: &[IisMember], cands: &[IisMember], delta: bool) -> Result<Vec<IisMember>, Error> {
     if delta && !o.feasible(base)? {
+        return Ok(Vec::new());
+    }
+    if cands.is_empty() {
         return Ok(Vec::new());
     }
     if cands.len() == 1 {

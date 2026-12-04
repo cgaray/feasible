@@ -42,22 +42,27 @@ function callExport(fnName, inputBytes) {
     throw new Error('WASM module not initialized');
   }
   const inLen = inputBytes.length;
-  const inPtr = inLen > 0 ? wasm.alloc(inLen) : 0;
+  const inPtr = inLen > 0 ? wasm.alloc(inLen) >>> 0 : 0;
   if (inLen > 0) {
     new Uint8Array(wasm.memory.buffer, inPtr, inLen).set(inputBytes);
   }
-  let packed;
   try {
-    packed = wasm[fnName](inPtr, inLen);
+    wasm[fnName](inPtr, inLen);
   } finally {
     if (inLen > 0) {
       wasm.dealloc(inPtr, inLen);
     }
   }
-  const outPtr = Number(packed >> 32n);
-  const outLen = Number(packed & 0xffffffffn);
-  const copy = new Uint8Array(wasm.memory.buffer, outPtr, outLen).slice();
-  wasm.dealloc(outPtr, outLen);
+  const slotPtr = wasm.result_ptr() >>> 0;
+  const [outPtr, outLen] = new Uint32Array(wasm.memory.buffer, slotPtr, 2);
+  let copy;
+  try {
+    copy = new Uint8Array(wasm.memory.buffer, outPtr, outLen).slice();
+  } finally {
+    if (outLen > 0) {
+      wasm.dealloc(outPtr, outLen);
+    }
+  }
   return JSON.parse(decoder.decode(copy));
 }
 

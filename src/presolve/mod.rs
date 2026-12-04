@@ -61,7 +61,15 @@ const ZERO_TOL: f64 = 1e-12;
 const EXACT_INT_MAX: f64 = 1e9;
 
 fn is_exact_int(v: f64) -> bool {
-    v.is_finite() && v.abs() <= EXACT_INT_MAX && (v - v.round()).abs() <= ZERO_TOL
+    is_exact_int_scaled(v, 1.0)
+}
+
+pub(crate) fn is_exact_int_scaled(v: f64, scale: f64) -> bool {
+    if !v.is_finite() || v.abs() > EXACT_INT_MAX {
+        return false;
+    }
+    let err = (v - v.round()).abs();
+    if scale.is_finite() { err * scale.max(1.0) <= ZERO_TOL } else { err == 0.0 }
 }
 
 struct AggCfg {
@@ -418,7 +426,9 @@ impl Work {
             if a.abs() < FEAS_TOL || !is_exact_int(w.rl[i] / a) {
                 return false;
             }
-            w.rows[i].iter().all(|&(k, ak)| k == j || (w.integer[k] && is_exact_int(ak / a)))
+            w.rows[i]
+                .iter()
+                .all(|&(k, ak)| k == j || (w.integer[k] && is_exact_int_scaled(ak / a, w.cl[k].abs().max(w.cu[k].abs()))))
         };
         let push_row = |w: &Work, heap: &mut std::collections::BinaryHeap<Reverse<(usize, usize, usize)>>, i: usize| {
             if !w.row_alive[i] || w.rl[i] != w.ru[i] || w.rows[i].len() < 2 || w.rows[i].len() > max_row {
@@ -740,15 +750,22 @@ impl Work {
                 }
                 // exact check of proportionality
                 let lambda = self.cols[k][0].1 / self.cols[j][0].1;
+                if !lambda.is_finite() || lambda == 0.0 {
+                    continue;
+                }
                 let ok = self.cols[j]
                     .iter()
                     .zip(&self.cols[k])
-                    .all(|(a, b)| a.0 == b.0 && (b.1 - lambda * a.1).abs() <= 1e-12 * b.1.abs().max(1.0));
+                    .all(|(a, b)| a.0 == b.0 && (b.1 - lambda * a.1).abs() <= 1e-12 * b.1.abs().max(1e-300));
                 if !ok {
                     continue;
                 }
                 let delta = self.c[k] - lambda * self.c[j];
-                if delta.abs() > 1e-12 * (1.0 + self.c[k].abs()) {
+                let c_scale = self.c[k].abs().max((lambda * self.c[j]).abs());
+                let dom_scale = self.cl[k].abs().max(self.cu[k].abs()).max(self.cl[j].abs()).max(self.cu[j].abs());
+                let same_cost = delta.abs() <= 1e-12 * c_scale
+                    && ((!dom_scale.is_finite() && delta == 0.0) || (dom_scale.is_finite() && delta.abs() * dom_scale <= 1e-12));
+                if !same_cost {
                     if self.off & 8 != 0 {
                         continue;
                     }
@@ -1041,6 +1058,7 @@ impl Work {
                     heap.push(std::cmp::Reverse(piv_of[j]));
                 }
             }
+            let mut aborted = false;
             while let Some(std::cmp::Reverse(t)) = heap.pop() {
                 while heap.peek() == Some(&std::cmp::Reverse(t)) {
                     heap.pop();
@@ -1052,6 +1070,10 @@ impl Work {
                 }
                 let pv = prow.iter().find(|e| e.0 == p).unwrap().1;
                 let f = v / pv;
+                if !f.is_finite() || !(f * prhs).is_finite() {
+                    aborted = true;
+                    break;
+                }
                 budget -= prow.len() as i64;
                 for &(q, aq) in prow {
                     if q == p {
@@ -1065,6 +1087,9 @@ impl Work {
                     let delta = f * aq;
                     work[q] -= delta;
                     max_contrib[q] = max_contrib[q].max(delta.abs());
+                    if !work[q].is_finite() || !max_contrib[q].is_finite() {
+                        aborted = true;
+                    }
                     if was == 0.0 && piv_of[q] != usize::MAX {
                         heap.push(std::cmp::Reverse(piv_of[q]));
                     }
@@ -1072,6 +1097,18 @@ impl Work {
                 work[p] = 0.0;
                 rhs -= f * prhs;
                 rhs_scale = rhs_scale.max((f * prhs).abs());
+                if !rhs.is_finite() || !rhs_scale.is_finite() || aborted {
+                    aborted = true;
+                    break;
+                }
+            }
+            if aborted {
+                for &q in &touched {
+                    work[q] = 0.0;
+                    max_contrib[q] = 0.0;
+                    mark[q] = false;
+                }
+                continue;
             }
             let mut entries: Vec<(usize, f64)> = Vec::new();
             for &q in &touched {
@@ -1084,7 +1121,7 @@ impl Work {
                 mark[q] = false;
             }
             if entries.is_empty() {
-                if rhs.abs() <= 1e-9 * (1.0 + rhs_scale) {
+                if rhs.is_finite() && rhs_scale.is_finite() && rhs.abs() <= 1e-9 * (1.0 + rhs_scale) {
                     dependent.push(i);
                 }
                 continue;
@@ -1145,11 +1182,14 @@ impl Work {
     fn add_coef(&mut self, i: usize, j: usize, v: f64) {
         self.row_dirty[i] = true;
         let pos = self.rows[i].iter().position(|&(k, _)| k == j);
-        let new = match pos {
-            Some(p) => self.rows[i][p].1 + v,
-            None => v,
+        let (new, drop) = match pos {
+            Some(p) => {
+                let old = self.rows[i][p].1;
+                let new = old + v;
+                (new, new.abs() <= 1e-12 * old.abs().max(v.abs()))
+            }
+            None => (v, v == 0.0),
         };
-        let drop = new.abs() <= 1e-12 * (1.0 + v.abs());
         match (pos, drop) {
             (Some(p), true) => {
                 self.rows[i].swap_remove(p);
@@ -1360,12 +1400,29 @@ impl Work {
                 }
                 1 => {
                     let (j, a) = self.rows[i][0];
+                    if a == 0.0 {
+                        if self.rl[i] > FEAS_TOL || self.ru[i] < -FEAS_TOL {
+                            return Err(Abandon);
+                        }
+                        self.ops.push(Op::DropRow { i });
+                        self.remove_row(i);
+                        changed = true;
+                        continue;
+                    }
                     let (rl, ru) = (self.rl[i], self.ru[i]);
                     let (mut l, mut u) = if a > 0.0 { (rl / a, ru / a) } else { (ru / a, rl / a) };
+                    if l == f64::INFINITY || u == f64::NEG_INFINITY || l.is_nan() || u.is_nan() {
+                        return Err(Abandon);
+                    }
                     (l, u) = self.round_int(j, l, u);
                     let before = (self.cl[j], self.cu[j]);
                     let after = (before.0.max(l), before.1.min(u));
-                    if after.0 > after.1 + FEAS_TOL * (1.0 + after.0.abs()) || (self.integer[j] && after.0 > after.1) {
+                    if after.0 > after.1
+                        && (!after.0.is_finite()
+                            || !after.1.is_finite()
+                            || after.0 - after.1 > FEAS_TOL * (1.0 + after.0.abs().min(after.1.abs()))
+                            || self.integer[j])
+                    {
                         return Err(Abandon);
                     }
                     let after = if after.0 > after.1 { (after.0, after.0) } else { after };
@@ -1456,7 +1513,9 @@ impl Work {
                     let int_ok = if self.integer[j] {
                         a.abs() >= FEAS_TOL
                             && is_exact_int(b / a)
-                            && self.rows[i].iter().all(|&(k, ak)| k == j || (self.integer[k] && is_exact_int(ak / a)))
+                            && self.rows[i].iter().all(|&(k, ak)| {
+                                k == j || (self.integer[k] && is_exact_int_scaled(ak / a, self.cl[k].abs().max(self.cu[k].abs())))
+                            })
                     } else {
                         true
                     };
@@ -1520,8 +1579,10 @@ impl Work {
                     }
                 }
                 (true, true) => {
-                    let ok0 = is_exact_int(e1.1 / e0.1) && is_exact_int(c / e0.1);
-                    let ok1 = is_exact_int(e0.1 / e1.1) && is_exact_int(c / e1.1);
+                    let s0 = self.cl[e0.0].abs().max(self.cu[e0.0].abs());
+                    let s1 = self.cl[e1.0].abs().max(self.cu[e1.0].abs());
+                    let ok0 = is_exact_int_scaled(e1.1 / e0.1, s1) && is_exact_int(c / e0.1);
+                    let ok1 = is_exact_int_scaled(e0.1 / e1.1, s0) && is_exact_int(c / e1.1);
                     match (ok0, ok1) {
                         (true, true) => {
                             if self.cols[e0.0].len() <= self.cols[e1.0].len() {
@@ -1536,7 +1597,10 @@ impl Work {
                     }
                 }
             };
-            if b.abs() < 1e-3 * a.abs().max(b.abs()) || self.cols[k].len() > 20 {
+            if b.abs() < 1e-3 * a.abs().max(b.abs()) || a.abs() == 0.0 || self.cols[k].len() > 20 {
+                continue;
+            }
+            if !(c / b).is_finite() || !(a / b).is_finite() {
                 continue;
             }
             // bounds on x_j implied by x_k = (c - a x_j) / b in [lk, uk]
@@ -1545,16 +1609,20 @@ impl Work {
             let v2 = (c - b * uk) / a;
             let (il, iu) = if v1 <= v2 { (v1, v2) } else { (v2, v1) };
             let (il, iu) = (if il.is_nan() { f64::NEG_INFINITY } else { il }, if iu.is_nan() { f64::INFINITY } else { iu });
+            if il == f64::INFINITY || iu == f64::NEG_INFINITY {
+                return Err(Abandon);
+            }
             let before = (self.cl[j], self.cu[j]);
             let mut after = (before.0.max(il), before.1.min(iu));
             if self.integer[j] {
                 after = ((after.0 - INT_TOL).ceil(), (after.1 + INT_TOL).floor());
             }
-            if after.0 > after.1 + FEAS_TOL * (1.0 + after.0.abs()) {
-                return Err(Abandon);
-            }
             if after.0 > after.1 {
-                if self.integer[j] {
+                if !after.0.is_finite()
+                    || !after.1.is_finite()
+                    || after.0 - after.1 > FEAS_TOL * (1.0 + after.0.abs().min(after.1.abs()))
+                    || self.integer[j]
+                {
                     return Err(Abandon);
                 }
                 after = (after.0, after.0);
@@ -1727,6 +1795,16 @@ pub(crate) fn presolve(model: &Problem) -> Option<Presolved> {
     for (k, &i) in row_map.iter().enumerate() {
         new_row[i] = k;
     }
+    let new_offset = model.obj_offset + sign * w.offset;
+    if !new_offset.is_finite() {
+        return None;
+    }
+    let valid_bnds = |l: f64, u: f64| !l.is_nan() && !u.is_nan() && l != f64::INFINITY && u != f64::NEG_INFINITY && l <= u;
+    if row_map.iter().any(|&i| !valid_bnds(w.rl[i], w.ru[i]))
+        || col_map.iter().any(|&j| !valid_bnds(w.cl[j], w.cu[j]) || !(sign * w.c[j]).is_finite())
+    {
+        return None;
+    }
     let mut red = Problem::new(model.sense);
     for &i in &row_map {
         red.add_constr(crate::LinExpr::new(), (w.rl[i], w.ru[i]));
@@ -1738,7 +1816,7 @@ pub(crate) fn presolve(model: &Problem) -> Option<Presolved> {
         coefs.sort_unstable_by_key(|&(i, _)| i);
         red.cols[v.0].coefs = coefs;
     }
-    red.set_obj_offset(model.obj_offset + sign * w.offset);
+    red.set_obj_offset(new_offset);
     if let Some(path) = std::env::var_os("FEASIBLE_PRESOLVE_DUMP") {
         let _ = std::fs::write(path, crate::io::mps::write_problem(&red, &Names::default(), crate::io::mps::MpsFormat::Free));
     }

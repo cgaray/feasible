@@ -55,6 +55,17 @@ jobs:
       # models and are slow in debug builds. Check default features compile,
       # then run the full suite once with --features exact (a strict superset).
       - run: cargo check --all-targets
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/everystate
+          key: everystate-${{ runner.os }}-v1
+      - run: command -v everystate >/dev/null || cargo install everystate --locked
+      - name: TLA+ model checking
+        run: |
+          everystate -workers auto specs/ParallelBnB.tla
+          everystate -workers auto specs/ConcurrentLP.tla
+          everystate -workers auto specs/LazyOaBnB.tla
+          everystate -workers auto specs/ExactRefine.tla
       - run: cargo test --release --features exact
 
   deny:
@@ -129,4 +140,7 @@ jobs:
       - run: command -v everystate >/dev/null || cargo install everystate --locked
       - run: everystate -workers auto specs/ParallelBnB.tla
       - run: everystate -workers auto specs/ConcurrentLP.tla
+      - run: everystate -workers auto specs/LazyOaBnB.tla
+      - run: everystate -workers auto specs/ExactRefine.tla
       - run: cargo test --release --lib mip::tla_tests::parallel_bnb_trace_conforms_to_tla_spec
+      - run: cargo test --release --lib solve::tests::concurrent_lp_trace_conforms_to_tla_spec

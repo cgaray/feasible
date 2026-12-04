@@ -320,6 +320,7 @@ function flashButton(btn, label) {
 
 // File upload & drag-and-drop (including .gz via WASM!)
 async function handleFile(file) {
+  if (busy) return;
   const buf = await file.arrayBuffer();
   const bytes = new Uint8Array(buf);
   const isGz = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
@@ -423,7 +424,8 @@ function setStatus(kind, badge, objective, meta, extraHtml = '') {
 }
 
 function commonOptions() {
-  const gap = Number(els.optGap.value);
+  const rawGap = els.optGap.value.trim();
+  const gap = rawGap === '' ? NaN : Number(rawGap);
   return {
     model: els.editor.value,
     format: els.formatSelect.value,
@@ -484,14 +486,17 @@ function renderSolutionTable() {
   const isExact = lastSolve.variables.some((v) => v.value_exact !== undefined);
   const rows = lastSolve.variables.filter((v) => {
     if (q && !v.name.toLowerCase().includes(q)) return false;
-    if (!showZeros && Math.abs(v.value || 0) <= 1e-12) return false;
+    const isZero = isExact ? v.value_exact === '0' : Math.abs(v.value || 0) <= 1e-12;
+    if (!showZeros && isZero) return false;
     return true;
   });
 
   if (lastSolve.violations) {
     const bv = lastSolve.violations.bound.toExponential(1);
     const cv = lastSolve.violations.constraint.toExponential(1);
-    els.violationsNote.textContent = `max viol: bound ${bv} · row ${cv}`;
+    const iv = lastSolve.violations.integrality !== undefined ? ` · int ${lastSolve.violations.integrality.toExponential(1)}` : '';
+    const dv = lastSolve.violations.dual !== undefined ? ` · dual ${lastSolve.violations.dual.toExponential(1)}` : '';
+    els.violationsNote.textContent = `max viol: bound ${bv} · row ${cv}${iv}${dv}`;
   } else {
     els.violationsNote.textContent = isExact ? 'exact rational verification passed' : '';
   }
@@ -681,7 +686,7 @@ async function runExact() {
 
 async function runIis() {
   setBusy(true, 'Computing IIS…');
-  const req = { action: 'iis', model: els.editor.value, format: els.formatSelect.value };
+  const req = { action: 'iis', model: els.editor.value, format: els.formatSelect.value, relax: els.optRelax.checked };
   const { result, elapsed_ms } = await sendWorker('dispatch', req);
   setBusy(false);
   els.jsonContent.textContent = JSON.stringify(result, null, 2);

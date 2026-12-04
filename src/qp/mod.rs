@@ -160,7 +160,17 @@ pub(crate) fn solve_qp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'_>
     }
     let lb: Vec<f64> = prob.cols.iter().map(|c| c.lb).collect();
     let ub: Vec<f64> = prob.cols.iter().map(|c| c.ub).collect();
-    solve_qp_bounds(prob, &lb, &ub, true, opts.time_limit, opts.iteration_limit, opts.interrupt.as_ref(), opts.verbose)
+    solve_qp_bounds(
+        prob,
+        &lb,
+        &ub,
+        true,
+        opts.time_limit,
+        opts.iteration_limit,
+        opts.interrupt.as_ref(),
+        opts.threads,
+        opts.verbose,
+    )
 }
 
 /// Solve the continuous convex QP relaxation of `prob` with custom variable bounds.
@@ -173,6 +183,7 @@ pub(crate) fn solve_qp_bounds(
     time_limit: Option<Duration>,
     iter_limit: Option<u64>,
     interrupt: Option<&Interrupt>,
+    threads: usize,
     verbose: bool,
 ) -> Result<Outcome, Error> {
     let start = Instant::now();
@@ -293,7 +304,18 @@ pub(crate) fn solve_qp_bounds(
             }
             let ftol_u = 1e-12 * (1.0 + r.ub.abs());
             let ftol_l = 1e-12 * (1.0 + r.lb.abs());
-            if min_fin && r.ub.is_finite() && min_tot >= r.ub - ftol_u {
+            let slack_u = if r.ub.is_finite() { (r.ub - min_tot).max(0.0) } else { f64::INFINITY };
+            let slack_l = if r.lb.is_finite() { (max_tot - r.lb).max(0.0) } else { f64::INFINITY };
+            if min_fin
+                && r.ub.is_finite()
+                && min_tot >= r.ub - ftol_u
+                && row_entries[i].iter().all(|&(j, a)| {
+                    var_lb[j] == var_ub[j] || {
+                        let fv = if a > 0.0 { var_lb[j] } else { var_ub[j] };
+                        slack_u <= 1e-12 * a.abs() * (1.0 + fv.abs())
+                    }
+                })
+            {
                 let mut newly_fixed = Vec::with_capacity(unfixed);
                 for &(j, a) in &row_entries[i] {
                     if var_lb[j] != var_ub[j] {
@@ -306,7 +328,16 @@ pub(crate) fn solve_qp_bounds(
                 row_elim[i] = true;
                 elim_stack.push((i, ElimKind::MinForcing, newly_fixed));
                 progress = true;
-            } else if max_fin && r.lb.is_finite() && max_tot <= r.lb + ftol_l {
+            } else if max_fin
+                && r.lb.is_finite()
+                && max_tot <= r.lb + ftol_l
+                && row_entries[i].iter().all(|&(j, a)| {
+                    var_lb[j] == var_ub[j] || {
+                        let fv = if a > 0.0 { var_ub[j] } else { var_lb[j] };
+                        slack_l <= 1e-12 * a.abs() * (1.0 + fv.abs())
+                    }
+                })
+            {
                 let mut newly_fixed = Vec::with_capacity(unfixed);
                 for &(j, a) in &row_entries[i] {
                     if var_lb[j] != var_ub[j] {
@@ -474,7 +505,7 @@ pub(crate) fn solve_qp_bounds(
     let (dc, dr, gamma) = equilibrate(&mut data);
     data.obj_scale = gamma;
     data.obj_offset = gamma * fixed_offset;
-    let res = ipm::run(&data, time_limit, iter_limit, interrupt, verbose);
+    let res = ipm::run(&data, time_limit, iter_limit, interrupt, threads, verbose);
 
     match res.status {
         QpStatus::Optimal => {
@@ -545,8 +576,106 @@ pub(crate) fn solve_qp_bounds(
             }))
         }
         QpStatus::Infeasible => Ok(Outcome::Infeasible),
-        QpStatus::Unbounded => Ok(Outcome::Unbounded),
+        QpStatus::Unbounded | QpStatus::Numerical => {
+            let rem = time_limit.map(|t| t.saturating_sub(start.elapsed()));
+            classify_nonoptimal_qp(prob, &var_lb, &var_ub, sign, rem, interrupt, threads, res.status == QpStatus::Unbounded)
+        }
         QpStatus::Stopped(limit) => Ok(Outcome::Stopped { limit, best: None }),
-        QpStatus::Numerical => Err(Error::Numerical("QP interior-point solver failed to converge".into())),
     }
+}
+
+/// Certify infeasibility or unboundedness of a convex QP via its linear
+/// feasibility problem and Frank-Wolfe recession cone (`Q r = 0, c^T r < 0`).
+#[allow(clippy::too_many_arguments)]
+fn classify_nonoptimal_qp(
+    prob: &Problem,
+    var_lb: &[f64],
+    var_ub: &[f64],
+    sign: f64,
+    remaining: Option<Duration>,
+    interrupt: Option<&Interrupt>,
+    threads: usize,
+    hint_unbounded: bool,
+) -> Result<Outcome, Error> {
+    use crate::lp::{LpData, LpParams, LpStatus, solve_lp};
+    use crate::problem::LinExpr;
+
+    let n = prob.num_vars();
+    let m = prob.num_constrs();
+    let make_params = || LpParams {
+        deadline: remaining.and_then(|d| Instant::now().checked_add(d)),
+        stop: interrupt.map(|i| i.0.clone()),
+        threads,
+        ..LpParams::default()
+    };
+
+    // 1. Check linear feasibility: `lr <= A x <= ur, var_lb <= x <= var_ub`.
+    let mut feas = Problem::new(Sense::Minimize);
+    for j in 0..n {
+        feas.add_var((var_lb[j], var_ub[j]), 0.0);
+    }
+    for i in 0..m {
+        feas.add_constr(LinExpr::new(), (prob.rows[i].lb, prob.rows[i].ub));
+    }
+    for j in 0..n {
+        feas.cols[j].coefs.clone_from(&prob.cols[j].coefs);
+    }
+    let fdata = LpData::from_model_scaled(&feas);
+    match solve_lp(&fdata, &make_params(), None, None, f64::INFINITY) {
+        Ok(r) => match r.status {
+            LpStatus::Infeasible => return Ok(Outcome::Infeasible),
+            LpStatus::TimeLimit => return Ok(Outcome::Stopped { limit: crate::Limit::Time, best: None }),
+            LpStatus::IterationLimit => return Ok(Outcome::Stopped { limit: crate::Limit::Iterations, best: None }),
+            _ => {}
+        },
+        Err(_) if hint_unbounded => return Ok(Outcome::Unbounded),
+        Err(_) => return Err(Error::Numerical("QP interior-point solver failed to converge".into())),
+    }
+
+    // 2. Polyhedron is non-empty: convex QP is unbounded iff there exists a
+    //    recession ray `r in [-1, 1]^n` with `Q r = 0` and `(sign * c)^T r < 0`.
+    let mut rec = Problem::new(Sense::Minimize);
+    for j in 0..n {
+        let rl = if var_lb[j].is_finite() { 0.0 } else { -1.0 };
+        let ru = if var_ub[j].is_finite() { 0.0 } else { 1.0 };
+        rec.add_var((rl, ru), sign * prob.cols[j].obj);
+    }
+    for i in 0..m {
+        let rl = if prob.rows[i].lb.is_finite() { 0.0 } else { f64::NEG_INFINITY };
+        let ru = if prob.rows[i].ub.is_finite() { 0.0 } else { f64::INFINITY };
+        rec.add_constr(LinExpr::new(), (rl, ru));
+    }
+    for j in 0..n {
+        rec.cols[j].coefs.clone_from(&prob.cols[j].coefs);
+    }
+    let mut q_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for &(i, j, qv) in &prob.quad {
+        let v = sign * qv;
+        if v != 0.0 {
+            q_rows[i].push((j, v));
+            if i != j {
+                q_rows[j].push((i, v));
+            }
+        }
+    }
+    for entries in q_rows {
+        if !entries.is_empty() {
+            let mut e = LinExpr::new();
+            for (j, v) in entries {
+                e.add_term(crate::Var(j), v);
+            }
+            rec.add_constr(e, 0.0);
+        }
+    }
+    let rdata = LpData::from_model_scaled(&rec);
+    if let Ok(r) = solve_lp(&rdata, &make_params(), None, None, f64::INFINITY)
+        && r.status == LpStatus::Optimal
+    {
+        let (_, rx) = rdata.unscale_primal(&r.x);
+        let cr: f64 = (0..n).map(|j| sign * prob.cols[j].obj * rx[j]).sum();
+        if cr < -1e-7 {
+            return Ok(Outcome::Unbounded);
+        }
+    }
+    Err(Error::Numerical("QP interior-point solver failed to converge".into()))
 }

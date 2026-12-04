@@ -3,11 +3,23 @@
 //! the static site runs entirely client-side inside a Web Worker with no
 //! `wasm-bindgen` or bundler required.
 
+use std::cell::UnsafeCell;
 use std::ptr;
 
 use feasible::io::{MpsFormat, lp, mps};
 use feasible::{ExactOutcome, IisMember, Limit, Method, Model, Options, Outcome};
 use serde_json::{Map, Value, json};
+
+/// Dedicated 8-byte `[out_ptr: u32, out_len: u32]` return header in WASM linear
+/// memory, avoiding signed 64-bit `BigInt` bit-packing across the JS boundary.
+struct ResultSlot(UnsafeCell<[u32; 2]>);
+unsafe impl Sync for ResultSlot {}
+static RESULT_SLOT: ResultSlot = ResultSlot(UnsafeCell::new([0, 0]));
+
+#[unsafe(no_mangle)]
+pub extern "C" fn result_ptr() -> *const u32 {
+    RESULT_SLOT.0.get().cast::<u32>()
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn alloc(len: usize) -> *mut u8 {
@@ -18,8 +30,8 @@ pub extern "C" fn alloc(len: usize) -> *mut u8 {
 }
 
 /// # Safety
-/// `ptr` must have been returned by `alloc(len)` (or packed by `dispatch` /
-/// `decompress_gz`) and not previously freed.
+/// `ptr` must have been returned by `alloc(len)` (or stored in `RESULT_SLOT` by
+/// `dispatch` / `decompress_gz`) and not previously freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
@@ -28,21 +40,19 @@ pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
     }
 }
 
-fn pack_bytes(bytes: Vec<u8>) -> u64 {
-    let boxed = bytes.into_boxed_slice();
-    let len = boxed.len();
-    let ptr = Box::into_raw(boxed) as *mut u8;
-    ((ptr as u32 as u64) << 32) | (len as u32 as u64)
-}
-
-fn pack_json(val: Value) -> u64 {
-    pack_bytes(val.to_string().into_bytes())
+fn write_json_result(val: Value) {
+    let boxed = val.to_string().into_bytes().into_boxed_slice();
+    let len = boxed.len() as u32;
+    let ptr = if len == 0 { 0 } else { (Box::into_raw(boxed) as *mut u8) as u32 };
+    unsafe {
+        *RESULT_SLOT.0.get() = [ptr, len];
+    }
 }
 
 /// # Safety
 /// `(ptr, len)` must point to a valid byte buffer in WASM linear memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn decompress_gz(ptr: *const u8, len: usize) -> u64 {
+pub unsafe extern "C" fn decompress_gz(ptr: *const u8, len: usize) {
     let bytes = if ptr.is_null() || len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } };
     let out = match feasible::io::decompress_gzip(bytes) {
         Ok(raw) => match String::from_utf8(raw) {
@@ -51,13 +61,13 @@ pub unsafe extern "C" fn decompress_gz(ptr: *const u8, len: usize) -> u64 {
         },
         Err(e) => json!({ "ok": false, "error": e.to_string() }),
     };
-    pack_json(out)
+    write_json_result(out);
 }
 
 /// # Safety
 /// `(ptr, len)` must point to a valid UTF-8 JSON request in WASM linear memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dispatch(ptr: *const u8, len: usize) -> u64 {
+pub unsafe extern "C" fn dispatch(ptr: *const u8, len: usize) {
     let bytes = if ptr.is_null() || len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } };
     let res = match std::str::from_utf8(bytes) {
         Ok(s) => handle_request(s),
@@ -68,9 +78,9 @@ pub unsafe extern "C" fn dispatch(ptr: *const u8, len: usize) -> u64 {
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("ok".into(), Value::Bool(true));
             }
-            pack_json(payload)
+            write_json_result(payload);
         }
-        Err(msg) => pack_json(json!({ "ok": false, "error": msg })),
+        Err(msg) => write_json_result(json!({ "ok": false, "error": msg })),
     }
 }
 
@@ -229,8 +239,10 @@ fn build_options(obj: &Map<String, Value>) -> Result<Options, String> {
     if let Some(method) = obj.get("method").and_then(Value::as_str) {
         opts = match method {
             "auto" => opts,
+            "simplex" => opts.method(Method::Auto).concurrent(false),
             "barrier" => opts.method(Method::Barrier).concurrent(false),
             "primal" => opts.method(Method::Primal).concurrent(false),
+            "pdlp" => opts.method(Method::Pdlp).concurrent(false),
             other => return Err(format!("unknown method '{other}'")),
         };
     }
@@ -289,21 +301,17 @@ fn solve_action(obj: &Map<String, Value>) -> Result<Value, String> {
         out.insert("iterations".into(), json!(st.iterations));
         out.insert("nodes".into(), json!(st.nodes));
 
-        // Compute primal bound & row violations on original unscaled model.
-        let x = sol.values();
-        let act = model.eval_activities(x);
-        let viol = |v: f64, l: f64, u: f64| (l - v).max(v - u).max(0.0);
-        let mut max_bound_viol = 0.0f64;
-        let mut max_row_viol = 0.0f64;
-        for v in model.vars() {
-            let (l, u) = model.bounds(v);
-            max_bound_viol = max_bound_viol.max(viol(x[v.index()], l, u));
+        let v = model.violations(sol, opts.relax_integrality);
+        let mut vobj = Map::new();
+        vobj.insert("bound".into(), json_num(v.bound));
+        vobj.insert("constraint".into(), json_num(v.constr));
+        if let Some(iv) = v.integrality {
+            vobj.insert("integrality".into(), json_num(iv));
         }
-        for c in model.constrs() {
-            let (l, u) = model.constr_bounds(c);
-            max_row_viol = max_row_viol.max(viol(act[c.index()], l, u));
+        if let Some(dv) = v.dual {
+            vobj.insert("dual".into(), json_num(dv));
         }
-        out.insert("violations".into(), json!({ "bound": max_bound_viol, "constraint": max_row_viol }));
+        out.insert("violations".into(), Value::Object(vobj));
 
         let mut vars = Vec::with_capacity(model.num_vars());
         for v in model.vars() {
@@ -445,7 +453,8 @@ fn format_iis_constr(model: &Model, c: feasible::Constr) -> String {
 fn iis_action(obj: &Map<String, Value>) -> Result<Value, String> {
     let (model, detected) = parse_model_from_req(obj)?;
     let info = inspect_model(&model);
-    let opts = Options::default().threads(1);
+    let relax = obj.get("relax").and_then(Value::as_bool).unwrap_or(false);
+    let opts = Options::default().threads(1).relax_integrality(relax);
     let iis = model.compute_iis(&opts).map_err(|e| e.to_string())?;
     let Some(iis) = iis else {
         return Ok(json!({
@@ -481,7 +490,7 @@ fn iis_action(obj: &Map<String, Value>) -> Result<Value, String> {
         "info": info,
         "infeasible": true,
         "minimal": iis.minimal,
-        "has_integers": model.has_integers(),
+        "has_integers": model.has_integers() && !relax,
         "members": members,
     }))
 }

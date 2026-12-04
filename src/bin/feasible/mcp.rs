@@ -9,8 +9,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use feasible::io::{MpsFormat, lp, mps};
-use feasible::{IisMember, Limit, Method, Model, Options, Outcome};
+use feasible::{IisMember, Method, Model, Options};
 use serde_json::{Map, Value, json};
+
+use crate::report::{json_num, outcome_status, unique_constr_names, unique_var_names};
 
 /// Maximum JSON-RPC request line length accepted over stdio (64 MiB).
 const MAX_LINE_BYTES: u64 = 64 * 1024 * 1024;
@@ -23,23 +25,35 @@ pub fn serve_stdio() -> io::Result<()> {
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut out = stdout.lock();
-    let mut buf = String::new();
+    let mut buf: Vec<u8> = Vec::new();
     loop {
         buf.clear();
-        let n = (&mut reader).take(MAX_LINE_BYTES + 1).read_line(&mut buf)?;
+        let n = (&mut reader).take(MAX_LINE_BYTES + 1).read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
         }
-        if n as u64 > MAX_LINE_BYTES && !buf.ends_with('\n') {
-            let mut discard = Vec::new();
-            let _ = reader.read_until(b'\n', &mut discard);
+        if n as u64 > MAX_LINE_BYTES && !buf.ends_with(b"\n") {
+            let mut chunk = [0u8; 8192];
+            loop {
+                let r = reader.read(&mut chunk)?;
+                if r == 0 || chunk[..r].contains(&b'\n') {
+                    break;
+                }
+            }
             let resp = rpc_error(&Value::Null, -32600, "Invalid Request: message exceeds 64 MiB limit");
             out.write_all(resp.as_bytes())?;
             out.write_all(b"\n")?;
             out.flush()?;
             continue;
         }
-        let trimmed = buf.trim();
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            let resp = rpc_error(&Value::Null, -32700, "Parse error: invalid UTF-8");
+            out.write_all(resp.as_bytes())?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+            continue;
+        };
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -72,9 +86,16 @@ pub fn handle_message(line: &str) -> Option<String> {
     let Some(obj) = msg.as_object() else {
         return Some(rpc_error(&Value::Null, -32600, "Invalid Request: expected JSON object"));
     };
-    let id = obj.get("id").cloned();
+    let id = match obj.get("id") {
+        None => None,
+        Some(v @ (Value::Null | Value::Number(_) | Value::String(_))) => Some(v.clone()),
+        Some(_) => return Some(rpc_error(&Value::Null, -32600, "Invalid Request: invalid id")),
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(rpc_error(id.as_ref().unwrap_or(&Value::Null), -32600, "Invalid Request: expected jsonrpc '2.0'"));
+    }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return id.as_ref().map(|i| rpc_error(i, -32600, "Invalid Request: missing method"));
+        return Some(rpc_error(id.as_ref().unwrap_or(&Value::Null), -32600, "Invalid Request: missing method"));
     };
     let params = obj.get("params");
 
@@ -83,13 +104,14 @@ pub fn handle_message(line: &str) -> Option<String> {
 
     match method {
         "initialize" => {
-            let client_ver = params
-                .and_then(Value::as_object)
-                .and_then(|p| p.get("protocolVersion"))
-                .and_then(Value::as_str)
-                .unwrap_or("2024-11-05");
+            const SUPPORTED: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+            let client_ver = params.and_then(Value::as_object).and_then(|p| p.get("protocolVersion")).and_then(Value::as_str);
+            let proto_ver = match client_ver {
+                Some(v) if SUPPORTED.contains(&v) => v,
+                _ => "2024-11-05",
+            };
             let result = json!({
-                "protocolVersion": client_ver,
+                "protocolVersion": proto_ver,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "feasible", "version": env!("CARGO_PKG_VERSION") },
             });
@@ -375,49 +397,40 @@ fn solve_model(model: &Model, args: &JsonObj) -> Result<Value, String> {
     let outcome = model.solve(&opts).map_err(|e| e.to_string())?;
     let elapsed = t0.elapsed().as_secs_f64();
 
-    let status = match &outcome {
-        Outcome::Optimal(_) => "optimal",
-        Outcome::Infeasible => "infeasible",
-        Outcome::Unbounded => "unbounded",
-        Outcome::Stopped { limit: Limit::Time, .. } => "time_limit",
-        Outcome::Stopped { limit: Limit::Nodes, .. } => "node_limit",
-        Outcome::Stopped { limit: Limit::Iterations, .. } => "iteration_limit",
-        Outcome::Stopped { limit: Limit::Interrupted, .. } => "interrupted",
-        Outcome::Stopped { .. } => "stopped",
-    };
+    let status = outcome_status(&outcome);
 
     let mut out = Map::new();
     out.insert("status".into(), json!(status));
     out.insert("time_sec".into(), json!(elapsed));
 
     if let Some(sol) = outcome.solution() {
-        out.insert("objective".into(), json!(sol.objective()));
+        out.insert("objective".into(), json_num(sol.objective()));
         let st = sol.stats();
         if st.best_bound.is_finite() {
-            out.insert("bound".into(), json!(st.best_bound));
+            out.insert("bound".into(), json_num(st.best_bound));
         }
         out.insert("iterations".into(), json!(st.iterations));
         out.insert("nodes".into(), json!(st.nodes));
 
         let include_zeros = model.num_vars() <= 50;
+        let vnames = unique_var_names(model);
         let mut vals = Map::new();
         for v in model.vars() {
             let val = sol.value(v);
             if include_zeros || val.abs() > 1e-12 {
-                let name = model.var_name(v).map(str::to_string).unwrap_or_else(|| format!("x{}", v.index()));
-                vals.insert(name, json!(val));
+                vals.insert(vnames[v.index()].clone(), json_num(val));
             }
         }
         out.insert("values".into(), Value::Object(vals));
 
-        if !model.has_integers() || opts.relax_integrality {
+        if sol.duals().is_some() {
+            let cnames = unique_constr_names(model);
             let mut duals = Map::new();
             for c in model.constrs() {
                 if let Some(d) = sol.dual(c)
                     && (model.num_constrs() <= 50 || d.abs() > 1e-12)
                 {
-                    let name = model.constr_name(c).map(str::to_string).unwrap_or_else(|| format!("c{}", c.index()));
-                    duals.insert(name, json!(d));
+                    duals.insert(cnames[c.index()].clone(), json_num(d));
                 }
             }
             if !duals.is_empty() {

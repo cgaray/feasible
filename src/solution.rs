@@ -239,7 +239,6 @@ pub(crate) struct LazyCutResult {
     pub leaf_resolved: bool,
 }
 
-/// Thread-safe lazy-cut callback (internal, not part of the public API).
 /// Thread-safe lazy-cut callback invoked with model-space `x` and `is_integer`
 /// (`true` at integer-feasible solutions for exact separation + polishing,
 /// `false` at fractional node LPs for cheap globally valid gradient cuts).
@@ -249,6 +248,35 @@ pub(crate) struct LazyCutCallback(pub(crate) std::sync::Arc<dyn Fn(&[f64], bool)
 impl std::fmt::Debug for LazyCutCallback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LazyCutCallback")
+    }
+}
+
+/// Coupling structure of a MIP master problem.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum MasterKind {
+    /// Pure linear MIP (`Problem` contains the complete objective and constraints).
+    #[default]
+    Linear,
+    /// Single-tree outer-approximation master whose continuous epigraph /
+    /// nonlinear coupling is enforced dynamically by a lazy-cut callback.
+    LazyOuterApprox(LazyCutCallback),
+}
+
+impl MasterKind {
+    /// True when dual-based linear reductions (TU shortcut, dual-singleton
+    /// implied integers, linear symmetry, LP polishing) are sound.
+    #[inline]
+    pub(crate) fn allows_linear_dual_reductions(&self) -> bool {
+        matches!(self, MasterKind::Linear)
+    }
+
+    /// Underlying lazy-cut callback when in outer-approximation mode.
+    #[inline]
+    pub(crate) fn lazy_callback(&self) -> Option<&LazyCutCallback> {
+        match self {
+            MasterKind::Linear => None,
+            MasterKind::LazyOuterApprox(cb) => Some(cb),
+        }
     }
 }
 
@@ -269,18 +297,98 @@ pub(crate) struct Internal {
     /// Records the branchings of the search (certificates follow them).
     pub tree: Option<std::sync::Arc<std::sync::Mutex<Vec<TreeSplit>>>>,
     /// Optional out-slot for the proven user-space dual bound when a MIP stops
-    /// without an incumbent (used by `solve_from_start` to preserve bounds).
+    /// without an incumbent (used by `solve_from_start` and restarts).
     pub best_bound_out: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// Debug solution loaded from `FEASIBLE_DEBUG_SOLUTION` (model space).
     pub debug_x: Option<Vec<f64>>,
-    /// Lazy-cut callback for single-tree outer approximation (e.g. convex MIQP).
-    pub lazy_cuts: Option<LazyCutCallback>,
+    /// MIP master coupling kind (`Linear` vs. `LazyOuterApprox`).
+    pub master: MasterKind,
 }
 
 impl Options {
     /// Thread budget of one LP solve.
     pub(crate) fn lp_threads(&self) -> usize {
         self.internal.lp_threads.unwrap_or(self.threads)
+    }
+
+    /// Derive options for an auxiliary feasibility sub-solve: strips any user
+    /// objective cutoff, warm/MIP start, progress callback, and internal hooks.
+    pub(crate) fn for_feasibility_check(&self, time_limit: Option<Duration>) -> Self {
+        Options {
+            time_limit,
+            objective_cutoff: None,
+            mip_start: None,
+            warm_start: None,
+            progress: None,
+            verbose: false,
+            internal: Internal::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Derive options for re-solving continuous columns with integers fixed.
+    pub(crate) fn for_fixed_int_polish(&self) -> Self {
+        Options {
+            relax_integrality: true,
+            mip_start: None,
+            warm_start: None,
+            concurrent: false,
+            threads: 1,
+            verbose: false,
+            progress: None,
+            internal: Internal { lp_threads: None, ..self.internal.clone() },
+            ..self.clone()
+        }
+    }
+
+    /// Derive options for one LP racer inside `solve_concurrent`.
+    pub(crate) fn for_concurrent_racer(
+        &self,
+        method: Method,
+        lp_threads: usize,
+        seed: u64,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Options {
+            method,
+            seed,
+            concurrent: false,
+            verbose: false,
+            internal: Internal { lp_threads: Some(lp_threads), interrupt: Some(flag), ..self.internal.clone() },
+            ..self.clone()
+        }
+    }
+
+    /// Derive options for a single-tree outer-approximation MILP master.
+    pub(crate) fn for_oa_master(
+        &self,
+        time_limit: Option<Duration>,
+        objective_cutoff: Option<f64>,
+        cb: LazyCutCallback,
+        bound_out: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        progress: Option<ProgressCallback>,
+    ) -> Self {
+        Options {
+            threads: self.threads,
+            int_tol: self.int_tol,
+            primal_tol: self.primal_tol,
+            dual_tol: self.dual_tol,
+            presolve: false,
+            cuts: self.cuts,
+            symmetry: false,
+            mip_gap: self.mip_gap,
+            verbose: self.verbose,
+            time_limit,
+            objective_cutoff,
+            interrupt: self.interrupt.clone(),
+            progress,
+            internal: Internal {
+                master: MasterKind::LazyOuterApprox(cb),
+                best_bound_out: Some(bound_out),
+                ..Internal::default()
+            },
+            ..Options::default()
+        }
     }
 
     /// Stop after `limit` and return the best solution found.
@@ -644,4 +752,179 @@ impl Index<Var> for Solution {
     }
 }
 
+/// Unscaled primal, integrality, and dual KKT residuals of a [`Solution`]
+/// evaluated directly against a [`Model`](crate::Model).
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct Violations {
+    /// Largest absolute variable bound violation `max(lb - x_j, x_j - ub, 0)`.
+    pub bound: f64,
+    /// Largest relative variable bound violation `bound_viol / (1 + |x_j|)`.
+    pub bound_rel: f64,
+    /// Largest absolute constraint bound violation `max(lb - (A x)_i, (A x)_i - ub, 0)`.
+    pub constr: f64,
+    /// Largest relative constraint bound violation `constr_viol / (1 + |(A x)_i|)`.
+    pub constr_rel: f64,
+    /// Largest distance to the nearest integer across integer variables
+    /// (`None` when the model is continuous or `relax_integrality` is `true`).
+    pub integrality: Option<f64>,
+    /// Largest KKT dual sign, complementary-slackness, and stationarity
+    /// (`c + Q x - A^T y`) residual (`None` when the solution has no duals).
+    pub dual: Option<f64>,
+}
+
+impl Violations {
+    /// Largest absolute primal violation across variable bounds, constraints,
+    /// and (when present) integrality.
+    pub fn max_primal(&self) -> f64 {
+        self.bound.max(self.constr).max(self.integrality.unwrap_or(0.0))
+    }
+
+    pub(crate) fn of(prob: &crate::problem::Problem, sol: &Solution, relax_integrality: bool) -> Self {
+        let x = sol.values();
+        let act = prob.eval_activities(x);
+        let (mut bv, mut bvr, mut rv, mut rvr) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut iv = 0.0f64;
+        let check_int = prob.has_integers() && !relax_integrality;
+        for (j, col) in prob.cols.iter().enumerate() {
+            let xv = x[j];
+            let e = box_viol(xv, col.lb, col.ub);
+            bv = bv.max(e);
+            bvr = bvr.max(e / (1.0 + xv.abs()));
+            if check_int && col.integer {
+                iv = iv.max((xv - xv.round()).abs());
+            }
+        }
+        for (i, row) in prob.rows.iter().enumerate() {
+            let a = act[i];
+            let e = box_viol(a, row.lb, row.ub);
+            rv = rv.max(e);
+            rvr = rvr.max(e / (1.0 + a.abs()));
+        }
+        let dual = sol.duals().map(|duals| eval_dual_viol(prob, x, &act, duals));
+        Violations { bound: bv, bound_rel: bvr, constr: rv, constr_rel: rvr, integrality: check_int.then_some(iv), dual }
+    }
+}
+
+#[inline]
+fn box_viol(v: f64, l: f64, u: f64) -> f64 {
+    (l - v).max(v - u).max(0.0)
+}
+
+#[inline]
+fn kkt_side_viol(val: f64, l: f64, u: f64, ds: f64) -> f64 {
+    let dl = ds.max(0.0);
+    let du = (-ds).max(0.0);
+    let vl = if l.is_finite() { (val - l).max(0.0) * dl } else { dl };
+    let vu = if u.is_finite() { (u - val).max(0.0) * du } else { du };
+    vl.max(vu)
+}
+
+fn eval_dual_viol(prob: &crate::problem::Problem, x: &[f64], act: &[f64], duals: &[f64]) -> f64 {
+    let sgn = match prob.sense {
+        crate::problem::Sense::Minimize => 1.0,
+        crate::problem::Sense::Maximize => -1.0,
+    };
+    let grad = prob.eval_gradient(x);
+    let mut dv = 0.0f64;
+    for (i, row) in prob.rows.iter().enumerate() {
+        dv = dv.max(kkt_side_viol(act[i], row.lb, row.ub, sgn * duals[i]));
+    }
+    for (j, col) in prob.cols.iter().enumerate() {
+        let mut d = grad[j];
+        for &(i, a) in &col.coefs {
+            d -= a * duals[i];
+        }
+        dv = dv.max(kkt_side_viol(x[j], col.lb, col.ub, sgn * d));
+    }
+    dv
+}
+
 pub(crate) use crate::error::Error;
+
+/// Canonical mapping between user-space objectives (`Sense`, `obj_offset`)
+/// and internal minimization space (`sign * (z_user - offset)`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ObjTransform {
+    sense: crate::problem::Sense,
+    offset: f64,
+}
+
+impl ObjTransform {
+    #[inline]
+    pub(crate) fn of(prob: &crate::problem::Problem) -> Self {
+        Self { sense: prob.sense, offset: prob.obj_offset }
+    }
+
+    #[inline]
+    pub(crate) fn sign(self) -> f64 {
+        match self.sense {
+            crate::problem::Sense::Minimize => 1.0,
+            crate::problem::Sense::Maximize => -1.0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn min_to_user(self, z_min: f64) -> f64 {
+        self.sign() * z_min + self.offset
+    }
+
+    #[inline]
+    pub(crate) fn user_to_min(self, z_user: f64) -> f64 {
+        self.sign() * (z_user - self.offset)
+    }
+
+    #[inline]
+    pub(crate) fn signed_user_to_min(self, z_user: f64) -> f64 {
+        self.sign() * z_user
+    }
+
+    #[inline]
+    pub(crate) fn signed_min_to_user(self, z_min: f64) -> f64 {
+        self.sign() * z_min
+    }
+
+    #[inline]
+    pub(crate) fn beats_cutoff(self, z: f64, cutoff: f64, abs_slack: f64) -> bool {
+        let tol = 1e-6 * (1.0 + cutoff.abs()) + abs_slack;
+        match self.sense {
+            crate::problem::Sense::Minimize => z <= cutoff + tol,
+            crate::problem::Sense::Maximize => z >= cutoff - tol,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn better_user(self, a: f64, b: f64) -> bool {
+        match self.sense {
+            crate::problem::Sense::Minimize => a < b,
+            crate::problem::Sense::Maximize => a > b,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clamp_bound_to_incumbent(self, bound: f64, inc_obj: f64) -> f64 {
+        match self.sense {
+            crate::problem::Sense::Minimize => bound.min(inc_obj),
+            crate::problem::Sense::Maximize => bound.max(inc_obj),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn empty_pruned_user_bound(self) -> f64 {
+        self.sign() * f64::INFINITY
+    }
+
+    #[inline]
+    pub(crate) fn prune_cutoff_min(best_inc_min: f64, mip_gap: f64, abs_eps: f64) -> f64 {
+        if !best_inc_min.is_finite() { f64::INFINITY } else { best_inc_min - mip_gap * best_inc_min.abs().max(1.0) - abs_eps }
+    }
+
+    #[inline]
+    pub(crate) fn rel_gap_min(inc_min: f64, bound_min: f64) -> f64 {
+        if !inc_min.is_finite() || !bound_min.is_finite() {
+            f64::INFINITY
+        } else {
+            (inc_min - bound_min).max(0.0) / inc_min.abs().max(1.0)
+        }
+    }
+}

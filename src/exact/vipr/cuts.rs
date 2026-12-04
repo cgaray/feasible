@@ -295,9 +295,13 @@ impl Certifier<'_> {
             self.glo[j] = Some(last)
         }
         let f = num_traits::ToPrimitive::to_f64(&rhs)?;
-        // (a float no tighter than the exact bound)
-        let slack = if rhs.is_integer() { 0.0 } else { 1e-9 * (1.0 + f.abs()) };
-        Some(if upper { f + slack } else { f - slack })
+        if !f.is_finite() {
+            return None;
+        }
+        // (a float no tighter than the exact bound, even when |rhs| >= 2^53)
+        let slack = if rhs.is_integer() && f.abs() < 9_007_199_254_740_992.0 { 0.0 } else { 1e-9 * (1.0 + f.abs()) };
+        let out = if upper { f + slack } else { f - slack };
+        out.is_finite().then_some(out)
     }
 
     pub(super) fn root_cuts(&mut self, rounds: usize, target: Option<f64>) -> Result<(), Error> {
@@ -314,6 +318,12 @@ impl Certifier<'_> {
         // network structure for cutset cuts (original rows, current bounds)
         let multi = crate::mip::cuts::MultiNetwork::from_model(self.model, &self.data.lb[self.data.m..]);
         for round in 0..rounds {
+            if self.deadline.is_some_and(|d| crate::time::Instant::now() >= d) {
+                return Err(Error::Unsupported("certificate: time limit reached before the proof was complete".into()));
+            }
+            if self.opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
+                return Err(Error::Unsupported("certificate: interrupted before the proof was complete".into()));
+            }
             let lb: Vec<f64> = self.data.lb[self.data.m..].to_vec();
             let ub: Vec<f64> = self.data.ub[self.data.m..].to_vec();
             // (numerical trouble just ends the cut rounds)
@@ -421,6 +431,12 @@ impl Certifier<'_> {
             let mut pending: Vec<(Vec<(usize, f64)>, usize, f64)> = Vec::new();
             let (tried, mut general) = (cuts.len(), 0);
             for (cut, pi, k) in cuts {
+                if self.deadline.is_some_and(|d| crate::time::Instant::now() >= d) {
+                    return Err(Error::Unsupported("certificate: time limit reached before the proof was complete".into()));
+                }
+                if self.opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
+                    return Err(Error::Unsupported("certificate: interrupted before the proof was complete".into()));
+                }
                 let Some((idx, rhs)) = self.certify_split(&cut.coefs, &pi, k, &lb, &ub)? else { continue };
                 // keep only cuts that still cut off the LP point
                 let act: f64 = cut.coefs.iter().map(|&(jj, a)| a * x[jj]).sum();
@@ -473,7 +489,11 @@ impl Certifier<'_> {
         lb: &[f64],
         ub: &[f64],
     ) -> Result<Option<(usize, Q)>, Error> {
-        if !k.is_finite() || pi.iter().any(|&(j, p)| !self.model.cols[j].integer || p.fract() != 0.0) || k.fract() != 0.0 {
+        if !k.is_finite()
+            || k.abs() >= 9_007_199_254_740_992.0
+            || pi.iter().any(|&(j, p)| !self.model.cols[j].integer || p.fract() != 0.0)
+            || k.fract() != 0.0
+        {
             return Ok(None);
         }
         let unit = match pi {
@@ -490,7 +510,7 @@ impl Certifier<'_> {
         let mut sides: Vec<(usize, usize, Option<Q>)> = Vec::new();
         for up in [false, true] {
             let a_idx = self.next_index();
-            let (sense, rhs) = if up { ('G', q(k + 1.0)) } else { ('L', q(k)) };
+            let (sense, rhs) = if up { ('G', q(k) + Q::one()) } else { ('L', q(k)) };
             self.der.push(Line {
                 name: format!("s{a_idx}"),
                 sense,
@@ -698,7 +718,7 @@ impl Certifier<'_> {
     }
 
     /// Drop the caches built from the working model.
-    fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         self.elastic = None;
         self.cols_q = None;
         self.eng = None;

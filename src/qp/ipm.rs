@@ -197,6 +197,7 @@ pub(crate) fn run(
     time_limit: Option<Duration>,
     iter_limit: Option<u64>,
     interrupt: Option<&Interrupt>,
+    threads: usize,
     verbose: bool,
 ) -> QpResult {
     let start = Instant::now();
@@ -240,6 +241,7 @@ pub(crate) fn run(
         let lim = stop_limit().unwrap_or(Limit::Time);
         return QpResult { status: QpStatus::Stopped(lim), x: vec![0.0; n], y: vec![0.0; m], iterations: 0 };
     };
+    ldl.set_threads(threads);
     let q_slots = &map[..p.q.len()];
     let a_slots = &map[p.q.len()..];
 
@@ -514,12 +516,7 @@ pub(crate) fn run(
             stall = 0;
         } else {
             stall += 1;
-            if stall >= 15
-                && p_rel <= 1e-4
-                && d_rel <= 1e-4
-                && mu_rel <= 1e-4
-                && (gap_rel <= 1e-4 || (p_rel <= 1e-6 && d_rel <= 1e-6 && mu_rel <= 1e-8))
-            {
+            if stall >= 15 && p_rel <= 1e-5 && d_rel <= 1e-5 && gap_rel <= 1e-4 && mu_rel <= 1e-5 {
                 return QpResult { status: QpStatus::Optimal, x, y, iterations: it as u64 };
             }
             if stall >= 35 {

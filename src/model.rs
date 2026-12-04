@@ -265,4 +265,174 @@ impl Model {
     pub fn eval_activities(&self, x: &[f64]) -> Vec<f64> {
         self.prob.eval_activities(x)
     }
+
+    /// Evaluate unscaled primal bound, constraint, integrality, and dual KKT
+    /// residuals of `sol` directly against this model.
+    pub fn violations(&self, sol: &crate::Solution, relax_integrality: bool) -> crate::Violations {
+        crate::Violations::of(&self.prob, sol, relax_integrality)
+    }
+
+    // ----- fallible builders & model validation -------------------------------------
+
+    /// Fallible counterpart to [`Model::add_var`]; returns [`Error::InvalidModel`](crate::Error::InvalidModel)
+    /// instead of panicking when bounds or `obj` are invalid.
+    pub fn try_add_var(&mut self, bounds: impl IntoBounds, obj: f64) -> Result<Var, crate::Error> {
+        let (lb, ub) = check_bounds(bounds)?;
+        check_finite(obj, "objective coefficient must be finite")?;
+        Ok(self.prob.add_var((lb, ub), obj))
+    }
+
+    /// Fallible counterpart to [`Model::add_int_var`].
+    pub fn try_add_int_var(&mut self, bounds: impl IntoBounds, obj: f64) -> Result<Var, crate::Error> {
+        let (lb, ub) = check_bounds(bounds)?;
+        check_finite(obj, "objective coefficient must be finite")?;
+        Ok(self.prob.add_int_var((lb, ub), obj))
+    }
+
+    /// Fallible counterpart to [`Model::add_constr`]; returns [`Error::InvalidModel`](crate::Error::InvalidModel)
+    /// on NaN/infinite summed coefficients, invalid bounds, or out-of-range variables.
+    pub fn try_add_constr(&mut self, expr: impl Into<LinExpr>, bounds: impl IntoBounds) -> Result<Constr, crate::Error> {
+        let (terms, constant) = check_expr(&self.prob, expr.into())?;
+        let (lb, ub) = check_bounds(bounds)?;
+        let (lb, ub) = check_bounds((lb - constant, ub - constant))?;
+        let mut norm = LinExpr::new();
+        for (j, a) in terms {
+            norm.add_term(Var(j), a);
+        }
+        Ok(self.prob.add_constr(norm, (lb, ub)))
+    }
+
+    /// Fallible counterpart to [`Model::set_bounds`].
+    pub fn try_set_bounds(&mut self, v: Var, bounds: impl IntoBounds) -> Result<(), crate::Error> {
+        check_var(&self.prob, v)?;
+        let (lb, ub) = check_bounds(bounds)?;
+        self.prob.set_bounds(v, (lb, ub));
+        Ok(())
+    }
+
+    /// Fallible counterpart to [`Model::set_constr_bounds`].
+    pub fn try_set_constr_bounds(&mut self, c: Constr, bounds: impl IntoBounds) -> Result<(), crate::Error> {
+        check_constr(&self.prob, c)?;
+        let (lb, ub) = check_bounds(bounds)?;
+        self.prob.set_constr_bounds(c, (lb, ub));
+        Ok(())
+    }
+
+    /// Fallible counterpart to [`Model::set_obj`].
+    pub fn try_set_obj(&mut self, v: Var, coef: f64) -> Result<(), crate::Error> {
+        check_var(&self.prob, v)?;
+        check_finite(coef, "objective coefficient must be finite")?;
+        self.prob.set_obj(v, coef);
+        Ok(())
+    }
+
+    /// Fallible counterpart to [`Model::set_obj_offset`].
+    pub fn try_set_obj_offset(&mut self, offset: f64) -> Result<(), crate::Error> {
+        check_finite(offset, "objective offset must be finite")?;
+        self.prob.set_obj_offset(offset);
+        Ok(())
+    }
+
+    /// Fallible counterpart to [`Model::set_objective`].
+    pub fn try_set_objective(&mut self, expr: impl Into<LinExpr>) -> Result<(), crate::Error> {
+        let (terms, constant) = check_expr(&self.prob, expr.into())?;
+        let mut norm = LinExpr::from(constant);
+        for (j, a) in terms {
+            norm.add_term(Var(j), a);
+        }
+        self.prob.set_objective(norm);
+        Ok(())
+    }
+
+    /// Fallible counterpart to [`Model::set_coef`].
+    pub fn try_set_coef(&mut self, c: Constr, v: Var, value: f64) -> Result<(), crate::Error> {
+        check_constr(&self.prob, c)?;
+        check_var(&self.prob, v)?;
+        check_finite(value, "coefficient must be finite")?;
+        self.prob.set_coef(c, v, value);
+        Ok(())
+    }
+
+    /// Fallible counterpart to [`Model::add_quad_term`].
+    pub fn try_add_quad_term(&mut self, u: Var, v: Var, coef: f64) -> Result<(), crate::Error> {
+        let q = if u == v { 2.0 * coef } else { coef };
+        self.try_add_hessian_entry(u, v, q)
+    }
+
+    /// Fallible counterpart to [`Model::add_hessian_entry`].
+    pub fn try_add_hessian_entry(&mut self, u: Var, v: Var, q: f64) -> Result<(), crate::Error> {
+        self.prob.try_add_hessian_entry(u, v, q).map_err(|s| crate::Error::InvalidModel(s.into()))
+    }
+
+    /// Validate that all bounds, objective coefficients, matrix entries, and
+    /// quadratic Hessian entries of this model are well-formed and finite.
+    pub fn validate(&self) -> Result<(), crate::Error> {
+        validate_problem(&self.prob)
+    }
+}
+
+fn invalid_model(msg: impl Into<String>) -> crate::Error {
+    crate::Error::InvalidModel(msg.into())
+}
+
+fn check_finite(v: f64, msg: &'static str) -> Result<(), crate::Error> {
+    if v.is_finite() { Ok(()) } else { Err(invalid_model(msg)) }
+}
+
+fn check_var(prob: &Problem, v: Var) -> Result<(), crate::Error> {
+    if v.0 < prob.num_vars() { Ok(()) } else { Err(invalid_model("variable does not belong to this model")) }
+}
+
+fn check_constr(prob: &Problem, c: Constr) -> Result<(), crate::Error> {
+    if c.0 < prob.num_constrs() { Ok(()) } else { Err(invalid_model("constraint does not belong to this model")) }
+}
+
+fn check_bounds(b: impl IntoBounds) -> Result<(f64, f64), crate::Error> {
+    let (l, u) = b.into_bounds();
+    if l.is_nan() || u.is_nan() {
+        return Err(invalid_model("bounds must not be NaN"));
+    }
+    if l == f64::INFINITY || u == f64::NEG_INFINITY {
+        return Err(invalid_model("invalid infinite bound"));
+    }
+    if l > u {
+        return Err(invalid_model(format!("lower bound {l} exceeds upper bound {u}")));
+    }
+    Ok((l, u))
+}
+
+fn check_expr(prob: &Problem, expr: LinExpr) -> Result<(Vec<(usize, f64)>, f64), crate::Error> {
+    let (terms, constant) = expr.normalized();
+    check_finite(constant, "constant must be finite")?;
+    for &(j, a) in &terms {
+        if j >= prob.num_vars() {
+            return Err(invalid_model("variable does not belong to this model"));
+        }
+        check_finite(a, "coefficient must be finite")?;
+    }
+    Ok((terms, constant))
+}
+
+fn validate_problem(prob: &Problem) -> Result<(), crate::Error> {
+    check_finite(prob.obj_offset, "objective offset must be finite")?;
+    for (j, col) in prob.cols.iter().enumerate() {
+        let _ = check_bounds((col.lb, col.ub)).map_err(|e| invalid_model(format!("variable {j}: {e}")))?;
+        check_finite(col.obj, "objective coefficient must be finite")?;
+        for &(i, a) in &col.coefs {
+            if i >= prob.rows.len() {
+                return Err(invalid_model(format!("variable {j}: row index {i} out of range")));
+            }
+            check_finite(a, "matrix coefficient must be finite")?;
+        }
+    }
+    for (i, row) in prob.rows.iter().enumerate() {
+        let _ = check_bounds((row.lb, row.ub)).map_err(|e| invalid_model(format!("constraint {i}: {e}")))?;
+    }
+    for &(u, v, q) in &prob.quad {
+        if u >= prob.cols.len() || v >= prob.cols.len() {
+            return Err(invalid_model(format!("quadratic entry ({u}, {v}) out of range")));
+        }
+        check_finite(q, "quadratic coefficient must be finite")?;
+    }
+    Ok(())
 }

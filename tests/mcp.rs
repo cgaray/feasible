@@ -62,6 +62,21 @@ fn mcp_stdio_roundtrip() {
     let resp = send(&mut stdin, &mut stdout, conv);
     assert!(resp.contains("ROWS") && resp.contains("COLUMNS"), "bad convert: {resp}");
 
+    // 6. Protocol negotiation, UTF-8 multibyte content, and JSON-RPC 2.0 validation
+    let init_new = send(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+    );
+    assert!(init_new.contains(r#""protocolVersion":"2025-03-26""#), "did not negotiate 2025-03-26: {init_new}");
+
+    let utf8_lp = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"solve_lp_text\",\"arguments\":{\"model\":\"\\\\ café naïve — Ω\\nMinimize\\n obj: x\\nSubject To\\n c1: x >= 3\\nEnd\\n\"}}}";
+    let resp_utf8 = send(&mut stdin, &mut stdout, utf8_lp);
+    assert!(resp_utf8.contains(r#"\"objective\":3"#), "bad utf8 resp: {resp_utf8}");
+
+    let bad_ver = send(&mut stdin, &mut stdout, r#"{"jsonrpc":"1.0","id":9,"method":"ping"}"#);
+    assert!(bad_ver.contains("-32600"), "missing Invalid Request -32600: {bad_ver}");
+
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success(), "feasible mcp exited with {status}");

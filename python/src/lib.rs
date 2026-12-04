@@ -17,31 +17,24 @@ fn parse_sense(s: &str) -> PyResult<Sense> {
     }
 }
 
-fn parse_method(s: &str) -> PyResult<Method> {
+fn parse_method(s: &str) -> PyResult<(Method, bool)> {
     match s.to_ascii_lowercase().as_str() {
-        "auto" | "dual" | "simplex" => Ok(Method::Auto),
-        "primal" => Ok(Method::Primal),
-        "barrier" | "ipm" => Ok(Method::Barrier),
-        "pdlp" => Ok(Method::Pdlp),
-        _ => Err(PyValueError::new_err(format!("unknown method {s:?}: expected 'auto', 'primal', 'barrier', or 'pdlp'"))),
+        "auto" => Ok((Method::Auto, true)),
+        "dual" | "simplex" => Ok((Method::Auto, false)),
+        "primal" => Ok((Method::Primal, false)),
+        "barrier" | "ipm" => Ok((Method::Barrier, false)),
+        "pdlp" => Ok((Method::Pdlp, false)),
+        _ => Err(PyValueError::new_err(format!(
+            "unknown method {s:?}: expected 'auto', 'simplex', 'primal', 'barrier', or 'pdlp'"
+        ))),
     }
-}
-
-fn validate_bounds(lb: f64, ub: f64) -> PyResult<(f64, f64)> {
-    if lb.is_nan() || ub.is_nan() {
-        return Err(PyValueError::new_err("bounds must not be NaN"));
-    }
-    if lb == f64::INFINITY || ub == f64::NEG_INFINITY {
-        return Err(PyValueError::new_err("invalid infinite bound"));
-    }
-    if lb > ub {
-        return Err(PyValueError::new_err(format!("lower bound {lb} exceeds upper bound {ub}")));
-    }
-    Ok((lb, ub))
 }
 
 fn map_err(e: ::feasible::Error) -> PyErr {
-    PyRuntimeError::new_err(e.to_string())
+    match e {
+        ::feasible::Error::InvalidModel(s) => PyValueError::new_err(s),
+        other => PyRuntimeError::new_err(other.to_string()),
+    }
 }
 
 /// Opaque simplex basis handle usable as a warm start for subsequent LP solves.
@@ -129,7 +122,7 @@ struct PySolveResult {
 }
 
 impl PySolveResult {
-    fn from_outcome(outcome: Outcome, num_vars: usize, num_constrs: usize) -> Self {
+    fn from_outcome(outcome: Outcome) -> Self {
         let (status, sol): (&str, Option<RsSolution>) = match outcome {
             Outcome::Optimal(s) => ("optimal", Some(s)),
             Outcome::Infeasible => ("infeasible", None),
@@ -146,9 +139,9 @@ impl PySolveResult {
             }
         };
         if let Some(s) = sol {
-            let activities = (0..num_constrs).map(|i| s.activity(RsConstr::from_index(i))).collect();
-            let duals = (0..num_constrs).map(|i| s.dual(RsConstr::from_index(i))).collect::<Option<Vec<_>>>();
-            let reduced_costs = (0..num_vars).map(|j| s.reduced_cost(RsVar::from_index(j))).collect::<Option<Vec<_>>>();
+            let activities = s.activities().to_vec();
+            let duals = s.duals().map(|d| d.to_vec());
+            let reduced_costs = s.reduced_costs().map(|rc| rc.to_vec());
             let stats = s.stats();
             PySolveResult {
                 status: status.to_string(),
@@ -286,15 +279,11 @@ impl PyModel {
         }
         let mut model = RsModel::new(sense);
         for j in 0..n {
-            if !c[j].is_finite() {
-                return Err(PyValueError::new_err(format!("objective coefficient {j} must be finite")));
-            }
-            let (l, u) = validate_bounds(lb[j], ub[j])?;
             let is_int = integer.as_ref().is_some_and(|v| v[j]);
             if is_int {
-                model.add_int_var((l, u), c[j]);
+                model.try_add_int_var((lb[j], ub[j]), c[j]).map_err(map_err)?;
             } else {
-                model.add_var((l, u), c[j]);
+                model.try_add_var((lb[j], ub[j]), c[j]).map_err(map_err)?;
             }
         }
         // Build rows from CSC columns in O(nnz + m + n).
@@ -320,12 +309,11 @@ impl PyModel {
             }
         }
         for i in 0..m {
-            let (l, u) = validate_bounds(row_lb[i], row_ub[i])?;
             let mut expr = LinExpr::new();
-            for &(v, a) in &row_terms[i] {
+            for (v, a) in std::mem::take(&mut row_terms[i]) {
                 expr.add_term(v, a);
             }
-            model.add_constr(expr, (l, u));
+            model.try_add_constr(expr, (row_lb[i], row_ub[i])).map_err(map_err)?;
         }
         Ok(PyModel { inner: model })
     }
@@ -362,11 +350,11 @@ impl PyModel {
 
     #[pyo3(signature = (lb=0.0, ub=f64::INFINITY, obj=0.0, integer=false, name=None))]
     fn add_var(&mut self, lb: f64, ub: f64, obj: f64, integer: bool, name: Option<&str>) -> PyResult<usize> {
-        let (l, u) = validate_bounds(lb, ub)?;
-        if !obj.is_finite() {
-            return Err(PyValueError::new_err("objective coefficient must be finite"));
-        }
-        let v = if integer { self.inner.add_int_var((l, u), obj) } else { self.inner.add_var((l, u), obj) };
+        let v = if integer {
+            self.inner.try_add_int_var((lb, ub), obj).map_err(map_err)?
+        } else {
+            self.inner.try_add_var((lb, ub), obj).map_err(map_err)?
+        };
         if let Some(nm) = name {
             self.inner.set_var_name(v, nm);
         }
@@ -375,7 +363,6 @@ impl PyModel {
 
     #[pyo3(signature = (terms, lb=f64::NEG_INFINITY, ub=f64::INFINITY, name=None))]
     fn add_constr(&mut self, terms: Vec<(usize, f64)>, lb: f64, ub: f64, name: Option<&str>) -> PyResult<usize> {
-        let (l, u) = validate_bounds(lb, ub)?;
         let n = self.inner.num_vars();
         let mut expr = LinExpr::new();
         for (j, a) in terms {
@@ -387,7 +374,7 @@ impl PyModel {
             }
             expr.add_term(RsVar::from_index(j), a);
         }
-        let c = self.inner.add_constr(expr, (l, u));
+        let c = self.inner.try_add_constr(expr, (lb, ub)).map_err(map_err)?;
         if let Some(nm) = name {
             self.inner.set_constr_name(c, nm);
         }
@@ -398,28 +385,18 @@ impl PyModel {
         if var >= self.inner.num_vars() {
             return Err(PyIndexError::new_err("variable index out of range"));
         }
-        let (l, u) = validate_bounds(lb, ub)?;
-        self.inner.set_bounds(RsVar::from_index(var), (l, u));
-        Ok(())
+        self.inner.try_set_bounds(RsVar::from_index(var), (lb, ub)).map_err(map_err)
     }
 
     fn set_obj(&mut self, var: usize, coef: f64) -> PyResult<()> {
         if var >= self.inner.num_vars() {
             return Err(PyIndexError::new_err("variable index out of range"));
         }
-        if !coef.is_finite() {
-            return Err(PyValueError::new_err("objective coefficient must be finite"));
-        }
-        self.inner.set_obj(RsVar::from_index(var), coef);
-        Ok(())
+        self.inner.try_set_obj(RsVar::from_index(var), coef).map_err(map_err)
     }
 
     fn set_obj_offset(&mut self, offset: f64) -> PyResult<()> {
-        if !offset.is_finite() {
-            return Err(PyValueError::new_err("objective offset must be finite"));
-        }
-        self.inner.set_obj_offset(offset);
-        Ok(())
+        self.inner.try_set_obj_offset(offset).map_err(map_err)
     }
 
     fn add_quad_term(&mut self, u: usize, v: usize, coef: f64) -> PyResult<()> {
@@ -427,11 +404,7 @@ impl PyModel {
         if u >= n || v >= n {
             return Err(PyIndexError::new_err("variable index out of range"));
         }
-        if !coef.is_finite() {
-            return Err(PyValueError::new_err("quadratic objective coefficient must be finite"));
-        }
-        self.inner.add_quad_term(RsVar::from_index(u), RsVar::from_index(v), coef);
-        Ok(())
+        self.inner.try_add_quad_term(RsVar::from_index(u), RsVar::from_index(v), coef).map_err(map_err)
     }
 
     fn add_hessian_entry(&mut self, u: usize, v: usize, q: f64) -> PyResult<()> {
@@ -439,11 +412,7 @@ impl PyModel {
         if u >= n || v >= n {
             return Err(PyIndexError::new_err("variable index out of range"));
         }
-        if !q.is_finite() {
-            return Err(PyValueError::new_err("quadratic objective coefficient must be finite"));
-        }
-        self.inner.add_hessian_entry(RsVar::from_index(u), RsVar::from_index(v), q);
-        Ok(())
+        self.inner.try_add_hessian_entry(RsVar::from_index(u), RsVar::from_index(v), q).map_err(map_err)
     }
 
     fn clear_quadratic(&mut self) {
@@ -459,9 +428,7 @@ impl PyModel {
         if constr >= self.inner.num_constrs() {
             return Err(PyIndexError::new_err("constraint index out of range"));
         }
-        let (l, u) = validate_bounds(lb, ub)?;
-        self.inner.set_constr_bounds(RsConstr::from_index(constr), (l, u));
-        Ok(())
+        self.inner.try_set_constr_bounds(RsConstr::from_index(constr), (lb, ub)).map_err(map_err)
     }
 
     #[getter]
@@ -558,7 +525,11 @@ impl PyModel {
             opts.dual_tol = v;
         }
         if let Some(m) = method {
-            opts.method = parse_method(m)?;
+            let (parsed, default_conc) = parse_method(m)?;
+            opts.method = parsed;
+            if concurrent.is_none() {
+                opts.concurrent = default_conc;
+            }
         }
         if let Some(v) = presolve {
             opts.presolve = v;
@@ -585,6 +556,16 @@ impl PyModel {
             opts.verbose = v;
         }
         if let Some(ms) = mip_start {
+            if ms.len() != self.inner.num_vars() {
+                return Err(PyValueError::new_err(format!(
+                    "mip_start length {} does not match num_vars {}",
+                    ms.len(),
+                    self.inner.num_vars()
+                )));
+            }
+            if ms.iter().any(|v| !v.is_finite()) {
+                return Err(PyValueError::new_err("mip_start values must be finite"));
+            }
             opts.mip_start = Some(ms);
         }
         if let Some(oc) = objective_cutoff {
@@ -596,10 +577,9 @@ impl PyModel {
         if let Some(ws) = warm_start {
             opts.warm_start = Some(ws.inner.clone());
         }
-        let n = self.inner.num_vars();
-        let m = self.inner.num_constrs();
         let outcome = py.allow_threads(|| self.inner.solve(&opts)).map_err(map_err)?;
-        Ok(PySolveResult::from_outcome(outcome, n, m))
+        py.check_signals()?;
+        Ok(PySolveResult::from_outcome(outcome))
     }
 
     #[pyo3(signature = (*, time_limit=None, threads=None))]

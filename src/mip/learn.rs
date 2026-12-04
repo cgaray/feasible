@@ -563,7 +563,7 @@ impl<'a> Worker<'a> {
     /// since the resulting row would not be globally valid.
     pub(super) fn farkas_row(&self, rho: &[f64]) -> Option<(Vec<f64>, f64, f64)> {
         let d = &*self.cur;
-        let (mut lo, mut hi) = (0.0f64, 0.0f64);
+        let (mut lo, mut hi, mut mag) = (0.0f64, 0.0f64, 0.0f64);
         for i in 0..d.m {
             let r = rho[i];
             if r == 0.0 {
@@ -575,9 +575,22 @@ impl<'a> Worker<'a> {
             let (a, b) = if r > 0.0 { (r * d.lb[i], r * d.ub[i]) } else { (r * d.ub[i], r * d.lb[i]) };
             lo += a;
             hi += b;
+            if a.is_finite() {
+                mag += a.abs();
+            }
+            if b.is_finite() {
+                mag += b.abs();
+            }
         }
         if !lo.is_finite() && !hi.is_finite() {
             return None;
+        }
+        let pad = 1e-9 * (1.0 + mag);
+        if lo.is_finite() {
+            lo -= pad;
+        }
+        if hi.is_finite() {
+            hi += pad;
         }
         let mut beta = vec![0.0; self.n];
         for i in 0..d.m {
@@ -790,10 +803,19 @@ impl<'a> Worker<'a> {
             mag += mn.abs();
         }
         // round-off on basic columns (exactly zero in exact arithmetic) would
-        // make the row's activity bound infinite on unbounded columns
-        for v in beta.iter_mut() {
-            if is_roundoff(*v, bmax) {
-                *v = 0.0;
+        // make the row's activity bound infinite on unbounded columns; when
+        // bounds are finite, relax `rhs` before dropping the term.
+        {
+            let b = self.sh.bounds.read().unwrap();
+            for (j, v) in beta.iter_mut().enumerate() {
+                if *v != 0.0 && is_roundoff(*v, bmax) {
+                    if b.0[j].is_finite() && b.1[j].is_finite() {
+                        let cmin = if *v > 0.0 { *v * b.0[j] } else { *v * b.1[j] };
+                        rhs -= cmin;
+                        mag += cmin.abs();
+                    }
+                    *v = 0.0;
+                }
             }
         }
         Some((beta, rhs + 1e-9 * (1.0 + mag)))
@@ -874,7 +896,7 @@ impl<'a> Worker<'a> {
     /// pushing any violated cuts to the global cut pool and accepting only a
     /// lazy-feasible (or polished) solution.
     pub(super) fn try_incumbent(&mut self, x: &[f64]) -> bool {
-        if let Some(lazy_cb) = self.opts.internal.lazy_cuts.clone() {
+        if let Some(lazy_cb) = self.opts.internal.master.lazy_callback().cloned() {
             let mut x_model = vec![0.0; self.n];
             for j in 0..self.n {
                 let v = x[j] * self.data.col_scale[j];

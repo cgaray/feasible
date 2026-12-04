@@ -27,12 +27,21 @@ class Invalid(Exception):
     pass
 
 
-def num(tok):
+def rat(tok):
+    if tok.lower() in ("inf", "+inf", "-inf", "nan", "+nan", "-nan"):
+        raise Invalid(f"non-finite rational {tok}")
+    try:
+        return Fraction(tok)
+    except (ValueError, ZeroDivisionError) as e:
+        raise Invalid(f"invalid rational {tok}") from e
+
+
+def rtp_bound(tok):
     if tok in ("inf", "+inf"):
         return float("inf")
     if tok == "-inf":
         return float("-inf")
-    return Fraction(tok)
+    return rat(tok)
 
 
 class Tokens:
@@ -58,12 +67,12 @@ class Tokens:
 
 
 # A constraint: (sense in 'E','L','G', rhs Fraction, coefs dict idx->Fraction)
-def read_constraint(tk, obj):
+def read_constraint(tk, obj, n):
     name = tk.next()
     sense = tk.next()
     if sense not in ("E", "L", "G"):
         raise Invalid(f"{name}: bad sense {sense}")
-    rhs = num(tk.next())
+    rhs = rat(tk.next())
     t = tk.next()
     if t == "OBJ":
         coefs = dict(obj)
@@ -71,7 +80,9 @@ def read_constraint(tk, obj):
         coefs = {}
         for _ in range(int(t)):
             i = tk.int()
-            c = num(tk.next())
+            if not (0 <= i < n):
+                raise Invalid(f"{name}: variable index {i} out of range 0..{n}")
+            c = rat(tk.next())
             if c != 0:
                 coefs[i] = coefs.get(i, 0) + c
         coefs = {i: c for i, c in coefs.items() if c != 0}
@@ -132,9 +143,16 @@ def check(lines):
         raise Invalid(f"unsupported version {ver}")
     tk.expect("VAR")
     n = tk.int()
+    if n < 0:
+        raise Invalid(f"negative variable count {n}")
     names = [tk.next() for _ in range(n)]
     tk.expect("INT")
-    ints = {tk.int() for _ in range(tk.int())}
+    ints = set()
+    for _ in range(tk.int()):
+        i = tk.int()
+        if not (0 <= i < n):
+            raise Invalid(f"INT variable index {i} out of range 0..{n}")
+        ints.add(i)
     tk.expect("OBJ")
     sense = tk.next()
     if sense not in ("min", "max"):
@@ -142,7 +160,9 @@ def check(lines):
     obj = {}
     for _ in range(tk.int()):
         i = tk.int()
-        c = num(tk.next())
+        if not (0 <= i < n):
+            raise Invalid(f"OBJ variable index {i} out of range 0..{n}")
+        c = rat(tk.next())
         if c != 0:
             obj[i] = obj.get(i, 0) + c
     tk.expect("CON")
@@ -151,14 +171,18 @@ def check(lines):
     # constraint list entries: (sense, rhs, coefs, assumptions)
     cons = []
     for _ in range(m):
-        _, s, b, a = read_constraint(tk, obj)
+        _, s, b, a = read_constraint(tk, obj, n)
         cons.append((s, b, a, frozenset()))
     tk.expect("RTP")
     kind = tk.next()
     if kind == "infeas":
         claim = ("infeas",)
     elif kind == "range":
-        claim = ("range", num(tk.next()), num(tk.next()))
+        lb = rtp_bound(tk.next())
+        ub = rtp_bound(tk.next())
+        if lb == float("inf") or ub == float("-inf") or lb > ub:
+            raise Invalid(f"invalid RTP range {lb} {ub}")
+        claim = ("range", lb, ub)
     else:
         raise Invalid(f"bad RTP {kind}")
     tk.expect("SOL")
@@ -168,7 +192,9 @@ def check(lines):
         x = {}
         for _ in range(tk.int()):
             i = tk.int()
-            x[i] = num(tk.next())
+            if not (0 <= i < n):
+                raise Invalid(f"SOL variable index {i} out of range 0..{n}")
+            x[i] = rat(tk.next())
         sols.append(x)
 
     # solutions: feasibility, integrality, objective
@@ -205,7 +231,7 @@ def check(lines):
     drop_at = {}
     for k in range(d):
         idx = m + k
-        name, s, b, a = read_constraint(tk, obj)
+        name, s, b, a = read_constraint(tk, obj, n)
         stated = (s, b, a)
         tk.expect("{")
         reason = tk.next()
@@ -217,8 +243,8 @@ def check(lines):
             used = set()
             for _ in range(p):
                 i = tk.int()
-                lam = num(tk.next())
-                if i >= idx or i in used:
+                lam = rat(tk.next())
+                if i < 0 or i >= idx or i in used:
                     raise Invalid(f"{name}: bad reference {i}")
                 if cons[i] is None:
                     raise Invalid(f"{name}: reference {i} was already discarded")
@@ -238,7 +264,7 @@ def check(lines):
         elif reason == "uns":
             i1, l1, i2, l2 = tk.int(), tk.int(), tk.int(), tk.int()
             for i in (i1, l1, i2, l2):
-                if i >= idx or cons[i] is None:
+                if i < 0 or i >= idx or cons[i] is None:
                     raise Invalid(f"{name}: bad reference {i}")
             for i in (i1, i2):
                 if not dominates(cons[i][:3], stated):
@@ -275,22 +301,28 @@ def check(lines):
         for i in drop_at.pop(idx, ()):
             cons[i] = None
 
-    if d == 0:
-        raise Invalid("no derivations")
-    if cons[-1] is None:
-        raise Invalid("the final constraint was dropped")
-    s, b, a, asm = cons[-1]
-    if asm:
-        raise Invalid(f"the final constraint still depends on assumptions {sorted(asm)}")
-    if claim[0] == "infeas":
-        if not is_absurd(s, b, a):
-            raise Invalid("the final constraint is not an absurdity")
-    else:
-        lb, ub = claim[1], claim[2]
-        if sense == "min" and lb != float("-inf") and not dominates((s, b, a), ("G", lb, obj)):
-            raise Invalid("the final constraint does not prove OBJ >= lb")
-        if sense == "max" and ub != float("inf") and not dominates((s, b, a), ("L", ub, obj)):
-            raise Invalid("the final constraint does not prove OBJ <= ub")
+    need_proof = (
+        claim[0] == "infeas"
+        or (sense == "min" and claim[1] != float("-inf"))
+        or (sense == "max" and claim[2] != float("inf"))
+    )
+    if need_proof:
+        if d == 0:
+            raise Invalid("no derivations")
+        if cons[-1] is None:
+            raise Invalid("the final constraint was dropped")
+        s, b, a, asm = cons[-1]
+        if asm:
+            raise Invalid(f"the final constraint still depends on assumptions {sorted(asm)}")
+        if claim[0] == "infeas":
+            if not is_absurd(s, b, a):
+                raise Invalid("the final constraint is not an absurdity")
+        else:
+            lb, ub = claim[1], claim[2]
+            if sense == "min" and lb != float("-inf") and not dominates((s, b, a), ("G", lb, obj)):
+                raise Invalid("the final constraint does not prove OBJ >= lb")
+            if sense == "max" and ub != float("inf") and not dominates((s, b, a), ("L", ub, obj)):
+                raise Invalid("the final constraint does not prove OBJ <= ub")
     return claim, best, d
 
 
