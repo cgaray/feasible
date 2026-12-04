@@ -246,34 +246,58 @@ pub(crate) fn safe_dual_bound_lpdata(
             if !v.is_finite() || (v > 0.0 && !rl.is_finite()) || (v < 0.0 && !ru.is_finite()) { 0.0 } else { v }
         })
         .collect();
-    // Repair tiny wrong-sign reduced costs on unbounded singleton columns
-    // (such as epigraph variables `theta`) by shifting their sole row's dual.
+    // Repair tiny wrong-sign reduced-cost intervals on unbounded columns
+    // (such as epigraph or non-negative continuous flow variables) by nudging
+    // an incident unrepaired row's dual so `d` has the sign required for a
+    // finite lower bound without invoking full-matrix box propagation.
     let mut repaired_row = vec![false; m];
     for j in 0..n {
         if col_lb[j].is_finite() && col_ub[j].is_finite() {
             continue;
         }
-        if data.col_start[j + 1] - data.col_start[j] != 1 {
+        let mut d_iv = Iv::point(data.c[m + j]);
+        for p in data.col_start[j]..data.col_start[j + 1] {
+            let i = data.row_idx[p];
+            if w[i] != 0.0 {
+                d_iv = d_iv.sub(Iv::point(w[i]).mul_point(data.vals[p]));
+            }
+        }
+        let need_nonneg = !col_ub[j].is_finite() && d_iv.lo < 0.0;
+        let need_nonpos = !col_lb[j].is_finite() && d_iv.hi > 0.0;
+        if !(need_nonneg || need_nonpos)
+            || (!col_lb[j].is_finite() && !col_ub[j].is_finite() && data.col_start[j + 1] - data.col_start[j] != 1)
+        {
             continue;
         }
-        let p = data.col_start[j];
-        let i = data.row_idx[p];
-        let aij = data.vals[p];
-        if repaired_row[i] || aij.abs() <= 1e-12 {
+        let viol = if need_nonneg { -d_iv.lo } else { d_iv.hi };
+        if viol > 1e-4 * (1.0 + data.c[m + j].abs()) {
             continue;
         }
-        let rc_est = data.c[m + j] - aij * w[i];
-        let bad = (rc_est > 0.0 && !col_lb[j].is_finite()) || (rc_est < 0.0 && !col_ub[j].is_finite());
-        if !bad || rc_est.abs() > 1e-4 * (1.0 + data.c[m + j].abs()) {
-            continue;
+        for p in data.col_start[j]..data.col_start[j + 1] {
+            let i = data.row_idx[p];
+            let aij = data.vals[p];
+            if repaired_row[i] || aij.abs() <= 1e-9 {
+                continue;
+            }
+            // Want `new_d_j = d_j - (new_wi - wi) * aij` to clear the violation with a small safety margin.
+            let target_shift = if !col_lb[j].is_finite() && !col_ub[j].is_finite() {
+                d_iv.midpoint() / aij
+            } else if need_nonneg {
+                // Need `-(new_wi - wi) * aij >= viol * 1.05 + 1e-15`
+                -(viol * 1.05 + 1e-15) / aij
+            } else {
+                // Need `-(new_wi - wi) * aij <= -(viol * 1.05 + 1e-15)`
+                (viol * 1.05 + 1e-15) / aij
+            };
+            let new_wi = w[i] + target_shift;
+            let (rl, ru) = (data.lb[i], data.ub[i]);
+            if !new_wi.is_finite() || (new_wi > 0.0 && !rl.is_finite()) || (new_wi < 0.0 && !ru.is_finite()) {
+                continue;
+            }
+            w[i] = new_wi;
+            repaired_row[i] = true;
+            break;
         }
-        let new_wi = data.c[m + j] / aij;
-        let (rl, ru) = (data.lb[i], data.ub[i]);
-        if !new_wi.is_finite() || (new_wi > 0.0 && !rl.is_finite()) || (new_wi < 0.0 && !ru.is_finite()) {
-            continue;
-        }
-        w[i] = new_wi;
-        repaired_row[i] = true;
     }
 
     let mut total = Iv::point(0.0);
@@ -312,7 +336,7 @@ pub(crate) fn safe_dual_bound_lpdata(
 fn rigorous_box_lpdata(data: &LpData, col_lb: &[f64], col_ub: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let mut lb = col_lb.to_vec();
     let mut ub = col_ub.to_vec();
-    for _pass in 0..10 {
+    for _pass in 0..3 {
         let mut changed = false;
         for i in 0..data.m {
             let (rl, ru) = (data.lb[i], data.ub[i]);
