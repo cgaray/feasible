@@ -1308,10 +1308,11 @@ impl<F: Factor> Engine<'_, F> {
         self.refactor();
     }
 
-    /// Row of the simplex tableau for basic variable `var`: returns its value
-    /// and the coefficients `alpha_k` of the non-basic variables, where
-    /// `x_var = -sum_k alpha_k x_k`.
-    pub fn tableau_row(&mut self, var: usize) -> Option<(f64, Vec<(usize, f64)>)> {
+    /// Dual row multipliers `rho = B^{-T} e_p` for basic variable `var` at
+    /// basis position `p`. For any `rho`, `rho^T [I -A] x = 0` holds
+    /// algebraically for all feasible `x`, enabling outward-rounded safe
+    /// row aggregation (Cook, Dash, Fukasawa & Goycoolea 2009).
+    pub fn tableau_multipliers(&mut self, var: usize) -> Option<(f64, &[f64])> {
         let p = self.pos_of[var];
         if p == NONE {
             return None;
@@ -1319,9 +1320,31 @@ impl<F: Factor> Engine<'_, F> {
         self.rho.clear();
         self.rho.add(p, 1.0);
         self.factor.btran(&mut self.rho);
-        self.price();
-        let row = self.row.idx.iter().map(|&k| (k, self.row.val[k])).filter(|&(_, a)| a != 0.0).collect();
-        Some((self.x[var], row))
+        Some((self.x[var], &self.rho.val))
+    }
+
+    /// Solve `B f = e_row` (FTRAN of unit row column `row < m`), returning `f`
+    /// indexed by basis position `0..m`.
+    pub fn ftran_unit_row(&mut self, row: usize) -> &[f64] {
+        self.col.clear();
+        self.col.add(row, 1.0);
+        self.factor.ftran(&mut self.col, false);
+        &self.col.val
+    }
+
+    /// Variable index (`0..m+n`) sitting at basis position `p` (`0..m`).
+    pub fn basic_var_at(&self, p: usize) -> usize {
+        self.head[p]
+    }
+
+    /// Internal minimization reduced cost `d_k` of variable `k` (`0..m+n`).
+    pub fn reduced_cost_k(&self, k: usize) -> f64 {
+        self.d[k]
+    }
+
+    /// Inner product `rho^T N_k` for column `k` of `[I -A]`.
+    pub fn tableau_col_dot(&self, rho: &[f64], k: usize) -> f64 {
+        self.dot_col(rho, k)
     }
 
     /// Dual steepest-edge weights of the basic variables, by variable

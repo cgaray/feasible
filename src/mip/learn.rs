@@ -8,6 +8,7 @@ use super::Worker;
 use super::pool::{BOUND_MAX, CLAUSE_LEN_FRAC, CONFLICT_ANALYSIS, CUTOFF_ANALYSIS, Ev, is_roundoff};
 use super::propagate::{Clause, Conflict, Fail, MAX_CLAUSES, MAX_CONFLICTS, NONE, PropIndex, Reason, Trail, resolve, row_reason};
 use crate::lp::LpResult;
+use crate::lp::certify::Iv;
 use crate::solution::BasisStatus as St;
 
 impl<'a> Worker<'a> {
@@ -449,12 +450,33 @@ impl<'a> Worker<'a> {
     /// Report a learned constraint that cuts off the debug solution although
     /// that solution is better than the cutoff it was derived under.
     pub(super) fn debug_check(&self, what: &str, holds: impl Fn(&[f64]) -> bool) {
+        if self.sym.is_some() {
+            return;
+        }
         if let Some(x) = &self.debug_x {
             let obj: f64 = (0..self.n).map(|j| self.data.c[self.m + j] * x[j]).sum();
             if obj < self.cutoff() - 1e-7 * (1.0 + obj.abs()) && !holds(x) {
-                eprintln!("DEBUG SOLUTION CUT OFF by {what} (solution obj {obj:.9e} < cutoff {:.9e})", self.cutoff());
+                let msg = format!("DEBUG SOLUTION CUT OFF by {what} (solution obj {obj:.9e} < cutoff {:.9e})", self.cutoff());
+                #[cfg(test)]
+                panic!("{msg}");
+                #[cfg(not(test))]
+                eprintln!("{msg}");
             }
         }
+    }
+
+    /// Internal objective of `debug_x` when symmetry breaking is inactive and
+    /// `debug_x` lies inside the node box `[lb, ub]`.
+    pub(super) fn debug_in_box(&self, lb: &[f64], ub: &[f64]) -> Option<f64> {
+        if self.sym.is_some() {
+            return None;
+        }
+        let x = self.debug_x.as_ref()?;
+        let inside = (0..self.n).all(|j| {
+            let tol = 1e-6 * (1.0 + lb[j].abs().min(ub[j].abs()).min(1e6));
+            x[j] >= lb[j] - tol && x[j] <= ub[j] + tol
+        });
+        inside.then(|| self.internal_obj(x))
     }
 
     /// Store a conflict clause (a unit clause tightens the global bounds).
@@ -563,42 +585,106 @@ impl<'a> Worker<'a> {
     /// since the resulting row would not be globally valid.
     pub(super) fn farkas_row(&self, rho: &[f64]) -> Option<(Vec<f64>, f64, f64)> {
         let d = &*self.cur;
-        let (mut lo, mut hi, mut mag) = (0.0f64, 0.0f64, 0.0f64);
+        let mut lo_iv = Iv::point(0.0);
+        let mut hi_iv = Iv::point(0.0);
+        let mut lo_inf = false;
+        let mut hi_inf = false;
         for i in 0..d.m {
             let r = rho[i];
-            if r == 0.0 {
+            if r == 0.0 || !r.is_finite() {
                 continue;
             }
             if i >= self.m && self.active[i - self.m].local {
                 return None;
             }
-            let (a, b) = if r > 0.0 { (r * d.lb[i], r * d.ub[i]) } else { (r * d.ub[i], r * d.lb[i]) };
-            lo += a;
-            hi += b;
-            if a.is_finite() {
-                mag += a.abs();
+            let rng = Iv::point(r).mul_range(d.lb[i], d.ub[i]);
+            if rng.lo.is_finite() {
+                lo_iv = lo_iv.add(Iv::point(rng.lo));
+            } else {
+                lo_inf = true;
             }
-            if b.is_finite() {
-                mag += b.abs();
+            if rng.hi.is_finite() {
+                hi_iv = hi_iv.add(Iv::point(rng.hi));
+            } else {
+                hi_inf = true;
             }
         }
+        let mut lo = if lo_inf { f64::NEG_INFINITY } else { lo_iv.lo };
+        let mut hi = if hi_inf { f64::INFINITY } else { hi_iv.hi };
         if !lo.is_finite() && !hi.is_finite() {
             return None;
         }
-        let pad = 1e-9 * (1.0 + mag);
-        if lo.is_finite() {
-            lo -= pad;
-        }
-        if hi.is_finite() {
-            hi += pad;
-        }
-        let mut beta = vec![0.0; self.n];
+        let mut beta_iv = vec![Iv::point(0.0); self.n];
         for i in 0..d.m {
-            if rho[i] != 0.0 {
+            let r = rho[i];
+            if r != 0.0 && r.is_finite() {
+                let riv = Iv::point(r);
                 for p in d.row_start[i]..d.row_start[i + 1] {
-                    beta[d.col_idx[p]] += rho[i] * d.row_vals[p];
+                    let j = d.col_idx[p];
+                    beta_iv[j] = beta_iv[j].add(riv.mul_point(d.row_vals[p]));
                 }
             }
+        }
+        // Collapse interval coefficients `beta_iv[j]` to scalar `beta[j]`,
+        // outward-relaxing `[lo, hi]` over global bounds (picking the boundary
+        // endpoint on semi-infinite `[l, +inf)` or `(-inf, u]` domains so one-sided
+        // Farkas rows stay finite).
+        let mut beta = vec![0.0; self.n];
+        let b = self.sh.bounds.read().unwrap();
+        for j in 0..self.n {
+            let biv = beta_iv[j];
+            if biv.lo == 0.0 && biv.hi == 0.0 {
+                continue;
+            }
+            if !biv.lo.is_finite() || !biv.hi.is_finite() {
+                return None;
+            }
+            let (lj, uj) = (b.0[j], b.1[j]);
+            let chosen = if biv.lo == biv.hi || (lj.is_finite() && uj.is_finite()) {
+                biv.midpoint()
+            } else if !lo.is_finite() && hi.is_finite() {
+                // Only `sum beta_j x_j <= hi` is active: pick endpoint keeping `hi` finite.
+                if lj.is_finite() { biv.lo } else { biv.hi }
+            } else if lo.is_finite() && !hi.is_finite() {
+                // Only `sum beta_j x_j >= lo` is active: pick endpoint keeping `lo` finite.
+                if lj.is_finite() { biv.hi } else { biv.lo }
+            } else {
+                biv.midpoint()
+            };
+            beta[j] = chosen;
+            if biv.lo < biv.hi {
+                // We replaced `tilde_b in [biv.lo, biv.hi]` by `chosen`, shifting `sum` by `(chosen - tilde_b) * x_j`.
+                let diff = Iv::new((chosen - biv.hi).next_down(), (chosen - biv.lo).next_up());
+                let err = if lj.is_finite() && uj.is_finite() {
+                    diff.mul_range(lj, uj)
+                } else if lj.is_finite() {
+                    // `x_j = lj + s_j` (`s_j >= 0`): `diff * x_j = diff * lj + diff * s_j`.
+                    let base = diff.mul_point(lj);
+                    Iv::new(
+                        if diff.lo < 0.0 { f64::NEG_INFINITY } else { base.lo },
+                        if diff.hi > 0.0 { f64::INFINITY } else { base.hi },
+                    )
+                } else if uj.is_finite() {
+                    // `x_j = uj - s_j` (`s_j >= 0`): `diff * x_j = diff * uj - diff * s_j`.
+                    let base = diff.mul_point(uj);
+                    Iv::new(
+                        if diff.hi > 0.0 { f64::NEG_INFINITY } else { base.lo },
+                        if diff.lo < 0.0 { f64::INFINITY } else { base.hi },
+                    )
+                } else {
+                    Iv::new(f64::NEG_INFINITY, f64::INFINITY)
+                };
+                if lo.is_finite() {
+                    lo = if err.lo.is_finite() { Iv::point(lo).add(Iv::point(err.lo)).lo } else { f64::NEG_INFINITY };
+                }
+                if hi.is_finite() {
+                    hi = if err.hi.is_finite() { Iv::point(hi).add(Iv::point(err.hi)).hi } else { f64::INFINITY };
+                }
+            }
+        }
+        drop(b);
+        if !lo.is_finite() && !hi.is_finite() {
+            return None;
         }
         Some((beta, lo, hi))
     }
@@ -620,14 +706,24 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 if v.abs() <= 1e-9 * bmax {
-                    if is_roundoff(v, bmax) && !(b.0[j].is_finite() && b.1[j].is_finite()) {
+                    // Relax the dropped term outward with global bounds unless
+                    // dropping it would destroy all finite sides of `[lo, hi]`.
+                    let rng = Iv::point(v).mul_range(b.0[j], b.1[j]);
+                    let next_lo = if lo.is_finite() && rng.hi.is_finite() {
+                        Iv::point(lo).sub(Iv::point(rng.hi)).lo
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    let next_hi = if hi.is_finite() && rng.lo.is_finite() {
+                        Iv::point(hi).sub(Iv::point(rng.lo)).hi
+                    } else {
+                        f64::INFINITY
+                    };
+                    if next_lo.is_finite() || next_hi.is_finite() {
+                        lo = next_lo;
+                        hi = next_hi;
                         continue;
                     }
-                    // relax the dropped term with the global bounds
-                    let (cmin, cmax) = if v > 0.0 { (v * b.0[j], v * b.1[j]) } else { (v * b.1[j], v * b.0[j]) };
-                    lo -= cmax;
-                    hi -= cmin;
-                    continue;
                 }
                 idx.push(j);
                 val.push(v);
@@ -749,7 +845,6 @@ impl<'a> Worker<'a> {
         // row's dual so `beta[j] == 0` exactly while keeping the aggregation valid.
         let bmax = beta.iter().fold(0.0f64, |a, v| a.max(v.abs()));
         let b = self.sh.bounds.read().unwrap();
-        let mut repaired = false;
         let mut repaired_row = vec![false; cm];
         for j in 0..self.n {
             let v = beta[j];
@@ -786,39 +881,78 @@ impl<'a> Worker<'a> {
             }
             beta[j] = 0.0;
             repaired_row[i] = true;
-            repaired = true;
         }
         drop(b);
-        let bmax = if repaired { beta.iter().fold(0.0f64, |a, v| a.max(v.abs())) } else { bmax };
-        let mut mag = rhs.abs();
+        // Recompute column multipliers in outward-rounded interval arithmetic
+        // from the repaired `duals` so `sum_j beta_j x_j <= rhs` is exact.
+        let mut beta_iv: Vec<Iv> = (0..self.n).map(|j| Iv::point(d.c[cm + j])).collect();
+        let mut rhs_iv = Iv::point(rhs);
         for (i, &di) in duals.iter().enumerate() {
             if di == 0.0 {
                 continue;
             }
-            let mn = if di > 0.0 { di * d.lb[i] } else { di * d.ub[i] };
+            let mn = Iv::point(di).mul_range(d.lb[i], d.ub[i]).lo;
             if !mn.is_finite() {
                 return None;
             }
-            rhs -= mn;
-            mag += mn.abs();
+            rhs_iv = rhs_iv.sub(Iv::point(mn));
+            let y_iv = Iv::point(-di);
+            for p in d.row_start[i]..d.row_start[i + 1] {
+                let col = d.col_idx[p];
+                beta_iv[col] = beta_iv[col].add(y_iv.mul_point(d.row_vals[p]));
+            }
         }
-        // round-off on basic columns (exactly zero in exact arithmetic) would
-        // make the row's activity bound infinite on unbounded columns; when
-        // bounds are finite, relax `rhs` before dropping the term.
+        let bmax = beta_iv.iter().fold(0.0f64, |a, v| a.max(v.lo.abs()).max(v.hi.abs()));
+        let mut beta = vec![0.0; self.n];
         {
             let b = self.sh.bounds.read().unwrap();
-            for (j, v) in beta.iter_mut().enumerate() {
-                if *v != 0.0 && is_roundoff(*v, bmax) {
-                    if b.0[j].is_finite() && b.1[j].is_finite() {
-                        let cmin = if *v > 0.0 { *v * b.0[j] } else { *v * b.1[j] };
-                        rhs -= cmin;
-                        mag += cmin.abs();
+            for j in 0..self.n {
+                let biv = beta_iv[j];
+                if biv.lo == 0.0 && biv.hi == 0.0 {
+                    continue;
+                }
+                let (lj, uj) = (b.0[j], b.1[j]);
+                let mid = biv.midpoint();
+                if is_roundoff(mid, bmax) && biv.lo.abs().max(biv.hi.abs()) <= 1e-12 * bmax.max(1.0) {
+                    let cmin = biv.mul_range(lj, uj).lo;
+                    if cmin.is_finite() {
+                        rhs_iv = rhs_iv.sub(Iv::point(cmin));
+                        continue;
                     }
-                    *v = 0.0;
+                }
+                if biv.lo == biv.hi {
+                    beta[j] = biv.lo;
+                } else if lj.is_finite() && uj.is_finite() {
+                    beta[j] = mid;
+                    let err = Iv::new((biv.lo - mid).next_down(), (biv.hi - mid).next_up()).mul_range(lj, uj);
+                    if !err.lo.is_finite() {
+                        return None;
+                    }
+                    rhs_iv = rhs_iv.sub(Iv::point(err.lo));
+                } else if lj.is_finite() {
+                    // `x_j >= lj` (`uj = +inf`): pick `beta[j] = biv.lo <= tilde_b` so `(tilde_b - beta[j])(x_j - lj) >= 0`.
+                    beta[j] = biv.lo;
+                    let w = (biv.hi - biv.lo).next_up();
+                    let err = Iv::new(0.0, w).mul_point(lj);
+                    if !err.lo.is_finite() {
+                        return None;
+                    }
+                    rhs_iv = rhs_iv.sub(Iv::point(err.lo));
+                } else if uj.is_finite() {
+                    // `x_j <= uj` (`lj = -inf`): pick `beta[j] = biv.hi >= tilde_b` so `(tilde_b - beta[j])(x_j - uj) >= 0`.
+                    beta[j] = biv.hi;
+                    let w = (biv.hi - biv.lo).next_up();
+                    let err = Iv::new(-w, 0.0).mul_point(uj);
+                    if !err.lo.is_finite() {
+                        return None;
+                    }
+                    rhs_iv = rhs_iv.sub(Iv::point(err.lo));
+                } else {
+                    return None;
                 }
             }
         }
-        Some((beta, rhs + 1e-9 * (1.0 + mag)))
+        rhs_iv.hi.is_finite().then_some((beta, rhs_iv.hi))
     }
 
     /// Reduced-cost tightening at a node: propagate the node LP's cutoff
@@ -843,8 +977,7 @@ impl<'a> Worker<'a> {
         }
         let b = self.sh.bounds.read().unwrap();
         let (glb, gub) = (&b.0, &b.1);
-        // magnitude of the terms moved to the right-hand side (for the margin)
-        let mut mag = rhs.abs();
+        let mut rhs_iv = Iv::point(rhs);
         let mut terms: Vec<(usize, f64)> = Vec::new();
         let mut lmin_sum = 0.0;
         for j in 0..self.n {
@@ -852,18 +985,21 @@ impl<'a> Worker<'a> {
             if v == 0.0 {
                 continue;
             }
-            let gmin = if v > 0.0 { v * glb[j] } else { v * gub[j] };
+            let gmin = Iv::point(v).mul_range(glb[j], gub[j]).lo;
             let lmin = if v > 0.0 { v * lb[j] } else { v * ub[j] };
             let at_global = lb[j] <= glb[j] && ub[j] >= gub[j];
             if gmin.is_finite() && (at_global || v.abs() <= 1e-9 * bmax) {
-                rhs -= gmin;
-                mag += gmin.abs();
+                rhs_iv = rhs_iv.sub(Iv::point(gmin));
                 continue;
             }
             lmin_sum += lmin;
             terms.push((j, v));
         }
         drop(b);
+        rhs = rhs_iv.hi;
+        if !rhs.is_finite() {
+            return;
+        }
         let slack = lmin_sum - rhs;
         if !(slack > 1e-6 * (1.0 + rhs.abs())) || terms.is_empty() {
             return; // not violated at this node (numerically): useless
@@ -871,8 +1007,6 @@ impl<'a> Worker<'a> {
         if terms.is_empty() || terms.len() > (self.n / 5).max(20) {
             return;
         }
-        // safety margin against rounding in the aggregation
-        rhs += 1e-9 * (1.0 + mag);
         let (idx, val): (Vec<usize>, Vec<f64>) = terms.into_iter().unzip();
         self.sh.pc.lock().unwrap().record_conflict(&idx);
         self.debug_check("cutoff proof", |x| {
@@ -949,6 +1083,26 @@ impl<'a> Worker<'a> {
             }
         }
         let z = self.internal_obj(&x);
+        if self.opts.pool_limit > 1 && self.opts.internal.heuristic_depth == 0 {
+            let cap = self.opts.pool_limit;
+            let mut sp = self.sh.sol_pool.lock().unwrap();
+            let dup = sp.iter().any(|(_, y)| {
+                self.branch_cols.iter().all(|&j| (x[j] - y[j]).abs() <= 1e-5)
+                    && (0..self.n).all(|j| (x[j] - y[j]).abs() <= 1e-4 * (1.0 + y[j].abs()))
+            });
+            if !dup && (sp.len() < cap || z < sp[cap - 1].0 - 1e-9 * (1.0 + z.abs())) {
+                sp.push((z, x.clone()));
+                sp.sort_by(|a, b| a.0.total_cmp(&b.0));
+                sp.truncate(cap);
+                if sp.len() >= cap {
+                    let zk = sp[cap - 1].0;
+                    let cur_p = f64::from_bits(self.sh.z_prune.load(AO::Relaxed));
+                    if zk < cur_p {
+                        self.sh.z_prune.store(zk.to_bits(), AO::SeqCst);
+                    }
+                }
+            }
+        }
         {
             let mut inc = self.sh.incumbent.lock().unwrap();
             if z >= self.z_inc() - 1e-9 * (1.0 + z.abs()) {
@@ -956,6 +1110,10 @@ impl<'a> Worker<'a> {
             }
             *inc = Some(x);
             self.sh.z_inc.store(z.to_bits(), AO::SeqCst);
+            if self.opts.pool_limit <= 1 || self.opts.internal.heuristic_depth > 0 {
+                self.sh.z_prune.store(z.to_bits(), AO::SeqCst);
+            }
+            self.sh.last_inc_nodes.store(self.sh.nodes.load(AO::Relaxed), AO::Relaxed);
         }
         if self.opts.verbose {
             eprintln!(
@@ -1020,31 +1178,41 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Tighten global bounds of integer columns using the root reduced costs.
+    /// Tighten global bounds of integer columns using outward-rounded root
+    /// bound and reduced costs.
     pub(super) fn reduced_cost_fixing(&self) {
         let root = self.sh.root.lock().unwrap();
-        let Some((z_root, x_root, d_root, stat_root)) = root.as_ref() else { return };
-        let z_inc = self.z_inc();
-        let gap = z_inc - z_root;
+        let Some((z_root, _x_root, d_root, stat_root)) = root.as_ref() else { return };
+        let z_inc = self.z_prune();
+        let gap = Iv::point(z_inc).sub(Iv::point(*z_root)).hi;
         if !gap.is_finite() || gap < 0.0 {
             return;
         }
-        let safe_gap = gap + 1e-6 * (1.0 + z_inc.abs());
+        let safe_gap = (gap + 1e-9 * (1.0 + z_inc.abs())).next_up();
         let mut bounds = self.sh.bounds.write().unwrap();
         let (glb, gub) = &mut *bounds;
         for &j in &self.int_cols {
             let dj = d_root[j];
-            if dj > 1e-6 && stat_root[j] == St::AtLower {
-                let nu = (x_root[j] + safe_gap / dj + 1e-9).floor();
+            let (orig_l, orig_u) = (self.data.lb[self.m + j], self.data.ub[self.m + j]);
+            if dj > 1e-6 && stat_root[j] == St::AtLower && orig_l.is_finite() {
+                let step = Iv::div_nonneg_pos_hi(safe_gap, dj);
+                let nu = ((orig_l + step).next_up() + 1e-9).floor();
                 if nu < gub[j] {
                     gub[j] = nu.max(glb[j]);
                 }
-            } else if dj < -1e-6 && stat_root[j] == St::AtUpper {
-                let nl = (x_root[j] - safe_gap / -dj - 1e-9).ceil();
+            } else if dj < -1e-6 && stat_root[j] == St::AtUpper && orig_u.is_finite() {
+                let step = Iv::div_nonneg_pos_hi(safe_gap, -dj);
+                let nl = ((orig_u - step).next_down() - 1e-9).ceil();
                 if nl > glb[j] {
                     glb[j] = nl.min(gub[j]);
                 }
             }
         }
+        drop(bounds);
+        drop(root);
+        self.debug_check("reduced_cost_fixing", |x| {
+            let b = self.sh.bounds.read().unwrap();
+            (0..self.n).all(|j| x[j] >= b.0[j] - 1e-6 && x[j] <= b.1[j] + 1e-6)
+        });
     }
 }

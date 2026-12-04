@@ -392,4 +392,37 @@ impl Presolved {
         });
         Restored { x, duals: with_duals.then_some(y), reduced_costs, basis: with_basis.then_some((rstat, cstat)) }
     }
+
+    /// Map a debug witness `x_orig` forward into the reduced model's column
+    /// space. Returns `None` if a dual reduction (`FixCol` or inequality
+    /// `FreeColSingleton`) chose an alternate optimal face away from `x_orig`.
+    pub(crate) fn project_debug_solution(&self, x_orig: &[f64]) -> Option<Vec<f64>> {
+        if x_orig.len() != self.n {
+            return None;
+        }
+        let mut x = x_orig.to_vec();
+        for op in &self.ops {
+            match *op {
+                Op::DupCol { j, k, lambda, .. } => {
+                    x[j] += lambda * x[k];
+                }
+                Op::FixCol { j, v, .. } => {
+                    if (x[j] - v).abs() > 1e-5 * (1.0 + v.abs()) {
+                        return None;
+                    }
+                    x[j] = v;
+                }
+                Op::FreeColSingleton { j, a, b, ref rest, .. } => {
+                    let s: f64 = rest.iter().map(|&(k, ak)| ak * x[k]).sum();
+                    let req = (b - s) / a;
+                    if (x[j] - req).abs() > 1e-5 * (1.0 + req.abs()) {
+                        return None;
+                    }
+                    x[j] = req;
+                }
+                _ => {}
+            }
+        }
+        Some(self.col_map.iter().map(|&j| x[j]).collect())
+    }
 }

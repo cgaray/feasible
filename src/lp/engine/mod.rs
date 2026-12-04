@@ -282,6 +282,10 @@ pub(crate) trait Factor: Default + Send + Sync {
     /// Returns false when the update is unstable and a refactorization is needed.
     fn update(&mut self, p: usize) -> bool;
     fn needs_refactor(&self) -> bool;
+    /// Whether the current factorization is numerically ill-conditioned.
+    fn is_ill_conditioned(&self) -> bool {
+        false
+    }
     /// Make subsequent factorizations more stable (e.g. raise the pivot
     /// threshold). Returns false if already at the most stable setting.
     fn tighten(&mut self) -> bool;
@@ -330,6 +334,10 @@ impl Factor for LuFactor {
 
     fn needs_refactor(&self) -> bool {
         LuFactor::needs_refactor(self)
+    }
+
+    fn is_ill_conditioned(&self) -> bool {
+        LuFactor::is_ill_conditioned(self)
     }
 
     fn fill(&self) -> (usize, usize, usize) {
@@ -468,9 +476,13 @@ pub(crate) struct Engine<'a, F: Factor> {
     factored: bool,
     /// Number of from-scratch recomputations of x and d.
     recomputes: u64,
-    /// Run double-double iterative refinement on the next `compute_primal()`
-    /// (set on mismatch/singularity/tiny-pivot, cleared after refinement).
+    /// Run double-double iterative refinement on the next recomputation
+    /// (set on mismatch/singularity/tiny-pivot).
     need_refine: bool,
+    /// Current basis factorization is ill-conditioned (`max/min |diag(U)| > 1e7`
+    /// or `need_refine` triggered); enables iterative refinement in both
+    /// `compute_primal()` and `compute_dual()`.
+    ill_conditioned: bool,
     /// Temporary artificial bounds (dual phase 1) are in force.
     art_active: bool,
     /// Run dual-tolerance polishing even when `cutoff` is finite (`f64::MAX` post-crossover).
@@ -603,6 +615,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             factored: false,
             recomputes: 0,
             need_refine: false,
+            ill_conditioned: false,
             cheap_terminal: false,
             art_active: false,
             force_polish: false,
@@ -632,6 +645,11 @@ impl<'a, F: Factor> Engine<'a, F> {
 
     pub(crate) fn enable_force_polish(&mut self) {
         self.force_polish = true;
+    }
+
+    pub(crate) fn request_refinement(&mut self) {
+        self.need_refine = true;
+        self.ill_conditioned = true;
     }
 
     // ----- basic linear algebra -----------------------------------------------------
@@ -698,6 +716,8 @@ impl<'a, F: Factor> Engine<'a, F> {
                 Ok(()) => {
                     self.factored = true;
                     self.relabel_positions();
+                    self.ill_conditioned = self.need_refine || self.factor.is_ill_conditioned();
+                    self.need_refine = false;
                     let dold = if self.prof_on { self.d.clone() } else { Vec::new() };
                     self.compute_primal();
                     self.compute_dual();
@@ -854,8 +874,7 @@ impl<'a, F: Factor> Engine<'a, F> {
         // only on numerically stressed bases (mismatch, singularity, or tiny pivot),
         // compute exact residual r = [I -A] x in double-double precision and commit
         // one refinement step only if it strictly reduces the relative residual.
-        if self.need_refine {
-            self.need_refine = false;
+        if self.need_refine || self.ill_conditioned {
             let m = self.m;
             let mut sum = vec![0.0f64; m];
             let mut err = vec![0.0f64; m];
@@ -968,6 +987,68 @@ impl<'a, F: Factor> Engine<'a, F> {
             }
         }
         self.factor.btran(&mut y);
+        if self.need_refine || self.ill_conditioned {
+            self.need_refine = false;
+            let m = self.m;
+            let eval_btran_res = |yv: &[f64], res: &mut [f64]| -> f64 {
+                let mut max_rel = 0.0f64;
+                for p in 0..m {
+                    let k = self.head[p];
+                    let mut s = self.cost[k];
+                    let mut e = 0.0f64;
+                    let mut mag = s.abs();
+                    let add_comp = |s: &mut f64, e: &mut f64, x: f64| {
+                        let t = *s + x;
+                        let z = t - *s;
+                        *e += (*s - (t - z)) + (x - z);
+                        *s = t;
+                    };
+                    if k < m {
+                        let term = -yv[k];
+                        add_comp(&mut s, &mut e, term);
+                        mag += term.abs();
+                    } else {
+                        let j = k - self.m;
+                        for q in self.data.col_start[j]..self.data.col_start[j + 1] {
+                            let i = self.data.row_idx[q];
+                            let a = self.data.vals[q];
+                            let yi = yv[i];
+                            let prod = a * yi;
+                            let pe = a.mul_add(yi, -prod);
+                            add_comp(&mut s, &mut e, prod);
+                            e += pe;
+                            mag += prod.abs();
+                        }
+                    }
+                    let rp = s + e;
+                    res[p] = rp;
+                    max_rel = max_rel.max(rp.abs() / (1.0 + mag));
+                }
+                max_rel
+            };
+            let mut r = vec![0.0f64; m];
+            let max_rel = eval_btran_res(&y.val, &mut r);
+            if max_rel > 1e-10 {
+                let mut dy = WorkVec::new(m);
+                for (p, &rp) in r.iter().enumerate() {
+                    if rp != 0.0 {
+                        dy.add(p, rp);
+                    }
+                }
+                self.factor.btran(&mut dy);
+                if dy.val[..m].iter().all(|v| v.is_finite()) {
+                    let mut y_cand = y.val.clone();
+                    for i in 0..m {
+                        y_cand[i] += dy.val[i];
+                    }
+                    let mut r_new = vec![0.0f64; m];
+                    let new_rel = eval_btran_res(&y_cand, &mut r_new);
+                    if new_rel < max_rel {
+                        y.val.copy_from_slice(&y_cand);
+                    }
+                }
+            }
+        }
         for k in 0..self.nt {
             self.d[k] = if self.stat[k] == St::Basic { 0.0 } else { self.cost[k] - self.dot_col(&y.val, k) };
         }

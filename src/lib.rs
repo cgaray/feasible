@@ -417,10 +417,11 @@ pub use error::Error;
 #[cfg_attr(docsrs, doc(cfg(feature = "exact")))]
 pub use exact::{
     BigInt, BigRational, CertificateStats, ExactOutcome, ExactSolution, ExactStats, InfeasibilityCertificate,
-    UnboundedCertificate,
+    UnboundedCertificate, ViprClaim, ViprVerifySummary, verify_vipr,
 };
 pub use iis::{Iis, IisMember};
-pub use model::{Constr, IntoBounds, LinExpr, Model, Sense, Var};
+pub use lp::sensitivity::Sensitivity;
+pub use model::{Constr, IntoBounds, LinExpr, Model, Sense, SosKind, Var};
 pub use solution::{
     Basis, BasisStatus, Branching, Interrupt, Limit, Method, NodeSelection, Options, Outcome, Progress, ProgressCallback,
     ProgressEvent, Solution, Stats, Violations,

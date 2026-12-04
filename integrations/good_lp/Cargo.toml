@@ -1,0 +1,17 @@
+[package]
+name = "feasible-good-lp"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Pure-Rust good_lp solver backend powered by feasible"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/cgaray/feasible"
+publish = false
+
+[workspace]
+members = ["."]
+
+[dependencies]
+feasible = { path = "../.." }
+good_lp = { version = "1.15", default-features = false, features = ["lp-solvers"] }
+lp-solvers = { version = "1.2", default-features = false }

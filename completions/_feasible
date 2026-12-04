@@ -10,17 +10,19 @@ _feasible_solve_args() {
     '(-j --threads)'{-j,--threads}'[Number of threads to use (0 = all cores, 1 = serial)]:threads:' \
     '--mip-gap[Relative MIP optimality gap]:gap:' \
     '--node-limit[Stop MIP search after N nodes]:nodes:' \
+    '--pool-limit[Retain up to N feasible MIP incumbents]:count:' \
     '(-o --output)'{-o,--output}'[Write solution to FILE]:file:_files' \
     '--start[Initial MIP start solution file]:file:_files' \
     '(-f --format)'{-f,--format}'[Output format]:format:(human kv json)' \
     '(-q --quiet)'{-q,--quiet}'[Suppress live progress table]' \
     '--relax[Ignore integrality (solve LP relaxation)]' \
     '--barrier[Solve LPs with interior-point method + crossover]' \
-    '--pdlp[Retained compatibility alias for LP method selection]' \
+    '--pdlp[Solve LPs with first-order PDLP method + crossover]' \
     '--no-presolve[Disable presolve reductions]' \
     '--no-concurrent[Disable concurrent LP racing]' \
     '--no-symmetry[Disable MIP symmetry breaking]' \
-    '--exact[Solve LP exactly in rational arithmetic]' \
+    '--sensitivity[Print LP objective and RHS sensitivity ranges]' \
+    '--exact[Solve LP or MIP exactly in rational arithmetic]' \
     '--certificate[Write VIPR verification certificate to FILE]:file:_files' \
     '--fixed-mps[Read input as fixed-format MPS]' \
     '--print-solution[Print non-zero variable values]' \
@@ -38,6 +40,7 @@ _feasible() {
     'info:Print model size and structure'
     'iis:Explain an infeasible model (IIS)'
     'convert:Convert between MPS and LP files'
+    'verify:Independently verify a VIPR proof certificate'
     'mcp:Run MCP (Model Context Protocol) server over stdio'
     'completions:Print shell completion script'
   )
@@ -76,6 +79,14 @@ _feasible() {
         '--fixed-mps[Read input as fixed-format MPS]' \
         '1:input file:_feasible_model_files' \
         '2:output file:_feasible_model_files'
+      ;;
+    verify)
+      shift words
+      (( CURRENT-- ))
+      _arguments -s \
+        '(-f --format)'{-f,--format}'[Output format]:format:(human kv json)' \
+        '(-h --help)'{-h,--help}'[Print help]' \
+        '1:VIPR file:_files'
       ;;
     mcp)
       ;;

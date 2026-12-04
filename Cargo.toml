@@ -1,10 +1,10 @@
 [package]
 name = "feasible"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2024"
 # let-chains (1.88); checked by the msrv job in .github/workflows/ci.yml
 rust-version = "1.88"
-description = "A fast pure-Rust LP, QP, MIP, and MIQP solver (clean-room implementation)"
+description = "A fast pure-Rust LP, QP, QCP/SOCP, MIP, and MIQP solver (clean-room implementation)"
 authors = ["Christopher Garay"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cgaray/feasible"

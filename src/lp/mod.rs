@@ -10,7 +10,9 @@ mod ipm;
 #[allow(dead_code)]
 pub(crate) mod lu;
 pub(crate) mod params;
+mod pdlp;
 mod primal;
+pub(crate) mod sensitivity;
 
 pub(crate) use data::LpData;
 pub(crate) use engine::{Engine, Stop};
@@ -32,8 +34,16 @@ pub(crate) fn solve_lp(
     basis: Option<&[VarStatus]>,
     cutoff: f64,
 ) -> Result<LpResult, Error> {
-    if matches!(params.method, Method::Barrier | Method::Pdlp) && basis.is_none() && cutoff == f64::INFINITY {
-        return ipm::solve(data, params, col_bounds);
+    if params.method == Method::Pdlp && basis.is_none() && cutoff == f64::INFINITY {
+        return pdlp::solve(data, params, col_bounds);
+    }
+    if params.method == Method::Barrier && basis.is_none() && cutoff == f64::INFINITY {
+        return match ipm::solve(data, params, col_bounds) {
+            Err(Error::Numerical(ref msg)) if !params.interrupted() && msg.starts_with("barrier abandoned:") => {
+                pdlp::solve(data, params, col_bounds)
+            }
+            other => other,
+        };
     }
     if params.method == Method::Primal {
         return primal::solve_primal(data, params, col_bounds, basis, cutoff);

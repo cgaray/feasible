@@ -285,6 +285,10 @@ struct Shared {
     pool: Mutex<Pool>,
     cv: Condvar,
     incumbent: Mutex<Option<Vec<f64>>>,
+    /// Pool of distinct feasible internal solutions `(z_internal, x_internal)`, sorted ascending.
+    sol_pool: Mutex<Vec<(f64, Vec<f64>)>>,
+    /// Pruning objective threshold (`z_inc` when `pool_limit <= 1`, else `k`-th best pool objective).
+    z_prune: AtomicU64,
     /// Incumbent objective (internal), as `f64` bits.
     z_inc: AtomicU64,
     /// Minimum lower bound among nodes pruned via `mip_gap > 0` (`f64` bits).
@@ -318,6 +322,9 @@ struct Shared {
     /// Node cut passes so far and the running average of their bound gain.
     cut_gain: Mutex<(u64, f64)>,
     alns_turn: std::sync::atomic::AtomicUsize,
+    alns_calls: [AtomicU64; 3],
+    alns_hits: [AtomicU64; 3],
+    last_inc_nodes: AtomicU64,
     sb_iters: AtomicU64,
     /// Search statistics (see `Ev`), printed with `verbose`.
     ev: [AtomicU64; EV_COUNT],
@@ -501,7 +508,7 @@ pub(crate) fn solve(
     // Formulation symmetry: detected before the cut loop; the fixings it
     // implies at the root tighten the searched model (binaries are never
     // scaled, so the internal bounds are set directly).
-    let sym = self::symmetry::Symmetry::detect_for_mip(model, opts, params.deadline);
+    let sym = if opts.pool_limit <= 1 { self::symmetry::Symmetry::detect_for_mip(model, opts, params.deadline) } else { None };
     let fixed = sym.as_ref().map(|s| s.root_fixings(model)).filter(|f| !f.is_empty()).map(|f| {
         let (mut m2, mut d2) = (model.clone(), data.clone());
         for (j, l, u) in f {
@@ -534,14 +541,15 @@ pub(crate) fn solve(
     let model = implied.as_ref().unwrap_or(model);
     let data = implied_data.as_ref().unwrap_or(data);
     let mut sep_saved: Option<self::cuts::SepData> = None;
+    let mut warm = opts.warm_start.as_ref().and_then(|b| b.to_internal(model.num_constrs(), model.num_vars()));
     if opts.cuts
-        && let Some((work, basis, pool, sep)) = root_cuts(model, opts, params, sym, &mut root_iterations, &mut sep_saved)?
+        && let Some((work, basis, pool, sep)) =
+            root_cuts(model, opts, params, sym, &mut root_iterations, &mut sep_saved, &mut warm)?
     {
         let wdata = LpData::from_model_scaled(&work);
         let m0 = model.num_constrs();
         return branch_and_bound(&work, orig, &wdata, opts, params, start, basis, pool, sym, sep, m0, root_iterations, solve_sub);
     }
-    let warm = opts.warm_start.as_ref().and_then(|b| b.to_internal(model.num_constrs(), model.num_vars()));
     branch_and_bound(
         model,
         orig,
@@ -562,7 +570,66 @@ pub(crate) fn solve(
 /// Consecutive weak root cut rounds before the loop stops. Cutting-plane
 /// progress is often lumpy (several near-flat rounds before a bound jump),
 /// so a short patience window avoids stopping prematurely.
-const CUT_STALL_ROUNDS: usize = 3;
+const CUT_STALL_ROUNDS: usize = 4;
+
+/// Race cold Dual Simplex against Barrier + Crossover on large root LPs,
+/// returning whichever proves optimality first with a valid simplex basis
+/// (plus DSE weights when Dual Simplex wins).
+fn race_root_lp(
+    d: &LpData,
+    params: &LpParams,
+    lb: &[f64],
+    ub: &[f64],
+    iterations: &mut u64,
+) -> Option<(LpResult, Option<Vec<f64>>)> {
+    let stop_bar = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_dual = std::sync::Arc::new(AtomicBool::new(false));
+    let mut p_dual = params.clone();
+    p_dual.interrupt = Some(stop_dual.clone());
+    p_dual.threads = 1;
+    let mut p_bar = params.clone();
+    p_bar.method = crate::Method::Barrier;
+    p_bar.interrupt = Some(stop_bar.clone());
+    p_bar.threads = 1;
+
+    std::thread::scope(|s| {
+        let bar_handle = s.spawn(|| {
+            let r = solve_lp(d, &p_bar, Some((lb, ub)), None, f64::INFINITY).ok()?;
+            if r.status == LpStatus::Optimal {
+                stop_dual.store(true, AO::Relaxed);
+                Some((r, None))
+            } else {
+                None
+            }
+        });
+
+        let mut eng = Engine::new(d, &p_dual, LuFactor::new(), Some((lb, ub)), None);
+        let dual_res = match eng.run(f64::INFINITY) {
+            Ok(LpStatus::Optimal) => {
+                stop_bar.store(true, AO::Relaxed);
+                let (m, n) = (d.m, d.n);
+                let x_vals: Vec<f64> = (0..m + n).map(|k| eng.value(k)).collect();
+                let stat: Vec<St> = (0..m + n).map(|k| eng.status(k)).collect();
+                let obj = (0..m + n).map(|k| d.c[k] * x_vals[k]).sum::<f64>();
+                let iters = eng.iterations();
+                let weights = eng.weights_by_var();
+                Some((
+                    LpResult { status: LpStatus::Optimal, obj, x: x_vals, d: Vec::new(), stat, iterations: iters },
+                    Some(weights),
+                ))
+            }
+            Ok(_) => {
+                stop_bar.store(true, AO::Relaxed);
+                *iterations += eng.iterations();
+                None
+            }
+            Err(_) => None,
+        };
+
+        let bar_res = bar_handle.join().ok().flatten();
+        dual_res.or(bar_res)
+    })
+}
 
 /// Root cutting-plane rounds. Returns the model with the cuts that are tight
 /// at the final root LP, a warm-start basis, and the sparse non-binding cuts
@@ -575,6 +642,7 @@ fn root_cuts(
     sym: Option<&self::symmetry::Symmetry>,
     iterations: &mut u64,
     sep_out: &mut Option<self::cuts::SepData>,
+    warm_out: &mut Option<Vec<St>>,
 ) -> Result<Option<(Problem, Option<Vec<St>>, Vec<self::cuts::Cut>, Option<self::cuts::SepData>)>, Error> {
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
     let obj_vec: Vec<f64> = model.cols.iter().map(|c| c.obj).collect();
@@ -652,7 +720,21 @@ fn root_cuts(
             }
         }
         let t_lp = Instant::now();
-        let (res, mut eng_opt) = if use_engine {
+        let can_race = round == 0
+            && basis.is_none()
+            && m >= 5_000
+            && d.vals.len() >= 50_000
+            && params.method == crate::Method::Auto
+            && params.interrupt.is_none()
+            && opts.internal.heuristic_depth == 0
+            && crate::lp::resolve_threads(opts.threads) >= 2;
+        let (res, mut eng_opt) = if can_race {
+            let Some((raced, raced_weights)) = race_root_lp(&d, params, &lb, &ub, iterations) else {
+                return Ok(None);
+            };
+            prev_weights = raced_weights;
+            (raced, None)
+        } else if use_engine {
             let mut eng = Engine::new(&d, params, LuFactor::new(), Some((&lb, &ub)), basis.as_deref());
             if let Some(w) = prev_weights.take() {
                 eng.set_weights_from_vars(&w);
@@ -700,8 +782,8 @@ fn root_cuts(
             }
         }
         // stop when the last few rounds contributed little to the total progress
-        let stalled_step = obj_step > 0.0 && rounded <= prev_rounded + 1e-9 * obj_step && gain < 0.05 * obj_step;
-        let weak = gain <= 0.01 * total.max(1e-4 * (1.0 + obj.abs())) || stalled_step;
+        let stalled_step = obj_step > 0.0 && rounded <= prev_rounded + 1e-9 * obj_step && gain < 0.02 * obj_step;
+        let weak = gain <= 0.003 * total.max(1e-5 * (1.0 + obj.abs())) || stalled_step;
         // With no progress at all yet (degenerate or zero-objective root LPs),
         // keep separating for a short patience window.
         let patience = if zero_obj { 4 } else { 10 };
@@ -721,12 +803,13 @@ fn root_cuts(
         let sep = sep.get_or_insert_with(|| self::cuts::SepData::new(model, &lbm, &ubm, params.deadline));
         let lp_time = t_lp.elapsed();
         if round == 0 {
-            // Scale root cut budget to the initial LP solve time (and at most
-            // 25% of the user's time limit) so small MIPs don't over-cut and
-            // large MIPs reach tree search promptly.
-            let mut b = (20.0 * lp_time.as_secs_f64()).clamp(0.05, 15.0);
+            // Scale root cut budget to the initial LP solve time (with a 1.5s
+            // floor when time permits so fast-LP MIPs that gain strongly from
+            // cuts are not cut off after 50ms, while `weak_run` still stops
+            // stalled root loops within milliseconds).
+            let mut b = (50.0 * lp_time.as_secs_f64()).clamp(1.5, 15.0);
             if let Some(tl) = opts.time_limit {
-                b = b.min((0.25 * tl.as_secs_f64()).max(0.5));
+                b = b.min((0.20 * tl.as_secs_f64()).max(0.2));
             }
             root_cut_budget = b;
         }
@@ -862,6 +945,10 @@ fn root_cuts(
     let ncut_rows = m - m0;
     let tight: Vec<usize> = (0..ncut_rows).filter(|&k| stat[m0 + k] != St::Basic).collect();
     if tight.is_empty() {
+        let mut wstat = Vec::with_capacity(m0 + n);
+        wstat.extend_from_slice(&stat[..m0]);
+        wstat.extend_from_slice(&stat[m..]);
+        *warm_out = Some(wstat);
         *sep_out = sep;
         return Ok(None);
     }
@@ -1046,12 +1133,15 @@ fn branch_and_bound(
         init_clauses
     };
     let init_clauses_end = init_clauses.len() as u64;
+    let init_z = opts.objective_cutoff.map_or(f64::INFINITY, |c| data.sign * (c - model.obj_offset));
     let sh = Shared {
         pool: Mutex::new(pool),
         cv: Condvar::new(),
         incumbent: Mutex::new(None),
+        sol_pool: Mutex::new(Vec::new()),
+        z_prune: AtomicU64::new(init_z.to_bits()),
         // an objective cutoff (MIP start) acts as the initial incumbent value
-        z_inc: AtomicU64::new(opts.objective_cutoff.map_or(f64::INFINITY, |c| data.sign * (c - model.obj_offset)).to_bits()),
+        z_inc: AtomicU64::new(init_z.to_bits()),
         pruned_bound: AtomicU64::new(f64::INFINITY.to_bits()),
         bounds: RwLock::new((glb, gub)),
         pc: Mutex::new(Pc::new(n, sym.map(|s| s.orbit_of()))),
@@ -1076,13 +1166,16 @@ fn branch_and_bound(
         sep_iters: AtomicU64::new(0),
         cut_gain: Mutex::new((0, 0.0)),
         alns_turn: std::sync::atomic::AtomicUsize::new(0),
+        alns_calls: Default::default(),
+        alns_hits: Default::default(),
+        last_inc_nodes: AtomicU64::new(0),
         sb_iters: AtomicU64::new(0),
         ev: Default::default(),
         conflicts: RwLock::new(Log::new(init_conflicts)),
         conflicts_end: AtomicU64::new(init_conflicts_end),
         clauses: RwLock::new(Log::new(init_clauses)),
         clauses_end: AtomicU64::new(init_clauses_end),
-        cutoff_proofs: cutoff_proofs() || recording(),
+        cutoff_proofs: (cutoff_proofs() || recording()) && opts.pool_limit <= 1,
         #[cfg(test)]
         learned: LEARNED.with(|l| l.borrow().is_some()).then(Default::default),
         #[cfg(test)]
@@ -1169,8 +1262,9 @@ fn branch_and_bound(
     let z_inc = f64::from_bits(sh.z_inc.load(AO::SeqCst));
     let pruned_min = f64::from_bits(sh.pruned_bound.load(AO::SeqCst));
     let incumbent = sh.incumbent.lock().unwrap().clone();
+    let raw_pool = sh.sol_pool.lock().unwrap().clone();
     let stats = Stats { iterations: sh.iterations.load(AO::SeqCst), nodes: sh.nodes.load(AO::SeqCst), ..Stats::default() };
-    let make = |x: &[f64], bound: f64| make_solution(&ctx, x, bound, &stats);
+    let make = |x: &[f64], bound: f64| make_solution_with_pool(&ctx, x, &raw_pool, bound, &stats);
     let tf = crate::solution::ObjTransform::of(ctx.model);
     if let Some(limit) = *sh.stop.lock().unwrap() {
         let bound = sh.pool.lock().unwrap().min_bound().min(pruned_min).min(z_inc);
@@ -1309,13 +1403,33 @@ fn opts_clamp_cutoff(tf: crate::solution::ObjTransform, user_cutoff: Option<f64>
 }
 
 fn make_solution(c: &Ctx, x_int: &[f64], bound: f64, stats: &Stats) -> Solution {
+    make_solution_with_pool(c, x_int, &[], bound, stats)
+}
+
+fn make_solution_with_pool(c: &Ctx, x_int: &[f64], raw_pool: &[(f64, Vec<f64>)], bound: f64, stats: &Stats) -> Solution {
     let x: Vec<f64> = (0..c.n).map(|j| x_int[j] * c.data.col_scale[j]).collect();
     let x = polish(c, x);
+    let objective = c.orig.eval_objective(&x);
+    let tf = crate::solution::ObjTransform::of(c.orig);
+    let mut pool: Vec<(f64, Vec<f64>)> = Vec::with_capacity(raw_pool.len().max(1));
+    pool.push((objective, x.clone()));
+    if c.opts.pool_limit > 1 {
+        for (_, xp_int) in raw_pool {
+            let xm: Vec<f64> = (0..c.n).map(|j| xp_int[j] * c.data.col_scale[j]).collect();
+            let xp = polish(c, xm);
+            let dup = pool.iter().any(|(_, y)| xp.iter().zip(y).all(|(a, b)| (a - b).abs() <= 1e-5));
+            if !dup {
+                pool.push((c.orig.eval_objective(&xp), xp));
+            }
+        }
+        pool.sort_by(|a, b| tf.user_to_min(a.0).total_cmp(&tf.user_to_min(b.0)));
+        pool.truncate(c.opts.pool_limit);
+    }
     let mut stats = stats.clone();
     stats.best_bound = crate::solution::ObjTransform::of(c.model).min_to_user(bound);
     stats.solve_time = c.start.elapsed();
     Solution {
-        objective: c.orig.eval_objective(&x),
+        objective,
         activities: c.orig.eval_activities(&x),
         x,
         duals: None,
@@ -1323,6 +1437,7 @@ fn make_solution(c: &Ctx, x_int: &[f64], bound: f64, stats: &Stats) -> Solution 
         basis: None,
         stats,
         certified: None,
+        pool,
     }
 }
 
@@ -1369,6 +1484,14 @@ impl<'a> Worker<'a> {
         f64::from_bits(self.sh.z_inc.load(AO::Relaxed))
     }
 
+    fn z_prune(&self) -> f64 {
+        if self.opts.pool_limit <= 1 || self.opts.internal.heuristic_depth > 0 {
+            self.z_inc()
+        } else {
+            f64::from_bits(self.sh.z_prune.load(AO::Relaxed))
+        }
+    }
+
     fn has_incumbent(&self) -> bool {
         self.z_inc().is_finite()
     }
@@ -1385,7 +1508,7 @@ impl<'a> Worker<'a> {
     }
 
     fn prune_tol(&self) -> f64 {
-        let z = self.z_inc();
+        let z = self.z_prune();
         let zu = self.to_user(z).abs();
         (self.opts.mip_gap * zu).max(1e-9 * (1.0 + z.abs().max(zu)))
     }
@@ -1404,7 +1527,7 @@ impl<'a> Worker<'a> {
     fn cutoff(&self) -> f64 {
         // A finite cutoff also disables cost perturbation, which keeps the
         // dual objective a valid bound at every iteration.
-        let z = self.z_inc();
+        let z = self.z_prune();
         if !z.is_finite() {
             return f64::MAX;
         }
@@ -1435,9 +1558,23 @@ impl<'a> Worker<'a> {
     }
 
     fn lp(&mut self, lb: &[f64], ub: &[f64], basis: Option<&[St]>, iter_limit: Option<u64>) -> Result<LpResult, Error> {
+        self.lp_with_cutoff(lb, ub, basis, iter_limit, self.cutoff())
+    }
+
+    fn lp_uncutoff(&mut self, lb: &[f64], ub: &[f64], basis: Option<&[St]>) -> Result<LpResult, Error> {
+        self.lp_with_cutoff(lb, ub, basis, None, f64::INFINITY)
+    }
+
+    fn lp_with_cutoff(
+        &mut self,
+        lb: &[f64],
+        ub: &[f64],
+        basis: Option<&[St]>,
+        iter_limit: Option<u64>,
+        cutoff: f64,
+    ) -> Result<LpResult, Error> {
         let left = self.params.iteration_limit.saturating_sub(self.sh.iterations.load(AO::Relaxed));
         let limit = iter_limit.map_or(left, |l| l.min(left));
-        let cutoff = self.cutoff();
         let r = match self.eng.resolve(lb, ub, basis, cutoff, limit) {
             Ok(status) => self.eng.result(status),
             Err(Stop::IterationLimit) => self.eng.result(LpStatus::IterationLimit),

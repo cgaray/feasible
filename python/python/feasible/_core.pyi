@@ -12,6 +12,37 @@ class Iis:
     lower_bounds: list[int]
     upper_bounds: list[int]
 
+class Sensitivity:
+    obj_range: list[tuple[float, float]]
+    constr_range: list[tuple[float, float]]
+
+    def var_obj_range(self, index: Union[int, _HasIndex]) -> tuple[float, float]: ...
+    def constr_rhs_range(self, index: Union[int, _HasIndex]) -> tuple[float, float]: ...
+
+class ExactResult:
+    status: str
+    is_optimal: bool
+    objective_exact: Optional[str]
+    objective: Optional[float]
+    values_exact: Optional[list[str]]
+    values: Optional[list[float]]
+    refinement_rounds: Optional[int]
+    float_solves: Optional[int]
+    basis_repairs: Optional[int]
+
+    def value(self, index: Union[int, _HasIndex]) -> float: ...
+    def value_exact(self, index: Union[int, _HasIndex]) -> str: ...
+
+class ViprSummary:
+    infeasible: bool
+    lower_bound: Optional[str]
+    upper_bound: Optional[str]
+    best_objective: Optional[str]
+    derivations: int
+
+def verify_vipr_text(text: str) -> ViprSummary: ...
+def verify_vipr_path(path: str) -> ViprSummary: ...
+
 class SolveResult:
     status: str
     is_optimal: bool
@@ -25,6 +56,7 @@ class SolveResult:
     iterations: Optional[int]
     nodes: Optional[int]
     solve_time: Optional[float]
+    pool: Optional[list[tuple[float, list[float]]]]
     basis: Optional[Basis]
 
     def value(self, index: Union[int, _HasIndex]) -> float: ...
@@ -35,6 +67,9 @@ class _Model:
     num_vars: int
     num_constrs: int
     num_nonzeros: int
+    num_indicators: int
+    num_sos: int
+    num_quad_constrs: int
     has_quadratic: bool
 
     def __init__(self, sense: str = "minimize") -> None: ...
@@ -74,6 +109,23 @@ class _Model:
         ub: float = ...,
         name: Optional[str] = None,
     ) -> int: ...
+    def add_indicator(
+        self,
+        bin_var: int,
+        active_val: bool,
+        terms: Sequence[tuple[int, float]],
+        lb: float = ...,
+        ub: float = ...,
+    ) -> None: ...
+    def add_sos1(self, members: Sequence[tuple[int, float]]) -> None: ...
+    def add_sos2(self, members: Sequence[tuple[int, float]]) -> None: ...
+    def add_quad_constr(
+        self,
+        quad_terms: Sequence[tuple[int, int, float]],
+        lin_terms: Sequence[tuple[int, float]],
+        ub: float,
+    ) -> None: ...
+    def add_soc_constr(self, terms: Sequence[tuple[int, float]], rhs: int) -> None: ...
     def set_bounds(self, var: int, lb: float, ub: float) -> None: ...
     def set_obj(self, var: int, coef: float) -> None: ...
     def set_obj_offset(self, offset: float) -> None: ...
@@ -87,6 +139,7 @@ class _Model:
         time_limit: Optional[float] = None,
         iteration_limit: Optional[int] = None,
         node_limit: Optional[int] = None,
+        pool_limit: Optional[int] = None,
         mip_gap: Optional[float] = None,
         int_tol: Optional[float] = None,
         primal_tol: Optional[float] = None,
@@ -104,6 +157,21 @@ class _Model:
         objective_cutoff: Optional[float] = None,
         warm_start: Optional[Basis] = None,
     ) -> SolveResult: ...
+    def solve_exact(
+        self,
+        *,
+        time_limit: Optional[float] = None,
+        iteration_limit: Optional[int] = None,
+        threads: Optional[int] = None,
+    ) -> ExactResult: ...
+    def sensitivity(self, result: SolveResult) -> Sensitivity: ...
+    def write_certificate(
+        self,
+        path: Optional[str] = None,
+        *,
+        time_limit: Optional[float] = None,
+        threads: Optional[int] = None,
+    ) -> tuple[SolveResult, Optional[str]]: ...
     def compute_iis(
         self,
         *,

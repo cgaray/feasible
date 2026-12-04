@@ -15,12 +15,14 @@
 mod ipm;
 mod ldl;
 mod miqp;
+pub(crate) mod qcp;
 
 use std::time::Duration;
 
 use crate::time::Instant;
 
 use self::ipm::{QpData, QpStatus};
+use crate::lp::certify::verify_problem_farkas;
 use crate::problem::{Problem, Sense};
 use crate::solution::{Error, Interrupt, Options, Outcome, Solution, Stats};
 
@@ -154,6 +156,12 @@ enum ElimKind {
 pub(crate) type MipSolver<'a> = &'a dyn Fn(&Problem, &Options) -> Result<Outcome, Error>;
 
 /// Solve a continuous convex QP or mixed-integer convex QP (MIQP).
+/// Check whether the `n x n` symmetric matrix with upper-triangular entries `q`
+/// (`i <= j`) is positive semidefinite within numerical tolerance.
+pub(crate) fn is_psd_matrix(n: usize, q: &[(usize, usize, f64)]) -> bool {
+    ldl::is_psd(n, q, 1.0)
+}
+
 pub(crate) fn solve_qp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'_>) -> Result<Outcome, Error> {
     if prob.has_integers() && !opts.relax_integrality {
         return miqp::solve_miqp(prob, opts, mip_solver);
@@ -563,7 +571,10 @@ pub(crate) fn solve_qp_bounds(
             let reduced_costs: Vec<f64> = rc_min.into_iter().map(|v| sign * v).collect();
             let objective = prob.eval_objective(&x);
             let activities = prob.eval_activities(&x);
+            let safe_min = crate::lp::certify::safe_qp_dual_bound_min(prob, &x, &duals, init_lb, init_ub);
+            let certified = safe_min.is_finite().then_some(sign * safe_min);
             let stats = Stats { iterations: res.iterations, nodes: 0, solve_time: start.elapsed(), best_bound: objective };
+            let pool = vec![(objective, x.clone())];
             Ok(Outcome::Optimal(Solution {
                 objective,
                 x,
@@ -571,11 +582,26 @@ pub(crate) fn solve_qp_bounds(
                 duals: Some(duals),
                 reduced_costs: Some(reduced_costs),
                 basis: None,
-                certified: None,
+                certified,
                 stats,
+                pool,
             }))
         }
-        QpStatus::Infeasible => Ok(Outcome::Infeasible),
+        QpStatus::Infeasible => {
+            let mut y_orig = vec![0.0; m_orig];
+            for i in 0..m_orig {
+                let ri = row_map[i];
+                if ri != NONE {
+                    y_orig[i] = dr[ri] * res.y[ri];
+                }
+            }
+            if verify_problem_farkas(prob, &var_lb, &var_ub, &y_orig) {
+                Ok(Outcome::Infeasible)
+            } else {
+                let rem = time_limit.map(|t| t.saturating_sub(start.elapsed()));
+                classify_nonoptimal_qp(prob, &var_lb, &var_ub, sign, rem, interrupt, threads, false)
+            }
+        }
         QpStatus::Unbounded | QpStatus::Numerical => {
             let rem = time_limit.map(|t| t.saturating_sub(start.elapsed()));
             classify_nonoptimal_qp(prob, &var_lb, &var_ub, sign, rem, interrupt, threads, res.status == QpStatus::Unbounded)

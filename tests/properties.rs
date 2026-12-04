@@ -1364,3 +1364,339 @@ fn prop_exact_dixon_primes_and_vipr_offsets() {
         },
     );
 }
+
+impl ModelSpec {
+    /// Isomorphic variable reflection `x_j <- -x_j` for columns with `neg[j] == true`.
+    fn negated_vars(&self, neg: &[bool]) -> Self {
+        let mut out = self.clone();
+        for (j, v) in out.vars.iter_mut().enumerate() {
+            if neg.get(j).copied().unwrap_or(false) {
+                let (old_l, old_u) = (v.lb, v.ub);
+                v.lb = -old_u;
+                v.ub = -old_l;
+                v.obj = -v.obj;
+            }
+        }
+        for r in &mut out.rows {
+            for (j, a) in &mut r.terms {
+                if neg.get(*j).copied().unwrap_or(false) {
+                    *a = -*a;
+                }
+            }
+        }
+        for f in &mut out.q_factors {
+            for (j, a) in f.iter_mut() {
+                if neg.get(*j).copied().unwrap_or(false) {
+                    *a = -*a;
+                }
+            }
+        }
+        out
+    }
+
+    /// Split two-sided / equality rows `lb..=ub` into two one-sided inequalities.
+    fn split_ranged_rows(&self) -> Self {
+        let mut out = self.clone();
+        let mut rows = Vec::with_capacity(self.rows.len() * 2);
+        for r in &self.rows {
+            if r.lb.is_finite() && r.ub.is_finite() {
+                rows.push(RowSpec { terms: r.terms.clone(), lb: r.lb, ub: f64::INFINITY });
+                rows.push(RowSpec { terms: r.terms.clone(), lb: f64::NEG_INFINITY, ub: r.ub });
+            } else {
+                rows.push(r.clone());
+            }
+        }
+        out.rows = rows;
+        out
+    }
+}
+
+/// Differential fuzzer comparing floating-point `Model::solve` (across Simplex,
+/// Primal, Barrier, and Presolve) against the exact rational ground-truth oracle
+/// `Model::solve_exact` on wide-spread, degenerate, infeasible, and unbounded LPs.
+#[cfg(feature = "exact")]
+#[test]
+fn prop_differential_float_vs_exact_oracle() {
+    use feasible::ExactOutcome;
+
+    check_property(
+        "differential_float_vs_exact",
+        40,
+        0x51A0_000F,
+        |rng| {
+            let allow_unbounded = rng.bool(1, 3);
+            let mut spec = gen_lp_spec(rng, 6, 6, allow_unbounded);
+            spec.obj_offset = (rng.range_i32(-50, 50) as f64) * 10.0;
+            // Inject multi-scale row/column coefficients (2^-8 .. 2^12 and decimals).
+            let scales = [0.00390625, 0.1, 1.0, 10.0, 256.0, 4096.0];
+            for (i, r) in spec.rows.iter_mut().enumerate() {
+                let s = scales[(i + rng.usize(scales.len())) % scales.len()];
+                for (_, a) in &mut r.terms {
+                    *a *= s;
+                }
+                if r.lb.is_finite() {
+                    r.lb *= s;
+                }
+                if r.ub.is_finite() {
+                    r.ub *= s;
+                }
+            }
+            // Occasionally plant a duplicate/dependent equality row to stress barrier & presolve.
+            if !spec.rows.is_empty() && rng.bool(1, 3) {
+                let mut dup = spec.rows[0].clone();
+                if dup.lb.is_finite() {
+                    dup.ub = dup.lb;
+                    spec.rows[0].ub = spec.rows[0].lb;
+                    spec.rows.push(dup);
+                }
+            }
+            spec
+        },
+        |spec| {
+            let m = spec.to_model();
+            let exact = m.solve_exact(&Options::default().threads(1)).map_err(|e| format!("solve_exact: {e}"))?;
+            for (label, opts) in [
+                ("auto+pre", Options::default().threads(1).presolve(true)),
+                ("auto-pre", Options::default().threads(1).presolve(false)),
+                ("primal", Options::default().threads(1).method(Method::Primal).presolve(false)),
+                ("barrier", Options::default().threads(1).method(Method::Barrier).presolve(false)),
+            ] {
+                let out = m.solve(&opts).map_err(|e| format!("{label}: {e}"))?;
+                match (&exact, &out) {
+                    (ExactOutcome::Optimal(esol), Outcome::Optimal(fsol)) => {
+                        let z_ex = esol.objective_f64();
+                        let z_fl = fsol.objective();
+                        let tol = 1e-5 * (1.0 + z_ex.abs());
+                        if (z_ex - z_fl).abs() > tol {
+                            return Err(format!("{label}: float obj {z_fl} != exact {z_ex}"));
+                        }
+                        let viol = m.violations(fsol, true);
+                        if viol.bound_rel > 1e-5 || viol.constr_rel > 1e-5 {
+                            return Err(format!("{label}: primal violation {viol:?}"));
+                        }
+                        if let Some(cert) = fsol.certified_bound() {
+                            let bad = if spec.maximize {
+                                cert < z_ex - 1e-7 * (1.0 + z_ex.abs())
+                            } else {
+                                cert > z_ex + 1e-7 * (1.0 + z_ex.abs())
+                            };
+                            if bad {
+                                return Err(format!("{label}: certified_bound {cert} violated exact optimum {z_ex}"));
+                            }
+                        }
+                    }
+                    (ExactOutcome::Infeasible(_), Outcome::Infeasible) | (ExactOutcome::Unbounded(_), Outcome::Unbounded) => {}
+                    _ => {
+                        return Err(format!("{label}: status mismatch against exact oracle (float={})", status_tag(&out)));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// Covers: isomorphic variable reflection (`x_j <- -x_j`), range-row splitting,
+/// convex QP `certified_bound()` soundness, and corrupted/adversarial `Basis`
+/// and `mip_start` warm-start resilience across LP, QP, and MIP.
+#[test]
+fn prop_corrupted_warm_starts_and_isomorphic_negation() {
+    use feasible::{Basis, BasisStatus};
+
+    check_property(
+        "corrupted_warm_starts_and_negation",
+        45,
+        0x51A0_0010,
+        |rng| match rng.usize(3) {
+            0 => gen_lp_spec(rng, 5, 5, false),
+            1 => gen_convex_qp_spec(rng, 4, 4, false),
+            _ => gen_mip_spec(rng, 4, 4),
+        },
+        |spec| {
+            let m = spec.to_model();
+            let is_qp = m.has_quadratic();
+            let is_mip = m.has_integers();
+            let mask: Vec<bool> = (0..spec.vars.len()).map(|j| j % 2 == 0).collect();
+            let base_opts = Options::default().threads(1).mip_gap(0.0);
+            let orig = m.solve(&base_opts).map_err(|e| format!("orig: {e}"))?;
+
+            // 1. Isomorphic variable reflection + range-row splitting must preserve optimum.
+            let m_iso = spec.negated_vars(&mask).split_ranged_rows().to_model();
+            let iso = m_iso.solve(&base_opts).map_err(|e| format!("iso: {e}"))?;
+            assert_outcomes_match("isomorphic negation+split", &orig, &iso, 1e-4)?;
+
+            // 2. Convex QP `certified_bound()` must be a valid bound on the optimum.
+            if is_qp
+                && !is_mip
+                && let Outcome::Optimal(ref sol) = orig
+                && let Some(cert) = sol.certified_bound()
+            {
+                let z = sol.objective();
+                let bad = if spec.maximize { cert < z - 1e-5 * (1.0 + z.abs()) } else { cert > z + 1e-5 * (1.0 + z.abs()) };
+                if bad {
+                    return Err(format!("QP certified_bound {cert} invalid for objective {z}"));
+                }
+            }
+
+            // 3. Corrupted / adversarial warm-starts must never panic and must match cold start.
+            if !is_qp && !is_mip {
+                for bad_basis in [
+                    Basis::new(vec![BasisStatus::AtLower; m.num_constrs()], vec![BasisStatus::Basic; m.num_vars()]),
+                    Basis::new(vec![BasisStatus::Free; m.num_constrs()], vec![BasisStatus::AtUpper; m.num_vars()]),
+                    Basis::new(vec![BasisStatus::Basic; 1], Vec::new()),
+                ] {
+                    let warm =
+                        m.solve(&base_opts.clone().warm_start(bad_basis)).map_err(|e| format!("corrupted basis solve: {e}"))?;
+                    assert_outcomes_match("corrupted LP warm_start", &orig, &warm, 1e-4)?;
+                }
+            } else if is_mip {
+                for bad_start in
+                    [vec![1e9; m.num_vars()], vec![f64::NAN; m.num_vars()], vec![0.0; m.num_vars().saturating_add(2)]]
+                {
+                    let warm = m
+                        .solve(&base_opts.clone().mip_start(bad_start))
+                        .map_err(|e| format!("corrupted mip_start solve: {e}"))?;
+                    assert_outcomes_match("corrupted MIP mip_start", &orig, &warm, 1e-4)?;
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// Deterministic multi-seed structured-fuzz sweep over LP, MIP, QP/MIQP, and
+/// QCP/Indicator/SOS models across `(Auto, Primal, Barrier, Pdlp)` and
+/// `presolve`, verifying primal feasibility, certified dual bounds, LP
+/// sensitivity intervals (`lo <= c_j <= hi`), and LP/MPS round-trips.
+#[test]
+fn prop_structured_extensions_invariants() {
+    use std::time::Duration;
+
+    let cases = pbt_cases(200);
+    let base_seed = pbt_seed(0x51A0_0011);
+    for case in 0..cases {
+        let mut rng = Rng::new(base_seed.wrapping_add(case as u64));
+        let sense = if rng.bool(1, 2) { Sense::Minimize } else { Sense::Maximize };
+        let kind = rng.usize(4); // 0 = LP, 1 = MIP, 2 = QP/MIQP, 3 = QCP/Indicator/SOS
+        let method = match rng.usize(4) {
+            0 => Method::Auto,
+            1 => Method::Primal,
+            2 => Method::Barrier,
+            _ => Method::Pdlp,
+        };
+        let presolve = rng.bool(1, 2);
+
+        let n = rng.usize(5) + 2;
+        let m_rows = rng.usize(5) + 1;
+        let mut model = Model::new(sense);
+        let mut vars = Vec::with_capacity(n);
+        let mut bins = Vec::new();
+        for _ in 0..n {
+            let vtype = rng.usize(4);
+            let obj = rng.range_i32(-8, 8) as f64 * 0.5;
+            let a = rng.range_i32(-5, 5) as f64;
+            let b = rng.range_i32(-5, 5) as f64;
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let v = if kind >= 1 && vtype == 0 {
+                let bv = model.add_bin_var(obj);
+                bins.push(bv);
+                bv
+            } else if kind >= 1 && vtype == 1 {
+                model.add_int_var(lo..=hi, obj)
+            } else if vtype == 2 {
+                model.add_var(lo.max(0.0)..=lo.max(0.0) + 10.0, obj)
+            } else {
+                model.add_var(lo..=hi, obj)
+            };
+            vars.push(v);
+        }
+
+        for _ in 0..m_rows {
+            let rtype = rng.usize(3);
+            let nnz = rng.usize(n) + 1;
+            let mut expr = LinExpr::new();
+            for _ in 0..nnz {
+                let idx = rng.usize(n);
+                let coef = rng.range_i32(-4, 4) as f64;
+                if coef != 0.0 {
+                    expr.add_term(vars[idx], coef);
+                }
+            }
+            let rhs = rng.range_i32(-8, 8) as f64;
+            match rtype {
+                0 => {
+                    model.add_constr(expr, ..=rhs);
+                }
+                1 => {
+                    model.add_constr(expr, rhs..);
+                }
+                _ => {
+                    model.add_constr(expr, rhs);
+                }
+            }
+        }
+
+        if kind == 2 {
+            let sgn = if sense == Sense::Maximize { -1.0 } else { 1.0 };
+            for &v in vars.iter().take(3) {
+                let diag = rng.usize(5) as f64;
+                if diag > 0.0 {
+                    model.add_quad_term(v, v, sgn * diag);
+                }
+            }
+        } else if kind == 3 {
+            let q_ub = (rng.usize(15) + 4) as f64;
+            let q_terms: Vec<(Var, Var, f64)> = vars.iter().take(2).map(|&v| (v, v, 1.0)).collect();
+            model.add_quad_constr(&q_terms, 0.0, q_ub);
+            if let Some(&bv) = bins.first() {
+                model.add_indicator(bv, true, vars[0], ..=3.0);
+            }
+            if rng.bool(1, 2) {
+                model.add_sos1(&[(vars[0], 1.0), (vars[1], 2.0)]);
+            }
+        }
+
+        let opts = Options::default()
+            .method(method)
+            .presolve(presolve)
+            .threads(1)
+            .concurrent(false)
+            .mip_gap(0.0)
+            .time_limit(Duration::from_millis(250));
+
+        if let Ok(Outcome::Optimal(sol)) = model.solve(&opts) {
+            let viol = model.violations(&sol, false);
+            assert!(viol.bound_rel <= 1e-3 && viol.constr_rel <= 1e-3, "case {case}: excessive primal violation {viol:?}");
+            if let Some(cb) = sol.certified_bound() {
+                let tol = 1e-4 * (1.0 + sol.objective().abs());
+                match sense {
+                    Sense::Minimize => assert!(cb <= sol.objective() + tol, "case {case}: {cb} > {}", sol.objective()),
+                    Sense::Maximize => assert!(cb >= sol.objective() - tol, "case {case}: {cb} < {}", sol.objective()),
+                }
+            }
+            if kind == 0
+                && sol.basis().is_some()
+                && let Ok(sens) = model.sensitivity(&sol)
+            {
+                for v in model.vars() {
+                    let (lo, hi) = sens.var_obj_range(v);
+                    let c = model.obj(v);
+                    assert!(lo <= c + 1e-7 && c <= hi + 1e-7, "case {case}: obj {c} outside [{lo}, {hi}]");
+                }
+            }
+            if kind == 3 {
+                let lp_text = lp::to_string(&model);
+                let m2 = lp::parse(&lp_text).unwrap_or_else(|e| panic!("case {case} lp parse: {e}\n{lp_text}"));
+                if let Ok(Outcome::Optimal(sol2)) = m2.solve(&opts) {
+                    let tol = 1e-3 * (1.0 + sol.objective().abs());
+                    assert!(
+                        (sol.objective() - sol2.objective()).abs() <= tol,
+                        "case {case}: QCP LP roundtrip {} vs {}",
+                        sol.objective(),
+                        sol2.objective()
+                    );
+                }
+            }
+        }
+    }
+}

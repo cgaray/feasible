@@ -151,8 +151,8 @@ impl Model {
     /// `opts.node_limit` the proof's nodes, and `opts.interrupt` stops it;
     /// a proof that stops early returns an error and writes nothing.
     pub fn write_certificate(&self, opts: &Options, mut out: impl Write) -> Result<(Outcome, CertificateStats), Error> {
-        if self.prob.has_quadratic() {
-            return Err(Error::Unsupported("certificates do not support quadratic objectives".into()));
+        if self.prob.has_quadratic() || self.prob.has_extensions() {
+            return Err(Error::Unsupported("certificates do not support quadratic, indicator, or SOS constraints".into()));
         }
         let started = crate::time::Instant::now();
         let outcome = self.solve(opts)?;
@@ -550,6 +550,7 @@ impl<'a> Certifier<'a> {
         let target = super::to_f64(&target_q);
         self.target_q = Some(target_q.clone());
         self.propagate_bounds();
+        self.probe_binaries()?;
         self.tighten_rows()?;
         self.root_cuts(CUT_ROUNDS, Some(target))?;
         let lbs: Vec<f64> = self.data.lb[self.data.m..].to_vec();
@@ -609,6 +610,7 @@ impl<'a> Certifier<'a> {
         self.cost_q.fill(Q::zero());
         self.invalidate();
         self.propagate_bounds();
+        self.probe_binaries()?;
         self.tighten_rows()?;
         self.root_cuts(CUT_ROUNDS, None)?;
         let lbs: Vec<f64> = self.data.lb[self.data.m..].to_vec();

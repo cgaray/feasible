@@ -6,7 +6,7 @@
 mod mcp;
 mod report;
 
-use report::{json_num, outcome_status, unique_var_names};
+use report::{json_num, outcome_status, unique_constr_names, unique_var_names};
 use serde_json::{Map, Value, json};
 
 use std::io::{IsTerminal, Read, Write};
@@ -27,6 +27,7 @@ USAGE:
     feasible iis FILE                   explain an infeasible model: a minimal set
                                         of constraints and bounds that conflict
     feasible convert IN OUT             convert between MPS and LP files
+    feasible verify CERT.vipr           verify a VIPR 1.0 certificate in exact arithmetic
     feasible mcp                        run an MCP (Model Context Protocol) server over stdio
     feasible completions SHELL          print shell completions (bash, zsh, fish)
 
@@ -39,6 +40,7 @@ SOLVE OPTIONS:
     -j, --threads N         threads to use (default: all cores; 1 = fully serial)
         --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)
         --node-limit N      stop the MIP search after N nodes
+        --pool-limit N      collect up to N distinct feasible MIP solutions
     -o, --output FILE       write the solution to FILE (`name value` lines)
         --start FILE        start a MIP from the solution in FILE (`name value`
                             lines, as written by --output; others are 0)
@@ -51,13 +53,14 @@ SOLVE OPTIONS:
         --no-presolve       do not simplify the model before solving
         --no-concurrent     do not race LP methods in parallel
         --no-symmetry       do not detect and exploit MIP symmetry
-        --exact             solve an LP exactly in rational arithmetic
+        --exact             solve an LP or MIP exactly in rational arithmetic
                             (binaries built with the `exact` feature)
         --certificate FILE  write a VIPR proof of the result (optimal or
-                            infeasible) that tools/vipr_check.py verifies
+                            infeasible) that `feasible verify` checks
                             (binaries built with the `exact` feature)
         --fixed-mps         read FILE as fixed-format MPS
         --print-solution    print the non-zero variable values
+        --sensitivity       print LP objective and RHS stability intervals
         --check             print constraint and bound violations of the solution
         --verbose           print the solver's internal log to stderr
     -h, --help              print this help
@@ -113,6 +116,7 @@ fn run() -> Result<ExitCode, CliError> {
         Some("info") => return info(&args[1..]),
         Some("convert") => return convert(&args[1..]),
         Some("iis") => return iis(&args[1..]),
+        Some("verify") => return verify_cmd(&args[1..]),
         Some("mcp") => {
             if args[1..].iter().any(|a| a == "-h" || a == "--help") {
                 print!("{HELP}");
@@ -134,6 +138,7 @@ fn run() -> Result<ExitCode, CliError> {
     let mut opts = Options::default();
     let mut fixed = false;
     let mut print_solution = false;
+    let mut sensitivity = false;
     let mut check = false;
     let mut exact = false;
     let mut quiet = false;
@@ -166,6 +171,13 @@ fn run() -> Result<ExitCode, CliError> {
                 opts.mip_gap = gap;
             }
             "--node-limit" => opts.node_limit = Some(value(&mut it, a)?),
+            "--pool-limit" => {
+                let k: usize = value(&mut it, a)?;
+                if k == 0 {
+                    return Err(CliError::Args("--pool-limit must be at least 1".into()));
+                }
+                opts.pool_limit = k;
+            }
             "--relax" => opts.relax_integrality = true,
             "--barrier" => {
                 opts.method = Method::Barrier;
@@ -206,6 +218,7 @@ fn run() -> Result<ExitCode, CliError> {
             "--fixed-mps" => fixed = true,
             "--verbose" => opts.verbose = true,
             "--print-solution" => print_solution = true,
+            "--sensitivity" => sensitivity = true,
             "--check" => check = true,
             "--exact" => exact = true,
             f if f == "-" || !f.starts_with('-') => {
@@ -293,6 +306,24 @@ fn run() -> Result<ExitCode, CliError> {
             return Ok(ExitCode::from(1));
         }
     };
+    let sens = if sensitivity {
+        match outcome.solution() {
+            Some(sol) => match model.sensitivity(sol) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    match format {
+                        Format::Human => eprintln!("{} {e}", err.red("sensitivity error:")),
+                        Format::Kv => println!("status: error\nmessage: {e}"),
+                        Format::Json => println!("{}", json!({ "status": "error", "message": e.to_string() })),
+                    }
+                    return Ok(ExitCode::from(1));
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
     let status = outcome_status(&outcome);
     match format {
         Format::Kv => {
@@ -301,16 +332,33 @@ fn run() -> Result<ExitCode, CliError> {
                 println!("objective: {:.12e}", sol.objective());
                 println!("iterations: {}", sol.stats().iterations);
                 println!("nodes: {}", sol.stats().nodes);
+                if opts.pool_limit > 1 {
+                    println!("pool_count: {}", sol.pool().len());
+                }
             }
             println!("time: {solve_time:.6}");
             println!("parse_time: {parse_time:.6}");
         }
-        Format::Json => {
-            print_json(&model, &outcome, status, solve_time, parse_time, opts.relax_integrality, check, print_solution)
+        Format::Json => print_json(
+            &model,
+            &outcome,
+            status,
+            solve_time,
+            parse_time,
+            opts.relax_integrality,
+            opts.pool_limit > 1,
+            sens.as_ref(),
+            check,
+            print_solution,
+        ),
+        Format::Human => {
+            print_human(&outcome, status, solve_time, model.has_quadratic() || model.num_quad_constrs() > 0, opts.pool_limit > 1)
         }
-        Format::Human => print_human(&outcome, status, solve_time, model.has_quadratic()),
     }
     if format != Format::Json {
+        if let Some(s) = &sens {
+            report_sensitivity(&model, s);
+        }
         if check && let Some(sol) = outcome.solution() {
             report_violations(&model, sol, opts.relax_integrality);
         }
@@ -508,6 +556,9 @@ struct ModelSummary {
     cols: usize,
     nnz: usize,
     qnnz: usize,
+    qconstrs: usize,
+    indicators: usize,
+    sos: usize,
     ints: usize,
     bins: usize,
 }
@@ -523,14 +574,27 @@ impl ModelSummary {
             })
             .count();
         let qnnz = m.hessian_entries().count();
-        ModelSummary { rows: m.num_constrs(), cols: m.num_vars(), nnz: m.num_nonzeros(), qnnz, ints, bins }
+        ModelSummary {
+            rows: m.num_constrs(),
+            cols: m.num_vars(),
+            nnz: m.num_nonzeros(),
+            qnnz,
+            qconstrs: m.num_quad_constrs(),
+            indicators: m.num_indicators(),
+            sos: m.num_sos(),
+            ints,
+            bins,
+        }
     }
     fn line(&self, s: &Style) -> String {
-        let kind = match (self.ints > 0, self.qnnz > 0) {
-            (true, true) => "MIQP",
-            (true, false) => "MIP",
-            (false, true) => "QP",
-            (false, false) => "LP",
+        let has_int = self.ints > 0 || self.indicators > 0 || self.sos > 0;
+        let kind = match (has_int, self.qnnz > 0, self.qconstrs > 0) {
+            (true, _, true) => "MIQCP",
+            (false, _, true) => "QCP",
+            (true, true, false) => "MIQP",
+            (true, false, false) => "MIP",
+            (false, true, false) => "QP",
+            (false, false, false) => "LP",
         };
         let ints = if self.ints > 0 {
             let general = self.ints - self.bins;
@@ -542,9 +606,21 @@ impl ModelSummary {
         } else {
             String::new()
         };
-        let quad = if self.qnnz > 0 { format!(" · {} quadratic", group(self.qnnz as u64)) } else { String::new() };
+        let mut extra = String::new();
+        if self.qnnz > 0 {
+            extra.push_str(&format!(" · {} quadratic", group(self.qnnz as u64)));
+        }
+        if self.qconstrs > 0 {
+            extra.push_str(&format!(" · {} quad constrs", group(self.qconstrs as u64)));
+        }
+        if self.indicators > 0 {
+            extra.push_str(&format!(" · {} indicators", group(self.indicators as u64)));
+        }
+        if self.sos > 0 {
+            extra.push_str(&format!(" · {} sos", group(self.sos as u64)));
+        }
         format!(
-            "{}  {} rows · {} columns{ints} · {} non-zeros{quad}",
+            "{}  {} rows · {} columns{ints} · {} non-zeros{extra}",
             s.bold(kind),
             group(self.rows as u64),
             group(self.cols as u64),
@@ -628,7 +704,7 @@ impl Table {
     }
 }
 
-fn print_human(outcome: &Outcome, status: &str, solve_time: f64, is_qp: bool) {
+fn print_human(outcome: &Outcome, status: &str, solve_time: f64, is_qp: bool, show_pool: bool) {
     let s = Style::stdout();
     let (icon, label) = match outcome {
         Outcome::Optimal(_) => (s.green("✓"), s.green("optimal")),
@@ -648,6 +724,9 @@ fn print_human(outcome: &Outcome, status: &str, solve_time: f64, is_qp: bool) {
             }
             let it_label = if is_qp { "iterations" } else { "simplex iterations" };
             facts.push(format!("{} {it_label}", group(st.iterations)));
+            if show_pool && sol.pool().len() > 1 {
+                facts.push(format!("{} pool solutions", group(sol.pool().len() as u64)));
+            }
             if !matches!(outcome, Outcome::Optimal(_)) && st.best_bound.is_finite() {
                 let z = sol.objective();
                 let gap = (z - st.best_bound).abs() / z.abs().max(st.best_bound.abs()).max(1e-10);
@@ -675,6 +754,8 @@ fn print_json(
     solve_time: f64,
     parse_time: f64,
     relax: bool,
+    show_pool: bool,
+    sens: Option<&feasible::Sensitivity>,
     check: bool,
     print_solution: bool,
 ) {
@@ -686,6 +767,7 @@ fn print_json(
         out.insert("bound".into(), json_num(st.best_bound));
         out.insert("iterations".into(), json!(st.iterations));
         out.insert("nodes".into(), json!(st.nodes));
+        let vnames = (print_solution || show_pool || sens.is_some()).then(|| unique_var_names(model));
         if check {
             let c = model.violations(sol, relax);
             let mut cf = Map::new();
@@ -699,8 +781,43 @@ fn print_json(
             }
             out.insert("check".into(), Value::Object(cf));
         }
+        if let Some(s) = sens {
+            let vnames = vnames.as_ref().unwrap();
+            let cnames = unique_constr_names(model);
+            let mut obj_map = Map::new();
+            for (j, &(lo, hi)) in s.obj_range.iter().enumerate() {
+                obj_map.insert(vnames[j].clone(), json!([json_num(lo), json_num(hi)]));
+            }
+            let mut rhs_map = Map::new();
+            for (i, &(lo, hi)) in s.constr_range.iter().enumerate() {
+                rhs_map.insert(cnames[i].clone(), json!([json_num(lo), json_num(hi)]));
+            }
+            out.insert("sensitivity".into(), json!({ "obj_range": obj_map, "constr_range": rhs_map }));
+        }
+        if show_pool {
+            let vnames = vnames.as_ref().unwrap();
+            let pool_json: Vec<Value> = sol
+                .pool()
+                .iter()
+                .map(|(obj, vals)| {
+                    let mut entry = Map::new();
+                    entry.insert("objective".into(), json_num(*obj));
+                    if print_solution {
+                        let mut sm = Map::new();
+                        for (j, &xv) in vals.iter().enumerate() {
+                            if xv != 0.0 {
+                                sm.insert(vnames[j].clone(), json_num(xv));
+                            }
+                        }
+                        entry.insert("solution".into(), Value::Object(sm));
+                    }
+                    Value::Object(entry)
+                })
+                .collect();
+            out.insert("pool".into(), Value::Array(pool_json));
+        }
         if print_solution {
-            let vnames = unique_var_names(model);
+            let vnames = vnames.as_ref().unwrap();
             let mut sol_map = Map::new();
             for v in model.vars() {
                 if sol[v] != 0.0 {
@@ -938,7 +1055,7 @@ fn solve_certified(model: &Model, opts: &Options, path: &str) -> Result<Outcome,
     };
     std::fs::rename(&partial, path)?;
     eprintln!(
-        "certificate: {path} ({} derivations, {} nodes, {} exact LPs); check with `python3 tools/vipr_check.py {path}`",
+        "certificate: {path} ({} derivations, {} nodes, {} exact LPs); check with `feasible verify {path}`",
         stats.derivations, stats.nodes, stats.exact_lps
     );
     Ok(outcome)
@@ -1119,6 +1236,77 @@ fn solve_exact(
 ) -> Result<ExitCode, CliError> {
     eprintln!("--exact needs the `exact` feature (cargo run --features exact --bin feasible)");
     Ok(ExitCode::from(2))
+}
+
+#[cfg(feature = "exact")]
+fn verify_cmd(args: &[String]) -> Result<ExitCode, CliError> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{HELP}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let [file] = args else { return Err(CliError::Args("usage: feasible verify CERT.vipr".into())) };
+    let s = Style::stdout();
+    let res = if file == "-" {
+        let stdin = std::io::stdin();
+        feasible::verify_vipr(stdin.lock())
+    } else {
+        let f = std::fs::File::open(file).map_err(|e| CliError::Runtime(format!("{file}: {e}")))?;
+        feasible::verify_vipr(std::io::BufReader::new(f))
+    };
+    match res {
+        Ok(sum) => {
+            match sum.claim {
+                feasible::ViprClaim::Infeasible => {
+                    println!("{} VALID: infeasible ({} derivations)", s.green("✓"), sum.derivations);
+                }
+                feasible::ViprClaim::Range { lower, upper } => {
+                    let lo = lower.map_or_else(|| "-inf".to_string(), |v| v.to_string());
+                    let hi = upper.map_or_else(|| "+inf".to_string(), |v| v.to_string());
+                    let best = sum.best_objective.map_or_else(|| "none".to_string(), |v| v.to_string());
+                    println!(
+                        "{} VALID: objective in [{lo}, {hi}], best solution {best} ({} derivations)",
+                        s.green("✓"),
+                        sum.derivations
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            println!("{} INVALID: {e}", s.red("✗"));
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+#[cfg(not(feature = "exact"))]
+fn verify_cmd(args: &[String]) -> Result<ExitCode, CliError> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{HELP}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    eprintln!("`feasible verify` needs the `exact` feature (cargo run --features exact --bin feasible -- verify CERT.vipr)");
+    Ok(ExitCode::from(2))
+}
+
+fn report_sensitivity(model: &feasible::Model, sens: &feasible::Sensitivity) {
+    let vnames = unique_var_names(model);
+    let cnames = unique_constr_names(model);
+    let fmt_bound = |v: f64| {
+        if v == f64::NEG_INFINITY {
+            "-inf".into()
+        } else if v == f64::INFINITY {
+            "+inf".into()
+        } else {
+            sig_num(v, 9)
+        }
+    };
+    for (j, &(lo, hi)) in sens.obj_range.iter().enumerate() {
+        println!("sens_obj {}: [{}, {}]", vnames[j], fmt_bound(lo), fmt_bound(hi));
+    }
+    for (i, &(lo, hi)) in sens.constr_range.iter().enumerate() {
+        println!("sens_rhs {}: [{}, {}]", cnames[i], fmt_bound(lo), fmt_bound(hi));
+    }
 }
 
 /// Print the largest bound, integrality, constraint, and dual violations on the unscaled model.

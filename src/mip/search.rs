@@ -12,6 +12,7 @@ use super::pool::{
 };
 use super::propagate::Reason;
 use super::{MAX_RESTARTS, SB_CANDIDATES, SB_LOOKAHEAD, SB_WORK_OFFSET, SB_WORK_QUOT, Worker};
+use crate::lp::certify::safe_dual_bound_lpdata;
 use crate::lp::{Engine, LpData, LpResult, LpStatus, LuFactor};
 use crate::solution::{BasisStatus as St, Branching, Error, Limit, NodeSelection, Outcome, TreeSplit};
 
@@ -121,6 +122,15 @@ impl<'a> Worker<'a> {
         best_gub
     }
 
+    /// Outward-rounded Neumaier-Shcherbina safe LP lower bound for `r` on
+    /// `[lb, ub]` when finite, guarding node pruning and strong-branching
+    /// fixings against floating-point dual drift on big-M / ill-scaled MIPs.
+    pub(super) fn safe_lp_bound(&self, r: &LpResult, lb: &[f64], ub: &[f64]) -> f64 {
+        let cm = self.cur.m;
+        let (safe_z, _) = safe_dual_bound_lpdata(&self.cur, &r.d[..cm], lb, ub, false);
+        if safe_z.is_finite() { safe_z.min(r.obj) } else { r.obj }
+    }
+
     /// The node's LP proved that its subtree is empty: count a cutoff for
     /// the branching that created it.
     pub(super) fn record_cutoff(&self, node: &Node) {
@@ -225,7 +235,7 @@ impl<'a> Worker<'a> {
         let node_lp_iters = (lp_total as u64).saturating_sub(self.root_iterations);
         let avg = node_lp_iters / nodes;
         let sb_iters = if self.zero_obj { (2 * avg).clamp(15, 50) } else { (2 * avg).clamp(15, 200) };
-        let cutoff_val = self.z_inc() - self.prune_tol();
+        let cutoff_val = self.z_prune() - self.prune_tol();
         let orb_keys = self.sym.filter(|s| s.has_dynamic() && !self.free_worker()).map(|s| s.dyn_orbit_keys(branch_path));
         let mut seen_orbits: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
         let mut cur_path: Vec<(usize, u8)> = branch_path.to_vec();
@@ -321,15 +331,18 @@ impl<'a> Worker<'a> {
                 let dual_bound_ok = r.as_ref().is_ok_and(|r| {
                     r.status == LpStatus::Optimal || (r.status == LpStatus::IterationLimit && self.eng.is_dual_feasible())
                 });
-                let is_obj_cutoff = r.as_ref().is_ok_and(|r| {
-                    if r.status == LpStatus::Cutoff {
-                        return true;
+                let sb_safe_obj = r.as_ref().ok().map(|r| {
+                    if r.status == LpStatus::Cutoff || (dual_bound_ok && self.round_bound(r.obj) >= cutoff_val) {
+                        self.safe_lp_bound(r, &plb, &pub_)
+                    } else {
+                        r.obj
                     }
-                    if !dual_bound_ok {
+                });
+                let is_obj_cutoff = r.as_ref().ok().zip(sb_safe_obj).is_some_and(|(r, sz)| {
+                    if !(r.status == LpStatus::Cutoff || dual_bound_ok) || !sz.is_finite() {
                         return false;
                     }
-                    let rz = self.round_bound(r.obj);
-                    rz >= cutoff_val
+                    self.round_bound(sz) >= cutoff_val
                 });
                 if let Ok(r) = &r {
                     self.sh.sb_iters.fetch_add(r.iterations, AO::Relaxed);
@@ -355,12 +368,13 @@ impl<'a> Worker<'a> {
                     lb_gains[k] = 0.0;
                     continue;
                 };
+                let sb_obj = sb_safe_obj.unwrap_or(r.obj);
                 let pruned = r.status == LpStatus::Infeasible || is_obj_cutoff;
-                gains[k] = if pruned { f64::INFINITY } else { (r.obj - z).max(0.0) };
+                gains[k] = if pruned { f64::INFINITY } else { (sb_obj - z).max(0.0) };
                 lb_gains[k] = if pruned {
                     f64::INFINITY
-                } else if dual_bound_ok {
-                    (r.obj - z).max(0.0)
+                } else if dual_bound_ok && sb_obj.is_finite() {
+                    (sb_obj - z).max(0.0)
                 } else {
                     0.0
                 };
@@ -639,6 +653,12 @@ impl<'a> Worker<'a> {
             cands.sort_by(|a, b| b.0.total_cmp(&a.0));
             cands.truncate(cfg.max_add);
             if !new.is_empty() {
+                for c in &new {
+                    self.debug_check("global node cut", |dx| {
+                        let act: f64 = c.coefs.iter().map(|&(j, a)| a * dx[j] * self.data.col_scale[j]).sum();
+                        act >= c.rhs - 1e-5 * (1.0 + c.rhs.abs())
+                    });
+                }
                 let mut pool = self.sh.cut_pool.write().unwrap();
                 let worst = if cands.len() >= cfg.max_add { cands.last().unwrap().0 } else { 0.0 };
                 for c in &new {
@@ -763,7 +783,7 @@ impl<'a> Worker<'a> {
                 self.sh.trace_event("AcquireExit", self.id, p.len(), p.active, p.done);
                 return None;
             }
-            let cutoff = self.z_inc() - self.prune_tol();
+            let cutoff = self.z_prune() - self.prune_tol();
             while let Some(n) = p.pop() {
                 if n.bound >= cutoff {
                     self.sh.record_pruned_bound(n.bound);
@@ -823,7 +843,7 @@ impl<'a> Worker<'a> {
     }
 
     pub(super) fn push(&self, n: Node) {
-        if self.opts.internal.tree.is_none() && n.bound >= self.z_inc() - self.prune_tol() {
+        if self.opts.internal.tree.is_none() && n.bound >= self.z_prune() - self.prune_tol() {
             self.sh.record_pruned_bound(n.bound);
             self.ev(Ev::PruneBound);
             return;
@@ -979,7 +999,7 @@ impl<'a> Worker<'a> {
     /// Run primal heuristics at a node (rounding, ZI-Round, diving, RENS, FP, ALNS).
     #[allow(clippy::too_many_arguments)]
     fn run_node_heuristics(&mut self, is_root: bool, z: f64, x: &[f64], frac: &[usize], stat: &[St], lb: &[f64], ub: &[f64]) {
-        let closed = |this: &Self| z >= this.z_inc() - this.prune_tol();
+        let closed = |this: &Self| z >= this.z_prune() - this.prune_tol();
         if closed(self) {
             return;
         }
@@ -1055,6 +1075,7 @@ impl<'a> Worker<'a> {
     fn should_restart(&self, is_root: bool, z: f64) -> bool {
         let check_restart = is_root || (self.id == 0 && self.local_nodes <= 2000 && self.local_nodes.is_multiple_of(1000));
         if !check_restart
+            || self.opts.pool_limit > 1
             || self.opts.internal.restart_depth >= MAX_RESTARTS
             || self.opts.internal.heuristic_depth != 0
             || self.sym.is_some()
@@ -1088,7 +1109,7 @@ impl<'a> Worker<'a> {
 
     /// Process one node; returns the child to continue with (plunging).
     pub(super) fn process(&mut self, node: Node, lb: &mut [f64], ub: &mut [f64]) -> Result<Option<Node>, Error> {
-        if node.bound >= self.z_inc() - self.prune_tol() {
+        if node.bound >= self.z_prune() - self.prune_tol() {
             self.sh.record_pruned_bound(node.bound);
             self.ev(Ev::PrunePop);
             return Ok(None);
@@ -1228,6 +1249,15 @@ impl<'a> Worker<'a> {
                 }
                 LpStatus::Optimal => {}
                 LpStatus::Infeasible => {
+                    if let Some(z_dbg) = self.debug_in_box(lb, ub)
+                        && z_dbg < self.cutoff() - 1e-6 * (1.0 + z_dbg.abs())
+                    {
+                        let msg = format!("DEBUG SOLUTION IN SUBTREE PRUNED AS LP INFEASIBLE (z_dbg={z_dbg:.9e})");
+                        #[cfg(test)]
+                        panic!("{msg}");
+                        #[cfg(not(test))]
+                        eprintln!("{msg}");
+                    }
                     self.ev(Ev::PruneLpInf);
                     self.record_cutoff(&node);
                     if let Some(rho) = self.eng.farkas_ray().map(ToOwned::to_owned) {
@@ -1236,10 +1266,17 @@ impl<'a> Worker<'a> {
                     return Ok(None);
                 }
                 LpStatus::Cutoff => {
-                    self.ev(Ev::PruneLpCutoff);
-                    self.record_cutoff(&node);
-                    self.learn_cutoff(&r, lb, ub);
-                    return Ok(None);
+                    let safe_z = self.safe_lp_bound(&r, lb, ub);
+                    if self.round_bound(safe_z) >= self.z_prune() - self.prune_tol() {
+                        self.ev(Ev::PruneLpCutoff);
+                        self.record_cutoff(&node);
+                        self.learn_cutoff(&r, lb, ub);
+                        return Ok(None);
+                    }
+                    // Cutoff triggered on uncertified primal/dual tolerance drift:
+                    // re-solve without objective cutoff so we do not falsely prune.
+                    r = self.lp_uncutoff(lb, ub, Some(&r.stat))?;
+                    continue;
                 }
                 _ => return Ok(None),
             }
@@ -1402,23 +1439,45 @@ impl<'a> Worker<'a> {
             break;
         }
 
-        let lp_z = self.round_bound(r.obj);
+        let cm = self.cur.m;
+        let (safe_raw, root_rcs) = safe_dual_bound_lpdata(&self.cur, &r.d[..cm], lb, ub, is_root);
+        let verified_obj = if safe_raw.is_finite() { safe_raw.min(r.obj) } else { r.obj };
+        let lp_z = self.round_bound(verified_obj);
+        if let Some(z_dbg) = self.debug_in_box(lb, ub)
+            && lp_z > z_dbg + 1e-5 * (1.0 + z_dbg.abs())
+        {
+            let msg = format!("DEBUG SOLUTION VIOLATED BY NODE LP BOUND (lp_z={lp_z:.9e} > z_dbg={z_dbg:.9e})");
+            #[cfg(test)]
+            panic!("{msg}");
+            #[cfg(not(test))]
+            eprintln!("{msg}");
+        }
         // A child's feasible region is a subset of its parent's, so the parent's
         // proven lower bound never weakens even if cuts were dropped on jump.
         let z = lp_z.max(node.bound);
-        if z >= self.z_inc() - self.prune_tol() {
+        if z >= self.z_prune() - self.prune_tol() {
             self.sh.record_pruned_bound(z);
             self.ev(Ev::PruneBound);
-            if lp_z >= self.z_inc() - self.prune_tol() {
+            if lp_z >= self.z_prune() - self.prune_tol() {
                 self.learn_cutoff(&r, lb, ub);
             }
             return Ok(None);
         }
-        let cm = self.cur.m;
         let x = &r.x[cm..];
         if is_root {
-            *self.sh.root.lock().unwrap() = Some((r.obj, x.to_vec(), r.d[cm..].to_vec(), r.stat[cm..].to_vec()));
-            self.sh.held[self.id].store(r.obj.to_bits(), AO::Relaxed);
+            let safe_d: Vec<f64> = if safe_raw.is_finite() && root_rcs.len() == self.n {
+                (0..self.n)
+                    .map(|j| match r.stat[cm + j] {
+                        St::AtLower => root_rcs[j].lo.max(0.0),
+                        St::AtUpper => root_rcs[j].hi.min(0.0),
+                        _ => 0.0,
+                    })
+                    .collect()
+            } else {
+                r.d[cm..].to_vec()
+            };
+            *self.sh.root.lock().unwrap() = Some((verified_obj, x.to_vec(), safe_d, r.stat[cm..].to_vec()));
+            self.sh.held[self.id].store(verified_obj.to_bits(), AO::Relaxed);
             self.report(crate::ProgressEvent::Root);
             self.reduced_cost_fixing();
             self.propagate_global();
@@ -1428,7 +1487,9 @@ impl<'a> Worker<'a> {
         if frac.is_empty() {
             if !force_branch_unfixed {
                 self.try_incumbent(x);
-                return Ok(None);
+                if self.opts.pool_limit <= 1 || self.opts.internal.heuristic_depth > 0 || z >= self.z_prune() - self.prune_tol() {
+                    return Ok(None);
+                }
             }
             if let Some(&j) = self.branch_cols.iter().find(|&&j| lb[j] < ub[j]) {
                 frac.push(j);
@@ -1438,7 +1499,7 @@ impl<'a> Worker<'a> {
         }
         self.run_node_heuristics(is_root, z, x, &frac, &r.stat, lb, ub);
         // heuristics may have found an incumbent that prunes this node
-        if z >= self.z_inc() - self.prune_tol() {
+        if z >= self.z_prune() - self.prune_tol() {
             self.sh.record_pruned_bound(z);
             return Ok(None);
         }
@@ -1495,7 +1556,7 @@ impl<'a> Worker<'a> {
         let branch_cands = &unfixed_frac[..];
         let (j, k_split, sb_gains, sb_decisions) =
             self.select_branch(branch_cands, x, lb, ub, &r.stat, r.obj, &branch_path, rc_fixed)?;
-        if z >= self.z_inc() - self.prune_tol() {
+        if z >= self.z_prune() - self.prune_tol() {
             self.sh.record_pruned_bound(z);
             return Ok(None);
         }

@@ -1,6 +1,7 @@
 name: Fuzz
 
-# Fuzz the hand-rolled parsers (CPLEX LP, MPS, gzip) with libFuzzer.
+# Fuzz the hand-rolled parsers (CPLEX LP, MPS, gzip, MCP) and structured solver
+# models (LP, QP, QCP, MIP, MIQP, indicators, SOS) with libFuzzer.
 # Manual dispatch only to stay within free-tier CI minutes.
 on:
   workflow_dispatch:
@@ -25,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [parse_lp, parse_mps, decompress_gzip, parse_mcp]
+        target: [parse_lp, parse_mps, decompress_gzip, parse_mcp, solve_structured]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly

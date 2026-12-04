@@ -6,18 +6,32 @@ import math
 import numbers
 from typing import Any, Iterable, Optional, Sequence, Tuple, Union
 
-from ._core import Basis, Iis, SolveResult, _Model
+from ._core import (
+    Basis,
+    ExactResult,
+    Iis,
+    Sensitivity,
+    SolveResult,
+    ViprSummary,
+    _Model,
+    verify_vipr_path,
+    verify_vipr_text,
+)
 
 __all__ = [
     "Basis",
     "Constr",
+    "ExactResult",
     "Iis",
     "LinExpr",
     "Model",
+    "Sensitivity",
     "SolveResult",
     "Var",
+    "ViprSummary",
     "quicksum",
     "solve_lp",
+    "verify_vipr",
 ]
 
 INF = math.inf
@@ -513,11 +527,138 @@ class Model:
     def num_nonzeros(self) -> int:
         return self._m.num_nonzeros
 
+    @property
+    def num_indicators(self) -> int:
+        return self._m.num_indicators
+
+    @property
+    def num_sos(self) -> int:
+        return self._m.num_sos
+
+    @property
+    def num_quad_constrs(self) -> int:
+        return self._m.num_quad_constrs
+
+    def add_indicator(
+        self,
+        bin_var: Union[Var, int],
+        active_val: Union[bool, int],
+        expr: Union[_ConstrSpec, LinExpr, Var],
+        *,
+        lb: Optional[float] = None,
+        ub: Optional[float] = None,
+    ) -> None:
+        """Add a big-M-free indicator constraint `bin_var == active_val ==> expr`."""
+        b_idx = bin_var.index if isinstance(bin_var, Var) else int(bin_var)
+        active = bool(active_val)
+        if isinstance(expr, _ConstrSpec):
+            if lb is not None or ub is not None:
+                raise ValueError("cannot pass lb/ub together with a relational constraint")
+            self._m.add_indicator(b_idx, active, expr.terms, lb=expr.lb, ub=expr.ub)
+            return
+        if isinstance(expr, Var):
+            expr = LinExpr([(expr.index, 1.0)])
+        if not isinstance(expr, LinExpr):
+            raise TypeError(f"expected LinExpr, Var, or constraint comparison, got {type(expr).__name__}")
+        lo = -INF if lb is None else float(lb) - expr.constant
+        hi = INF if ub is None else float(ub) - expr.constant
+        self._m.add_indicator(b_idx, active, expr.terms, lb=lo, ub=hi)
+
+    def _normalize_sos_members(
+        self, members: Sequence[Union[Var, int, Tuple[Union[Var, int], float]]]
+    ) -> list[tuple[int, float]]:
+        out: list[tuple[int, float]] = []
+        for idx, item in enumerate(members):
+            if isinstance(item, tuple):
+                v, w = item
+                vi = v.index if isinstance(v, Var) else int(v)
+                out.append((vi, float(w)))
+            else:
+                vi = item.index if isinstance(item, Var) else int(item)
+                out.append((vi, float(idx + 1)))
+        return out
+
+    def add_sos1(self, members: Sequence[Union[Var, int, Tuple[Union[Var, int], float]]]) -> None:
+        """Add an SOS1 constraint (at most one variable in `members` non-zero)."""
+        self._m.add_sos1(self._normalize_sos_members(members))
+
+    def add_sos2(self, members: Sequence[Union[Var, int, Tuple[Union[Var, int], float]]]) -> None:
+        """Add an SOS2 constraint (at most two adjacent variables in `members` non-zero)."""
+        self._m.add_sos2(self._normalize_sos_members(members))
+
+    def add_quad_constr(
+        self,
+        quad_terms: Sequence[Tuple[Union[Var, int], Union[Var, int], float]],
+        lin: Optional[Union[LinExpr, Var]] = None,
+        *,
+        ub: float = 0.0,
+    ) -> None:
+        """Add a convex quadratic constraint `sum(coef * u * v) + lin <= ub`."""
+        qt = [
+            (
+                u.index if isinstance(u, Var) else int(u),
+                v.index if isinstance(v, Var) else int(v),
+                float(c),
+            )
+            for u, v, c in quad_terms
+        ]
+        if lin is None:
+            lin_expr = LinExpr()
+        elif isinstance(lin, Var):
+            lin_expr = LinExpr([(lin.index, 1.0)])
+        elif isinstance(lin, LinExpr):
+            lin_expr = lin
+        else:
+            raise TypeError(f"expected LinExpr, Var, or None for lin, got {type(lin).__name__}")
+        self._m.add_quad_constr(qt, lin_expr.terms, float(ub) - lin_expr.constant)
+
+    def add_soc_constr(
+        self,
+        terms: Sequence[Union[Var, int, Tuple[Union[Var, int], float]]],
+        rhs: Union[Var, int],
+    ) -> None:
+        """Add a second-order cone constraint `||terms||_2 <= rhs` (`rhs >= 0`)."""
+        norm_terms: list[tuple[int, float]] = []
+        for item in terms:
+            if isinstance(item, tuple):
+                v, a = item
+                vi = v.index if isinstance(v, Var) else int(v)
+                norm_terms.append((vi, float(a)))
+            else:
+                vi = item.index if isinstance(item, Var) else int(item)
+                norm_terms.append((vi, 1.0))
+        rhs_idx = rhs.index if isinstance(rhs, Var) else int(rhs)
+        self._m.add_soc_constr(norm_terms, rhs_idx)
+
     # ----- solving & diagnostics ----------------------------------------------------
 
     def solve(self, **options: Any) -> SolveResult:
         """Solve the model (releases the Python GIL during Rust execution)."""
         return self._m.solve(**options)
+
+    def solve_exact(
+        self,
+        *,
+        time_limit: Optional[float] = None,
+        iteration_limit: Optional[int] = None,
+        threads: Optional[int] = None,
+    ) -> ExactResult:
+        """Solve an LP or MIP in exact rational arithmetic."""
+        return self._m.solve_exact(time_limit=time_limit, iteration_limit=iteration_limit, threads=threads)
+
+    def sensitivity(self, result: SolveResult) -> Sensitivity:
+        """Compute LP objective coefficient and constraint RHS basis stability ranges."""
+        return self._m.sensitivity(result)
+
+    def write_certificate(
+        self,
+        path: Optional[str] = None,
+        *,
+        time_limit: Optional[float] = None,
+        threads: Optional[int] = None,
+    ) -> Tuple[SolveResult, Optional[str]]:
+        """Solve and emit a VIPR 1.0 proof certificate (to `path`, or returned as text when `path=None`)."""
+        return self._m.write_certificate(path, time_limit=time_limit, threads=threads)
 
     def compute_iis(
         self,
@@ -527,6 +668,16 @@ class Model:
     ) -> Optional[Iis]:
         """Compute an irreducible infeasible subsystem (returns `None` if feasible)."""
         return self._m.compute_iis(time_limit=time_limit, threads=threads)
+
+
+def verify_vipr(vipr: Optional[str] = None, *, path: Optional[str] = None) -> ViprSummary:
+    """Verify a VIPR 1.0 proof certificate in exact rational arithmetic (from inline text or `path`)."""
+    if (vipr is None) == (path is None):
+        raise ValueError("provide exactly one of `vipr` (certificate text) or `path`")
+    if path is not None:
+        return verify_vipr_path(str(path))
+    assert vipr is not None
+    return verify_vipr_text(vipr)
 
 
 def quicksum(items: Iterable[Union[Var, LinExpr, Number]]) -> LinExpr:

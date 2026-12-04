@@ -107,57 +107,73 @@ pub(super) fn mir_cuts_rows(
                     cuts.append(&mut scratch.extra);
                     break;
                 }
-                // eliminate the continuous variable farthest from its bounds;
-                // if none, fall back to eliminating the most fractional integer
-                // variable (Marchand & Wolsey multi-row aggregation on pure/general-int rows)
-                let mut pick: Option<(usize, f64)> = None;
+                // Eliminate continuous variables farthest from their bounds
+                // (or, when none exist, fractional integer variables on short
+                // aggregations). Try up to 3 top variable candidates and score
+                // all tight rows by fill-in + multiplier conditioning.
+                let mut cands: Vec<(usize, f64, bool)> = Vec::new();
                 for &j in &touched {
                     if is_int[j] || agg[j] == 0.0 {
                         continue;
                     }
                     let dist = bound_distance(j, x, lb, ub, &vlb, &vub);
-                    if dist > 1e-6 && pick.is_none_or(|(_, d)| dist > d) {
-                        pick = Some((j, dist));
+                    if dist > 1e-6 {
+                        cands.push((j, dist, false));
                     }
                 }
-                let mut int_elim = false;
-                if pick.is_none() && _round < 3 && touched.len() <= 200 {
+                if cands.is_empty() && _round < 3 && touched.len() <= 200 {
                     for &j in &touched {
                         if !is_int[j] || agg[j] == 0.0 {
                             continue;
                         }
                         let f = x[j] - x[j].floor();
                         let frac = f.min(1.0 - f);
-                        if frac > 1e-4 && pick.is_none_or(|(_, d)| frac > d) {
-                            pick = Some((j, frac));
-                            int_elim = true;
+                        if frac > 1e-4 {
+                            cands.push((j, frac, true));
                         }
                     }
                 }
-                let Some((j, _)) = pick else { break };
-                let cj = agg[j];
-                let mut next: Option<(usize, f64)> = None;
-                for &(i, a) in &col_rows[j] {
-                    if used.contains(&i) || (int_elim && rows[i].len() > 200) {
-                        continue;
+                if cands.is_empty() {
+                    break;
+                }
+                cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+                cands.truncate(3);
+                let mut chosen: Option<(usize, usize, f64)> = None;
+                for (j, _, int_elim) in cands {
+                    let cj = agg[j];
+                    let mut best: Option<(f64, usize, f64)> = None;
+                    for &(i, a) in &col_rows[j] {
+                        if used.contains(&i) || (int_elim && rows[i].len() > 200) {
+                            continue;
+                        }
+                        let Some(s) = tight(i) else { continue };
+                        let lambda = -cj / a;
+                        if int_elim && !(1e-4..=1e4).contains(&lambda.abs()) {
+                            continue;
+                        }
+                        let ok = match s {
+                            0 => true,
+                            1 => lambda > 0.0,
+                            _ => lambda < 0.0,
+                        };
+                        if !ok {
+                            continue;
+                        }
+                        let overlap = rows[i].iter().filter(|&&(k, _)| in_agg[k]).count();
+                        let fill = rows[i].len().saturating_sub(overlap) as f64;
+                        let la = lambda.abs();
+                        let cond = (la - la.round()).abs() + 1e-3 * la.ln().abs();
+                        let score = fill + 2.0 * cond;
+                        if best.is_none_or(|(bs, _, _)| score < bs) {
+                            best = Some((score, i, lambda));
+                        }
                     }
-                    let Some(s) = tight(i) else { continue };
-                    // multiplier lambda on the row's "<=" form must cancel x_j
-                    let lambda = -cj / a; // in terms of the raw row a.x
-                    if int_elim && !(1e-4..=1e4).contains(&lambda.abs()) {
-                        continue;
-                    }
-                    let ok = match s {
-                        0 => true,
-                        1 => lambda > 0.0,
-                        _ => lambda < 0.0,
-                    };
-                    if ok {
-                        next = Some((i, lambda));
+                    if let Some((_, i, lambda)) = best {
+                        chosen = Some((j, i, lambda));
                         break;
                     }
                 }
-                let Some((i, lambda)) = next else { break };
+                let Some((j, i, lambda)) = chosen else { break };
                 rhs += add_row(&mut agg, &mut in_agg, &mut touched, &rows[i], model, i, lambda);
                 agg[j] = 0.0;
                 used.push(i);

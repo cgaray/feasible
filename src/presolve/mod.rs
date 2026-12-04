@@ -1333,7 +1333,7 @@ impl Work {
     /// and the current bounds of its other variables (strengthened with
     /// cycle-free depth-1 implied bounds).
     fn implied_by_row(&self, j: usize, i: usize, a: f64) -> (f64, f64) {
-        let (mut lo, mut hi) = (0.0, 0.0);
+        let (mut lo, mut hi, mut mag) = (0.0, 0.0, 0.0f64);
         for &(k, ak) in &self.rows[i] {
             if k == j {
                 continue;
@@ -1348,35 +1348,41 @@ impl Work {
             if su != usize::MAX && su != i && !self.row_dirty[su] && !self.cols[j].iter().any(|&(r, _)| r == su) {
                 ku = ku.min(self.imp_ub[k]);
             }
-            if ak > 0.0 {
-                lo += ak * kl;
-                hi += ak * ku;
-            } else {
-                lo += ak * ku;
-                hi += ak * kl;
+            let (t_lo, t_hi) = if ak > 0.0 { (ak * kl, ak * ku) } else { (ak * ku, ak * kl) };
+            lo += t_lo;
+            hi += t_hi;
+            if t_lo.is_finite() {
+                mag += t_lo.abs();
+            }
+            if t_hi.is_finite() {
+                mag += t_hi.abs();
             }
         }
-        // a x_j in [rl - hi, ru - lo]
+        // a x_j in [rl - hi, ru - lo], widened outward for cancellation in `lo`/`hi`
+        let err = 64.0 * f64::EPSILON * mag;
         let (rl, ru) = (self.rl[i], self.ru[i]);
-        let (al, au) = (rl - hi, ru - lo);
+        let (al, au) = (rl - hi - err, ru - lo + err);
         let (il, iu) = if a > 0.0 { (al / a, au / a) } else { (au / a, al / a) };
         (if il.is_nan() { f64::NEG_INFINITY } else { il }, if iu.is_nan() { f64::INFINITY } else { iu })
     }
 
-    /// Minimum and maximum activity of row `i` over the column bounds.
-    fn activity_bounds(&self, i: usize) -> (f64, f64) {
-        let (mut lo, mut hi) = (0.0, 0.0);
+    /// Minimum and maximum activity of row `i` over the column bounds, plus
+    /// absolute term sum `mag` to guard against catastrophic cancellation.
+    fn activity_bounds(&self, i: usize) -> (f64, f64, f64) {
+        let (mut lo, mut hi, mut mag) = (0.0, 0.0, 0.0f64);
         for &(j, a) in &self.rows[i] {
             let (l, u) = (self.cl[j], self.cu[j]);
-            if a > 0.0 {
-                lo += a * l;
-                hi += a * u;
-            } else {
-                lo += a * u;
-                hi += a * l;
+            let (t_lo, t_hi) = if a > 0.0 { (a * l, a * u) } else { (a * u, a * l) };
+            lo += t_lo;
+            hi += t_hi;
+            if t_lo.is_finite() {
+                mag += t_lo.abs();
+            }
+            if t_hi.is_finite() {
+                mag += t_hi.abs();
             }
         }
-        (lo, hi)
+        (lo, hi, mag)
     }
 
     fn round_int(&self, j: usize, l: f64, u: f64) -> (f64, f64) {
@@ -1434,19 +1440,29 @@ impl Work {
                     changed = true;
                 }
                 _ => {
-                    let (lo, hi) = self.activity_bounds(i);
+                    let (lo, hi, mag) = self.activity_bounds(i);
                     let (rl, ru) = (self.rl[i], self.ru[i]);
-                    if lo > ru + FEAS_TOL * (1.0 + ru.abs()) || hi < rl - FEAS_TOL * (1.0 + rl.abs()) {
+                    let cancel_err = 64.0 * f64::EPSILON * mag;
+                    if lo > ru + FEAS_TOL * (1.0 + ru.abs()) + cancel_err || hi < rl - FEAS_TOL * (1.0 + rl.abs()) - cancel_err {
                         return Err(Abandon);
                     }
-                    if lo >= rl - FEAS_TOL * (1.0 + rl.abs()) && hi <= ru + FEAS_TOL * (1.0 + ru.abs()) {
+                    if lo >= rl - FEAS_TOL * (1.0 + rl.abs()) + cancel_err && hi <= ru + FEAS_TOL * (1.0 + ru.abs()) - cancel_err
+                    {
                         self.ops.push(Op::DropRow { i });
                         self.remove_row(i);
                         changed = true;
-                    } else if lo.is_finite() && ru.is_finite() && (lo - ru).abs() <= FEAS_TOL * (1.0 + ru.abs()) {
+                    } else if lo.is_finite()
+                        && ru.is_finite()
+                        && cancel_err <= 1e-10 * (1.0 + ru.abs())
+                        && (lo - ru).abs() <= FEAS_TOL * (1.0 + ru.abs())
+                    {
                         self.forcing_row(i, true)?;
                         changed = true;
-                    } else if hi.is_finite() && rl.is_finite() && (hi - rl).abs() <= FEAS_TOL * (1.0 + rl.abs()) {
+                    } else if hi.is_finite()
+                        && rl.is_finite()
+                        && cancel_err <= 1e-10 * (1.0 + rl.abs())
+                        && (hi - rl).abs() <= FEAS_TOL * (1.0 + rl.abs())
+                    {
                         self.forcing_row(i, false)?;
                         changed = true;
                     }

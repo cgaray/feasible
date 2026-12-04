@@ -121,7 +121,7 @@ jobs:
           SHA_LINUX_ARM=$(awk '/aarch64-unknown-linux-gnu/ {print $1}' SHA256SUMS)
           cat > feasible.rb <<EOF
           class Feasible < Formula
-            desc "Fast pure-Rust LP, QP, MIP, and MIQP solver"
+            desc "Fast pure-Rust LP, QP, QCP, MIP, and MIQP solver"
             homepage "https://github.com/cgaray/feasible"
             version "${VERSION}"
             license any_of: ["MIT", "Apache-2.0"]

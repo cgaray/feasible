@@ -631,3 +631,82 @@ fn iis_ignores_objective_cutoff_and_handles_convex_qp() {
     assert!(iis.members.contains(&feasible::IisMember::Constr(c2)));
     assert_eq!(iis.members.len(), 2);
 }
+
+#[test]
+fn cancellation_big_m_safe_cuts_and_qp_certified_bound() {
+    // 1. Catastrophic cancellation in presolve & Savelsbergh coefficient tightening:
+    //    `1e12 * x1 - 1e12 * x2 + 2 * y <= 1` with `x1, x2 in [1, 2]`, `y in {0, 1}`.
+    //    At x1 = x2 = 1.0, y = 0 is feasible, and with x1 = 1, x2 = 1 + 1e-12 (continuous),
+    //    y = 1 is also feasible (`1e12 * (1) - 1e12 * (1 + 1e-12) + 2 = 1 <= 1`)!
+    let mut cm = Model::new(Sense::Maximize);
+    let x1 = cm.add_var(1.0..=2.0, 0.0);
+    let x2 = cm.add_var(1.0..=2.0, -1.0);
+    let y = cm.add_bin_var(10.0);
+    cm.add_constr(1e12 * x1 - 1e12 * x2 + 2.0 * y, ..=1.0);
+    let sol_pre = cm.solve(&Options::default().threads(1).presolve(true)).unwrap().into_optimal().unwrap();
+    let sol_nopre = cm.solve(&Options::default().threads(1).presolve(false)).unwrap().into_optimal().unwrap();
+    assert!((sol_pre.value(y) - 1.0).abs() < 1e-5, "cancellation presolve cut off y=1: y={}", sol_pre.value(y));
+    assert!((sol_pre.objective() - sol_nopre.objective()).abs() < 1e-4);
+
+    // 2. Big-M MIP (M = 1e7) exercising outward-rounded safe GMI cuts, safe node
+    //    dual bounds, and reduced-cost fixing against exact brute-force enumeration:
+    let mut bm = Model::new(Sense::Minimize);
+    let b0 = bm.add_bin_var(3.0);
+    let b1 = bm.add_bin_var(5.0);
+    let b2 = bm.add_bin_var(7.0);
+    let s = bm.add_var(0.0..=1e7, 1e-6);
+    bm.add_constr(2.0 * b0 + 3.0 * b1 + 4.0 * b2, 5.0..);
+    bm.add_constr(s - 1e7 * b0, ..=0.0);
+    bm.add_constr(s + 1e7 * b1, 1e4..);
+    // Brute-force over (b0, b1, b2) in {0,1}^3:
+    // - b1 = 0 => need s >= 1e4 => forces b0 = 1 (so s <= 1e7); then 2(1) + 0 + 4 b2 >= 5 => b2 = 1:
+    //   cost = 3 + 0 + 7 + 1e-6 * 1e4 = 10.01.
+    // - b1 = 1 => s = 0 satisfies s + 1e7 >= 1e4; need 2 b0 + 3 + 4 b2 >= 5 => b0 = 1, b2 = 0:
+    //   cost = 3 + 5 + 0 + 0 = 8.0 (unique optimum!).
+    let bsol = bm.solve(&Options::default().threads(2)).unwrap().into_optimal().unwrap();
+    assert!((bsol.objective() - 8.0).abs() < 1e-5, "big-M MIP wrong optimum: {}", bsol.objective());
+    assert!(bsol.stats().best_bound <= 8.0 + 1e-5);
+    let bviol = bm.violations(&bsol, false);
+    assert!(bviol.bound_rel <= 1e-6 && bviol.constr_rel <= 1e-6 && bviol.integrality.unwrap() <= 1e-6);
+
+    // 3. Rank-deficient duplicate-equality LP and certified Farkas infeasible LP under Barrier,
+    //    plus convex QP outward-rounded `certified_bound()` under Minimize and Maximize.
+    let mut rdlp = Model::new(Sense::Minimize);
+    let u = rdlp.add_var(0.0..=10.0, 2.0);
+    let v = rdlp.add_var(0.0..=10.0, 3.0);
+    rdlp.add_constr(u + v, 4.0);
+    rdlp.add_constr(2.0 * u + 2.0 * v, 8.0); // linearly dependent equality row
+    let rd_sol = rdlp
+        .solve(&Options::default().method(feasible::Method::Barrier).presolve(false).threads(1))
+        .unwrap()
+        .into_optimal()
+        .unwrap();
+    assert!((rd_sol.objective() - 8.0).abs() < 1e-6);
+
+    let mut inf_bar = Model::new(Sense::Minimize);
+    let bx = inf_bar.add_var(0.0..=3.0, 1.0);
+    let by = inf_bar.add_var(0.0..=3.0, 1.0);
+    inf_bar.add_constr(bx + by, 8.0..);
+    assert!(matches!(
+        inf_bar.solve(&Options::default().method(feasible::Method::Barrier).presolve(false).threads(1)).unwrap(),
+        Outcome::Infeasible
+    ));
+
+    for sense in [Sense::Minimize, Sense::Maximize] {
+        let sgn = if sense == Sense::Maximize { -1.0 } else { 1.0 };
+        let mut qp = Model::new(sense);
+        qp.set_obj_offset(12.5);
+        let q0 = qp.add_var(0.0..=10.0, sgn * (-4.0));
+        let q1 = qp.add_var(0.0..=10.0, sgn * (-2.0));
+        qp.add_quad_term(q0, q0, sgn * 1.0);
+        qp.add_quad_term(q1, q1, sgn * 2.0);
+        qp.add_constr(q0 + q1, 3.0..=8.0);
+        let qsol = qp.solve(&Options::default().threads(1)).unwrap().into_optimal().unwrap();
+        let cert = qsol.certified_bound().expect("convex QP should populate certified_bound");
+        if sense == Sense::Minimize {
+            assert!(cert <= qsol.objective() + 1e-6 && (qsol.objective() - cert) < 1e-4, "cert={cert} obj={}", qsol.objective());
+        } else {
+            assert!(cert >= qsol.objective() - 1e-6 && (cert - qsol.objective()) < 1e-4, "cert={cert} obj={}", qsol.objective());
+        }
+    }
+}

@@ -302,7 +302,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
 
     total_iters += root_sol.stats.iterations;
     nodes_done += 1;
-    let root_obj_min = sign * root_sol.objective();
+    let root_obj_min = root_sol.certified.map_or(sign * root_sol.objective(), |c| (sign * c).min(sign * root_sol.objective()));
     let mut global_bound_min = root_obj_min;
 
     let emit_progress = |event: ProgressEvent, nodes: u64, open: usize, iters: u64, inc_min: f64, bnd_min: f64| {
@@ -469,9 +469,19 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
             let iter_rem = opts.iteration_limit.map(|l| l.saturating_sub(total_iters));
             let res =
                 solve_qp_bounds(prob, &n_lb, &n_ub, false, remaining(), iter_rem, opts.interrupt.as_ref(), opts.threads, false);
+            #[cfg(any(test, debug_assertions))]
+            let dbg_in_node = opts
+                .internal
+                .debug_x
+                .as_deref()
+                .filter(|dx| dx.len() == n && (0..n).all(|j| dx[j] >= n_lb[j] - 1e-6 && dx[j] <= n_ub[j] + 1e-6));
             let sol = match res {
                 Ok(Outcome::Optimal(s)) => s,
-                Ok(Outcome::Infeasible) => continue,
+                Ok(Outcome::Infeasible) => {
+                    #[cfg(any(test, debug_assertions))]
+                    assert!(dbg_in_node.is_none(), "DEBUG SOLUTION IN SUBTREE PRUNED AS QP INFEASIBLE");
+                    continue;
+                }
                 Ok(Outcome::Unbounded) => continue,
                 Ok(Outcome::Stopped { limit, .. }) => {
                     stop_limit = Some(limit);
@@ -486,7 +496,15 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
 
             total_iters += sol.stats.iterations;
             nodes_done += 1;
-            let node_obj_min = sign * sol.objective();
+            let node_obj_min = sol.certified.map_or(sign * sol.objective(), |c| (sign * c).min(sign * sol.objective()));
+            #[cfg(any(test, debug_assertions))]
+            if let Some(dx) = dbg_in_node {
+                let z_dbg = sign * prob.eval_objective(dx);
+                assert!(
+                    node_obj_min <= z_dbg + 1e-5 * (1.0 + z_dbg.abs()),
+                    "DEBUG SOLUTION VIOLATED BY QP NODE BOUND ({node_obj_min:.9e} > {z_dbg:.9e})"
+                );
+            }
 
             // Update pseudocost for the variable branched to reach this node.
             if let Some(bv) = node.branch_var {
@@ -772,6 +790,7 @@ fn build_solution(
     let _ = sign;
     let b = if bound_min.is_finite() { bound_min } else { f64::NEG_INFINITY };
     let best_bound = crate::solution::ObjTransform::of(prob).signed_min_to_user(b);
+    let pool = vec![(objective, x.clone())];
     Solution {
         objective,
         x,
@@ -781,6 +800,7 @@ fn build_solution(
         basis: None,
         certified: None,
         stats: Stats { iterations, nodes, solve_time: start.elapsed(), best_bound },
+        pool,
     }
 }
 
@@ -1334,7 +1354,24 @@ fn try_outer_approximation(
     } else {
         None
     };
-    let master_opts = opts.for_oa_master(remaining(), oa_cutoff, lazy_cb, Arc::clone(&bound_slot), oa_progress);
+    let mut master_opts = opts.for_oa_master(remaining(), oa_cutoff, lazy_cb, Arc::clone(&bound_slot), oa_progress);
+    if let Some(dx) = opts.internal.debug_x.as_deref()
+        && dx.len() == n
+    {
+        let mut xp = Vec::with_capacity(n + n_eta);
+        xp.extend_from_slice(dx);
+        for &(j, qj) in &diag_terms {
+            xp.push(0.5 * qj * dx[j] * dx[j]);
+        }
+        if has_rem {
+            let mut rem_v = 0.0;
+            for &(i, j, sq) in &rem_quad {
+                rem_v += if i == j { 0.5 * sq * dx[i] * dx[i] } else { sq * dx[i] * dx[j] };
+            }
+            xp.push(rem_v.max(0.0));
+        }
+        master_opts.internal.debug_x = Some(xp);
+    }
 
     let mres = mip_solver(&master, &master_opts)?;
     *total_iters += cb_qp_iters.load(AO::Relaxed);

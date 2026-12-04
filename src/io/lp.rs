@@ -46,7 +46,7 @@ use std::fmt::Write as _;
 use super::{Bnd, classify};
 use super::{Error, fmt_num, parse_err};
 use crate::model::Model;
-use crate::problem::{LinExpr, Names, Problem, Sense, Var};
+use crate::problem::{LinExpr, Names, Problem, Sense, SosKind, Var};
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
@@ -60,6 +60,7 @@ enum Tok {
     Slash,
     Star,
     Caret,
+    Arrow,
     Cmp(Cmp),
 }
 
@@ -85,6 +86,8 @@ enum Keyword {
     Bounds,
     General,
     Binary,
+    Sos,
+    Indicators,
     End,
 }
 
@@ -149,6 +152,10 @@ fn tokenize(text: &str) -> Result<Vec<Token>, Error> {
                 let next = chars.get(i).copied();
                 match (c, next) {
                     ('+', _) => Tok::Plus,
+                    ('-', Some('>')) => {
+                        i += 1;
+                        Tok::Arrow
+                    }
                     ('-', _) => Tok::Minus,
                     (':', _) => Tok::Colon,
                     ('<', Some('=')) | ('=', Some('<')) => {
@@ -186,6 +193,7 @@ struct Parser {
     col_ub: Vec<Option<f64>>,
     col_bin: Vec<bool>,
     seen_obj: bool,
+    pending_indicators: Vec<(usize, usize, bool, LinExpr, (f64, f64))>,
 }
 
 impl Parser {
@@ -222,6 +230,8 @@ impl Parser {
             "bounds" | "bound" => (Keyword::Bounds, 1),
             "general" | "generals" | "gen" | "integer" | "integers" => (Keyword::General, 1),
             "binary" | "binaries" | "bin" => (Keyword::Binary, 1),
+            "sos" => (Keyword::Sos, 1),
+            "indicators" | "indicator" => (Keyword::Indicators, 1),
             "end" => (Keyword::End, 1),
             _ => return None,
         };
@@ -362,7 +372,9 @@ impl Parser {
     }
 
     fn label(&mut self) -> Option<String> {
-        if let (Some(Tok::Name(n)), Some(Tok::Colon)) = (self.peek(), self.peek_at(1)) {
+        if let (Some(Tok::Name(n)), Some(Tok::Colon)) = (self.peek(), self.peek_at(1))
+            && !matches!(self.peek_at(2), Some(Tok::Colon))
+        {
             let n = n.clone();
             self.pos += 2;
             Some(n)
@@ -371,8 +383,8 @@ impl Parser {
         }
     }
 
-    /// Parse a CPLEX LP quadratic objective block `[ ... ] [/ divisor]`.
-    fn quad_block(&mut self, block_sign: f64) -> Result<(), Error> {
+    /// Parse `[ ... ] [/ divisor]` and return `(col1, col2, scaled_coef)` terms.
+    fn parse_quad_terms(&mut self, block_sign: f64) -> Result<(usize, Vec<(usize, usize, f64)>), Error> {
         let open_line = self.line();
         if !matches!(self.peek(), Some(Tok::LBracket)) {
             return parse_err(open_line, "'[' expected");
@@ -462,8 +474,16 @@ impl Parser {
             }
             divisor = d;
         }
+        let mut out = Vec::with_capacity(qterms.len());
         for (j1, j2, c) in qterms {
-            let scaled = block_sign * c / divisor;
+            out.push((j1, j2, block_sign * c / divisor));
+        }
+        Ok((open_line, out))
+    }
+
+    fn quad_block(&mut self, block_sign: f64) -> Result<(), Error> {
+        let (open_line, qterms) = self.parse_quad_terms(block_sign)?;
+        for (j1, j2, scaled) in qterms {
             let q = if j1 == j2 { 2.0 * scaled } else { scaled };
             if let Err(msg) = self.p.try_add_hessian_entry(Var(j1), Var(j2), q) {
                 return parse_err(open_line, msg);
@@ -525,10 +545,40 @@ impl Parser {
         Ok(())
     }
 
+    fn try_indicator_prefix(&mut self) -> Result<Option<(usize, bool)>, Error> {
+        let save = self.pos;
+        let Some(Tok::Name(vname)) = self.peek().cloned() else {
+            return Ok(None);
+        };
+        if Self::is_reserved_var(&vname) || !matches!(self.peek_at(1), Some(Tok::Cmp(Cmp::Eq))) {
+            return Ok(None);
+        }
+        self.pos += 2;
+        let Some(val) = self.try_number() else {
+            self.pos = save;
+            return Ok(None);
+        };
+        if !matches!(self.peek(), Some(Tok::Arrow)) {
+            self.pos = save;
+            return Ok(None);
+        }
+        self.pos += 1;
+        let active_val = if (val - 1.0).abs() == 0.0 {
+            true
+        } else if val == 0.0 {
+            false
+        } else {
+            return parse_err(self.line(), "indicator value must be 0 or 1");
+        };
+        let bcol = self.col(&vname);
+        Ok(Some((bcol, active_val)))
+    }
+
     fn constraints(&mut self) -> Result<(), Error> {
         while self.pos < self.toks.len() && self.keyword().is_none() {
             let line = self.line();
             let name = self.label();
+            let ind_prefix = self.try_indicator_prefix()?;
             // optional leading "number op" for double-bounded or reversed constraints
             let lead = {
                 let save = self.pos;
@@ -540,16 +590,41 @@ impl Parser {
                     }
                 }
             };
-            let (terms, constant) = self.expr()?;
-            if matches!(self.peek(), Some(Tok::LBracket))
-                || (matches!(self.peek(), Some(Tok::Plus | Tok::Minus)) && matches!(self.peek_at(1), Some(Tok::LBracket)))
-            {
-                return parse_err(self.line(), "quadratic constraints are not supported");
+            let (mut terms, mut constant) = self.expr()?;
+            let mut quad_c_terms: Vec<(usize, usize, f64)> = Vec::new();
+            loop {
+                let save_q = self.pos;
+                let mut qsign = 1.0;
+                while let Some(t) = self.peek() {
+                    match t {
+                        Tok::Plus => {}
+                        Tok::Minus => qsign = -qsign,
+                        _ => break,
+                    }
+                    self.pos += 1;
+                }
+                if let Some(Tok::Num(v)) = self.peek() {
+                    qsign *= *v;
+                    self.pos += 1;
+                    if matches!(self.peek(), Some(Tok::Star)) {
+                        self.pos += 1;
+                    }
+                }
+                if matches!(self.peek(), Some(Tok::LBracket)) {
+                    let (_, qt) = self.parse_quad_terms(qsign)?;
+                    quad_c_terms.extend(qt);
+                    let (more_t, more_c) = self.expr()?;
+                    terms.extend(more_t);
+                    constant += more_c;
+                    continue;
+                }
+                self.pos = save_q;
+                break;
             }
             if !constant.is_finite() {
                 return parse_err(line, "non-finite constraint constant");
             }
-            if terms.is_empty() {
+            if terms.is_empty() && quad_c_terms.is_empty() {
                 return parse_err(line, "constraint has no variables");
             }
             let tail = match self.peek() {
@@ -616,6 +691,29 @@ impl Parser {
             let mut e = LinExpr::new();
             for (j, a) in norm_terms {
                 e.add_term(Var(j), a);
+            }
+            if !quad_c_terms.is_empty() {
+                if ind_prefix.is_some() {
+                    return parse_err(line, "indicator constraint cannot contain quadratic terms");
+                }
+                if lo.is_finite() && hi.is_finite() {
+                    return parse_err(line, "quadratic equality/ranged constraints are not convex");
+                }
+                let (qvec, lin_e, rhs) = if hi.is_finite() {
+                    let qv: Vec<(Var, Var, f64)> = quad_c_terms.into_iter().map(|(u, v, c)| (Var(u), Var(v), c)).collect();
+                    (qv, e, hi)
+                } else {
+                    let qv: Vec<(Var, Var, f64)> = quad_c_terms.into_iter().map(|(u, v, c)| (Var(u), Var(v), -c)).collect();
+                    (qv, -e, -lo)
+                };
+                if let Err(msg) = self.p.try_add_quad_constr(&qvec, lin_e, rhs) {
+                    return parse_err(line, msg);
+                }
+                continue;
+            }
+            if let Some((bcol, active_val)) = ind_prefix {
+                self.pending_indicators.push((line, bcol, active_val, e, (lo, hi)));
+                continue;
             }
             let c = self.p.add_constr(e, (lo, hi));
             if let Some(n) = name {
@@ -727,6 +825,65 @@ impl Parser {
         }
         Ok(())
     }
+
+    fn sos_section(&mut self) -> Result<(), Error> {
+        while self.pos < self.toks.len() && self.keyword().is_none() {
+            let line = self.line();
+            let _ = self.label();
+            let Some(Tok::Name(kind_tok)) = self.peek().cloned() else {
+                return parse_err(line, "SOS type ('S1' or 'S2') expected");
+            };
+            let kind = match kind_tok.to_ascii_uppercase().as_str() {
+                "S1" => SosKind::Sos1,
+                "S2" => SosKind::Sos2,
+                other => return parse_err(line, format!("invalid SOS type '{other}' (expected S1 or S2)")),
+            };
+            self.pos += 1;
+            if !matches!((self.peek(), self.peek_at(1)), (Some(Tok::Colon), Some(Tok::Colon))) {
+                return parse_err(line, "'::' expected after SOS type");
+            }
+            self.pos += 2;
+            let mut members: Vec<(Var, f64)> = Vec::new();
+            let mut auto_w = 1.0f64;
+            while self.pos < self.toks.len() && self.keyword().is_none() {
+                if let Some(Tok::Name(n)) = self.peek() {
+                    let is_s = n.eq_ignore_ascii_case("S1") || n.eq_ignore_ascii_case("S2");
+                    if is_s && matches!((self.peek_at(1), self.peek_at(2)), (Some(Tok::Colon), Some(Tok::Colon))) {
+                        break;
+                    }
+                    if matches!(self.peek_at(1), Some(Tok::Colon))
+                        && let Some(Tok::Name(n2)) = self.peek_at(2)
+                        && (n2.eq_ignore_ascii_case("S1") || n2.eq_ignore_ascii_case("S2"))
+                        && matches!((self.peek_at(3), self.peek_at(4)), (Some(Tok::Colon), Some(Tok::Colon)))
+                    {
+                        break;
+                    }
+                }
+                let mline = self.line();
+                let Some(Tok::Name(vname)) = self.peek().cloned() else {
+                    break;
+                };
+                if Self::is_reserved_var(&vname) {
+                    return parse_err(mline, format!("reserved word '{vname}' cannot be used as a variable name"));
+                }
+                self.pos += 1;
+                let j = self.col(&vname);
+                let w = if matches!(self.peek(), Some(Tok::Colon)) {
+                    self.pos += 1;
+                    self.number()?
+                } else {
+                    let v = auto_w;
+                    auto_w += 1.0;
+                    v
+                };
+                members.push((Var(j), w));
+            }
+            if let Err(msg) = self.p.try_add_sos(kind, &members) {
+                return parse_err(line, msg);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Parse a CPLEX LP document.
@@ -747,13 +904,14 @@ pub(crate) fn parse_problem(text: &str) -> Result<(Problem, Names), Error> {
         col_ub: Vec::new(),
         col_bin: Vec::new(),
         seen_obj: false,
+        pending_indicators: Vec::new(),
     };
     while ps.pos < ps.toks.len() {
         let Some((kw, len)) = ps.keyword() else {
             let t = &ps.toks[ps.pos];
             if let Tok::Name(w) = &t.tok {
                 let w = w.to_ascii_lowercase();
-                if t.line_start && (w.starts_with("semi") || w == "sos") {
+                if t.line_start && w.starts_with("semi") {
                     return parse_err(t.line, format!("section '{w}' is not supported"));
                 }
             }
@@ -769,10 +927,11 @@ pub(crate) fn parse_problem(text: &str) -> Result<(Problem, Names), Error> {
                 ps.p.set_sense(if kw == Keyword::Maximize { Sense::Maximize } else { Sense::Minimize });
                 ps.objective()?;
             }
-            Keyword::SubjectTo => ps.constraints()?,
+            Keyword::SubjectTo | Keyword::Indicators => ps.constraints()?,
             Keyword::Bounds => ps.bounds()?,
             Keyword::General => ps.names_section(false)?,
             Keyword::Binary => ps.names_section(true)?,
+            Keyword::Sos => ps.sos_section()?,
             Keyword::End => break,
         }
     }
@@ -796,6 +955,11 @@ pub(crate) fn parse_problem(text: &str) -> Result<(Problem, Names), Error> {
             return parse_err(ps.line(), format!("inconsistent bounds for variable '{vname}'"));
         }
         ps.p.set_bounds(Var(j), (l, u));
+    }
+    for (iline, bcol, active_val, expr, bnds) in ps.pending_indicators {
+        if let Err(msg) = ps.p.try_add_indicator(Var(bcol), active_val, expr, bnds) {
+            return parse_err(iline, msg);
+        }
     }
     Ok((ps.p, ps.names))
 }
@@ -880,6 +1044,29 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
         referenced[i] = true;
         referenced[j] = true;
     }
+    for qc in &p.qconstrs {
+        for &(i, j, _) in &qc.q {
+            referenced[i] = true;
+            referenced[j] = true;
+        }
+        for &(j, _) in &qc.lin {
+            referenced[j] = true;
+        }
+        if let Some((t, _)) = qc.soc_rhs {
+            referenced[t] = true;
+        }
+    }
+    for ind in &p.indicators {
+        referenced[ind.bin] = true;
+        for &(j, _) in &ind.terms {
+            referenced[j] = true;
+        }
+    }
+    for s in &p.sos {
+        for &(j, _) in &s.members {
+            referenced[j] = true;
+        }
+    }
     if obj_terms.is_empty() && n > 0 {
         referenced[0] = true;
     }
@@ -960,6 +1147,63 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
         out.push_str(&line);
         out.push('\n');
     }
+    for (qi, qc) in p.qconstrs.iter().enumerate() {
+        let mut line = format!(" ~qc_{}:", qi + 1);
+        let lterms: Vec<(String, f64)> = qc.lin.iter().map(|&(j, a)| (cn[j].clone(), a)).collect();
+        if !lterms.is_empty() {
+            write_terms(&mut out, &mut line, &lterms, None);
+        }
+        push_piece(&mut out, &mut line, "+ [");
+        let mut first = true;
+        let mut push_qt = |val: f64, term: String| {
+            let sign = if val < 0.0 {
+                "- "
+            } else if first {
+                ""
+            } else {
+                "+ "
+            };
+            first = false;
+            let mag = val.abs();
+            let cs = if mag == 1.0 { String::new() } else { format!("{} ", fmt_num(mag)) };
+            push_piece(&mut out, &mut line, &format!("{sign}{cs}{term}"));
+        };
+        for &(i, j, q) in &qc.q {
+            if i == j {
+                push_qt(0.5 * q, format!("{} ^ 2", cn[i]));
+            } else {
+                push_qt(q, format!("{} * {}", cn[i], cn[j]));
+            }
+        }
+        if let Some((t, beta)) = qc.soc_rhs {
+            push_qt(-(beta * beta), format!("{} ^ 2", cn[t]));
+        }
+        let rhs = if qc.soc_rhs.is_some() { 0.0 } else { qc.ub };
+        push_piece(&mut out, &mut line, &format!("] <= {}", fmt_num(rhs)));
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for (ii, ind) in p.indicators.iter().enumerate() {
+        let aval = if ind.active_val { 1 } else { 0 };
+        let ind_terms: Vec<(String, f64)> = ind.terms.iter().map(|&(j, a)| (cn[j].clone(), a)).collect();
+        let emit_side = |out: &mut String, tag: &str, op: &str, rhs: f64| {
+            let mut line = format!(" {tag}: {} = {aval} ->", cn[ind.bin]);
+            write_terms(out, &mut line, &ind_terms, cn.first());
+            push_piece(out, &mut line, &format!("{op} {}", fmt_num(rhs)));
+            out.push_str(&line);
+            out.push('\n');
+        };
+        match classify(ind.lb, ind.ub) {
+            Bnd::Free => {}
+            Bnd::Upper(u) => emit_side(&mut out, &format!("~ind_{}", ii + 1), "<=", u),
+            Bnd::Lower(l) => emit_side(&mut out, &format!("~ind_{}", ii + 1), ">=", l),
+            Bnd::Fixed(v) => emit_side(&mut out, &format!("~ind_{}", ii + 1), "=", v),
+            Bnd::Double(l, u) => {
+                emit_side(&mut out, &format!("~ind_{}_l", ii + 1), ">=", l);
+                emit_side(&mut out, &format!("~ind_{}_u", ii + 1), "<=", u);
+            }
+        }
+    }
 
     let mut bounds = String::new();
     for (s, l, u) in &slacks {
@@ -990,6 +1234,21 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
         }
         out.push_str(&line);
         out.push('\n');
+    }
+    if !p.sos.is_empty() {
+        out.push_str("\nSOS\n");
+        for (si, s) in p.sos.iter().enumerate() {
+            let stype = match s.kind {
+                SosKind::Sos1 => "S1",
+                SosKind::Sos2 => "S2",
+            };
+            let mut line = format!(" s{}: {stype} ::", si + 1);
+            for &(j, w) in &s.members {
+                push_piece(&mut out, &mut line, &format!("{} : {}", cn[j], fmt_num(w)));
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     out.push_str("\nEnd\n");
     out
@@ -1092,7 +1351,38 @@ End
         assert!(parse("Minimize\n obj: x +\nEnd\n").is_err());
         assert!(parse("Subject To\n c: x <= 1\nEnd\n").is_err());
         assert!(parse("Minimize\n obj: x\nSubject To\n c: x 1\nEnd\n").is_err());
-        assert!(parse("Minimize\n obj: x\nSubject To\n c: [ x ^ 2 ] <= 1\nEnd\n").is_err());
+        assert!(parse("Minimize\n obj: x\nSubject To\n c: [ x ^ 2 ] = 1\nEnd\n").is_err());
+    }
+
+    #[test]
+    fn qcp_indicator_and_sos_round_trip() {
+        let doc = "\
+Minimize
+ obj: -x - 2 y + 5 z
+Subject To
+ qc1: [ x ^ 2 + y ^ 2 ] <= 4
+ ind1: z = 1 -> x + y >= 2.5
+Bounds
+ x free
+ y free
+Binary
+ z
+SOS
+ s1: S1 :: x : 1  y : 2
+End
+";
+        let m = parse(doc).unwrap();
+        assert_eq!(m.num_quad_constrs(), 1);
+        assert_eq!(m.num_indicators(), 1);
+        assert_eq!(m.num_sos(), 1);
+        let written = to_string(&m);
+        let m2 = parse(&written).unwrap_or_else(|e| panic!("{e}\n{written}"));
+        let opts = crate::Options::default();
+        let s1 = m.solve(&opts).unwrap().into_optimal().unwrap();
+        let s2 = m2.solve(&opts).unwrap().into_optimal().unwrap();
+        assert!((s1.objective() - (-4.0)).abs() < 1e-5, "got {}", s1.objective());
+        assert!((s1.objective() - s2.objective()).abs() < 1e-5);
+        assert!(m.violations(&s1, false).max_primal() < 1e-5);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::cell::UnsafeCell;
 use std::ptr;
 
 use feasible::io::{MpsFormat, lp, mps};
-use feasible::{ExactOutcome, IisMember, Limit, Method, Model, Options, Outcome};
+use feasible::{ExactOutcome, IisMember, Limit, Method, Model, Options, Outcome, ViprClaim};
 use serde_json::{Map, Value, json};
 
 /// Dedicated 8-byte `[out_ptr: u32, out_len: u32]` return header in WASM linear
@@ -95,9 +95,11 @@ fn handle_request(raw: &str) -> Result<Value, String> {
             Ok(json!({ "detected_format": detected, "info": inspect_model(&model) }))
         }
         "solve" => solve_action(obj),
+        "sensitivity" => sensitivity_action(obj),
         "exact" => exact_action(obj),
         "iis" => iis_action(obj),
         "convert" => convert_action(obj),
+        "verify" => verify_action(obj),
         other => Err(format!("unknown action '{other}'")),
     }
 }
@@ -165,11 +167,17 @@ fn inspect_model(model: &Model) -> Value {
         }
     }
     let qnnz = model.hessian_entries().count();
-    let kind = match (n_int > 0, qnnz > 0) {
-        (true, true) => "MIQP",
-        (true, false) => "MIP",
-        (false, true) => "QP",
-        (false, false) => "LP",
+    let n_qconstrs = model.num_quad_constrs();
+    let n_ind = model.num_indicators();
+    let n_sos = model.num_sos();
+    let has_mip_struct = n_int > 0 || n_ind > 0 || n_sos > 0;
+    let kind = match (has_mip_struct, n_qconstrs > 0, qnnz > 0) {
+        (true, true, _) => "MIQCP",
+        (false, true, _) => "QCP",
+        (true, false, true) => "MIQP",
+        (false, false, true) => "QP",
+        (true, false, false) => "MIP",
+        (false, false, false) => "LP",
     };
     let (mut eq, mut le, mut ge, mut rng, mut free) = (0usize, 0, 0, 0, 0);
     for c in model.constrs() {
@@ -207,8 +215,11 @@ fn inspect_model(model: &Model) -> Value {
         "num_binary": n_bin,
         "num_constrs": model.num_constrs(),
         "num_nonzeros": model.num_nonzeros(),
-        "has_quadratic": qnnz > 0,
+        "has_quadratic": qnnz > 0 || n_qconstrs > 0,
         "num_quad_nonzeros": qnnz,
+        "num_quad_constrs": n_qconstrs,
+        "num_indicators": n_ind,
+        "num_sos": n_sos,
         "row_types": { "eq": eq, "le": le, "ge": ge, "ranged": rng, "free": free },
         "ranges": {
             "matrix": range(matrix_vals),
@@ -236,6 +247,9 @@ fn build_options(obj: &Map<String, Value>) -> Result<Options, String> {
     if let Some(nodes) = obj.get("node_limit").and_then(Value::as_u64) {
         opts = opts.node_limit(nodes);
     }
+    if let Some(pool) = obj.get("pool_limit").and_then(Value::as_u64) {
+        opts = opts.pool_limit(pool as usize);
+    }
     if let Some(method) = obj.get("method").and_then(Value::as_str) {
         opts = match method {
             "auto" => opts,
@@ -249,11 +263,41 @@ fn build_options(obj: &Map<String, Value>) -> Result<Options, String> {
     Ok(opts)
 }
 
+fn format_sensitivity(model: &Model, sens: &feasible::Sensitivity) -> Value {
+    let mut obj_ranges = Vec::with_capacity(model.num_vars());
+    for v in model.vars() {
+        let (down, up) = sens.var_obj_range(v);
+        obj_ranges.push(json!({
+            "name": var_name(model, v),
+            "obj": json_num(model.obj(v)),
+            "down": json_num(down),
+            "up": json_num(up),
+        }));
+    }
+    let mut constr_ranges = Vec::with_capacity(model.num_constrs());
+    for c in model.constrs() {
+        let (down, up) = sens.constr_rhs_range(c);
+        constr_ranges.push(json!({
+            "name": constr_name(model, c),
+            "down": json_num(down),
+            "up": json_num(up),
+        }));
+    }
+    json!({
+        "obj_ranges": obj_ranges,
+        "constr_ranges": constr_ranges,
+    })
+}
+
 fn solve_action(obj: &Map<String, Value>) -> Result<Value, String> {
     let (model, detected) = parse_model_from_req(obj)?;
     let info = inspect_model(&model);
-    let opts = build_options(obj)?;
+    let mut opts = build_options(obj)?;
     let want_cert = obj.get("certificate").and_then(Value::as_bool).unwrap_or(false);
+    let want_sens = obj.get("sensitivity").and_then(Value::as_bool).unwrap_or(false);
+    if want_sens && matches!(opts.method, Method::Auto) {
+        opts = opts.concurrent(false);
+    }
 
     let (outcome, cert_payload) = if want_cert {
         let mut buf = Vec::new();
@@ -342,9 +386,65 @@ fn solve_action(obj: &Map<String, Value>) -> Result<Value, String> {
                 out.insert("duals".into(), Value::Array(duals));
             }
         }
+
+        if want_sens
+            && matches!(outcome, Outcome::Optimal(_))
+            && let Ok(sens) = model.sensitivity(sol)
+        {
+            out.insert("sensitivity".into(), format_sensitivity(&model, &sens));
+        }
+
+        if sol.pool().len() > 1 {
+            let pool: Vec<Value> = sol
+                .pool()
+                .iter()
+                .map(|(obj, values)| {
+                    let vals: Vec<Value> = values.iter().copied().map(json_num).collect();
+                    json!({
+                        "objective": json_num(*obj),
+                        "values": vals,
+                    })
+                })
+                .collect();
+            out.insert("pool".into(), Value::Array(pool));
+        }
     }
 
     Ok(Value::Object(out))
+}
+
+fn sensitivity_action(obj: &Map<String, Value>) -> Result<Value, String> {
+    let (model, detected) = parse_model_from_req(obj)?;
+    let info = inspect_model(&model);
+    let opts = build_options(obj)?.method(Method::Auto).concurrent(false);
+    let outcome = model.solve(&opts).map_err(|e| e.to_string())?;
+    let Outcome::Optimal(sol) = outcome else {
+        return Err("sensitivity analysis requires an optimal LP solution".into());
+    };
+    let sens = model.sensitivity(&sol).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "detected_format": detected,
+        "info": info,
+        "objective": json_num(sol.objective()),
+        "sensitivity": format_sensitivity(&model, &sens),
+    }))
+}
+
+fn verify_action(obj: &Map<String, Value>) -> Result<Value, String> {
+    let text = obj.get("vipr").and_then(Value::as_str).ok_or("missing 'vipr' string")?;
+    let summary = feasible::verify_vipr(std::io::Cursor::new(text.as_bytes())).map_err(|e| e.to_string())?;
+    let (infeasible, lower_bound, upper_bound) = match summary.claim {
+        ViprClaim::Infeasible => (true, None, None),
+        ViprClaim::Range { lower, upper } => (false, lower.map(|v| v.to_string()), upper.map(|v| v.to_string())),
+    };
+    Ok(json!({
+        "version": summary.version,
+        "infeasible": infeasible,
+        "lower_bound": lower_bound,
+        "upper_bound": upper_bound,
+        "best_objective": summary.best_objective.map(|v| v.to_string()),
+        "derivations": summary.derivations,
+    }))
 }
 
 fn exact_action(obj: &Map<String, Value>) -> Result<Value, String> {
@@ -375,11 +475,13 @@ fn exact_action(obj: &Map<String, Value>) -> Result<Value, String> {
                 let exact_v = sol.value(v);
                 let approx = sol.value_f64(v);
                 let (lb, ub) = model.bounds(v);
+                let kind =
+                    if model.is_integer(v) { if lb >= 0.0 && ub <= 1.0 { "binary" } else { "integer" } } else { "continuous" };
                 vars.push(json!({
                     "name": var_name(&model, v),
                     "value_exact": exact_v.to_string(),
                     "value": json_num(approx),
-                    "kind": "continuous",
+                    "kind": kind,
                     "lb": json_num(lb),
                     "ub": json_num(ub),
                     "reduced_cost": Value::Null,
