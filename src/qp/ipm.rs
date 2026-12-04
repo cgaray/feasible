@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::time::Instant;
 
 use super::ldl::Ldl;
+use crate::lp::certify::{Iv, min_product};
 use crate::simd;
 use crate::solution::{Interrupt, Limit};
 
@@ -469,31 +470,44 @@ pub(crate) fn run(
             return QpResult { status: QpStatus::Optimal, x, y, iterations: it as u64 };
         }
 
-        // Unboundedness / infeasibility detection on diverging iterates.
-        let is_farkas_infeasible = |y: &[f64], zl: &[f64], zu: &[f64], aty: &[f64]| -> bool {
+        // Outward-rounded Farkas primal-infeasibility certificate check on `A x = b, lb <= x <= ub`:
+        // proves infeasibility iff `b^T y + sum_j min_{x_j in [lb_j, ub_j]} (-(A^T y)_j) x_j > 0`.
+        let is_farkas_infeasible = |y: &[f64], zl: &[f64], zu: &[f64], _aty: &[f64]| -> bool {
             let z_norm = simd::inf_norm(zl).max(simd::inf_norm(zu));
             let dual_scale = simd::inf_norm(y).max(z_norm);
             let min_scale = 1e6 * (1.0 + c_norm + q_norm);
             if dual_scale <= min_scale || !dual_scale.is_finite() {
                 return false;
             }
-            let mut ray_err = 0.0f64;
-            for j in 0..n {
-                ray_err = ray_err.max((aty[j] + zl[j] - zu[j]).abs());
-            }
-            if ray_err > 1e-6 * dual_scale {
-                return false;
-            }
-            let mut farkas = simd::dot(&p.b, y);
-            for j in 0..n {
-                if has_l[j] {
-                    farkas += p.lb[j] * zl[j];
+            for sgn in [1.0f64, -1.0f64] {
+                let mut total = Iv::point(0.0);
+                for i in 0..m {
+                    let yi = sgn * y[i];
+                    if yi != 0.0 {
+                        total = total.add(Iv::point(yi).mul_point(p.b[i]));
+                    }
                 }
-                if has_u[j] {
-                    farkas -= p.ub[j] * zu[j];
+                let mut ok = true;
+                for j in 0..n {
+                    let mut neg_aty = Iv::point(0.0);
+                    for k in p.cp[j]..p.cp[j + 1] {
+                        let yi = sgn * y[p.ri[k]];
+                        if yi != 0.0 {
+                            neg_aty = neg_aty.sub(Iv::point(yi).mul_point(p.cv[k]));
+                        }
+                    }
+                    let t = min_product(neg_aty, p.lb[j], p.ub[j]);
+                    if !t.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    total = total.add(Iv::point(t));
+                }
+                if ok && total.lo > 1e-5 * dual_scale * (1.0 + b_norm) {
+                    return true;
                 }
             }
-            farkas > 1e-4 * dual_scale * (1.0 + b_norm)
+            false
         };
 
         if it >= 5 {

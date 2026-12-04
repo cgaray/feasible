@@ -29,7 +29,6 @@ pub(crate) struct LpData {
 }
 
 impl LpData {
-    #[cfg_attr(not(feature = "exact"), allow(dead_code))]
     pub fn from_model(model: &Problem) -> LpData {
         let mut d = LpData::from_model_raw(model);
         d.build_rows();

@@ -2,6 +2,7 @@
 
 use crate::time::Instant;
 
+use super::super::certify::{Iv, min_product};
 use super::super::params::LpParams;
 use super::Problem;
 use super::normal::Normal;
@@ -10,6 +11,10 @@ use crate::simd;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Status {
     Optimal,
+    /// Outward-certified Farkas primal infeasibility ray on `Problem`.
+    Infeasible,
+    /// Diverging primal recession ray on `Problem`.
+    Unbounded,
     /// Stopped early but the point is accurate enough for crossover.
     Imprecise,
     Failed,
@@ -280,20 +285,58 @@ impl<'a> Ipm<'a> {
         true
     }
 
-    fn update_theta(&mut self, mu: f64) {
-        let reg = (REG_P_MU * mu).clamp(REG_P_MIN, REG_P_MAX);
+    fn update_theta(&mut self, mu: f64, reg_boost: f64) {
+        let reg = (REG_P_MU * mu * reg_boost).clamp(REG_P_MIN, (REG_P_MAX * reg_boost).min(1e-7));
         let p = self.p;
         for j in 0..p.n {
             let mut d = 0.0;
             if self.hl[j] {
-                d += self.zl[j] / (self.x[j] - p.l[j]);
+                d += (self.zl[j] / (self.x[j] - p.l[j])).min(1e18);
             }
             if self.hu[j] {
-                d += self.zu[j] / (p.u[j] - self.x[j]);
+                d += (self.zu[j] / (p.u[j] - self.x[j])).min(1e18);
             }
             d += if self.hl[j] || self.hu[j] { reg } else { REG_FREE };
             self.theta[j] = 1.0 / d;
         }
+    }
+
+    /// Outward-rounded Farkas certificate check on `A x = b, l <= x <= u`:
+    /// proves infeasibility if `b^T y + sum_j min_{x_j in [l_j, u_j]} (-A_j^T y) x_j > 0`.
+    fn is_farkas_certificate(&self, y: &[f64], yn: f64, bnorm: f64) -> bool {
+        let p = self.p;
+        if !yn.is_finite() || yn == 0.0 {
+            return false;
+        }
+        for sgn in [1.0f64, -1.0f64] {
+            let mut total = Iv::point(0.0);
+            for i in 0..p.m {
+                let yi = sgn * y[i];
+                if yi != 0.0 {
+                    total = total.add(Iv::point(yi).mul_point(p.b[i]));
+                }
+            }
+            let mut ok = true;
+            for j in 0..p.n {
+                let mut neg_aty = Iv::point(0.0);
+                for q in p.cp[j]..p.cp[j + 1] {
+                    let yi = sgn * y[p.ri[q]];
+                    if yi != 0.0 {
+                        neg_aty = neg_aty.sub(Iv::point(yi).mul_point(p.cv[q]));
+                    }
+                }
+                let t = min_product(neg_aty, p.l[j], p.u[j]);
+                if !t.is_finite() {
+                    ok = false;
+                    break;
+                }
+                total = total.add(Iv::point(t));
+            }
+            if ok && total.lo > 1e-6 * yn * (1.0 + bnorm) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Solve the Newton system for primal residual `rb`, dual residual
@@ -389,6 +432,7 @@ impl<'a> Ipm<'a> {
         let mut best_y = vec![0.0; m];
         let mut small_steps = 0;
         let mut last_improve = 0;
+        let mut reg_boost = 1.0f64;
         for iter in 0..MAX_ITER {
             if params.deadline.is_some_and(|d| Instant::now() >= d) || params.interrupted() {
                 return (Status::TimeLimit, iter);
@@ -448,6 +492,14 @@ impl<'a> Ipm<'a> {
             }
             let xn = inf_norm(&self.x);
             let yn = inf_norm(&self.y);
+            if iter >= 6 {
+                if pinf > 1e-6 && yn > 1e6 * (1.0 + cnorm) && self.is_farkas_certificate(&self.y, yn, bnorm) {
+                    return (Status::Infeasible, iter);
+                }
+                if xn > 1e8 * (1.0 + bnorm) && pinf < 1e-3 && pobj < -1e7 * (1.0 + cnorm) * (1.0 + bnorm) {
+                    return (Status::Unbounded, iter);
+                }
+            }
             if xn > 1e30 || yn > 1e30 {
                 return self.finish((best_merit, best_x, best_y), iter);
             }
@@ -455,11 +507,12 @@ impl<'a> Ipm<'a> {
                 return self.finish((best_merit, best_x, best_y), iter);
             }
 
-            // factorize
-            self.update_theta(mu);
+            // factorize with dynamic primal-dual regularization
+            self.update_theta(mu, reg_boost);
+            let reg_d = (REG_D * mu.clamp(1e-4, 1.0) * reg_boost).clamp(1e-12, 1e-6);
             let tf = Instant::now();
             let stop = || params.interrupted() || params.deadline.is_some_and(|d| Instant::now() >= d);
-            if !self.ne.factor(p, &self.theta, REG_D, &stop) {
+            if !self.ne.factor(p, &self.theta, reg_d, &stop) {
                 return (Status::TimeLimit, iter);
             }
             self.factor_time += tf.elapsed().as_secs_f64();
@@ -550,6 +603,11 @@ impl<'a> Ipm<'a> {
                 small_steps += 1;
             } else {
                 small_steps = 0;
+            }
+            if self.ne.fac.huge > 0 || self.max_res > 1e-6 || (ap < 1e-3 && ad < 1e-3) {
+                reg_boost = (reg_boost * 10.0).min(1e4);
+            } else if ap > 0.1 && ad > 0.1 {
+                reg_boost = (reg_boost * 0.5).max(1.0);
             }
             for j in 0..n {
                 self.x[j] += ap * dir.dx[j];

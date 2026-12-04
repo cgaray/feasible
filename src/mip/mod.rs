@@ -1435,9 +1435,23 @@ impl<'a> Worker<'a> {
     }
 
     fn lp(&mut self, lb: &[f64], ub: &[f64], basis: Option<&[St]>, iter_limit: Option<u64>) -> Result<LpResult, Error> {
+        self.lp_with_cutoff(lb, ub, basis, iter_limit, self.cutoff())
+    }
+
+    fn lp_uncutoff(&mut self, lb: &[f64], ub: &[f64], basis: Option<&[St]>) -> Result<LpResult, Error> {
+        self.lp_with_cutoff(lb, ub, basis, None, f64::INFINITY)
+    }
+
+    fn lp_with_cutoff(
+        &mut self,
+        lb: &[f64],
+        ub: &[f64],
+        basis: Option<&[St]>,
+        iter_limit: Option<u64>,
+        cutoff: f64,
+    ) -> Result<LpResult, Error> {
         let left = self.params.iteration_limit.saturating_sub(self.sh.iterations.load(AO::Relaxed));
         let limit = iter_limit.map_or(left, |l| l.min(left));
-        let cutoff = self.cutoff();
         let r = match self.eng.resolve(lb, ub, basis, cutoff, limit) {
             Ok(status) => self.eng.result(status),
             Err(Stop::IterationLimit) => self.eng.result(LpStatus::IterationLimit),

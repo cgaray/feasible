@@ -21,6 +21,7 @@ use std::time::Duration;
 use crate::time::Instant;
 
 use self::ipm::{QpData, QpStatus};
+use crate::lp::certify::verify_problem_farkas;
 use crate::problem::{Problem, Sense};
 use crate::solution::{Error, Interrupt, Options, Outcome, Solution, Stats};
 
@@ -563,6 +564,8 @@ pub(crate) fn solve_qp_bounds(
             let reduced_costs: Vec<f64> = rc_min.into_iter().map(|v| sign * v).collect();
             let objective = prob.eval_objective(&x);
             let activities = prob.eval_activities(&x);
+            let safe_min = crate::lp::certify::safe_qp_dual_bound_min(prob, &x, &duals, init_lb, init_ub);
+            let certified = safe_min.is_finite().then_some(sign * safe_min);
             let stats = Stats { iterations: res.iterations, nodes: 0, solve_time: start.elapsed(), best_bound: objective };
             Ok(Outcome::Optimal(Solution {
                 objective,
@@ -571,11 +574,25 @@ pub(crate) fn solve_qp_bounds(
                 duals: Some(duals),
                 reduced_costs: Some(reduced_costs),
                 basis: None,
-                certified: None,
+                certified,
                 stats,
             }))
         }
-        QpStatus::Infeasible => Ok(Outcome::Infeasible),
+        QpStatus::Infeasible => {
+            let mut y_orig = vec![0.0; m_orig];
+            for i in 0..m_orig {
+                let ri = row_map[i];
+                if ri != NONE {
+                    y_orig[i] = dr[ri] * res.y[ri];
+                }
+            }
+            if verify_problem_farkas(prob, &var_lb, &var_ub, &y_orig) {
+                Ok(Outcome::Infeasible)
+            } else {
+                let rem = time_limit.map(|t| t.saturating_sub(start.elapsed()));
+                classify_nonoptimal_qp(prob, &var_lb, &var_ub, sign, rem, interrupt, threads, false)
+            }
+        }
         QpStatus::Unbounded | QpStatus::Numerical => {
             let rem = time_limit.map(|t| t.saturating_sub(start.elapsed()));
             classify_nonoptimal_qp(prob, &var_lb, &var_ub, sign, rem, interrupt, threads, res.status == QpStatus::Unbounded)
