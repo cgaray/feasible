@@ -265,4 +265,75 @@ impl Model {
     pub fn eval_activities(&self, x: &[f64]) -> Vec<f64> {
         self.prob.eval_activities(x)
     }
+
+    /// Evaluate unscaled primal bound, constraint, integrality, and dual KKT
+    /// residuals of `sol` directly against this model.
+    pub fn violations(&self, sol: &crate::Solution, relax_integrality: bool) -> crate::Violations {
+        self.prob.violations(sol.values(), sol.duals(), relax_integrality)
+    }
+
+    // ----- fallible builders & model validation -------------------------------------
+
+    /// Fallible counterpart to [`Model::add_var`]; returns [`Error::InvalidModel`](crate::Error::InvalidModel)
+    /// instead of panicking when bounds or `obj` are invalid.
+    pub fn try_add_var(&mut self, bounds: impl IntoBounds, obj: f64) -> Result<Var, crate::Error> {
+        self.prob.try_add_var(bounds, obj).map_err(crate::Error::InvalidModel)
+    }
+
+    /// Fallible counterpart to [`Model::add_int_var`].
+    pub fn try_add_int_var(&mut self, bounds: impl IntoBounds, obj: f64) -> Result<Var, crate::Error> {
+        self.prob.try_add_int_var(bounds, obj).map_err(crate::Error::InvalidModel)
+    }
+
+    /// Fallible counterpart to [`Model::add_constr`]; returns [`Error::InvalidModel`](crate::Error::InvalidModel)
+    /// on NaN/infinite summed coefficients, invalid bounds, or out-of-range variables.
+    pub fn try_add_constr(&mut self, expr: impl Into<LinExpr>, bounds: impl IntoBounds) -> Result<Constr, crate::Error> {
+        self.prob.try_add_constr(expr, bounds).map_err(crate::Error::InvalidModel)
+    }
+
+    /// Fallible counterpart to [`Model::set_bounds`].
+    pub fn try_set_bounds(&mut self, v: Var, bounds: impl IntoBounds) -> Result<(), crate::Error> {
+        self.prob.try_set_bounds(v, bounds).map_err(crate::Error::InvalidModel)
+    }
+
+    /// Fallible counterpart to [`Model::set_constr_bounds`].
+    pub fn try_set_constr_bounds(&mut self, c: Constr, bounds: impl IntoBounds) -> Result<(), crate::Error> {
+        self.prob.try_set_constr_bounds(c, bounds).map_err(crate::Error::InvalidModel)
+    }
+
+    /// Fallible counterpart to [`Model::set_obj`].
+    pub fn try_set_obj(&mut self, v: Var, coef: f64) -> Result<(), crate::Error> {
+        self.prob.try_set_obj(v, coef).map_err(crate::Error::InvalidModel)
+    }
+
+    /// Fallible counterpart to [`Model::set_obj_offset`].
+    pub fn try_set_obj_offset(&mut self, offset: f64) -> Result<(), crate::Error> {
+        self.prob.try_set_obj_offset(offset).map_err(crate::Error::InvalidModel)
+    }
+
+    /// Fallible counterpart to [`Model::set_objective`].
+    pub fn try_set_objective(&mut self, expr: impl Into<LinExpr>) -> Result<(), crate::Error> {
+        self.prob.try_set_objective(expr).map_err(crate::Error::InvalidModel)
+    }
+
+    /// Fallible counterpart to [`Model::set_coef`].
+    pub fn try_set_coef(&mut self, c: Constr, v: Var, value: f64) -> Result<(), crate::Error> {
+        self.prob.try_set_coef(c, v, value).map_err(crate::Error::InvalidModel)
+    }
+
+    /// Fallible counterpart to [`Model::add_quad_term`].
+    pub fn try_add_quad_term(&mut self, u: Var, v: Var, coef: f64) -> Result<(), crate::Error> {
+        self.prob.try_add_quad_term(u, v, coef).map_err(|s| crate::Error::InvalidModel(s.into()))
+    }
+
+    /// Fallible counterpart to [`Model::add_hessian_entry`].
+    pub fn try_add_hessian_entry(&mut self, u: Var, v: Var, q: f64) -> Result<(), crate::Error> {
+        self.prob.try_add_hessian_entry(u, v, q).map_err(|s| crate::Error::InvalidModel(s.into()))
+    }
+
+    /// Validate that all bounds, objective coefficients, matrix entries, and
+    /// quadratic Hessian entries of this model are well-formed and finite.
+    pub fn validate(&self) -> Result<(), crate::Error> {
+        self.prob.validate().map_err(crate::Error::InvalidModel)
+    }
 }

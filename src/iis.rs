@@ -203,14 +203,7 @@ fn elastic_support(prob: &Problem, opts: &Options) -> Result<Option<Vec<IisMembe
             owner.push(IisMember::Upper(v));
         }
     }
-    let o = Options {
-        relax_integrality: true,
-        objective_cutoff: None,
-        mip_start: None,
-        warm_start: None,
-        progress: None,
-        ..opts.clone()
-    };
+    let o = Options { relax_integrality: true, ..opts.for_feasibility_check(opts.time_limit) };
     let Outcome::Optimal(sol) = solve_problem(&e, &o)? else { return Ok(None) };
     if sol.objective() <= 1e-7 {
         return Ok(None);
@@ -252,15 +245,7 @@ impl Oracle<'_> {
         });
         self.checks += 1;
         let sub = restricted(self.prob, keep);
-        let o = Options {
-            time_limit,
-            objective_cutoff: None,
-            mip_start: None,
-            warm_start: None,
-            progress: None,
-            verbose: false,
-            ..self.opts.clone()
-        };
+        let o = self.opts.for_feasibility_check(time_limit);
         Ok(match solve_problem(&sub, &o)? {
             Outcome::Infeasible => false,
             Outcome::Optimal(_) | Outcome::Unbounded | Outcome::Stopped { best: Some(_), .. } => true,

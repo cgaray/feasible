@@ -27,7 +27,6 @@ use crate::solution::{
 };
 
 const FEAS_TOL: f64 = 1e-6;
-const BOUND_TOL: f64 = 1e-7;
 
 /// A pending branch-and-bound node in the open-node priority queue.
 struct Node {
@@ -89,142 +88,7 @@ impl RowView {
     /// Tighten `[lb, ub]` by constraint activity propagation and integer
     /// rounding (`ceil`/`floor`). Returns `false` if infeasibility is detected.
     fn propagate(&self, prob: &Problem, lb: &mut [f64], ub: &mut [f64]) -> bool {
-        let n = prob.num_vars();
-        for j in 0..n {
-            if prob.cols[j].integer {
-                if lb[j].is_finite() {
-                    lb[j] = (lb[j] - 1e-9).ceil();
-                }
-                if ub[j].is_finite() {
-                    ub[j] = (ub[j] + 1e-9).floor();
-                }
-            }
-            if lb[j] > ub[j] + BOUND_TOL {
-                return false;
-            }
-            if lb[j] > ub[j] {
-                let mid = 0.5 * (lb[j] + ub[j]);
-                lb[j] = mid;
-                ub[j] = mid;
-            }
-        }
-
-        for _pass in 0..8 {
-            let mut changed = false;
-            for (i, entries) in self.rows.iter().enumerate() {
-                let r = &prob.rows[i];
-                if !r.lb.is_finite() && !r.ub.is_finite() {
-                    continue;
-                }
-                let mut min_act = 0.0;
-                let mut max_act = 0.0;
-                let mut min_inf = 0usize;
-                let mut max_inf = 0usize;
-                let mut min_inf_j = 0usize;
-                let mut max_inf_j = 0usize;
-                for &(j, a) in entries {
-                    let (lo, hi) = if a > 0.0 { (lb[j], ub[j]) } else { (ub[j], lb[j]) };
-                    if lo.is_finite() {
-                        min_act += a * lo;
-                    } else {
-                        min_inf += 1;
-                        min_inf_j = j;
-                    }
-                    if hi.is_finite() {
-                        max_act += a * hi;
-                    } else {
-                        max_inf += 1;
-                        max_inf_j = j;
-                    }
-                }
-                if min_inf == 0 && r.ub.is_finite() && min_act > r.ub + 1e-7 * (1.0 + r.ub.abs()) {
-                    return false;
-                }
-                if max_inf == 0 && r.lb.is_finite() && max_act < r.lb - 1e-7 * (1.0 + r.lb.abs()) {
-                    return false;
-                }
-
-                // Tighten individual variable bounds when at most one infinite term exists.
-                if r.ub.is_finite() && min_inf <= 1 {
-                    for &(j, a) in entries {
-                        let rest_min = if min_inf == 0 {
-                            min_act - a * if a > 0.0 { lb[j] } else { ub[j] }
-                        } else if min_inf_j == j {
-                            min_act
-                        } else {
-                            continue;
-                        };
-                        let bound = (r.ub - rest_min) / a;
-                        if a > 0.0 {
-                            let new_u = if prob.cols[j].integer { (bound + 1e-9).floor() } else { bound };
-                            if new_u < ub[j] - 1e-9 * (1.0 + ub[j].abs()) {
-                                ub[j] = new_u;
-                                changed = true;
-                                if lb[j] > ub[j] + BOUND_TOL {
-                                    return false;
-                                }
-                            }
-                        } else {
-                            let new_l = if prob.cols[j].integer { (bound - 1e-9).ceil() } else { bound };
-                            if new_l > lb[j] + 1e-9 * (1.0 + lb[j].abs()) {
-                                lb[j] = new_l;
-                                changed = true;
-                                if lb[j] > ub[j] + BOUND_TOL {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                }
-                if r.lb.is_finite() && max_inf <= 1 {
-                    for &(j, a) in entries {
-                        let rest_max = if max_inf == 0 {
-                            max_act - a * if a > 0.0 { ub[j] } else { lb[j] }
-                        } else if max_inf_j == j {
-                            max_act
-                        } else {
-                            continue;
-                        };
-                        let bound = (r.lb - rest_max) / a;
-                        if a > 0.0 {
-                            let new_l = if prob.cols[j].integer { (bound - 1e-9).ceil() } else { bound };
-                            if new_l > lb[j] + 1e-9 * (1.0 + lb[j].abs()) {
-                                lb[j] = new_l;
-                                changed = true;
-                                if lb[j] > ub[j] + BOUND_TOL {
-                                    return false;
-                                }
-                            }
-                        } else {
-                            let new_u = if prob.cols[j].integer { (bound + 1e-9).floor() } else { bound };
-                            if new_u < ub[j] - 1e-9 * (1.0 + ub[j].abs()) {
-                                ub[j] = new_u;
-                                changed = true;
-                                if lb[j] > ub[j] + BOUND_TOL {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        // Collapse any tiny `0 < lb - ub <= BOUND_TOL` ULP inversions left by
-        // floating-point division so downstream callers always see `lb <= ub`.
-        for j in 0..n {
-            if lb[j] > ub[j] {
-                if prob.cols[j].integer || lb[j] - ub[j] > BOUND_TOL {
-                    return false;
-                }
-                let mid = (0.5 * (lb[j] + ub[j])).clamp(prob.cols[j].lb, prob.cols[j].ub);
-                lb[j] = mid;
-                ub[j] = mid;
-            }
-        }
-        true
+        crate::problem::domain::propagate_linear_rows(prob, &self.rows, lb, ub, 8)
     }
 }
 
@@ -261,19 +125,12 @@ fn is_mip_feasible(prob: &Problem, x: &[f64], int_tol: f64) -> bool {
 /// Cutoff threshold in minimization sense below which a node can still improve
 /// upon `best_inc_min` beyond `mip_gap`.
 fn cutoff_min(best_inc_min: f64, mip_gap: f64) -> f64 {
-    if !best_inc_min.is_finite() {
-        return f64::INFINITY;
-    }
-    let tol = (mip_gap * best_inc_min.abs().max(1e-10)).max(1e-9);
-    best_inc_min - tol
+    crate::problem::ObjTransform::prune_cutoff_min(best_inc_min, mip_gap, 1e-9)
 }
 
 /// Relative gap between `inc_min` and `bound_min` (matching [`Progress::gap`]).
 fn rel_gap(inc_min: f64, bound_min: f64) -> f64 {
-    if !inc_min.is_finite() || !bound_min.is_finite() {
-        return f64::INFINITY;
-    }
-    if inc_min <= bound_min { 0.0 } else { (inc_min - bound_min) / inc_min.abs().max(bound_min.abs()).max(1e-10) }
+    crate::problem::ObjTransform::rel_gap_min(inc_min, bound_min)
 }
 
 /// Try to turn a fractional relaxation solution `x_rel` into a feasible integer
@@ -332,7 +189,8 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
     let start = Instant::now();
     let deadline = opts.time_limit.and_then(|d| start.checked_add(d));
     let remaining = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
-    let sign = if prob.sense == Sense::Maximize { -1.0 } else { 1.0 };
+    let tf = prob.obj_transform();
+    let sign = tf.sign();
 
     let n = prob.num_vars();
     let mut root_lb: Vec<f64> = prob.cols.iter().map(|c| c.lb).collect();
@@ -356,7 +214,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
 
     let mut total_iters = 0u64;
     let mut nodes_done = 0u64;
-    let mut best_inc_min = opts.objective_cutoff.map_or(f64::INFINITY, |c| sign * c);
+    let mut best_inc_min = opts.objective_cutoff.map_or(f64::INFINITY, |c| tf.signed_user_to_min(c));
     let mut best_x: Option<Vec<f64>> = None;
 
     // Seed incumbent from user-supplied `mip_start` if provided.
@@ -428,7 +286,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
             for c in &mut feas.cols {
                 c.obj = 0.0;
             }
-            let feas_opts = Options { objective_cutoff: None, mip_start: None, time_limit: remaining(), ..opts.clone() };
+            let feas_opts = opts.for_feasibility_check(remaining());
             return match mip_solver(&feas, &feas_opts)? {
                 Outcome::Infeasible => Ok(Outcome::Infeasible),
                 Outcome::Stopped { limit, .. } => Ok(Outcome::Stopped { limit, best: None }),
@@ -911,7 +769,9 @@ fn build_solution(
 ) -> Solution {
     let objective = prob.eval_objective(&x);
     let activities = prob.eval_activities(&x);
-    let best_bound = if bound_min.is_finite() { sign * bound_min } else { sign * f64::NEG_INFINITY };
+    let _ = sign;
+    let b = if bound_min.is_finite() { bound_min } else { f64::NEG_INFINITY };
+    let best_bound = prob.obj_transform().signed_min_to_user(b);
     Solution {
         objective,
         x,
@@ -1445,52 +1305,36 @@ fn try_outer_approximation(
     }));
 
     let bound_slot = Arc::new(AtomicU64::new(f64::NEG_INFINITY.to_bits()));
-    let mut master_opts = Options {
-        threads: opts.threads,
-        int_tol: opts.int_tol,
-        primal_tol: opts.primal_tol,
-        dual_tol: opts.dual_tol,
-        // Disable MIP presolve so model-space columns align 1-to-1 with lazy cuts,
-        // and disable linear symmetry detection because `master.quad` is empty
-        // (Q may break symmetries of the linear constraints).
-        presolve: false,
-        cuts: opts.cuts,
-        symmetry: false,
-        mip_gap: opts.mip_gap,
-        verbose: opts.verbose,
-        time_limit: remaining(),
-        interrupt: opts.interrupt.clone(),
-        progress: opts.progress.as_ref().map(|cb| {
-            let cb = cb.clone();
-            crate::solution::ProgressCallback(Arc::new(move |p: &Progress| {
-                if sign > 0.0 {
-                    (cb.0)(p);
-                } else {
-                    let mapped = Progress {
-                        event: p.event,
-                        elapsed: p.elapsed,
-                        nodes: p.nodes,
-                        open_nodes: p.open_nodes,
-                        iterations: p.iterations,
-                        incumbent: p.incumbent.map(|z| -z),
-                        bound: -p.bound,
-                    };
-                    (cb.0)(&mapped);
-                }
-            }))
-        }),
-        ..Options::default()
-    };
-    master_opts.internal.lazy_cuts = Some(lazy_cb);
-    master_opts.internal.best_bound_out = Some(Arc::clone(&bound_slot));
+    let oa_progress = opts.progress.as_ref().map(|cb| {
+        let cb = cb.clone();
+        crate::solution::ProgressCallback(Arc::new(move |p: &Progress| {
+            if sign > 0.0 {
+                (cb.0)(p);
+            } else {
+                let mapped = Progress {
+                    event: p.event,
+                    elapsed: p.elapsed,
+                    nodes: p.nodes,
+                    open_nodes: p.open_nodes,
+                    iterations: p.iterations,
+                    incumbent: p.incumbent.map(|z| -z),
+                    bound: -p.bound,
+                };
+                (cb.0)(&mapped);
+            }
+        }))
+    });
     // Install the exact QP-evaluated incumbent objective directly as `objective_cutoff`
     // rather than passing `mip_start` (which would invoke linear `solve_from_start`
-    // without `lazy_cuts` and compute an invalid under-approximated LP cutoff).
-    if best_x.is_some() {
-        master_opts.objective_cutoff = Some(cutoff_min(*best_inc_min, opts.mip_gap));
+    // without `MasterKind::LazyOuterApprox` and under-approximate the LP cutoff).
+    let oa_cutoff = if best_x.is_some() {
+        Some(cutoff_min(*best_inc_min, opts.mip_gap))
     } else if best_inc_min.is_finite() {
-        master_opts.objective_cutoff = Some(*best_inc_min);
-    }
+        Some(*best_inc_min)
+    } else {
+        None
+    };
+    let master_opts = opts.for_oa_master(remaining(), oa_cutoff, lazy_cb, Arc::clone(&bound_slot), oa_progress);
 
     let mres = mip_solver(&master, &master_opts)?;
     *total_iters += cb_qp_iters.load(AO::Relaxed);

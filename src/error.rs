@@ -24,6 +24,9 @@ pub enum Error {
     /// The requested operation is not supported for this model (e.g. exact
     /// solving of a MIP).
     Unsupported(String),
+    /// Invalid model data (e.g. NaN/infinite coefficients, inverted bounds, or
+    /// out-of-range variable/constraint handles).
+    InvalidModel(String),
 }
 
 impl fmt::Display for Error {
@@ -33,6 +36,7 @@ impl fmt::Display for Error {
             Error::Parse { line, msg } => write!(f, "line {line}: {msg}"),
             Error::Numerical(s) => write!(f, "numerical failure: {s}"),
             Error::Unsupported(s) => write!(f, "unsupported: {s}"),
+            Error::InvalidModel(s) => write!(f, "invalid model: {s}"),
         }
     }
 }
@@ -59,6 +63,7 @@ impl Clone for Error {
             Error::Parse { line, msg } => Error::Parse { line: *line, msg: msg.clone() },
             Error::Numerical(s) => Error::Numerical(s.clone()),
             Error::Unsupported(s) => Error::Unsupported(s.clone()),
+            Error::InvalidModel(s) => Error::InvalidModel(s.clone()),
         }
     }
 }
@@ -69,7 +74,9 @@ impl PartialEq for Error {
         match (self, other) {
             (Error::Io(a), Error::Io(b)) => a.kind() == b.kind() && a.to_string() == b.to_string(),
             (Error::Parse { line: a, msg: m }, Error::Parse { line: b, msg: n }) => a == b && m == n,
-            (Error::Numerical(a), Error::Numerical(b)) | (Error::Unsupported(a), Error::Unsupported(b)) => a == b,
+            (Error::Numerical(a), Error::Numerical(b))
+            | (Error::Unsupported(a), Error::Unsupported(b))
+            | (Error::InvalidModel(a), Error::InvalidModel(b)) => a == b,
             _ => false,
         }
     }

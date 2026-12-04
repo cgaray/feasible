@@ -239,7 +239,6 @@ pub(crate) struct LazyCutResult {
     pub leaf_resolved: bool,
 }
 
-/// Thread-safe lazy-cut callback (internal, not part of the public API).
 /// Thread-safe lazy-cut callback invoked with model-space `x` and `is_integer`
 /// (`true` at integer-feasible solutions for exact separation + polishing,
 /// `false` at fractional node LPs for cheap globally valid gradient cuts).
@@ -249,6 +248,35 @@ pub(crate) struct LazyCutCallback(pub(crate) std::sync::Arc<dyn Fn(&[f64], bool)
 impl std::fmt::Debug for LazyCutCallback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LazyCutCallback")
+    }
+}
+
+/// Coupling structure of a MIP master problem.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum MasterKind {
+    /// Pure linear MIP (`Problem` contains the complete objective and constraints).
+    #[default]
+    Linear,
+    /// Single-tree outer-approximation master whose continuous epigraph /
+    /// nonlinear coupling is enforced dynamically by a lazy-cut callback.
+    LazyOuterApprox(LazyCutCallback),
+}
+
+impl MasterKind {
+    /// True when dual-based linear reductions (TU shortcut, dual-singleton
+    /// implied integers, linear symmetry, LP polishing) are sound.
+    #[inline]
+    pub(crate) fn allows_linear_dual_reductions(&self) -> bool {
+        matches!(self, MasterKind::Linear)
+    }
+
+    /// Underlying lazy-cut callback when in outer-approximation mode.
+    #[inline]
+    pub(crate) fn lazy_callback(&self) -> Option<&LazyCutCallback> {
+        match self {
+            MasterKind::Linear => None,
+            MasterKind::LazyOuterApprox(cb) => Some(cb),
+        }
     }
 }
 
@@ -269,18 +297,98 @@ pub(crate) struct Internal {
     /// Records the branchings of the search (certificates follow them).
     pub tree: Option<std::sync::Arc<std::sync::Mutex<Vec<TreeSplit>>>>,
     /// Optional out-slot for the proven user-space dual bound when a MIP stops
-    /// without an incumbent (used by `solve_from_start` to preserve bounds).
+    /// without an incumbent (used by `solve_from_start` and restarts).
     pub best_bound_out: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// Debug solution loaded from `FEASIBLE_DEBUG_SOLUTION` (model space).
     pub debug_x: Option<Vec<f64>>,
-    /// Lazy-cut callback for single-tree outer approximation (e.g. convex MIQP).
-    pub lazy_cuts: Option<LazyCutCallback>,
+    /// MIP master coupling kind (`Linear` vs. `LazyOuterApprox`).
+    pub master: MasterKind,
 }
 
 impl Options {
     /// Thread budget of one LP solve.
     pub(crate) fn lp_threads(&self) -> usize {
         self.internal.lp_threads.unwrap_or(self.threads)
+    }
+
+    /// Derive options for an auxiliary feasibility sub-solve: strips any user
+    /// objective cutoff, warm/MIP start, progress callback, and internal hooks.
+    pub(crate) fn for_feasibility_check(&self, time_limit: Option<Duration>) -> Self {
+        Options {
+            time_limit,
+            objective_cutoff: None,
+            mip_start: None,
+            warm_start: None,
+            progress: None,
+            verbose: false,
+            internal: Internal::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Derive options for re-solving continuous columns with integers fixed.
+    pub(crate) fn for_fixed_int_polish(&self) -> Self {
+        Options {
+            relax_integrality: true,
+            mip_start: None,
+            warm_start: None,
+            concurrent: false,
+            threads: 1,
+            verbose: false,
+            progress: None,
+            internal: Internal { lp_threads: None, ..self.internal.clone() },
+            ..self.clone()
+        }
+    }
+
+    /// Derive options for one LP racer inside `solve_concurrent`.
+    pub(crate) fn for_concurrent_racer(
+        &self,
+        method: Method,
+        lp_threads: usize,
+        seed: u64,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Options {
+            method,
+            seed,
+            concurrent: false,
+            verbose: false,
+            internal: Internal { lp_threads: Some(lp_threads), interrupt: Some(flag), ..self.internal.clone() },
+            ..self.clone()
+        }
+    }
+
+    /// Derive options for a single-tree outer-approximation MILP master.
+    pub(crate) fn for_oa_master(
+        &self,
+        time_limit: Option<Duration>,
+        objective_cutoff: Option<f64>,
+        cb: LazyCutCallback,
+        bound_out: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        progress: Option<ProgressCallback>,
+    ) -> Self {
+        Options {
+            threads: self.threads,
+            int_tol: self.int_tol,
+            primal_tol: self.primal_tol,
+            dual_tol: self.dual_tol,
+            presolve: false,
+            cuts: self.cuts,
+            symmetry: false,
+            mip_gap: self.mip_gap,
+            verbose: self.verbose,
+            time_limit,
+            objective_cutoff,
+            interrupt: self.interrupt.clone(),
+            progress,
+            internal: Internal {
+                master: MasterKind::LazyOuterApprox(cb),
+                best_bound_out: Some(bound_out),
+                ..Internal::default()
+            },
+            ..Options::default()
+        }
     }
 
     /// Stop after `limit` and return the best solution found.
@@ -641,6 +749,35 @@ impl Index<Var> for Solution {
     type Output = f64;
     fn index(&self, v: Var) -> &f64 {
         &self.x[v.0]
+    }
+}
+
+/// Unscaled primal, integrality, and dual KKT residuals of a [`Solution`]
+/// evaluated directly against a [`Model`](crate::Model).
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct Violations {
+    /// Largest absolute variable bound violation `max(lb - x_j, x_j - ub, 0)`.
+    pub bound: f64,
+    /// Largest relative variable bound violation `bound_viol / (1 + |x_j|)`.
+    pub bound_rel: f64,
+    /// Largest absolute constraint bound violation `max(lb - (A x)_i, (A x)_i - ub, 0)`.
+    pub constr: f64,
+    /// Largest relative constraint bound violation `constr_viol / (1 + |(A x)_i|)`.
+    pub constr_rel: f64,
+    /// Largest distance to the nearest integer across integer variables
+    /// (`None` when the model is continuous or `relax_integrality` is `true`).
+    pub integrality: Option<f64>,
+    /// Largest KKT dual sign, complementary-slackness, and stationarity
+    /// (`c + Q x - A^T y`) residual (`None` when the solution has no duals).
+    pub dual: Option<f64>,
+}
+
+impl Violations {
+    /// Largest absolute primal violation across variable bounds, constraints,
+    /// and (when present) integrality.
+    pub fn max_primal(&self) -> f64 {
+        self.bound.max(self.constr).max(self.integrality.unwrap_or(0.0))
     }
 }
 

@@ -1058,7 +1058,7 @@ impl<'a> Worker<'a> {
             || self.opts.internal.restart_depth >= MAX_RESTARTS
             || self.opts.internal.heuristic_depth != 0
             || self.sym.is_some()
-            || self.opts.internal.lazy_cuts.is_some()
+            || !self.opts.internal.master.allows_linear_dual_reductions()
         {
             return false;
         }
@@ -1154,7 +1154,7 @@ impl<'a> Worker<'a> {
                     // At an integer leaf with lazy cuts (e.g. MIQP outer approximation),
                     // the callback can evaluate the exact fixed-integer continuous
                     // completion directly even when the master LP hits dual degeneracy.
-                    if let Some(lazy_cb) = self.opts.internal.lazy_cuts.clone() {
+                    if let Some(lazy_cb) = self.opts.internal.master.lazy_callback().cloned() {
                         let mut x_model = vec![0.0; self.n];
                         for &j in &self.int_cols {
                             x_model[j] = (lb[j] * self.data.col_scale[j]).round();
@@ -1246,7 +1246,7 @@ impl<'a> Worker<'a> {
             // When lazy cuts are active (e.g. single-tree MIQP outer approximation),
             // pull any violated cuts from the global pool at every node so every
             // branch immediately benefits from cuts separated elsewhere in the tree.
-            if self.opts.internal.lazy_cuts.is_some() && pool_pulls < 2 {
+            if self.opts.internal.master.lazy_callback().is_some() && pool_pulls < 2 {
                 let x = &r.x[self.cur.m..];
                 let mut violated = {
                     let in_lp: std::collections::HashSet<u32> = self.active.iter().map(|c| c.id).collect();
@@ -1272,7 +1272,7 @@ impl<'a> Worker<'a> {
             // - At integer-feasible nodes: query exact separation + primal polishing.
             // - At fractional nodes: query cheap globally valid gradient cuts to tighten
             //   the LP epigraph relaxation toward the continuous QP bound without QP solves.
-            if let Some(lazy_cb) = self.opts.internal.lazy_cuts.clone() {
+            if let Some(lazy_cb) = self.opts.internal.master.lazy_callback().cloned() {
                 let is_int_sol = self.fractional(&r.x[self.cur.m..]).is_empty();
                 if is_int_sol && lazy_rounds < 32 {
                     let x = &r.x[self.cur.m..];

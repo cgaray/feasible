@@ -246,13 +246,8 @@ impl Work {
     /// Updates `self.is_int` internally without mutating the output `Problem`'s
     /// integer flags, so B&B still does not branch on implied integers.
     fn mark_primal_implied_integers(&mut self) -> Result<usize, ()> {
-        let integral_scaled = |v: f64, scale: f64| {
-            if !v.is_finite() || v.abs() > 1e9 {
-                return false;
-            }
-            let err = (v - v.round()).abs();
-            if scale.is_finite() { err * scale.max(1.0) <= 1e-12 } else { err == 0.0 }
-        };
+        let integral_scaled =
+            |v: f64, scale: f64| v.abs() <= 1e9 && crate::problem::domain::is_exact_int_on_domain(v, 0.0, scale);
         let mut marked = 0usize;
         for _ in 0..3 {
             let mut found = 0usize;

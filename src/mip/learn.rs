@@ -896,7 +896,7 @@ impl<'a> Worker<'a> {
     /// pushing any violated cuts to the global cut pool and accepting only a
     /// lazy-feasible (or polished) solution.
     pub(super) fn try_incumbent(&mut self, x: &[f64]) -> bool {
-        if let Some(lazy_cb) = self.opts.internal.lazy_cuts.clone() {
+        if let Some(lazy_cb) = self.opts.internal.master.lazy_callback().cloned() {
             let mut x_model = vec![0.0; self.n];
             for j in 0..self.n {
                 let v = x[j] * self.data.col_scale[j];
