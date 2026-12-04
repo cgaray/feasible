@@ -1,4 +1,4 @@
-.TH FEASIBLE-FORMATS 5 "2026-12-03" "feasible 0.3.3" "File Formats Manual"
+.TH FEASIBLE-FORMATS 5 "2026-12-04" "feasible 0.4.0" "File Formats Manual"
 .SH NAME
 feasible\-formats \- model, solution, and output formats used by feasible
 .SH DESCRIPTION
@@ -43,7 +43,8 @@ and
 terms.
 .TP
 .B Subject To
-Linear constraints (aliases:
+Linear, convex quadratic, rotated/Lorentz cone, and indicator constraints
+(aliases:
 .BR "Such That" ,
 .BR s.t. ,
 .BR st ).
@@ -53,8 +54,12 @@ and supports
 .BR <= ,
 .BR >= ,
 .BR = ,
-and ranged bounds
-.IB lb " <= " expr " <= " ub .
+ranged bounds
+.IB lb " <= " expr " <= " ub ,
+convex quadratic blocks
+.BI "[ " terms " ] <= " rhs ,
+and binary indicator implications
+.IB bin " = 1 -> " expr " <= " rhs .
 .TP
 .B Bounds
 Variable bounds.
@@ -80,6 +85,14 @@ Whitespace\-separated list of general integer variables (aliases:
 Whitespace\-separated list of 0/1 integer variables (aliases:
 .BR Binary ,
 .BR Bin ).
+.TP
+.B Indicators
+Optional section of binary indicator implications
+.IB "name: bin = 0|1 -> expr <=|>=|= rhs" .
+.TP
+.B SOS
+Optional section of Special Ordered Sets
+.IB "name: S1|S2 :: x1 : w1  x2 : w2 ..." .
 .TP
 .B End
 Terminates the model.
@@ -187,6 +200,24 @@ and
 Optional quadratic objective Hessian entries
 .IR "col1 col2 value" .
 .TP
+.B QCMATRIX / QSECTION
+Optional quadratic constraint Hessian entries associated with a row name.
+.TP
+.B CSECTION
+Optional Lorentz / rotated second\-order cone definitions
+.RB ( QUAD / RQUAD ).
+.TP
+.B INDICATORS
+Optional indicator rows
+.IB "IF row col 0|1" .
+.TP
+.B SOS
+Optional
+.B S1
+and
+.B S2
+ordered variable groups with weights.
+.TP
 .B ENDATA
 Terminates the MPS document.
 .SH SOLUTION AND MIP START FILES
@@ -198,7 +229,7 @@ use a plain\-text line\-oriented format:
 .PP
 .RS
 .EX
-# feasible 0.3.3
+# feasible 0.4.0
 # status optimal
 # objective 4.00000000000000000e1
 x 0.00000000000000000e0

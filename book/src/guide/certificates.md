@@ -11,11 +11,12 @@ With the `exact` feature (`cargo build --release --features exact`):
 
 ```sh
 feasible model.mps --certificate model.vipr
+feasible verify model.vipr
 python3 tools/vipr_check.py model.vipr
 # VALID: objective in [4046995953/20000000, 4047/20], best solution 4047/20 (177 derivations)
 ```
 
-or from Rust, `Model::write_certificate(&opts, file)`, which solves the model and writes the proof.
+or from Rust, `Model::write_certificate(&opts, file)` to emit the proof and `feasible::verify_vipr(reader)` to verify a VIPR 1.0 stream in exact rational arithmetic.
 
 For an optimal MIP the certificate proves that the listed solution is feasible (exactly: every constraint and integrality holds with rational arithmetic) and that no solution is better by more than the MIP gap. When all objective coefficients are integers on integer variables the proof is exact: the claimed range is a single value. For an infeasible MIP it proves that no solution exists.
 

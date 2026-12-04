@@ -61,13 +61,15 @@ parse_time: 0.000041
 {"status": "optimal", "objective": 202.35, "bound": 202.35, "iterations": 0, "nodes": 1, "time": 0.002047, "parse_time": 0.000360}
 ```
 
-`status` is one of `optimal`, `infeasible`, `unbounded`, `time_limit`, `iteration_limit`, `node_limit`, `interrupted` or `error` (followed by a `message:` line). `--check` adds the largest bound, row and dual violations of the solution measured on the original model, and the certified bound for LPs. `--exact` prints `objective_exact:` as a fraction.
+`status` is one of `optimal`, `infeasible`, `unbounded`, `time_limit`, `iteration_limit`, `node_limit`, `interrupted` or `error` (followed by a `message:` line). `--check` adds the largest bound, row and dual violations of the solution measured on the original model, and the certified bound for LPs. `--sensitivity` adds LP objective and RHS stability intervals, `--pool-limit N` collects up to `N` distinct feasible MIP solutions, and `--exact` solves LPs or MIPs in exact rational arithmetic (`objective_exact:`).
 
 The exit status is 0 whenever the solver finished, whatever the status, 1 on a read or solver error, and 2 on invalid arguments.
 
-## Inspecting and converting
+## Inspecting, verifying, and converting
 
-`feasible info FILE` prints the size and structure of a model: row types and the ranges of the matrix, cost, bound and right-hand-side coefficients (widely spread ranges hint at numerical trouble).
+`feasible info FILE` prints the size and structure of a model: problem class (`LP`, `QP`, `QCP`, `MIP`, `MIQP`, `MIQCP`), row types, quadratic/indicator/SOS counts, and the ranges of the matrix, cost, bound and right-hand-side coefficients (widely spread ranges hint at numerical trouble).
+
+`feasible verify CERT.vipr` independently checks a VIPR 1.0 proof certificate in exact rational arithmetic (when built with `--features exact`).
 
 `feasible convert IN OUT` rewrites a model in the format given by the output file's extension (`.lp` or `.mps`); the input may be compressed.
 

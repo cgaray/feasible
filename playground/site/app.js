@@ -65,6 +65,26 @@ End
 `,
   },
   {
+    id: 'miqcp',
+    label: 'QCP + Indicators + SOS1 (MIQCP)',
+    format: 'lp',
+    model: `\\ Convex quadratic constraint + indicator implication + SOS1 group
+Minimize
+  obj: -x - 2 y + 5 z
+Subject To
+  disk: [ x ^ 2 + y ^ 2 ] <= 4
+  ind1: z = 1 -> x + y >= 2.5
+Bounds
+  x free
+  y free
+Binary
+  z
+SOS
+  s1: S1 :: x : 1  y : 2
+End
+`,
+  },
+  {
     id: 'iis',
     label: 'Infeasible Schedule (IIS)',
     format: 'lp',
@@ -82,9 +102,9 @@ End
   },
   {
     id: 'exact',
-    label: 'Exact Rational LP (--exact)',
+    label: 'Exact Rational LP / MIP (--exact)',
     format: 'lp',
-    model: `\\ Click "Exact LP" to solve in exact arbitrary-precision rational arithmetic
+    model: `\\ Click "Exact" to solve in exact arbitrary-precision rational arithmetic
 Maximize
   obj: x + 2 y
 Subject To
@@ -138,6 +158,7 @@ const els = {
   stopBtn: document.getElementById('stop-btn'),
   optRelax: document.getElementById('opt-relax'),
   optPresolve: document.getElementById('opt-presolve'),
+  optSens: document.getElementById('opt-sens'),
   optCert: document.getElementById('opt-cert'),
   optMethod: document.getElementById('opt-method'),
   optGap: document.getElementById('opt-gap'),
@@ -156,6 +177,7 @@ const els = {
   iisContent: document.getElementById('iis-content'),
   infoContent: document.getElementById('info-content'),
   artifactTitle: document.getElementById('artifact-title'),
+  artifactVerifyBtn: document.getElementById('artifact-verify-btn'),
   artifactLoadBtn: document.getElementById('artifact-load-btn'),
   artifactCopyBtn: document.getElementById('artifact-copy-btn'),
   artifactDlBtn: document.getElementById('artifact-dl-btn'),
@@ -458,7 +480,7 @@ function renderInfo(info) {
       <div class="info-box"><div class="info-label">Constraints</div><div class="info-val">${info.num_constrs}</div></div>
       <div class="info-box"><div class="info-label">Non-zeros</div><div class="info-val">${info.num_nonzeros}</div></div>
       <div class="info-box"><div class="info-label">Binary / Integer</div><div class="info-val">${info.num_binary} / ${info.num_integer}</div></div>
-      <div class="info-box"><div class="info-label">Quadratic terms</div><div class="info-val">${info.num_quad_nonzeros}</div></div>
+      <div class="info-box"><div class="info-label">Quad / QCP / Ind / SOS</div><div class="info-val">${info.num_quad_nonzeros} / ${info.num_quad_constrs || 0} / ${info.num_indicators || 0} / ${info.num_sos || 0}</div></div>
     </div>
     <table>
       <thead><tr><th>Property</th><th>Details</th></tr></thead>
@@ -525,15 +547,29 @@ function renderSolutionTable() {
 els.varFilter.addEventListener('input', renderSolutionTable);
 els.showZeros.addEventListener('change', renderSolutionTable);
 
-function renderDuals(duals) {
-  if (!duals || duals.length === 0) {
+function renderDuals(duals, sensitivity) {
+  if ((!duals || duals.length === 0) && !sensitivity) {
     els.dualsContent.className = 'scroll-area empty-state';
-    els.dualsContent.textContent = 'Dual values (shadow prices) are available for continuous LPs and LP relaxations.';
+    els.dualsContent.textContent = 'Dual values (shadow prices) and LP sensitivity intervals are available for continuous LPs and LP relaxations.';
     return;
   }
-  const body = duals.map((d) => `<tr><td>${escapeHtml(d.name)}</td><td class="num">${fmtNum(d.dual)}</td></tr>`).join('');
+  const parts = [];
+  if (duals && duals.length > 0) {
+    const body = duals.map((d) => `<tr><td>${escapeHtml(d.name)}</td><td class="num">${fmtNum(d.dual)}</td></tr>`).join('');
+    parts.push(`<table><thead><tr><th>Constraint</th><th class="num">Shadow Price (Dual)</th></tr></thead><tbody>${body}</tbody></table>`);
+  }
+  if (sensitivity) {
+    const objRows = (sensitivity.obj_ranges || [])
+      .map((r) => `<tr><td>${escapeHtml(r.name)}</td><td class="num">${fmtNum(r.obj)}</td><td>${fmtBounds(r.down, r.up)}</td></tr>`)
+      .join('');
+    const rowRows = (sensitivity.constr_ranges || [])
+      .map((r) => `<tr><td>${escapeHtml(r.name)}</td><td>${fmtBounds(r.down, r.up)}</td></tr>`)
+      .join('');
+    parts.push(`<table><thead><tr><th>Variable</th><th class="num">Obj Coef</th><th>Allowable Obj Interval</th></tr></thead><tbody>${objRows}</tbody></table>`);
+    parts.push(`<table><thead><tr><th>Constraint</th><th>Allowable RHS Interval</th></tr></thead><tbody>${rowRows}</tbody></table>`);
+  }
   els.dualsContent.className = 'scroll-area';
-  els.dualsContent.innerHTML = `<table><thead><tr><th>Constraint</th><th class="num">Shadow Price (Dual)</th></tr></thead><tbody>${body}</tbody></table>`;
+  els.dualsContent.innerHTML = parts.join('');
 }
 
 function renderIis(res) {
@@ -554,14 +590,31 @@ function renderIis(res) {
   els.iisContent.innerHTML = `<ul class="iis-list">${items}</ul>${note}`;
 }
 
-function showArtifact(title, text, filename, loadableFormat = null) {
-  lastArtifact = { text, filename, loadableFormat };
+function showArtifact(title, text, filename, loadableFormat = null, isVipr = false) {
+  lastArtifact = { text, filename, loadableFormat, isVipr };
   els.artifactTitle.textContent = title;
   els.artifactContent.textContent = text;
   els.artifactCopyBtn.hidden = false;
   els.artifactDlBtn.hidden = false;
   els.artifactLoadBtn.hidden = !loadableFormat;
+  els.artifactVerifyBtn.hidden = !isVipr;
 }
+
+els.artifactVerifyBtn.addEventListener('click', async () => {
+  if (!lastArtifact || !lastArtifact.isVipr || busy) return;
+  setBusy(true, 'Verifying VIPR…');
+  const { result, elapsed_ms } = await sendWorker('dispatch', { action: 'verify', vipr: lastArtifact.text });
+  setBusy(false);
+  els.jsonContent.textContent = JSON.stringify(result, null, 2);
+  if (!result.ok) {
+    setStatus('err', '✗ VIPR Invalid', '', result.error);
+    return;
+  }
+  const boundInfo = result.infeasible
+    ? 'infeasibility proof'
+    : `bounds [${result.lower_bound || '-∞'}, ${result.upper_bound || '+∞'}]`;
+  setStatus('ok', '✓ VIPR Verified', boundInfo, `VIPR ${result.version} · ${result.derivations} derivations · ${fmtTime(elapsed_ms)}`);
+});
 
 els.artifactCopyBtn.addEventListener('click', async () => {
   if (!lastArtifact) return;
@@ -594,7 +647,7 @@ els.jsonCopyBtn.addEventListener('click', async () => {
 // Actions
 async function runSolve() {
   setBusy(true, 'Solving…');
-  const req = { action: 'solve', ...commonOptions(), certificate: els.optCert.checked };
+  const req = { action: 'solve', ...commonOptions(), sensitivity: els.optSens.checked, certificate: els.optCert.checked };
   const { result, elapsed_ms } = await sendWorker('dispatch', req);
   setBusy(false);
   els.jsonContent.textContent = JSON.stringify(result, null, 2);
@@ -607,7 +660,7 @@ async function runSolve() {
   lastSolve = result;
   renderInfo(result.info);
   renderSolutionTable();
-  renderDuals(result.duals);
+  renderDuals(result.duals, result.sensitivity);
 
   const info = result.info;
   const summary = `${info.kind} · ${info.num_constrs} rows × ${info.num_vars} vars · ${fmtTime(elapsed_ms)}`;
@@ -642,6 +695,7 @@ async function runSolve() {
       c.text,
       `${info.name || 'model'}.vipr`,
       null,
+      true,
     );
     selectTab('artifact');
   } else {
@@ -650,7 +704,7 @@ async function runSolve() {
 }
 
 async function runExact() {
-  setBusy(true, 'Solving Exact LP…');
+  setBusy(true, 'Solving Exact…');
   const req = { action: 'exact', ...commonOptions() };
   const { result, elapsed_ms } = await sendWorker('dispatch', req);
   setBusy(false);

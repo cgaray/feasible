@@ -1,6 +1,6 @@
 # `feasible` Python Bindings
 
-Native PyO3/maturin Python bindings for [`feasible`](https://github.com/cgaray/feasible), a fast pure-Rust LP, QP, MIP, and MIQP solver.
+Native PyO3/maturin Python bindings for [`feasible`](https://github.com/cgaray/feasible), a fast pure-Rust LP, QP, QCP/SOCP, MIP, and MIQP solver.
 
 ## Install
 
@@ -66,3 +66,10 @@ res = feasible.solve_lp(
     integrality=[True, True],
 )
 ```
+
+### Advanced Modeling, Sensitivity, Exact & VIPR Certificates
+
+- **Conic & discrete extensions**: `m.add_quad_constr(...)`, `m.add_soc_constr(...)`, `m.add_indicator(bin_var, active_val, constr)`, `m.add_sos1(vars, weights)`, `m.add_sos2(vars, weights)`.
+- **LP sensitivity**: `sens = m.sensitivity(res)` returns allowable objective (`sens.obj_range(x)`) and RHS (`sens.constr_range(c)`) intervals.
+- **MIP solution pool**: `res = m.solve(pool_limit=5)` populates `res.pool` with `(objective, values)` pairs.
+- **Exact rational LP/MIP & VIPR**: `exact = m.solve_exact()`, `(res, vipr_text) = m.write_certificate()`, and `feasible.verify_vipr(vipr_text)`.

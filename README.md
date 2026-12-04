@@ -9,9 +9,9 @@
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
 
-A fast, pure-Rust linear, quadratic, and mixed-integer programming solver (LP,
-QP, MIP, MIQP). `#![forbid(unsafe_code)]` across the library and CLI, no C/FFI,
-MIT OR Apache-2.0.
+A fast, pure-Rust linear, quadratic, conic, and mixed-integer programming
+solver (LP, QP, QCP/SOCP, MIP, MIQP, MIQCP). `#![forbid(unsafe_code)]` across
+the library and CLI, no C/FFI, MIT OR Apache-2.0.
 
 - **One binary, nothing to install around it**: no license server, no per-core
   fees, no native libraries to build; it runs the same in a container, on CI
@@ -19,14 +19,17 @@ MIT OR Apache-2.0.
 - **Parallel by default**: the branch-and-bound search and the LP methods use
   all cores.
 - **Verifiable**: infeasible models come with a minimal conflicting set of
-  constraints (`feasible iis`), and MIP results with a VIPR certificate that an
-  independent checker verifies in exact arithmetic (`--certificate`; 12 of
-  the 19 solved small-set MIPLIB instances certify within 30 minutes).
+  constraints (`feasible iis`), LPs and MIPs can be solved in exact rational
+  arithmetic (`--exact`), and MIP results emit VIPR 1.0 certificates that an
+  independent checker verifies (`--certificate`, `feasible verify`, or
+  `tools/vipr_check.py`; 12 of the 19 solved small-set MIPLIB instances certify
+  within 30 minutes).
 - **Easy to drive**: a [live browser playground](https://cgaray.github.io/feasible/)
-  (pure-Rust WebAssembly), a Rust API with progress callbacks and interrupts, a
-  command line with a live progress table, a built-in **MCP server**
-  (`feasible mcp`) for AI agents, native [Python bindings](python/README.md),
-  and [PuLP](integrations/pulp).
+  (pure-Rust WebAssembly), a Rust API with progress callbacks and interrupts,
+  [`good_lp`](integrations/good_lp) backend, a command line with a live progress
+  table, a built-in **MCP server** (`feasible mcp`) for AI agents, native
+  [Python bindings](python/README.md), [CVXPY](integrations/cvxpy), and
+  [PuLP](integrations/pulp).
 
 It is a clean-room implementation built from the published literature
 (references below), and contains no code from other solvers.
@@ -69,15 +72,16 @@ feasible model.lp --output model.sol       # write the solution
 cat model.lp | feasible - --format json    # read LP or MPS (plain or gzipped) from stdin
 feasible info model.mps                    # size, row types, coefficient ranges
 feasible convert model.mps model.lp        # MPS <-> LP
+feasible verify model.vipr                 # verify VIPR 1.0 proof certificate
 feasible completions zsh                   # shell completions (bash, zsh, fish)
 feasible mcp                               # Model Context Protocol (MCP) stdio server
 ```
 
-`--check` reports primal/dual violations measured on the original (unscaled) model.
+`--check` reports primal/dual violations measured on the original (unscaled) model, `--sensitivity` prints LP objective and RHS stability intervals, and `--pool-limit N` collects multiple feasible MIP incumbents.
 
 ### MCP server
 
-`feasible mcp` runs a built-in JSON-RPC 2.0 MCP server over stdio exposing `solve_lp_text`, `solve_file`, `model_info`, `explain_infeasible` (IIS), and `convert_model`:
+`feasible mcp` runs a built-in JSON-RPC 2.0 MCP server over stdio exposing `solve_lp_text`, `solve_file`, `model_info`, `sensitivity_analysis`, `explain_infeasible` (IIS), `convert_model`, and `verify_certificate`:
 
 ```json
 {
@@ -115,10 +119,15 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
   rows, singleton rows, fixed/empty/dominated columns (incl. domination via
   implied dual bounds), implied-free column singletons, doubleton equations,
   aggregation, duplicate columns (Andersen & Andersen 1995).
-- Concurrent LP: dual simplex, barrier + crossover and further simplex
-  variants race in parallel threads; the first result wins.
+- Restarted Halpern PDLP first-order solver (`Method::Pdlp` / `--pdlp`) with
+  Ruiz + Pock–Chambolle diagonal preconditioning, adaptive primal weight, and
+  simplex crossover, plus basis sensitivity analysis (`Model::sensitivity` /
+  `--sensitivity`).
+- Concurrent LP: dual simplex, barrier + crossover (with PDLP fallback on
+  barrier numerical failure), and further simplex variants race in parallel
+  threads; the first result wins.
 
-**QP & MIQP**
+**QP, QCP/SOCP & MIQP**
 - General sparse convex quadratic programming (`min / max c^T x + 0.5 * x^T Q x`
   with symmetric PSD `Q`, `Model::add_quad_term` / `Model::add_hessian_entry`,
   CPLEX LP `[ ... ] / 2`, and MPS `QUADOBJ` / `QMATRIX`): Mehrotra
@@ -127,6 +136,11 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
   with dual postsolve, supernodal `faer`-accelerated quasi-definite `L D L^T`
   factorization (Vanderbei 1995; Altman & Gondzio 1999; Davis 2005) with
   unregularized iterative refinement, and automatic non-convexity detection.
+- Convex quadratically constrained & second-order cone programming (QCP / SOCP
+  / MIQCP via `Model::add_quad_constr`, `Model::add_soc_constr`, CPLEX LP
+  quadratic rows, and MPS `QCMATRIX`/`QSECTION`/`CSECTION`), plus native binary
+  indicator implications (`Model::add_indicator`) and `SOS1`/`SOS2` sets
+  (`Model::add_sos1`, `Model::add_sos2`).
 - Convex mixed-integer quadratic programming (MIQP): single-tree Outer
   Approximation with disaggregated diagonal epigraphs, Frangioni–Gentile
   perspective cuts for semi-continuous variables (extended to non-diagonal
@@ -153,7 +167,9 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
   (Caprara & Fischetti 1996); parallelism filtering, purging of non-binding
   cuts (kept for propagation).
 - MIP starts (`Options::mip_start`): a known solution is completed by an LP
-  and used as the initial incumbent / cutoff.
+  and used as the initial incumbent / cutoff; `Options::pool_limit` retains up
+  to `N` distinct incumbents (`Solution::pool`); `Model::solve_exact` solves
+  both LPs and MIPs in exact rational arithmetic.
 - Primal heuristics: simple rounding, ZI-Round, fractional diving, Feasibility
   Pump 2.0 with constraint propagation and backtracking (Fischetti, Glover &
   Lodi 2005), RINS (Danna, Rothberg & Le Pape 2005), RENS (Berthold 2014).
@@ -165,16 +181,16 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
 Kennington/MIPLIB LP relaxations, Maros–Mészáros convex QPs, and MIPLIB 2017
 instances, checked against known optima.
 
-Status (Apple Silicon `arm64`, wall time incl. process start, default all-core settings, 2026-12-03):
+Status (Apple Silicon `arm64`, wall time incl. process start, default all-core settings, 2026-12-04):
 
 | set | solved | wrong | SGM |
 |---|---:|---:|---:|
-| Netlib LP (93, 15 s) | **93/93** | 0 | **0.044 s** |
-| LP-large (29, 30 s) | **27/29** | 0 | **2.151 s** |
-| Maros–Mészáros QP (55, 20 s) | **55/55** | 0 | **0.009 s** |
-| Maros–Mészáros QP-large (15, 20 s) | **15/15** | 0 | **0.307 s** |
-| MIPLIB 2017 subset (20, 30 s) | **19/20** | 0 | **1.703 s** |
-| MIPLIB 2017 holdout (30, 30 s) | **4 opt + 1 INF** | 0 | **25.448 s** |
+| Netlib LP (93, 15 s) | **93/93** | 0 | **0.049 s** |
+| LP-large (29, 30 s) | **28/29** | 0 | **1.828 s** |
+| Maros–Mészáros QP (55, 20 s) | **55/55** | 0 | **0.008 s** |
+| Maros–Mészáros QP-large (15, 20 s) | **15/15** | 0 | **0.279 s** |
+| MIPLIB 2017 subset (20, 30 s) | **19/20** | 0 | **1.645 s** |
+| MIPLIB 2017 holdout (30, 30 s) | **3 opt + 1 INF** | 0 | **26.337 s** |
 
 `bench/run.py --seeds K` repeats the runs with different random seeds to show
 run-to-run variability.

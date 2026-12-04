@@ -200,7 +200,9 @@ fn solve_option_props() -> Vec<(&'static str, Value)> {
         ("time_limit", prop("number", "Time limit in seconds (default 30).")),
         ("mip_gap", prop("number", "Relative MIP optimality gap tolerance (default 1e-6).")),
         ("node_limit", prop("integer", "Maximum MIP branch-and-bound nodes.")),
+        ("pool_limit", prop("integer", "Maximum distinct feasible MIP solutions to collect (default 1).")),
         ("relax", prop("boolean", "If true, ignore integrality and solve the LP relaxation.")),
+        ("exact", prop("boolean", "If true, solve LP or MIP in exact rational arithmetic (`exact` feature).")),
         ("method", prop("string", "LP method: auto, simplex, primal, barrier, or pdlp.")),
         ("threads", prop("integer", "Number of threads (0 = all cores).")),
         ("presolve", prop("boolean", "Enable presolve (default true).")),
@@ -247,10 +249,18 @@ fn tool_schemas() -> Value {
         ("output_path", prop("string", "Optional file path to write converted output; if omitted, returns text.")),
     ];
 
+    let mut sens_props = model_ref_props.clone();
+    sens_props.push(("time_limit", prop("number", "Time limit in seconds (default 30).")));
+
+    let verify_props = vec![
+        ("path", prop("string", "Path to a VIPR 1.0 certificate file (provide either path or vipr).")),
+        ("vipr", prop("string", "Inline VIPR 1.0 certificate text (provide either path or vipr).")),
+    ];
+
     json!([
         {
             "name": "solve_lp_text",
-            "description": "Solve a linear, quadratic, or mixed-integer program given inline in CPLEX LP or MPS format.",
+            "description": "Solve a linear, quadratic, conic, or mixed-integer program given inline in CPLEX LP or MPS format.",
             "inputSchema": {
                 "type": "object",
                 "properties": props_obj(solve_text_props),
@@ -259,7 +269,7 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "solve_file",
-            "description": "Solve an LP/QP/MIP/MIQP model file (.lp, .mps, .lp.gz, .mps.gz) on disk.",
+            "description": "Solve an LP/QP/QCP/SOCP/MIP/MIQP model file (.lp, .mps, .lp.gz, .mps.gz) on disk.",
             "inputSchema": {
                 "type": "object",
                 "properties": props_obj(solve_file_props),
@@ -268,13 +278,23 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "model_info",
-            "description": "Inspect a model's size, sense, integrality, quadratic terms, and row structure.",
+            "description": "Inspect a model's size, sense, integrality, quadratic/SOCP constraints, indicators, SOS, and row structure.",
             "inputSchema": { "type": "object", "properties": props_obj(model_ref_props) },
         },
         {
             "name": "explain_infeasible",
             "description": "Compute an Irreducible Infeasible Subset (IIS) explaining why a model is infeasible.",
             "inputSchema": { "type": "object", "properties": props_obj(iis_props) },
+        },
+        {
+            "name": "sensitivity_analysis",
+            "description": "Solve an LP and compute objective coefficient and constraint RHS basis stability intervals.",
+            "inputSchema": { "type": "object", "properties": props_obj(sens_props) },
+        },
+        {
+            "name": "verify_certificate",
+            "description": "Verify a VIPR 1.0 proof certificate in exact rational arithmetic.",
+            "inputSchema": { "type": "object", "properties": props_obj(verify_props) },
         },
         {
             "name": "convert_model",
@@ -316,6 +336,8 @@ fn dispatch_tool(name: &str, args: Option<&JsonObj>) -> Result<Value, String> {
             opts = opts.time_limit(dur);
             explain_iis(&model, &opts)
         }
+        "sensitivity_analysis" => sensitivity_tool(args),
+        "verify_certificate" => verify_tool(args),
         "convert_model" => convert_tool(args),
         _ => Err(format!("unknown tool: {name}")),
     }
@@ -370,6 +392,12 @@ fn solve_model(model: &Model, args: &JsonObj) -> Result<Value, String> {
         }
         opts = opts.node_limit(nodes as u64);
     }
+    if let Some(pool) = opt_f64(args, "pool_limit")? {
+        if !(pool >= 1.0 && pool.is_finite() && pool.fract() == 0.0 && pool <= 10_000.0) {
+            return Err(format!("invalid pool_limit: {pool}"));
+        }
+        opts = opts.pool_limit(pool as usize);
+    }
     if let Some(relax) = opt_bool(args, "relax")? {
         opts = opts.relax_integrality(relax);
     }
@@ -391,6 +419,10 @@ fn solve_model(model: &Model, args: &JsonObj) -> Result<Value, String> {
             "pdlp" => opts.method(Method::Pdlp).concurrent(false),
             _ => return Err(format!("unknown method '{method}': expected auto, simplex, primal, barrier, or pdlp")),
         };
+    }
+
+    if opt_bool(args, "exact")?.unwrap_or(false) {
+        return solve_model_exact(model, &opts);
     }
 
     let t0 = Instant::now();
@@ -437,9 +469,70 @@ fn solve_model(model: &Model, args: &JsonObj) -> Result<Value, String> {
                 out.insert("duals".into(), Value::Object(duals));
             }
         }
+        if opts.pool_limit > 1 {
+            let pool_json: Vec<Value> = sol
+                .pool()
+                .iter()
+                .map(|(obj, xv)| {
+                    let mut m = Map::new();
+                    for (j, &val) in xv.iter().enumerate() {
+                        if include_zeros || val.abs() > 1e-12 {
+                            m.insert(vnames[j].clone(), json_num(val));
+                        }
+                    }
+                    json!({ "objective": json_num(*obj), "values": m })
+                })
+                .collect();
+            out.insert("pool".into(), Value::Array(pool_json));
+        }
     }
 
     Ok(Value::Object(out))
+}
+
+#[cfg(feature = "exact")]
+fn solve_model_exact(model: &Model, opts: &Options) -> Result<Value, String> {
+    use feasible::{ExactOutcome, Limit};
+    let t0 = Instant::now();
+    let outcome = model.solve_exact(opts).map_err(|e| e.to_string())?;
+    let elapsed = t0.elapsed().as_secs_f64();
+    match outcome {
+        ExactOutcome::Optimal(sol) => {
+            let vnames = unique_var_names(model);
+            let mut vals = Map::new();
+            let zero = feasible::BigRational::from_integer(0.into());
+            for v in model.vars() {
+                let xv = sol.value(v);
+                if model.num_vars() <= 50 || xv != zero {
+                    vals.insert(vnames[v.index()].clone(), json!(xv.to_string()));
+                }
+            }
+            Ok(json!({
+                "status": "optimal",
+                "objective": json_num(sol.objective_f64()),
+                "objective_exact": sol.objective().to_string(),
+                "values_exact": vals,
+                "exact_rounds": sol.stats().refinement_rounds,
+                "time_sec": elapsed,
+            }))
+        }
+        ExactOutcome::Infeasible(_) => Ok(json!({ "status": "infeasible", "time_sec": elapsed })),
+        ExactOutcome::Unbounded(_) => Ok(json!({ "status": "unbounded", "time_sec": elapsed })),
+        ExactOutcome::Stopped(lim) => {
+            let st = match lim {
+                Limit::Time => "time_limit",
+                Limit::Iterations => "iteration_limit",
+                Limit::Interrupted => "interrupted",
+                _ => "stopped",
+            };
+            Ok(json!({ "status": st, "time_sec": elapsed }))
+        }
+    }
+}
+
+#[cfg(not(feature = "exact"))]
+fn solve_model_exact(_: &Model, _: &Options) -> Result<Value, String> {
+    Err("exact solving requires building `feasible` with `--features exact`".into())
 }
 
 fn inspect_model(model: &Model) -> Value {
@@ -475,6 +568,9 @@ fn inspect_model(model: &Model) -> Value {
         "num_nonzeros": model.num_nonzeros(),
         "has_quadratic": model.has_quadratic(),
         "num_quad_nonzeros": model.hessian_entries().count(),
+        "num_quad_constrs": model.num_quad_constrs(),
+        "num_indicators": model.num_indicators(),
+        "num_sos": model.num_sos(),
         "row_types": { "eq": eq, "le": le, "ge": ge, "ranged": rng, "free": free },
     })
 }
@@ -515,6 +611,74 @@ fn explain_iis(model: &Model, opts: &Options) -> Result<Value, String> {
         "time_sec": elapsed,
         "members": members,
     }))
+}
+
+fn sensitivity_tool(args: &JsonObj) -> Result<Value, String> {
+    let model = load_model_arg(args)?;
+    let tl = opt_f64(args, "time_limit")?.unwrap_or(30.0);
+    let dur = Duration::try_from_secs_f64(tl).map_err(|_| format!("invalid time_limit: {tl}"))?;
+    let opts = Options::default().time_limit(dur).relax_integrality(true);
+    let t0 = Instant::now();
+    let outcome = model.solve(&opts).map_err(|e| e.to_string())?;
+    let elapsed = t0.elapsed().as_secs_f64();
+    let status = outcome_status(&outcome);
+    let Some(sol) = outcome.solution() else {
+        return Ok(json!({ "status": status, "time_sec": elapsed }));
+    };
+    let sens = model.sensitivity(sol).map_err(|e| e.to_string())?;
+    let vnames = unique_var_names(&model);
+    let cnames = unique_constr_names(&model);
+    let mut obj_range = Map::new();
+    for (j, &(lo, hi)) in sens.obj_range.iter().enumerate() {
+        obj_range.insert(vnames[j].clone(), json!([json_num(lo), json_num(hi)]));
+    }
+    let mut constr_range = Map::new();
+    for (i, &(lo, hi)) in sens.constr_range.iter().enumerate() {
+        constr_range.insert(cnames[i].clone(), json!([json_num(lo), json_num(hi)]));
+    }
+    Ok(json!({
+        "status": status,
+        "objective": json_num(sol.objective()),
+        "time_sec": elapsed,
+        "obj_range": obj_range,
+        "constr_range": constr_range,
+    }))
+}
+
+#[cfg(feature = "exact")]
+fn verify_tool(args: &JsonObj) -> Result<Value, String> {
+    let res = if let Some(path) = opt_str(args, "path")? {
+        let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        feasible::verify_vipr(std::io::BufReader::new(f))
+    } else if let Some(text) = opt_str(args, "vipr")? {
+        feasible::verify_vipr(std::io::Cursor::new(text.as_bytes()))
+    } else {
+        return Err("provide either 'path' or 'vipr'".into());
+    };
+    match res {
+        Ok(sum) => {
+            let claim = match sum.claim {
+                feasible::ViprClaim::Infeasible => json!({ "kind": "infeasible" }),
+                feasible::ViprClaim::Range { lower, upper } => json!({
+                    "kind": "range",
+                    "lower": lower.map(|v| v.to_string()),
+                    "upper": upper.map(|v| v.to_string()),
+                }),
+            };
+            Ok(json!({
+                "valid": true,
+                "derivations": sum.derivations,
+                "best_objective": sum.best_objective.map(|v| v.to_string()),
+                "claim": claim,
+            }))
+        }
+        Err(e) => Ok(json!({ "valid": false, "error": e.to_string() })),
+    }
+}
+
+#[cfg(not(feature = "exact"))]
+fn verify_tool(_: &JsonObj) -> Result<Value, String> {
+    Err("certificate verification requires building `feasible` with `--features exact`".into())
 }
 
 fn convert_tool(args: &JsonObj) -> Result<Value, String> {
@@ -601,5 +765,33 @@ mod tests {
         let resp2 = handle_message(&req2.to_string()).unwrap();
         assert!(resp2.contains("\"isError\":true"), "expected error: {resp2}");
         assert!(resp2.contains("invalid node_limit"), "expected node_limit error: {resp2}");
+
+        // Sensitivity analysis & MIP solution pool over MCP
+        let sens_lp = "Maximize\n obj: 3 x + 2 y\nSubject To\n c1: x + y <= 4\n c2: 2 x + y <= 6\nEnd\n";
+        let req3 = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "sensitivity_analysis", "arguments": { "model": sens_lp } },
+        });
+        let resp3 = handle_message(&req3.to_string()).unwrap();
+        let outer3: Value = serde_json::from_str(&resp3).unwrap();
+        let inner3: Value = serde_json::from_str(outer3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner3["obj_range"]["x"], json!([2.0, 4.0]));
+        assert_eq!(inner3["obj_range"]["y"], json!([1.5, 3.0]));
+        assert_eq!(inner3["constr_range"]["c1"], json!([3.0, 6.0]));
+        assert_eq!(inner3["constr_range"]["c2"], json!([4.0, 8.0]));
+
+        let pool_lp = "Maximize\n obj: x + y\nSubject To\n c1: x + y <= 1\nBinary\n x y\nEnd\n";
+        let req4 = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "solve_lp_text", "arguments": { "model": pool_lp, "pool_limit": 3 } },
+        });
+        let resp4 = handle_message(&req4.to_string()).unwrap();
+        let outer4: Value = serde_json::from_str(&resp4).unwrap();
+        let inner4: Value = serde_json::from_str(outer4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(inner4["pool"].as_array().unwrap().len() >= 2, "expected >=2 pool solutions: {inner4}");
     }
 }

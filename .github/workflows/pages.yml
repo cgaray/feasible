@@ -53,11 +53,12 @@ jobs:
             const enc = new TextEncoder(), dec = new TextDecoder();
             const call = (obj) => {
               const input = enc.encode(JSON.stringify(obj));
-              const ptr = wasm.alloc(input.length);
+              const ptr = wasm.alloc(input.length) >>> 0;
               new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input);
-              const packed = wasm.dispatch(ptr, input.length);
+              wasm.dispatch(ptr, input.length);
               wasm.dealloc(ptr, input.length);
-              const outPtr = Number(packed >> 32n), outLen = Number(packed & 0xffffffffn);
+              const slotPtr = wasm.result_ptr() >>> 0;
+              const [outPtr, outLen] = new Uint32Array(wasm.memory.buffer, slotPtr, 2);
               const copy = new Uint8Array(wasm.memory.buffer, outPtr, outLen).slice();
               wasm.dealloc(outPtr, outLen);
               return JSON.parse(dec.decode(copy));
@@ -65,7 +66,14 @@ jobs:
             const lp = 'Maximize\n obj: 10 x + 6 y + 4 z\nSubject To\n c1: x + y + z <= 100\n c2: 10 x + 4 y + 5 z <= 600\n c3: 2 x + 2 y + 6 z <= 300\nEnd\n';
             const r = call({ action: 'exact', model: lp });
             if (!r.ok || r.objective_exact !== '2200/3') throw new Error(JSON.stringify(r));
-            console.log('WASM smoke test OK:', r.objective_exact);
+            const s = call({ action: 'solve', model: lp, sensitivity: true });
+            if (!s.ok || !s.sensitivity || s.sensitivity.obj_ranges.length !== 3) throw new Error(JSON.stringify(s));
+            const mip = 'Maximize\n obj: 5 x + 4 y\nSubject To\n c1: 2 x + y <= 5\nBinaries\n x y\nEnd\n';
+            const certRes = call({ action: 'solve', model: mip, certificate: true });
+            if (!certRes.ok || !certRes.certificate) throw new Error(JSON.stringify(certRes));
+            const verRes = call({ action: 'verify', vipr: certRes.certificate.text });
+            if (!verRes.ok || verRes.infeasible) throw new Error(JSON.stringify(verRes));
+            console.log('WASM smoke test OK:', r.objective_exact, 'VIPR derivations:', verRes.derivations);
           })();
           JS
       - name: Assemble site

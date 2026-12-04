@@ -421,6 +421,42 @@ impl Model {
         self.prob.try_add_hessian_entry(u, v, q).map_err(|s| crate::Error::InvalidModel(s.into()))
     }
 
+    /// Fallible counterpart to [`Model::add_indicator`].
+    pub fn try_add_indicator(
+        &mut self,
+        bin: Var,
+        active_val: bool,
+        expr: impl Into<LinExpr>,
+        bounds: impl IntoBounds,
+    ) -> Result<(), crate::Error> {
+        self.prob.try_add_indicator(bin, active_val, expr.into(), bounds.into_bounds()).map_err(invalid_model)
+    }
+
+    /// Fallible counterpart to [`Model::add_sos1`].
+    pub fn try_add_sos1(&mut self, members: &[(Var, f64)]) -> Result<(), crate::Error> {
+        self.prob.try_add_sos(SosKind::Sos1, members).map_err(invalid_model)
+    }
+
+    /// Fallible counterpart to [`Model::add_sos2`].
+    pub fn try_add_sos2(&mut self, members: &[(Var, f64)]) -> Result<(), crate::Error> {
+        self.prob.try_add_sos(SosKind::Sos2, members).map_err(invalid_model)
+    }
+
+    /// Fallible counterpart to [`Model::add_quad_constr`].
+    pub fn try_add_quad_constr(
+        &mut self,
+        quad_terms: &[(Var, Var, f64)],
+        lin: impl Into<LinExpr>,
+        ub: f64,
+    ) -> Result<(), crate::Error> {
+        self.prob.try_add_quad_constr(quad_terms, lin.into(), ub).map_err(invalid_model)
+    }
+
+    /// Fallible counterpart to [`Model::add_soc_constr`].
+    pub fn try_add_soc_constr(&mut self, terms: &[(Var, f64)], rhs: Var) -> Result<(), crate::Error> {
+        self.prob.try_add_soc_constr(terms, rhs, 1.0).map_err(invalid_model)
+    }
+
     /// Validate that all bounds, objective coefficients, matrix entries, and
     /// quadratic Hessian entries of this model are well-formed and finite.
     pub fn validate(&self) -> Result<(), crate::Error> {

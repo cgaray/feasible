@@ -19,8 +19,8 @@ _feasible() {
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmd="${COMP_WORDS[1]}"
 
-  local subcommands="solve info iis convert mcp completions"
-  local solve_opts="-t --time-limit -j --threads --mip-gap --node-limit -o --output --start -f --format -q --quiet --relax --barrier --pdlp --no-presolve --no-concurrent --no-symmetry --exact --certificate --fixed-mps --print-solution --check --verbose -h --help -V --version"
+  local subcommands="solve info iis convert verify mcp completions"
+  local solve_opts="-t --time-limit -j --threads --mip-gap --node-limit --pool-limit -o --output --start -f --format -q --quiet --relax --barrier --pdlp --no-presolve --no-concurrent --no-symmetry --sensitivity --exact --certificate --fixed-mps --print-solution --check --verbose -h --help -V --version"
 
   case "$prev" in
     -f|--format)
@@ -31,7 +31,7 @@ _feasible() {
       COMPREPLY=( $(compgen -f -- "$cur") )
       return 0
       ;;
-    -t|--time-limit|-j|--threads|--mip-gap|--node-limit)
+    -t|--time-limit|-j|--threads|--mip-gap|--node-limit|--pool-limit)
       COMPREPLY=()
       return 0
       ;;
@@ -65,6 +65,13 @@ _feasible() {
         COMPREPLY=( $(compgen -W "--fixed-mps" -- "$cur") )
       else
         _feasible_model_files "$cur"
+      fi
+      ;;
+    verify)
+      if [[ "$cur" == -* ]]; then
+        COMPREPLY=( $(compgen -W "-f --format -h --help" -- "$cur") )
+      else
+        COMPREPLY=( $(compgen -f -- "$cur") )
       fi
       ;;
     mcp)

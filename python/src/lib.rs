@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use ::feasible::{
-    Basis as RsBasis, Constr as RsConstr, Iis as RsIis, IisMember as RsIisMember, Limit, LinExpr, Method, Model as RsModel,
-    Options, Outcome, Sense, Solution as RsSolution, Var as RsVar,
+    Basis as RsBasis, Constr as RsConstr, ExactOutcome, Iis as RsIis, IisMember as RsIisMember, Limit, LinExpr, Method,
+    Model as RsModel, Options, Outcome, Sense, Sensitivity as RsSensitivity, Solution as RsSolution, Var as RsVar, ViprClaim,
+    ViprVerifySummary,
 };
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -93,6 +94,220 @@ impl PyIis {
     }
 }
 
+/// Post-optimality LP basis stability ranges returned by `Model.sensitivity`.
+#[pyclass(name = "Sensitivity", frozen)]
+struct PySensitivity {
+    #[pyo3(get)]
+    obj_range: Vec<(f64, f64)>,
+    #[pyo3(get)]
+    constr_range: Vec<(f64, f64)>,
+}
+
+impl From<RsSensitivity> for PySensitivity {
+    fn from(s: RsSensitivity) -> Self {
+        PySensitivity { obj_range: s.obj_range, constr_range: s.constr_range }
+    }
+}
+
+#[pymethods]
+impl PySensitivity {
+    fn var_obj_range(&self, index: &Bound<'_, PyAny>) -> PyResult<(f64, f64)> {
+        let idx = extract_index(index)?;
+        self.obj_range.get(idx).copied().ok_or_else(|| PyIndexError::new_err("variable index out of range"))
+    }
+
+    fn constr_rhs_range(&self, index: &Bound<'_, PyAny>) -> PyResult<(f64, f64)> {
+        let idx = extract_index(index)?;
+        self.constr_range.get(idx).copied().ok_or_else(|| PyIndexError::new_err("constraint index out of range"))
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Sensitivity(vars={}, constrs={})", self.obj_range.len(), self.constr_range.len())
+    }
+}
+
+/// Exact rational solve result returned by `Model.solve_exact`.
+#[pyclass(name = "ExactResult", frozen)]
+struct PyExactResult {
+    #[pyo3(get)]
+    status: String,
+    #[pyo3(get)]
+    objective_exact: Option<String>,
+    #[pyo3(get)]
+    objective: Option<f64>,
+    #[pyo3(get)]
+    values_exact: Option<Vec<String>>,
+    #[pyo3(get)]
+    values: Option<Vec<f64>>,
+    #[pyo3(get)]
+    refinement_rounds: Option<usize>,
+    #[pyo3(get)]
+    float_solves: Option<usize>,
+    #[pyo3(get)]
+    basis_repairs: Option<usize>,
+}
+
+impl PyExactResult {
+    fn from_exact(outcome: ExactOutcome, n: usize) -> Self {
+        match outcome {
+            ExactOutcome::Optimal(sol) => {
+                let mut vals_ex = Vec::with_capacity(n);
+                let mut vals_f = Vec::with_capacity(n);
+                for j in 0..n {
+                    let v = RsVar::from_index(j);
+                    vals_ex.push(sol.value(v).to_string());
+                    vals_f.push(sol.value_f64(v));
+                }
+                let st = sol.stats();
+                PyExactResult {
+                    status: "optimal".into(),
+                    objective_exact: Some(sol.objective().to_string()),
+                    objective: Some(sol.objective_f64()),
+                    values_exact: Some(vals_ex),
+                    values: Some(vals_f),
+                    refinement_rounds: Some(st.refinement_rounds),
+                    float_solves: Some(st.float_solves),
+                    basis_repairs: Some(st.basis_repairs),
+                }
+            }
+            ExactOutcome::Infeasible(cert) => {
+                let st = cert.stats();
+                PyExactResult {
+                    status: "infeasible".into(),
+                    objective_exact: None,
+                    objective: None,
+                    values_exact: None,
+                    values: None,
+                    refinement_rounds: Some(st.refinement_rounds),
+                    float_solves: Some(st.float_solves),
+                    basis_repairs: Some(st.basis_repairs),
+                }
+            }
+            ExactOutcome::Unbounded(cert) => {
+                let st = cert.stats();
+                PyExactResult {
+                    status: "unbounded".into(),
+                    objective_exact: None,
+                    objective: None,
+                    values_exact: None,
+                    values: None,
+                    refinement_rounds: Some(st.refinement_rounds),
+                    float_solves: Some(st.float_solves),
+                    basis_repairs: Some(st.basis_repairs),
+                }
+            }
+            ExactOutcome::Stopped(lim) => {
+                let s = match lim {
+                    Limit::Time => "time_limit",
+                    Limit::Iterations => "iteration_limit",
+                    Limit::Nodes => "node_limit",
+                    Limit::Interrupted => "interrupted",
+                    _ => "stopped",
+                };
+                PyExactResult {
+                    status: s.into(),
+                    objective_exact: None,
+                    objective: None,
+                    values_exact: None,
+                    values: None,
+                    refinement_rounds: None,
+                    float_solves: None,
+                    basis_repairs: None,
+                }
+            }
+        }
+    }
+}
+
+#[pymethods]
+impl PyExactResult {
+    #[getter]
+    fn is_optimal(&self) -> bool {
+        self.status == "optimal"
+    }
+
+    fn value(&self, index: &Bound<'_, PyAny>) -> PyResult<f64> {
+        let idx = extract_index(index)?;
+        let vals = self.values.as_ref().ok_or_else(|| PyValueError::new_err("no primal solution available"))?;
+        vals.get(idx).copied().ok_or_else(|| PyIndexError::new_err("variable index out of range"))
+    }
+
+    fn value_exact(&self, index: &Bound<'_, PyAny>) -> PyResult<String> {
+        let idx = extract_index(index)?;
+        let vals = self.values_exact.as_ref().ok_or_else(|| PyValueError::new_err("no primal solution available"))?;
+        vals.get(idx).cloned().ok_or_else(|| PyIndexError::new_err("variable index out of range"))
+    }
+
+    fn __repr__(&self) -> String {
+        match &self.objective_exact {
+            Some(obj) => format!("ExactResult(status={:?}, objective_exact={obj:?})", self.status),
+            None => format!("ExactResult(status={:?})", self.status),
+        }
+    }
+}
+
+/// Summary returned by `verify_vipr` after checking a VIPR 1.0 proof certificate.
+#[pyclass(name = "ViprSummary", frozen)]
+struct PyViprSummary {
+    #[pyo3(get)]
+    infeasible: bool,
+    #[pyo3(get)]
+    lower_bound: Option<String>,
+    #[pyo3(get)]
+    upper_bound: Option<String>,
+    #[pyo3(get)]
+    best_objective: Option<String>,
+    #[pyo3(get)]
+    derivations: usize,
+}
+
+impl From<ViprVerifySummary> for PyViprSummary {
+    fn from(sum: ViprVerifySummary) -> Self {
+        let (infeasible, lower_bound, upper_bound) = match sum.claim {
+            ViprClaim::Infeasible => (true, None, None),
+            ViprClaim::Range { lower, upper } => (false, lower.map(|v| v.to_string()), upper.map(|v| v.to_string())),
+        };
+        PyViprSummary {
+            infeasible,
+            lower_bound,
+            upper_bound,
+            best_objective: sum.best_objective.map(|v| v.to_string()),
+            derivations: sum.derivations,
+        }
+    }
+}
+
+#[pymethods]
+impl PyViprSummary {
+    fn __repr__(&self) -> String {
+        if self.infeasible {
+            format!("ViprSummary(infeasible=True, derivations={})", self.derivations)
+        } else {
+            format!(
+                "ViprSummary(lower={:?}, upper={:?}, best={:?}, derivations={})",
+                self.lower_bound, self.upper_bound, self.best_objective, self.derivations
+            )
+        }
+    }
+}
+
+#[pyfunction]
+fn verify_vipr_text(py: Python<'_>, text: &str) -> PyResult<PyViprSummary> {
+    let sum = py.allow_threads(|| ::feasible::verify_vipr(std::io::Cursor::new(text.as_bytes()))).map_err(map_err)?;
+    Ok(PyViprSummary::from(sum))
+}
+
+#[pyfunction]
+fn verify_vipr_path(py: Python<'_>, path: &str) -> PyResult<PyViprSummary> {
+    let sum = py
+        .allow_threads(|| -> Result<ViprVerifySummary, ::feasible::Error> {
+            let f = std::fs::File::open(path)?;
+            ::feasible::verify_vipr(std::io::BufReader::new(f))
+        })
+        .map_err(map_err)?;
+    Ok(PyViprSummary::from(sum))
+}
+
 /// Result of solving a model.
 #[pyclass(name = "SolveResult", frozen)]
 struct PySolveResult {
@@ -118,7 +333,10 @@ struct PySolveResult {
     nodes: Option<u64>,
     #[pyo3(get)]
     solve_time: Option<f64>,
+    #[pyo3(get)]
+    pool: Option<Vec<(f64, Vec<f64>)>>,
     basis_inner: Option<RsBasis>,
+    sol_inner: Option<RsSolution>,
 }
 
 impl PySolveResult {
@@ -143,19 +361,30 @@ impl PySolveResult {
             let duals = s.duals().map(|d| d.to_vec());
             let reduced_costs = s.reduced_costs().map(|rc| rc.to_vec());
             let stats = s.stats();
+            let pool = s.pool().to_vec();
+            let objective = s.objective();
+            let values = s.values().to_vec();
+            let certified_bound = s.certified_bound();
+            let best_bound = stats.best_bound;
+            let iterations = stats.iterations;
+            let nodes = stats.nodes;
+            let solve_time = stats.solve_time.as_secs_f64();
+            let basis_inner = s.basis().cloned();
             PySolveResult {
                 status: status.to_string(),
-                objective: Some(s.objective()),
-                values: Some(s.values().to_vec()),
+                objective: Some(objective),
+                values: Some(values),
                 activities: Some(activities),
                 duals,
                 reduced_costs,
-                certified_bound: s.certified_bound(),
-                best_bound: Some(stats.best_bound),
-                iterations: Some(stats.iterations),
-                nodes: Some(stats.nodes),
-                solve_time: Some(stats.solve_time.as_secs_f64()),
-                basis_inner: s.basis().cloned(),
+                certified_bound,
+                best_bound: Some(best_bound),
+                iterations: Some(iterations),
+                nodes: Some(nodes),
+                solve_time: Some(solve_time),
+                pool: Some(pool),
+                basis_inner,
+                sol_inner: Some(s),
             }
         } else {
             PySolveResult {
@@ -170,7 +399,9 @@ impl PySolveResult {
                 iterations: None,
                 nodes: None,
                 solve_time: None,
+                pool: None,
                 basis_inner: None,
+                sol_inner: None,
             }
         }
     }
@@ -446,11 +677,107 @@ impl PyModel {
         self.inner.num_nonzeros()
     }
 
+    #[getter]
+    fn num_indicators(&self) -> usize {
+        self.inner.num_indicators()
+    }
+
+    #[getter]
+    fn num_sos(&self) -> usize {
+        self.inner.num_sos()
+    }
+
+    #[getter]
+    fn num_quad_constrs(&self) -> usize {
+        self.inner.num_quad_constrs()
+    }
+
+    #[pyo3(signature = (bin_var, active_val, terms, lb=f64::NEG_INFINITY, ub=f64::INFINITY))]
+    fn add_indicator(&mut self, bin_var: usize, active_val: bool, terms: Vec<(usize, f64)>, lb: f64, ub: f64) -> PyResult<()> {
+        let n = self.inner.num_vars();
+        if bin_var >= n {
+            return Err(PyIndexError::new_err("binary variable index out of range"));
+        }
+        let mut expr = LinExpr::new();
+        for (j, a) in terms {
+            if j >= n {
+                return Err(PyIndexError::new_err(format!("variable index {j} out of range (n={n})")));
+            }
+            if !a.is_finite() {
+                return Err(PyValueError::new_err("indicator coefficient must be finite"));
+            }
+            expr.add_term(RsVar::from_index(j), a);
+        }
+        self.inner.try_add_indicator(RsVar::from_index(bin_var), active_val, expr, (lb, ub)).map_err(map_err)
+    }
+
+    fn add_sos1(&mut self, members: Vec<(usize, f64)>) -> PyResult<()> {
+        let n = self.inner.num_vars();
+        let mut rs = Vec::with_capacity(members.len());
+        for (j, w) in members {
+            if j >= n {
+                return Err(PyIndexError::new_err(format!("variable index {j} out of range (n={n})")));
+            }
+            rs.push((RsVar::from_index(j), w));
+        }
+        self.inner.try_add_sos1(&rs).map_err(map_err)
+    }
+
+    fn add_sos2(&mut self, members: Vec<(usize, f64)>) -> PyResult<()> {
+        let n = self.inner.num_vars();
+        let mut rs = Vec::with_capacity(members.len());
+        for (j, w) in members {
+            if j >= n {
+                return Err(PyIndexError::new_err(format!("variable index {j} out of range (n={n})")));
+            }
+            rs.push((RsVar::from_index(j), w));
+        }
+        self.inner.try_add_sos2(&rs).map_err(map_err)
+    }
+
+    fn add_quad_constr(&mut self, quad_terms: Vec<(usize, usize, f64)>, lin_terms: Vec<(usize, f64)>, ub: f64) -> PyResult<()> {
+        let n = self.inner.num_vars();
+        let mut qt = Vec::with_capacity(quad_terms.len());
+        for (u, v, c) in quad_terms {
+            if u >= n || v >= n {
+                return Err(PyIndexError::new_err("variable index out of range"));
+            }
+            qt.push((RsVar::from_index(u), RsVar::from_index(v), c));
+        }
+        let mut lin = LinExpr::new();
+        for (j, a) in lin_terms {
+            if j >= n {
+                return Err(PyIndexError::new_err("variable index out of range"));
+            }
+            if !a.is_finite() {
+                return Err(PyValueError::new_err("linear coefficient must be finite"));
+            }
+            lin.add_term(RsVar::from_index(j), a);
+        }
+        self.inner.try_add_quad_constr(&qt, lin, ub).map_err(map_err)
+    }
+
+    fn add_soc_constr(&mut self, terms: Vec<(usize, f64)>, rhs: usize) -> PyResult<()> {
+        let n = self.inner.num_vars();
+        if rhs >= n {
+            return Err(PyIndexError::new_err("rhs variable index out of range"));
+        }
+        let mut rs = Vec::with_capacity(terms.len());
+        for (j, a) in terms {
+            if j >= n {
+                return Err(PyIndexError::new_err("variable index out of range"));
+            }
+            rs.push((RsVar::from_index(j), a));
+        }
+        self.inner.try_add_soc_constr(&rs, RsVar::from_index(rhs)).map_err(map_err)
+    }
+
     #[pyo3(signature = (
         *,
         time_limit=None,
         iteration_limit=None,
         node_limit=None,
+        pool_limit=None,
         mip_gap=None,
         int_tol=None,
         primal_tol=None,
@@ -475,6 +802,7 @@ impl PyModel {
         time_limit: Option<f64>,
         iteration_limit: Option<u64>,
         node_limit: Option<u64>,
+        pool_limit: Option<usize>,
         mip_gap: Option<f64>,
         int_tol: Option<f64>,
         primal_tol: Option<f64>,
@@ -500,6 +828,12 @@ impl PyModel {
         }
         opts.iteration_limit = iteration_limit;
         opts.node_limit = node_limit;
+        if let Some(pl) = pool_limit {
+            if pl == 0 {
+                return Err(PyValueError::new_err("pool_limit must be at least 1"));
+            }
+            opts.pool_limit = pl;
+        }
         if let Some(v) = mip_gap {
             if !v.is_finite() || v < 0.0 {
                 return Err(PyValueError::new_err("mip_gap must be finite and non-negative"));
@@ -596,6 +930,77 @@ impl PyModel {
         let iis = py.allow_threads(|| self.inner.compute_iis(&opts)).map_err(map_err)?;
         Ok(iis.map(PyIis::from))
     }
+
+    fn sensitivity(&self, py: Python<'_>, result: PyRef<'_, PySolveResult>) -> PyResult<PySensitivity> {
+        let sol = result.sol_inner.as_ref().ok_or_else(|| PyValueError::new_err("SolveResult does not contain a solution"))?;
+        let sens = py.allow_threads(|| self.inner.sensitivity(sol)).map_err(map_err)?;
+        Ok(PySensitivity::from(sens))
+    }
+
+    #[pyo3(signature = (*, time_limit=None, iteration_limit=None, threads=None))]
+    fn solve_exact(
+        &self,
+        py: Python<'_>,
+        time_limit: Option<f64>,
+        iteration_limit: Option<u64>,
+        threads: Option<usize>,
+    ) -> PyResult<PyExactResult> {
+        let mut opts = Options::default();
+        if let Some(secs) = time_limit {
+            let dur = Duration::try_from_secs_f64(secs)
+                .map_err(|_| PyValueError::new_err("time_limit must be finite, non-negative, and representable"))?;
+            opts.time_limit = Some(dur);
+        }
+        opts.iteration_limit = iteration_limit;
+        if let Some(t) = threads {
+            opts.threads = t;
+        }
+        let outcome = py.allow_threads(|| self.inner.solve_exact(&opts)).map_err(map_err)?;
+        py.check_signals()?;
+        Ok(PyExactResult::from_exact(outcome, self.inner.num_vars()))
+    }
+
+    #[pyo3(signature = (path=None, *, time_limit=None, threads=None))]
+    fn write_certificate(
+        &self,
+        py: Python<'_>,
+        path: Option<&str>,
+        time_limit: Option<f64>,
+        threads: Option<usize>,
+    ) -> PyResult<(PySolveResult, Option<String>)> {
+        let mut opts = Options::default();
+        if let Some(secs) = time_limit {
+            let dur = Duration::try_from_secs_f64(secs)
+                .map_err(|_| PyValueError::new_err("time_limit must be finite, non-negative, and representable"))?;
+            opts.time_limit = Some(dur);
+        }
+        if let Some(t) = threads {
+            opts.threads = t;
+        }
+        if let Some(p) = path {
+            let outcome = py
+                .allow_threads(|| -> Result<Outcome, ::feasible::Error> {
+                    let f = std::io::BufWriter::new(std::fs::File::create(p)?);
+                    let (out, _) = self.inner.write_certificate(&opts, f)?;
+                    Ok(out)
+                })
+                .map_err(map_err)?;
+            py.check_signals()?;
+            Ok((PySolveResult::from_outcome(outcome), None))
+        } else {
+            let (outcome, text) = py
+                .allow_threads(|| -> Result<(Outcome, String), ::feasible::Error> {
+                    let mut buf = Vec::new();
+                    let (out, _) = self.inner.write_certificate(&opts, &mut buf)?;
+                    let s = String::from_utf8(buf)
+                        .map_err(|e| ::feasible::Error::InvalidModel(format!("invalid UTF-8 certificate: {e}")))?;
+                    Ok((out, s))
+                })
+                .map_err(map_err)?;
+            py.check_signals()?;
+            Ok((PySolveResult::from_outcome(outcome), Some(text)))
+        }
+    }
 }
 
 #[pymodule]
@@ -604,5 +1009,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySolveResult>()?;
     m.add_class::<PyBasis>()?;
     m.add_class::<PyIis>()?;
+    m.add_class::<PySensitivity>()?;
+    m.add_class::<PyExactResult>()?;
+    m.add_class::<PyViprSummary>()?;
+    m.add_function(wrap_pyfunction!(verify_vipr_text, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_vipr_path, m)?)?;
     Ok(())
 }

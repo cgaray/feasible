@@ -1,4 +1,4 @@
-.TH FEASIBLE-MCP 1 "2026-12-03" "feasible 0.3.3" "User Commands"
+.TH FEASIBLE-MCP 1 "2026-12-04" "feasible 0.4.0" "User Commands"
 .SH NAME
 feasible\-mcp \- Model Context Protocol (MCP) stdio server for feasible
 .SH SYNOPSIS
@@ -9,8 +9,9 @@ starts a built\-in Model Context Protocol (MCP) server speaking
 newline\-delimited JSON\-RPC 2.0 over standard input and standard output.
 It exposes
 .BR feasible (1)'s
-LP, QP, MIP, MIQP, IIS, and format conversion capabilities as structured tools
-for AI agents and MCP\-compatible editors.
+LP, QP, QCP, MIP, MIQP, sensitivity, IIS, VIPR verification, and format
+conversion capabilities as structured tools for AI agents and MCP\-compatible
+editors.
 .PP
 Supported JSON\-RPC methods are
 .BR initialize ,
@@ -85,6 +86,15 @@ and
 .B node_limit
 (integer) Maximum MIP branch\-and\-bound nodes.
 .TP
+.B pool_limit
+(integer) Maximum feasible MIP solutions retained in the solution pool.
+.TP
+.B exact
+(boolean) Solve LP or MIP in exact arbitrary\-precision rational arithmetic
+(requires the
+.B exact
+Cargo feature).
+.TP
 .B relax
 (boolean) Ignore integrality and solve the LP relaxation.
 .TP
@@ -140,9 +150,28 @@ Returns
 .BR num_nonzeros ,
 .BR has_quadratic ,
 .BR num_quad_nonzeros ,
+.BR num_quad_constrs ,
+.BR num_indicators ,
+.BR num_sos ,
 and
 .B row_types
 .RB ( eq , " le" , " ge" , " ranged" , " free" ).
+.SS sensitivity_analysis
+Compute LP objective\-coefficient and constraint\-RHS stability intervals from
+an optimal simplex basis.
+Accepts
+.B path
+or inline
+.B model
+(with
+.BR format / fixed_mps )
+and optional
+.BR time_limit .
+Returns
+.BR objective ,
+.BR obj_ranges ,
+and
+.BR constr_ranges .
 .SS explain_infeasible
 Compute an Irreducible Inconsistent Subsystem (IIS) for an infeasible model.
 Accepts
@@ -179,6 +208,23 @@ and optional
 If
 .B output_path
 is omitted, returns the converted model text directly.
+.SS verify_certificate
+Independently verify a VIPR 1.0 proof certificate in exact rational arithmetic
+(requires the
+.B exact
+Cargo feature).
+Accepts either
+.B path
+or inline
+.B vipr
+certificate text and returns
+.BR version ,
+.BR infeasible ,
+.BR lower_bound ,
+.BR upper_bound ,
+.BR best_objective ,
+and
+.BR derivations .
 .SH EXAMPLES
 Verify the server responds to
 .B initialize

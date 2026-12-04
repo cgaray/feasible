@@ -4,7 +4,7 @@
 
 <p class="tagline">A fast linear, quadratic, and mixed-integer programming solver, written from scratch in Rust. Pure Rust, no C/FFI, dual licensed MIT or Apache-2.0.</p>
 
-<div class="pills"><span>LP</span><span>QP</span><span>MIP</span><span>MIQP</span><span>dual simplex</span><span>interior point</span><span>branch-and-cut</span><span>exact rational mode</span></div>
+<div class="pills"><span>LP</span><span>QP</span><span>QCP / SOCP</span><span>MIP</span><span>MIQP</span><span>dual simplex</span><span>interior point</span><span>PDLP</span><span>branch-and-cut</span><span>exact rational mode</span></div>
 
 </div>
 
@@ -28,7 +28,7 @@ where \\(Q \succeq 0\\) is an optional positive semidefinite quadratic objective
 ## What is inside
 
 - **Linear programs:** a dual simplex with steepest-edge pricing, bound flipping and parallel pivot selection, an interior-point (barrier) method, and a first-order method (PDLP), with presolve and crossover. On multi-core machines the simplex and barrier race, and the first to finish wins.
-- **Mixed-integer programs:** parallel branch-and-bound with strong and reliability branching, cutting planes at the root and in the tree, conflict analysis, symmetry handling, restarts, and primal heuristics.
-- **Trustworthy answers:** every LP solution carries duals and a basis, a rigorously rounded bound is available for LPs, and an optional exact mode returns the exact rational optimum with checkable certificates.
+- **Mixed-integer & conic programs:** parallel branch-and-bound with strong and reliability branching, convex QP/QCP/SOCP relaxations and outer approximation, indicator and SOS1/SOS2 constraints, cutting planes at the root and in the tree, conflict analysis, symmetry handling, solution pools, restarts, and primal heuristics.
+- **Trustworthy answers:** every LP solution carries duals, a basis, sensitivity intervals, and a rigorously rounded dual bound; an optional exact mode returns the exact rational LP or MIP optimum with checkable VIPR certificates (`feasible verify`).
 
 `feasible` is a clean-room implementation: it is built from the published literature and contains no code from other solvers.

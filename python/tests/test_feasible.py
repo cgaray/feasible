@@ -248,3 +248,102 @@ def test_scipy_triangular_and_asymmetric_hessian():
     with pytest.raises(ValueError):
         feasible.Model.from_scipy("minimize", [-4.0, -2.0], A, [1.0], [4.0], [0.0, 0.0], [10.0, 10.0], Q=Q_asym)
 
+
+def test_indicators_sos_qcp_socp():
+    # 1. Big-M-free indicator on an unbounded continuous variable:
+    #    min x + 10*(1 - z)  s.t.  z == 1 => x >= 7,  x >= 0,  z in {0, 1}  => z=1, x=7, obj=7
+    m_ind = feasible.Model("minimize")
+    x = m_ind.add_var(lb=0.0, ub=math.inf, obj=1.0, name="x")
+    z = m_ind.add_bin_var(obj=-10.0, name="z")
+    m_ind.set_obj_offset(10.0)
+    m_ind.add_indicator(z, 1, x >= 7.0)
+    assert m_ind.num_indicators == 1
+    r_ind = m_ind.solve()
+    assert r_ind.is_optimal
+    assert r_ind.objective == pytest.approx(7.0, abs=1e-6)
+    assert r_ind.value(x) == pytest.approx(7.0, abs=1e-6)
+
+    # 2. SOS1: max 3*x0 + 5*x1 + 4*x2  s.t.  x0+x1+x2 <= 2, 0 <= x_i <= 2, SOS1(x0, x1, x2) => obj=10
+    m_sos = feasible.Model("maximize")
+    v0 = m_sos.add_var(lb=0.0, ub=2.0, obj=3.0)
+    v1 = m_sos.add_var(lb=0.0, ub=2.0, obj=5.0)
+    v2 = m_sos.add_var(lb=0.0, ub=2.0, obj=4.0)
+    m_sos.add_constr(v0 + v1 + v2 <= 2.0)
+    m_sos.add_sos1([v0, v1, v2])
+    assert m_sos.num_sos == 1
+    r_sos = m_sos.solve()
+    assert r_sos.is_optimal
+    assert r_sos.objective == pytest.approx(10.0, abs=1e-6)
+
+    # 3. Convex QCP: max x + y  s.t.  x^2 + y^2 <= 2, x, y >= 0  => x = y = 1, obj = 2
+    m_qcp = feasible.Model("maximize")
+    qx = m_qcp.add_var(lb=0.0, obj=1.0)
+    qy = m_qcp.add_var(lb=0.0, obj=1.0)
+    m_qcp.add_quad_constr([(qx, qx, 1.0), (qy, qy, 1.0)], ub=2.0)
+    assert m_qcp.num_quad_constrs == 1
+    r_qcp = m_qcp.solve()
+    assert r_qcp.is_optimal
+    assert r_qcp.objective == pytest.approx(2.0, abs=1e-4)
+
+    # 4. SOCP: min t  s.t.  ||(x, y)||_2 <= t, x >= 3, y >= 4  => t = 5
+    m_soc = feasible.Model("minimize")
+    sx = m_soc.add_var(lb=3.0, obj=0.0)
+    sy = m_soc.add_var(lb=4.0, obj=0.0)
+    st = m_soc.add_var(lb=0.0, obj=1.0)
+    m_soc.add_soc_constr([sx, sy], st)
+    r_soc = m_soc.solve()
+    assert r_soc.is_optimal
+    assert r_soc.objective == pytest.approx(5.0, abs=1e-4)
+
+
+def test_sensitivity_pool_exact_and_vipr():
+    from fractions import Fraction
+
+    # 1. LP basis sensitivity: max 3x + 2y  s.t.  x + y <= 4, 2x + y <= 6, x, y >= 0
+    m = feasible.Model("maximize")
+    x = m.add_var(lb=0.0, obj=3.0, name="x")
+    y = m.add_var(lb=0.0, obj=2.0, name="y")
+    c1 = m.add_constr(x + y <= 4.0, name="c1")
+    c2 = m.add_constr(2.0 * x + y <= 6.0, name="c2")
+    res = m.solve(presolve=False)
+    sens = m.sensitivity(res)
+    assert sens.var_obj_range(x) == pytest.approx((2.0, 4.0), abs=1e-6)
+    assert sens.constr_rhs_range(c1) == pytest.approx((3.0, 6.0), abs=1e-6)
+    assert sens.constr_rhs_range(c2) == pytest.approx((4.0, 8.0), abs=1e-6)
+
+    # 2. MIP solution pool: all 3 binary solutions to x + y <= 1
+    mp = feasible.Model("maximize")
+    b0 = mp.add_bin_var(obj=1.0)
+    b1 = mp.add_bin_var(obj=1.0)
+    mp.add_constr(b0 + b1 <= 1.0)
+    rp = mp.solve(pool_limit=4)
+    assert rp.is_optimal
+    assert rp.pool is not None and len(rp.pool) == 3
+
+    # 3. Exact rational LP & exact MIP
+    me = feasible.Model("maximize")
+    ex = me.add_var(lb=0.0, obj=1.0)
+    me.add_constr(3.0 * ex <= 1.0)
+    re = me.solve_exact()
+    assert re.is_optimal
+    assert Fraction(re.objective_exact) == Fraction(1, 3)
+    assert Fraction(re.value_exact(ex)) == Fraction(1, 3)
+
+    mm = feasible.Model("maximize")
+    x_int = mm.add_int_var(lb=0.0, ub=10.0, obj=3.0, name="x_int")
+    y_int = mm.add_int_var(lb=0.0, ub=10.0, obj=2.0, name="y_int")
+    mm.add_constr(2.0 * x_int + 3.0 * y_int <= 7.0, name="cap")
+    rm = mm.solve_exact()
+    assert rm.is_optimal
+    assert Fraction(rm.objective_exact) == Fraction(9, 1)
+
+    # 4. VIPR certificate emission + pure-Rust verification
+    cert_res, vipr_text = mm.write_certificate()
+    assert cert_res.is_optimal
+    assert vipr_text is not None and "VER " in vipr_text
+    ver = feasible.verify_vipr(vipr_text)
+    assert not ver.infeasible
+    assert ver.derivations > 0
+    assert Fraction(ver.best_objective) == Fraction(9, 1)
+
+
