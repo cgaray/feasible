@@ -277,5 +277,20 @@ DER 0
     std::fs::write(&p_bad_idx, bad_idx).unwrap();
     assert!(!check_vipr(&p_bad_idx), "vipr_check accepted out-of-range variable index");
 
+    // 5. Certified root binary probing (`probe_binaries`):
+    //    `y = 1` forces `w >= 4` and `w <= 2` simultaneously, so root probing
+    //    certifies `y <= 0` via `asm` + Farkas + `uns` and cascades `z >= 3`.
+    let mut prb = Model::new(Sense::Minimize);
+    let y = prb.add_bin_var(-10.0); // would prefer y = 1 if feasible
+    let w = prb.add_int_var(0.0..=5.0, 1.0);
+    let z = prb.add_int_var(0.0..=5.0, 2.0);
+    prb.add_constr(w - 4.0 * y, 0.0..); // y = 1 => w >= 4
+    prb.add_constr(w + 3.0 * y, ..=5.0); // y = 1 => w <= 2 (contradiction!)
+    prb.add_constr(z + 3.0 * y, 3.0..); // y = 0 => z >= 3 => min obj = 6.0
+    let p_prb = dir.join("probing.vipr");
+    let (out_prb, _) = prb.write_certificate(&Options::default().threads(1), std::fs::File::create(&p_prb).unwrap()).unwrap();
+    assert!((out_prb.into_optimal().unwrap().objective() - 6.0).abs() < 1e-9);
+    assert!(check_vipr(&p_prb), "binary-probing VIPR certificate failed vipr_check");
+
     std::fs::remove_dir_all(&dir).ok();
 }
