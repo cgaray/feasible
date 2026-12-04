@@ -9,7 +9,7 @@ use crate::model::Model;
 use crate::presolve;
 use crate::presolve::mip as mip_presolve;
 use crate::problem::Problem;
-use crate::solution::{Basis, Error, Internal, Limit, Options, Outcome, Solution, Stats};
+use crate::solution::{Basis, Error, Internal, Limit, ObjTransform, Options, Outcome, Solution, Stats};
 
 impl Model {
     /// Solve the model (LP, QP, MIP, or MIQP).
@@ -250,7 +250,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
                         stats,
                     }
                 };
-                let tf = prob.obj_transform();
+                let tf = ObjTransform::of(prob);
                 let beats_cutoff = |z: f64| opts.objective_cutoff.is_none_or(|c| tf.beats_cutoff(z, c, 0.0));
                 match solve_problem(&reduced, &sub) {
                     Ok(Outcome::Optimal(sol)) => {
@@ -356,7 +356,7 @@ fn solve_from_start(prob: &Problem, start: &[f64], opts: &Options) -> Result<Out
         Outcome::Optimal(sol) => sol,
         _ => return solve_problem(prob, &Options { time_limit: remaining(), ..base }), // infeasible start: ignore it
     };
-    let tf = prob.obj_transform();
+    let tf = ObjTransform::of(prob);
     let obj = start_sol.objective();
     if let Some(uc) = opts.objective_cutoff {
         let tol = 1e-9 * (1.0 + uc.abs());

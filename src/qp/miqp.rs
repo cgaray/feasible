@@ -88,7 +88,7 @@ impl RowView {
     /// Tighten `[lb, ub]` by constraint activity propagation and integer
     /// rounding (`ceil`/`floor`). Returns `false` if infeasibility is detected.
     fn propagate(&self, prob: &Problem, lb: &mut [f64], ub: &mut [f64]) -> bool {
-        crate::problem::domain::propagate_linear_rows(prob, &self.rows, lb, ub, 8)
+        crate::presolve::mip::propagate_linear_rows(prob, &self.rows, lb, ub, 8)
     }
 }
 
@@ -125,12 +125,12 @@ fn is_mip_feasible(prob: &Problem, x: &[f64], int_tol: f64) -> bool {
 /// Cutoff threshold in minimization sense below which a node can still improve
 /// upon `best_inc_min` beyond `mip_gap`.
 fn cutoff_min(best_inc_min: f64, mip_gap: f64) -> f64 {
-    crate::problem::ObjTransform::prune_cutoff_min(best_inc_min, mip_gap, 1e-9)
+    crate::solution::ObjTransform::prune_cutoff_min(best_inc_min, mip_gap, 1e-9)
 }
 
 /// Relative gap between `inc_min` and `bound_min` (matching [`Progress::gap`]).
 fn rel_gap(inc_min: f64, bound_min: f64) -> f64 {
-    crate::problem::ObjTransform::rel_gap_min(inc_min, bound_min)
+    crate::solution::ObjTransform::rel_gap_min(inc_min, bound_min)
 }
 
 /// Try to turn a fractional relaxation solution `x_rel` into a feasible integer
@@ -189,7 +189,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
     let start = Instant::now();
     let deadline = opts.time_limit.and_then(|d| start.checked_add(d));
     let remaining = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
-    let tf = prob.obj_transform();
+    let tf = crate::solution::ObjTransform::of(prob);
     let sign = tf.sign();
 
     let n = prob.num_vars();
@@ -771,7 +771,7 @@ fn build_solution(
     let activities = prob.eval_activities(&x);
     let _ = sign;
     let b = if bound_min.is_finite() { bound_min } else { f64::NEG_INFINITY };
-    let best_bound = prob.obj_transform().signed_min_to_user(b);
+    let best_bound = crate::solution::ObjTransform::of(prob).signed_min_to_user(b);
     Solution {
         objective,
         x,

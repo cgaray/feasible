@@ -57,12 +57,19 @@ use crate::solution::BasisStatus as St;
 
 const FEAS_TOL: f64 = 1e-9;
 const INT_TOL: f64 = 1e-6;
+const ZERO_TOL: f64 = 1e-12;
+const EXACT_INT_MAX: f64 = 1e9;
+
 fn is_exact_int(v: f64) -> bool {
-    v.abs() <= 1e9 && crate::problem::domain::is_exact_int_on_domain(v, 0.0, 1.0)
+    is_exact_int_scaled(v, 1.0)
 }
 
-fn is_exact_int_scaled(v: f64, scale: f64) -> bool {
-    v.abs() <= 1e9 && crate::problem::domain::is_exact_int_on_domain(v, 0.0, scale)
+pub(crate) fn is_exact_int_scaled(v: f64, scale: f64) -> bool {
+    if !v.is_finite() || v.abs() > EXACT_INT_MAX {
+        return false;
+    }
+    let err = (v - v.round()).abs();
+    if scale.is_finite() { err * scale.max(1.0) <= ZERO_TOL } else { err == 0.0 }
 }
 
 struct AggCfg {

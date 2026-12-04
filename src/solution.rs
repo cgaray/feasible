@@ -779,6 +779,152 @@ impl Violations {
     pub fn max_primal(&self) -> f64 {
         self.bound.max(self.constr).max(self.integrality.unwrap_or(0.0))
     }
+
+    pub(crate) fn of(prob: &crate::problem::Problem, sol: &Solution, relax_integrality: bool) -> Self {
+        let x = sol.values();
+        let act = prob.eval_activities(x);
+        let (mut bv, mut bvr, mut rv, mut rvr) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut iv = 0.0f64;
+        let check_int = prob.has_integers() && !relax_integrality;
+        for (j, col) in prob.cols.iter().enumerate() {
+            let xv = x[j];
+            let e = box_viol(xv, col.lb, col.ub);
+            bv = bv.max(e);
+            bvr = bvr.max(e / (1.0 + xv.abs()));
+            if check_int && col.integer {
+                iv = iv.max((xv - xv.round()).abs());
+            }
+        }
+        for (i, row) in prob.rows.iter().enumerate() {
+            let a = act[i];
+            let e = box_viol(a, row.lb, row.ub);
+            rv = rv.max(e);
+            rvr = rvr.max(e / (1.0 + a.abs()));
+        }
+        let dual = sol.duals().map(|duals| eval_dual_viol(prob, x, &act, duals));
+        Violations { bound: bv, bound_rel: bvr, constr: rv, constr_rel: rvr, integrality: check_int.then_some(iv), dual }
+    }
+}
+
+#[inline]
+fn box_viol(v: f64, l: f64, u: f64) -> f64 {
+    (l - v).max(v - u).max(0.0)
+}
+
+#[inline]
+fn kkt_side_viol(val: f64, l: f64, u: f64, ds: f64) -> f64 {
+    let dl = ds.max(0.0);
+    let du = (-ds).max(0.0);
+    let vl = if l.is_finite() { (val - l).max(0.0) * dl } else { dl };
+    let vu = if u.is_finite() { (u - val).max(0.0) * du } else { du };
+    vl.max(vu)
+}
+
+fn eval_dual_viol(prob: &crate::problem::Problem, x: &[f64], act: &[f64], duals: &[f64]) -> f64 {
+    let sgn = match prob.sense {
+        crate::problem::Sense::Minimize => 1.0,
+        crate::problem::Sense::Maximize => -1.0,
+    };
+    let grad = prob.eval_gradient(x);
+    let mut dv = 0.0f64;
+    for (i, row) in prob.rows.iter().enumerate() {
+        dv = dv.max(kkt_side_viol(act[i], row.lb, row.ub, sgn * duals[i]));
+    }
+    for (j, col) in prob.cols.iter().enumerate() {
+        let mut d = grad[j];
+        for &(i, a) in &col.coefs {
+            d -= a * duals[i];
+        }
+        dv = dv.max(kkt_side_viol(x[j], col.lb, col.ub, sgn * d));
+    }
+    dv
 }
 
 pub(crate) use crate::error::Error;
+
+/// Canonical mapping between user-space objectives (`Sense`, `obj_offset`)
+/// and internal minimization space (`sign * (z_user - offset)`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ObjTransform {
+    sense: crate::problem::Sense,
+    offset: f64,
+}
+
+impl ObjTransform {
+    #[inline]
+    pub(crate) fn of(prob: &crate::problem::Problem) -> Self {
+        Self { sense: prob.sense, offset: prob.obj_offset }
+    }
+
+    #[inline]
+    pub(crate) fn sign(self) -> f64 {
+        match self.sense {
+            crate::problem::Sense::Minimize => 1.0,
+            crate::problem::Sense::Maximize => -1.0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn min_to_user(self, z_min: f64) -> f64 {
+        self.sign() * z_min + self.offset
+    }
+
+    #[inline]
+    pub(crate) fn user_to_min(self, z_user: f64) -> f64 {
+        self.sign() * (z_user - self.offset)
+    }
+
+    #[inline]
+    pub(crate) fn signed_user_to_min(self, z_user: f64) -> f64 {
+        self.sign() * z_user
+    }
+
+    #[inline]
+    pub(crate) fn signed_min_to_user(self, z_min: f64) -> f64 {
+        self.sign() * z_min
+    }
+
+    #[inline]
+    pub(crate) fn beats_cutoff(self, z: f64, cutoff: f64, abs_slack: f64) -> bool {
+        let tol = 1e-6 * (1.0 + cutoff.abs()) + abs_slack;
+        match self.sense {
+            crate::problem::Sense::Minimize => z <= cutoff + tol,
+            crate::problem::Sense::Maximize => z >= cutoff - tol,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn better_user(self, a: f64, b: f64) -> bool {
+        match self.sense {
+            crate::problem::Sense::Minimize => a < b,
+            crate::problem::Sense::Maximize => a > b,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clamp_bound_to_incumbent(self, bound: f64, inc_obj: f64) -> f64 {
+        match self.sense {
+            crate::problem::Sense::Minimize => bound.min(inc_obj),
+            crate::problem::Sense::Maximize => bound.max(inc_obj),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn empty_pruned_user_bound(self) -> f64 {
+        self.sign() * f64::INFINITY
+    }
+
+    #[inline]
+    pub(crate) fn prune_cutoff_min(best_inc_min: f64, mip_gap: f64, abs_eps: f64) -> f64 {
+        if !best_inc_min.is_finite() { f64::INFINITY } else { best_inc_min - mip_gap * best_inc_min.abs().max(1.0) - abs_eps }
+    }
+
+    #[inline]
+    pub(crate) fn rel_gap_min(inc_min: f64, bound_min: f64) -> f64 {
+        if !inc_min.is_finite() || !bound_min.is_finite() {
+            f64::INFINITY
+        } else {
+            (inc_min - bound_min).max(0.0) / inc_min.abs().max(1.0)
+        }
+    }
+}

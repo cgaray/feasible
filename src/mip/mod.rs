@@ -1171,7 +1171,7 @@ fn branch_and_bound(
     let incumbent = sh.incumbent.lock().unwrap().clone();
     let stats = Stats { iterations: sh.iterations.load(AO::SeqCst), nodes: sh.nodes.load(AO::SeqCst), ..Stats::default() };
     let make = |x: &[f64], bound: f64| make_solution(&ctx, x, bound, &stats);
-    let tf = ctx.model.obj_transform();
+    let tf = crate::solution::ObjTransform::of(ctx.model);
     if let Some(limit) = *sh.stop.lock().unwrap() {
         let bound = sh.pool.lock().unwrap().min_bound().min(pruned_min).min(z_inc);
         if let Some(slot) = &opts.internal.best_bound_out {
@@ -1215,7 +1215,7 @@ fn restart(c: &Ctx, sh: &Shared) -> Result<Outcome, Error> {
     let time_limit = c.params.deadline.map(|d| d.saturating_duration_since(Instant::now()));
     let node_limit = c.opts.node_limit.map(|l| l.saturating_sub(nodes));
     let iteration_limit = c.opts.iteration_limit.map(|l| l.saturating_sub(iterations));
-    let tf = c.model.obj_transform();
+    let tf = crate::solution::ObjTransform::of(c.model);
     let objective_cutoff = if incumbent.is_some() && z_inc.is_finite() {
         let inc_obj = tf.min_to_user(z_inc);
         Some(opts_clamp_cutoff(tf, c.opts.objective_cutoff, inc_obj))
@@ -1301,7 +1301,7 @@ fn restart(c: &Ctx, sh: &Shared) -> Result<Outcome, Error> {
     })
 }
 
-fn opts_clamp_cutoff(tf: crate::problem::ObjTransform, user_cutoff: Option<f64>, inc_obj: f64) -> f64 {
+fn opts_clamp_cutoff(tf: crate::solution::ObjTransform, user_cutoff: Option<f64>, inc_obj: f64) -> f64 {
     match user_cutoff {
         Some(uc) => tf.clamp_bound_to_incumbent(uc, inc_obj),
         None => inc_obj,
@@ -1312,7 +1312,7 @@ fn make_solution(c: &Ctx, x_int: &[f64], bound: f64, stats: &Stats) -> Solution 
     let x: Vec<f64> = (0..c.n).map(|j| x_int[j] * c.data.col_scale[j]).collect();
     let x = polish(c, x);
     let mut stats = stats.clone();
-    stats.best_bound = c.model.obj_transform().min_to_user(bound);
+    stats.best_bound = crate::solution::ObjTransform::of(c.model).min_to_user(bound);
     stats.solve_time = c.start.elapsed();
     Solution {
         objective: c.orig.eval_objective(&x),
@@ -1457,7 +1457,7 @@ impl<'a> Worker<'a> {
     }
 
     fn to_user(&self, z: f64) -> f64 {
-        self.model.obj_transform().min_to_user(z)
+        crate::solution::ObjTransform::of(self.model).min_to_user(z)
     }
 
     fn internal_obj(&self, x: &[f64]) -> f64 {

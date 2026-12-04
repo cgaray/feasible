@@ -474,7 +474,7 @@ pub(crate) struct Engine<'a, F: Factor> {
     /// Temporary artificial bounds (dual phase 1) are in force.
     art_active: bool,
     /// Run dual-tolerance polishing even when `cutoff` is finite (`f64::MAX` post-crossover).
-    pub(crate) force_polish: bool,
+    force_polish: bool,
     /// Use a recomputation instead of a refactorization before terminal
     /// decisions (cheaper for short re-solves in branch-and-bound).
     cheap_terminal: bool,
@@ -628,6 +628,10 @@ impl<'a, F: Factor> Engine<'a, F> {
             tau_avg: 0.0,
             closure_avg: 0.0,
         }
+    }
+
+    pub(crate) fn enable_force_polish(&mut self) {
+        self.force_polish = true;
     }
 
     // ----- basic linear algebra -----------------------------------------------------

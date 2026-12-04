@@ -458,7 +458,7 @@ fn simplex(
     let mut e = Engine::new(data, params, LuFactor::new(), col_bounds, basis);
     // From a crossover basis, cost perturbation (enabled by an infinite
     // cutoff) does more harm than good: the basis is nearly optimal.
-    e.force_polish = true;
+    e.enable_force_polish();
     let cutoff = if basis.is_some() { f64::MAX } else { f64::INFINITY };
     let status = match e.run(cutoff) {
         Ok(LpStatus::Cutoff) => LpStatus::Optimal,

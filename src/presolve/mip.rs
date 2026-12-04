@@ -21,6 +21,172 @@ use crate::time::Instant;
 
 use crate::problem::{Problem, Sense};
 
+#[inline]
+fn safe_div_bound(num: f64, den: f64) -> Option<f64> {
+    if den == 0.0 {
+        return None;
+    }
+    let q = num / den;
+    q.is_finite().then_some(q)
+}
+
+/// Tighten `[lb, ub]` by linear constraint activity propagation and integer
+/// rounding, collapsing tiny ULP inversions (`0 < lb - ub <= 1e-7`) on
+/// continuous columns. Returns `false` if infeasibility is detected.
+pub(crate) fn propagate_linear_rows(
+    prob: &Problem,
+    rows: &[Vec<(usize, f64)>],
+    lb: &mut [f64],
+    ub: &mut [f64],
+    max_passes: usize,
+) -> bool {
+    const BOUND_TOL: f64 = 1e-7;
+    let n = prob.num_vars();
+    for j in 0..n {
+        if prob.cols[j].integer {
+            if lb[j].is_finite() {
+                lb[j] = (lb[j] - 1e-9).ceil();
+            }
+            if ub[j].is_finite() {
+                ub[j] = (ub[j] + 1e-9).floor();
+            }
+        }
+        if !collapse_ulp_bound_pair(prob.cols[j].integer, prob.cols[j].lb, prob.cols[j].ub, &mut lb[j], &mut ub[j], BOUND_TOL) {
+            return false;
+        }
+    }
+    for _ in 0..max_passes {
+        let mut changed = false;
+        for (i, entries) in rows.iter().enumerate() {
+            if !propagate_single_row(prob, entries, &prob.rows[i], lb, ub, &mut changed, BOUND_TOL) {
+                return false;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for j in 0..n {
+        if !collapse_ulp_bound_pair(prob.cols[j].integer, prob.cols[j].lb, prob.cols[j].ub, &mut lb[j], &mut ub[j], BOUND_TOL) {
+            return false;
+        }
+    }
+    true
+}
+
+fn collapse_ulp_bound_pair(integer: bool, orig_l: f64, orig_u: f64, lb: &mut f64, ub: &mut f64, tol: f64) -> bool {
+    if *lb <= *ub {
+        return true;
+    }
+    if integer || *lb - *ub > tol {
+        return false;
+    }
+    let mid = (0.5 * (*lb + *ub)).clamp(orig_l, orig_u);
+    *lb = mid;
+    *ub = mid;
+    true
+}
+
+fn propagate_single_row(
+    prob: &Problem,
+    entries: &[(usize, f64)],
+    r: &crate::problem::Row,
+    lb: &mut [f64],
+    ub: &mut [f64],
+    changed: &mut bool,
+    bound_tol: f64,
+) -> bool {
+    if !r.lb.is_finite() && !r.ub.is_finite() {
+        return true;
+    }
+    let (mut min_act, mut max_act) = (0.0, 0.0);
+    let (mut min_inf, mut max_inf) = (0usize, 0usize);
+    let (mut min_inf_j, mut max_inf_j) = (0usize, 0usize);
+    for &(j, a) in entries {
+        let (lo, hi) = if a > 0.0 { (lb[j], ub[j]) } else { (ub[j], lb[j]) };
+        if lo.is_finite() {
+            min_act += a * lo;
+        } else {
+            min_inf += 1;
+            min_inf_j = j;
+        }
+        if hi.is_finite() {
+            max_act += a * hi;
+        } else {
+            max_inf += 1;
+            max_inf_j = j;
+        }
+    }
+    if min_inf == 0 && r.ub.is_finite() && min_act > r.ub + 1e-7 * (1.0 + r.ub.abs()) {
+        return false;
+    }
+    if max_inf == 0 && r.lb.is_finite() && max_act < r.lb - 1e-7 * (1.0 + r.lb.abs()) {
+        return false;
+    }
+    if r.ub.is_finite() && min_inf <= 1 {
+        for &(j, a) in entries {
+            let rest = if min_inf == 0 {
+                min_act - a * if a > 0.0 { lb[j] } else { ub[j] }
+            } else if min_inf_j == j {
+                min_act
+            } else {
+                continue;
+            };
+            let Some(bound) = safe_div_bound(r.ub - rest, a) else { continue };
+            if !tighten_propagated_bound(prob.cols[j].integer, a > 0.0, bound, &mut lb[j], &mut ub[j], changed, bound_tol) {
+                return false;
+            }
+        }
+    }
+    if r.lb.is_finite() && max_inf <= 1 {
+        for &(j, a) in entries {
+            let rest = if max_inf == 0 {
+                max_act - a * if a > 0.0 { ub[j] } else { lb[j] }
+            } else if max_inf_j == j {
+                max_act
+            } else {
+                continue;
+            };
+            let Some(bound) = safe_div_bound(r.lb - rest, a) else { continue };
+            if !tighten_propagated_bound(prob.cols[j].integer, a < 0.0, bound, &mut lb[j], &mut ub[j], changed, bound_tol) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn tighten_propagated_bound(
+    integer: bool,
+    upper: bool,
+    bound: f64,
+    lb: &mut f64,
+    ub: &mut f64,
+    changed: &mut bool,
+    bound_tol: f64,
+) -> bool {
+    if upper {
+        let new_u = if integer { (bound + 1e-9).floor() } else { bound };
+        if new_u < *ub - 1e-9 * (1.0 + ub.abs()) {
+            *ub = new_u;
+            *changed = true;
+            if *lb > *ub + bound_tol {
+                return false;
+            }
+        }
+    } else {
+        let new_l = if integer { (bound - 1e-9).ceil() } else { bound };
+        if new_l > *lb + 1e-9 * (1.0 + lb.abs()) {
+            *lb = new_l;
+            *changed = true;
+            if *lb > *ub + bound_tol {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Work budget of probing (non-zeros visited).
 const PROBE_WORK: u64 = 30_000_000;
 /// Time cap of probing: only a safety net, so that the work budget (which
@@ -246,8 +412,7 @@ impl Work {
     /// Updates `self.is_int` internally without mutating the output `Problem`'s
     /// integer flags, so B&B still does not branch on implied integers.
     fn mark_primal_implied_integers(&mut self) -> Result<usize, ()> {
-        let integral_scaled =
-            |v: f64, scale: f64| v.abs() <= 1e9 && crate::problem::domain::is_exact_int_on_domain(v, 0.0, scale);
+        let integral_scaled = super::is_exact_int_scaled;
         let mut marked = 0usize;
         for _ in 0..3 {
             let mut found = 0usize;
