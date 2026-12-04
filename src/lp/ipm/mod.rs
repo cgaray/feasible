@@ -362,9 +362,10 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
         // launching PDLP, which is also memory-bound and competes for bandwidth.
         return Err(crate::Error::Numerical("barrier abandoned: normal-equations factor too large".into()));
     }
-    if res.status == ipm::Status::TimeLimit {
+    if matches!(res.status, ipm::Status::TimeLimit | ipm::Status::IterationLimit) {
+        let status = if res.status == ipm::Status::TimeLimit { LpStatus::TimeLimit } else { LpStatus::IterationLimit };
         return Ok(LpResult {
-            status: LpStatus::TimeLimit,
+            status,
             obj: f64::NAN,
             x: vec![0.0; m0 + n0],
             d: vec![0.0; m0 + n0],
@@ -374,8 +375,10 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
             iterations: res.iterations as u64,
         });
     }
+    let mut rem_params = params.clone();
+    rem_params.iteration_limit = params.iteration_limit.saturating_sub(res.iterations as u64);
     if res.status == ipm::Status::Failed {
-        let r = simplex(data, params, col_bounds, None, res.iterations as u64);
+        let r = simplex(data, &rem_params, col_bounds, None, res.iterations as u64);
         if verbose && let Ok(r) = &r {
             eprintln!("simplex fallback: {:?}", r.status);
         }
@@ -437,7 +440,7 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
     if verbose {
         eprintln!("crossover: {:.3}s", t1.elapsed().as_secs_f64());
     }
-    let r = simplex(data, params, col_bounds, Some(&basis), res.iterations as u64);
+    let r = simplex(data, &rem_params, col_bounds, Some(&basis), res.iterations as u64);
     if verbose && let Ok(r) = &r {
         eprintln!("simplex clean-up: {:?}, {} iterations total, {:.3}s", r.status, r.iterations, start.elapsed().as_secs_f64());
     }
@@ -455,6 +458,7 @@ fn simplex(
     let mut e = Engine::new(data, params, LuFactor::new(), col_bounds, basis);
     // From a crossover basis, cost perturbation (enabled by an infinite
     // cutoff) does more harm than good: the basis is nearly optimal.
+    e.force_polish = true;
     let cutoff = if basis.is_some() { f64::MAX } else { f64::INFINITY };
     let status = match e.run(cutoff) {
         Ok(LpStatus::Cutoff) => LpStatus::Optimal,

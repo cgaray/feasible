@@ -465,8 +465,16 @@ impl<'a> Lp<'a> {
                         self.refactor();
                         continue;
                     }
-                    if phase1 {
-                        // Cannot happen in exact arithmetic.
+                    // Retry with a tighter pivot threshold when small unscaled
+                    // coefficients (e.g. `<= tol_piv`) block the ray.
+                    if let RatioResult::Pivot { pos, to_upper } = self.primal_ratio_test_with_tol(q, dir, bland, 1e-13) {
+                        let leaving = self.head[pos];
+                        let ls = self.leaving_status(leaving, to_upper);
+                        self.pivot(pos, q, ls);
+                        self.iterations += 1;
+                        continue;
+                    }
+                    if phase1 || !self.verify_unbounded(q, dir) {
                         return Err(Stop::Numerical("simplex failed to converge"));
                     }
                     return Ok(Outcome::Unbounded);
@@ -474,6 +482,52 @@ impl<'a> Lp<'a> {
             }
             self.iterations += 1;
         }
+    }
+
+    /// Verify a primal unbounded ray `r` (`r[q] = dir`, `r[head[pos]] = -dir * alpha[pos]`).
+    fn verify_unbounded(&self, q: usize, dir: f64) -> bool {
+        let nt = self.m + self.n;
+        let mut r = vec![0.0; nt];
+        r[q] = dir;
+        for (pos, &k) in self.head.iter().enumerate() {
+            r[k] = -dir * self.alpha[pos];
+        }
+        let rmax = r.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        if rmax == 0.0 || !rmax.is_finite() {
+            return false;
+        }
+        let small = 1e-13 * rmax;
+        for k in 0..nt {
+            let blocked = (r[k] > 0.0 && self.ub[k].is_finite()) || (r[k] < 0.0 && self.lb[k].is_finite());
+            if r[k].abs() <= small {
+                r[k] = 0.0;
+            } else if blocked {
+                return false;
+            }
+        }
+        let mut res = vec![0.0; self.m];
+        let mut row_mag = vec![0.0; self.m];
+        for k in 0..nt {
+            if r[k] != 0.0 {
+                let rk = r[k];
+                self.for_col(k, |i, a| {
+                    let t = a * rk;
+                    res[i] += t;
+                    row_mag[i] += t.abs();
+                });
+            }
+        }
+        for i in 0..self.m {
+            if res[i].abs() > 1e-11 * row_mag[i] {
+                return false;
+            }
+        }
+        let (mut cr, mut cmag) = (0.0, 0.0);
+        for k in 0..nt {
+            cr += self.data.c[k] * r[k];
+            cmag += (self.data.c[k] * r[k]).abs();
+        }
+        cr < -1e-9 * (1.0 + cmag)
     }
 
     /// Choose an entering variable; returns it with its direction of change.
@@ -504,7 +558,10 @@ impl<'a> Lp<'a> {
 
     /// Harris two-pass ratio test for the primal simplex (phase 1 aware).
     fn primal_ratio_test(&self, q: usize, dir: f64, bland: bool) -> RatioResult {
-        let tol_piv = self.params.tol_piv;
+        self.primal_ratio_test_with_tol(q, dir, bland, self.params.tol_piv)
+    }
+
+    fn primal_ratio_test_with_tol(&self, q: usize, dir: f64, bland: bool, tol_piv: f64) -> RatioResult {
         // For each candidate: (position, exact distance, |rate|, target is upper)
         let mut cands: Vec<(usize, f64, f64, bool)> = Vec::new();
         let mut tmax = f64::INFINITY;

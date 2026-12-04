@@ -291,8 +291,11 @@ impl Normal {
                         simd::axpy_sub(&mut colj[j..k], ljt, &colt[j..k]);
                     }
                 }
-                let d = colj[j].max(1e-300).sqrt();
-                simd::scale(&mut colj[j..k], 1.0 / d);
+                let d = colj[j].max(1e-18).sqrt();
+                colj[j] = d;
+                if j + 1 < k {
+                    simd::scale(&mut colj[j + 1..k], 1.0 / d);
+                }
             }
         }
         true

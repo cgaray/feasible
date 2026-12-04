@@ -14,6 +14,7 @@ pub(crate) enum Status {
     Imprecise,
     Failed,
     TimeLimit,
+    IterationLimit,
     /// Not attempted: the normal-equations factor would be too large to be
     /// competitive while racing other methods.
     Abandoned,
@@ -441,6 +442,9 @@ impl<'a> Ipm<'a> {
             }
             if pinf < TOL_FEAS && dinf < TOL_FEAS && gap < TOL_GAP {
                 return (Status::Optimal, iter);
+            }
+            if iter as u64 >= params.iteration_limit {
+                return (Status::IterationLimit, iter);
             }
             let xn = inf_norm(&self.x);
             let yn = inf_norm(&self.y);
