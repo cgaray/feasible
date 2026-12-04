@@ -229,8 +229,10 @@ fn build_options(obj: &Map<String, Value>) -> Result<Options, String> {
     if let Some(method) = obj.get("method").and_then(Value::as_str) {
         opts = match method {
             "auto" => opts,
+            "simplex" => opts.method(Method::Auto).concurrent(false),
             "barrier" => opts.method(Method::Barrier).concurrent(false),
             "primal" => opts.method(Method::Primal).concurrent(false),
+            "pdlp" => opts.method(Method::Pdlp).concurrent(false),
             other => return Err(format!("unknown method '{other}'")),
         };
     }
@@ -295,15 +297,25 @@ fn solve_action(obj: &Map<String, Value>) -> Result<Value, String> {
         let viol = |v: f64, l: f64, u: f64| (l - v).max(v - u).max(0.0);
         let mut max_bound_viol = 0.0f64;
         let mut max_row_viol = 0.0f64;
+        let mut max_int_viol = 0.0f64;
+        let check_int = model.has_integers() && !opts.relax_integrality;
         for v in model.vars() {
             let (l, u) = model.bounds(v);
-            max_bound_viol = max_bound_viol.max(viol(x[v.index()], l, u));
+            let xv = x[v.index()];
+            max_bound_viol = max_bound_viol.max(viol(xv, l, u));
+            if check_int && model.is_integer(v) {
+                max_int_viol = max_int_viol.max((xv - xv.round()).abs());
+            }
         }
         for c in model.constrs() {
             let (l, u) = model.constr_bounds(c);
             max_row_viol = max_row_viol.max(viol(act[c.index()], l, u));
         }
-        out.insert("violations".into(), json!({ "bound": max_bound_viol, "constraint": max_row_viol }));
+        let mut vobj = json!({ "bound": max_bound_viol, "constraint": max_row_viol });
+        if check_int && let Some(m) = vobj.as_object_mut() {
+            m.insert("integrality".into(), json!(max_int_viol));
+        }
+        out.insert("violations".into(), vobj);
 
         let mut vars = Vec::with_capacity(model.num_vars());
         for v in model.vars() {
@@ -445,7 +457,8 @@ fn format_iis_constr(model: &Model, c: feasible::Constr) -> String {
 fn iis_action(obj: &Map<String, Value>) -> Result<Value, String> {
     let (model, detected) = parse_model_from_req(obj)?;
     let info = inspect_model(&model);
-    let opts = Options::default().threads(1);
+    let relax = obj.get("relax").and_then(Value::as_bool).unwrap_or(false);
+    let opts = Options::default().threads(1).relax_integrality(relax);
     let iis = model.compute_iis(&opts).map_err(|e| e.to_string())?;
     let Some(iis) = iis else {
         return Ok(json!({
@@ -481,7 +494,7 @@ fn iis_action(obj: &Map<String, Value>) -> Result<Value, String> {
         "info": info,
         "infeasible": true,
         "minimal": iis.minimal,
-        "has_integers": model.has_integers(),
+        "has_integers": model.has_integers() && !relax,
         "members": members,
     }))
 }

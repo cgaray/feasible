@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import numbers
 from typing import Any, Iterable, Optional, Sequence, Tuple, Union
 
 from ._core import Basis, Iis, SolveResult, _Model
@@ -20,7 +21,8 @@ __all__ = [
 ]
 
 INF = math.inf
-Number = Union[int, float]
+Number = Union[int, float, numbers.Real]
+_SCALAR_TYPES = (int, float, numbers.Real)
 
 
 class Var:
@@ -66,9 +68,12 @@ class Var:
         return (self - rhs) >= 0.0
 
     def __eq__(self, rhs: Any) -> Any:
-        if isinstance(rhs, (int, float, Var, LinExpr)):
+        if isinstance(rhs, (*_SCALAR_TYPES, Var, LinExpr)):
             return (self - rhs) == 0.0
         return NotImplemented
+
+    def __hash__(self) -> int:
+        return object.__hash__(self)
 
     def __repr__(self) -> str:
         if self.name:
@@ -84,6 +89,14 @@ class Constr:
     def __init__(self, index: int, name: Optional[str] = None) -> None:
         self.index = index
         self.name = name
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, Constr):
+            return self.index == other.index
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self.index)
 
     def __repr__(self) -> str:
         if self.name:
@@ -143,12 +156,12 @@ class LinExpr:
             return LinExpr(self.terms + [(other.index, 1.0)], self.constant)
         if isinstance(other, LinExpr):
             return LinExpr(self.terms + other.terms, self.constant + other.constant)
-        if isinstance(other, (int, float)):
+        if isinstance(other, _SCALAR_TYPES):
             return LinExpr(self.terms, self.constant + float(other))
         return NotImplemented
 
     def __radd__(self, other: Number) -> LinExpr:
-        if isinstance(other, (int, float)):
+        if isinstance(other, _SCALAR_TYPES):
             return LinExpr(self.terms, self.constant + float(other))
         return NotImplemented
 
@@ -160,27 +173,36 @@ class LinExpr:
                 self.terms + [(j, -a) for j, a in other.terms],
                 self.constant - other.constant,
             )
-        if isinstance(other, (int, float)):
+        if isinstance(other, _SCALAR_TYPES):
             return LinExpr(self.terms, self.constant - float(other))
         return NotImplemented
 
     def __rsub__(self, other: Number) -> LinExpr:
-        if isinstance(other, (int, float)):
+        if isinstance(other, _SCALAR_TYPES):
             return LinExpr([(j, -a) for j, a in self.terms], float(other) - self.constant)
         return NotImplemented
 
     def __le__(self, rhs: Union[Var, LinExpr, Number]) -> _ConstrSpec:
         diff = self - rhs
-        return _ConstrSpec(diff.terms, -INF, -diff.constant)
+        ub = -diff.constant
+        if math.isnan(ub) or ub == -INF:
+            raise ValueError(f"invalid constraint upper bound: {ub}")
+        return _ConstrSpec(diff.terms, -INF, ub)
 
     def __ge__(self, rhs: Union[Var, LinExpr, Number]) -> _ConstrSpec:
         diff = self - rhs
-        return _ConstrSpec(diff.terms, -diff.constant, INF)
+        lb = -diff.constant
+        if math.isnan(lb) or lb == INF:
+            raise ValueError(f"invalid constraint lower bound: {lb}")
+        return _ConstrSpec(diff.terms, lb, INF)
 
     def __eq__(self, rhs: Any) -> Any:
-        if isinstance(rhs, (int, float, Var, LinExpr)):
+        if isinstance(rhs, (*_SCALAR_TYPES, Var, LinExpr)):
             diff = self - rhs
-            return _ConstrSpec(diff.terms, -diff.constant, -diff.constant)
+            val = -diff.constant
+            if not math.isfinite(val):
+                raise ValueError(f"equality constraint right-hand side must be finite, got {val}")
+            return _ConstrSpec(diff.terms, val, val)
         return NotImplemented
 
 
@@ -258,6 +280,9 @@ class Model:
         ub_list = _to_float_list(ub, n, INF)
         if hasattr(A, "tocsc"):
             csc = A.tocsc()
+            rl_len = len(row_lb.tolist() if hasattr(row_lb, "tolist") else row_lb)
+            if csc.shape != (rl_len, n):
+                raise ValueError(f"matrix shape {csc.shape} does not match ({rl_len}, {n})")
             model = cls.from_csc(
                 sense,
                 c_list,
@@ -295,6 +320,12 @@ class Model:
         ub_list = _to_float_list(ub, n, INF)
         rows = A.tolist() if hasattr(A, "tolist") else [list(r) for r in A]
         m = len(rows)
+        rl_len = len(row_lb.tolist() if hasattr(row_lb, "tolist") else row_lb)
+        if m != rl_len:
+            raise ValueError(f"row count {m} does not match row_lb length {rl_len}")
+        for i, row in enumerate(rows):
+            if len(row) != n:
+                raise ValueError(f"row {i} has length {len(row)}, expected {n}")
         col_start = [0]
         row_idx: list[int] = []
         vals: list[float] = []
@@ -411,19 +442,61 @@ class Model:
         return self._m.has_quadratic
 
     def _add_hessian_matrix(self, Q: Any) -> None:
+        n = self.num_vars
+        diag: dict[int, float] = {}
+        upper: dict[tuple[int, int], float] = {}
+        lower: dict[tuple[int, int], float] = {}
         if hasattr(Q, "tocoo"):
             coo = Q.tocoo()
+            if coo.shape != (n, n):
+                raise ValueError(f"Hessian Q shape {coo.shape} does not match ({n}, {n})")
             for i, j, v in zip(coo.row, coo.col, coo.data):
                 ii, jj, fv = int(i), int(j), float(v)
-                if ii <= jj and fv != 0.0:
-                    self._m.add_hessian_entry(ii, jj, fv)
+                if not math.isfinite(fv):
+                    raise ValueError("quadratic objective coefficient must be finite")
+                if fv == 0.0:
+                    continue
+                if ii == jj:
+                    diag[ii] = diag.get(ii, 0.0) + fv
+                elif ii < jj:
+                    upper[(ii, jj)] = upper.get((ii, jj), 0.0) + fv
+                else:
+                    lower[(jj, ii)] = lower.get((jj, ii), 0.0) + fv
         else:
             rows = Q.tolist() if hasattr(Q, "tolist") else [list(r) for r in Q]
+            if len(rows) != n or any(len(r) != n for r in rows):
+                raise ValueError(f"Hessian Q must have shape ({n}, {n})")
             for i, row in enumerate(rows):
-                for j in range(i, len(row)):
-                    fv = float(row[j])
-                    if fv != 0.0:
-                        self._m.add_hessian_entry(i, j, fv)
+                for j, v in enumerate(row):
+                    fv = float(v)
+                    if not math.isfinite(fv):
+                        raise ValueError("quadratic objective coefficient must be finite")
+                    if fv == 0.0:
+                        continue
+                    if i == j:
+                        diag[i] = diag.get(i, 0.0) + fv
+                    elif i < j:
+                        upper[(i, j)] = upper.get((i, j), 0.0) + fv
+                    else:
+                        lower[(j, i)] = lower.get((j, i), 0.0) + fv
+        for i, fv in diag.items():
+            if fv != 0.0:
+                self._m.add_hessian_entry(i, i, fv)
+        if not lower:
+            off = upper
+        elif not upper:
+            off = lower
+        else:
+            off = {}
+            for key in set(upper) | set(lower):
+                u_val = upper.get(key, 0.0)
+                l_val = lower.get(key, 0.0)
+                if abs(u_val - l_val) > 1e-9 * max(1.0, abs(u_val), abs(l_val)):
+                    raise ValueError(f"Hessian Q is not symmetric at {key}: {u_val} != {l_val}")
+                off[key] = 0.5 * (u_val + l_val)
+        for (i, j), fv in off.items():
+            if fv != 0.0:
+                self._m.add_hessian_entry(i, j, fv)
 
     def set_constr_bounds(self, constr: Union[Constr, int], lb: float, ub: float) -> None:
         self._m.set_constr_bounds(constr.index if isinstance(constr, Constr) else int(constr), lb, ub)
@@ -466,7 +539,7 @@ def quicksum(items: Iterable[Union[Var, LinExpr, Number]]) -> LinExpr:
         elif isinstance(item, LinExpr):
             terms.extend(item.terms)
             constant += item.constant
-        elif isinstance(item, (int, float)):
+        elif isinstance(item, _SCALAR_TYPES):
             constant += float(item)
         else:
             raise TypeError(f"unsupported term in quicksum: {type(item).__name__}")

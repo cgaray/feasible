@@ -54,10 +54,14 @@ function callExport(fnName, inputBytes) {
       wasm.dealloc(inPtr, inLen);
     }
   }
-  const outPtr = Number(packed >> 32n);
-  const outLen = Number(packed & 0xffffffffn);
-  const copy = new Uint8Array(wasm.memory.buffer, outPtr, outLen).slice();
-  wasm.dealloc(outPtr, outLen);
+  const outPtr = Number(BigInt.asUintN(32, packed >> 32n));
+  const outLen = Number(BigInt.asUintN(32, packed));
+  let copy;
+  try {
+    copy = new Uint8Array(wasm.memory.buffer, outPtr, outLen).slice();
+  } finally {
+    wasm.dealloc(outPtr, outLen);
+  }
   return JSON.parse(decoder.decode(copy));
 }
 

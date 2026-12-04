@@ -208,3 +208,43 @@ def test_handle_accessors_and_validation():
         m.solve(objective_cutoff=float("nan"))
     with pytest.raises(ValueError):
         feasible.solve_lp([1.0, 2.0], A_ub=[[1.0, 2.0, 3.0]], b_ub=[5.0])
+
+
+def test_hashable_handles_real_numbers_and_zero_constr_mip():
+    from fractions import Fraction
+
+    m = feasible.Model("minimize")
+    x = m.add_bin_var(obj=2.0, name="x")
+    y = m.add_bin_var(obj=-3.0, name="y")
+    # Var/Constr handles are hashable (usable as dict keys and set members)
+    weights = {x: Fraction(1, 2), y: Fraction(3, 2)}
+    expr = feasible.quicksum(w * v for v, w in weights.items())
+    assert len(set(weights.keys())) == 2
+    assert expr is not None
+
+    # 0-constraint MIP returns None for duals and reduced_costs (not [])
+    res = m.solve()
+    assert res.is_optimal
+    assert res.objective == pytest.approx(-3.0, abs=1e-9)
+    assert res.duals is None
+    assert res.reduced_costs is None
+
+    # Invalid mip_start length raises ValueError
+    with pytest.raises(ValueError):
+        m.solve(mip_start=[0.0])
+
+
+def test_scipy_triangular_and_asymmetric_hessian():
+    sp = pytest.importorskip("scipy.sparse")
+    A = sp.csc_matrix([[1.0, 1.0]])
+    Q_sym = sp.csc_matrix([[2.0, 1.0], [1.0, 4.0]])
+    Q_tril = sp.tril(Q_sym, format="csc")
+
+    m_sym = feasible.Model.from_scipy("minimize", [-4.0, -2.0], A, [1.0], [4.0], [0.0, 0.0], [10.0, 10.0], Q=Q_sym)
+    m_tril = feasible.Model.from_scipy("minimize", [-4.0, -2.0], A, [1.0], [4.0], [0.0, 0.0], [10.0, 10.0], Q=Q_tril)
+    assert m_tril.solve().objective == pytest.approx(m_sym.solve().objective, abs=1e-6)
+
+    Q_asym = sp.csc_matrix([[2.0, 1.0], [3.0, 4.0]])
+    with pytest.raises(ValueError):
+        feasible.Model.from_scipy("minimize", [-4.0, -2.0], A, [1.0], [4.0], [0.0, 0.0], [10.0, 10.0], Q=Q_asym)
+
