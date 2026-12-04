@@ -243,6 +243,82 @@ impl Certifier<'_> {
         }
     }
 
+    /// Certified root binary probing: screen unfixed binary columns via fast
+    /// linear row propagation, and when fixing `x_y = 0` or `x_y = 1` is
+    /// propagation-infeasible, certify the opposite fixing (`x_y >= 1` or
+    /// `x_y <= 0`) in VIPR via `asm` + Farkas + `uns`, then cascade via
+    /// `propagate_bounds`.
+    pub(super) fn probe_binaries(&mut self) -> Result<(), Error> {
+        let n = self.n();
+        let mut lb: Vec<f64> = self.work.cols.iter().map(|c| c.lb).collect();
+        let mut ub: Vec<f64> = self.work.cols.iter().map(|c| c.ub).collect();
+        let mut cands: Vec<(usize, usize)> = (0..n)
+            .filter(|&j| self.model.cols[j].integer && lb[j] == 0.0 && ub[j] == 1.0 && !self.work.cols[j].coefs.is_empty())
+            .map(|j| (self.work.cols[j].coefs.len(), j))
+            .collect();
+        if cands.is_empty() {
+            return Ok(());
+        }
+        cands.sort_unstable_by(|a, b| b.cmp(a));
+        cands.truncate(64);
+
+        let mut trial_lb = vec![0.0; n];
+        let mut trial_ub = vec![0.0; n];
+        let mut any_fixed = false;
+        for &(_, y) in &cands {
+            if self.deadline.is_some_and(|d| crate::time::Instant::now() >= d) || self.params.interrupted() {
+                break;
+            }
+            if lb[y] >= ub[y] {
+                continue;
+            }
+            // Screen `y = 0`: if infeasible under propagation, certify `y >= 1`.
+            trial_lb.copy_from_slice(&lb);
+            trial_ub.copy_from_slice(&ub);
+            trial_ub[y] = 0.0;
+            if !crate::presolve::mip::propagate_linear_rows(&self.work, &self.rows, &mut trial_lb, &mut trial_ub, 6)
+                && let Some((idx, beta)) = self.certify_split(&[(y, 1.0)], &[(y, 1.0)], 0.0, &lb, &ub)?
+                && beta >= Q::one()
+            {
+                self.glo[y] = Some(idx);
+                lb[y] = 1.0;
+                self.work.set_bounds(Var(y), (1.0, ub[y]));
+                self.data = LpData::from_model(&self.work);
+                self.invalidate();
+                any_fixed = true;
+                continue;
+            }
+            // Screen `y = 1`: if infeasible under propagation, certify `y <= 0`.
+            trial_lb.copy_from_slice(&lb);
+            trial_ub.copy_from_slice(&ub);
+            trial_lb[y] = 1.0;
+            if !crate::presolve::mip::propagate_linear_rows(&self.work, &self.rows, &mut trial_lb, &mut trial_ub, 6)
+                && let Some((idx, beta)) = self.certify_split(&[(y, -1.0)], &[(y, 1.0)], 0.0, &lb, &ub)?
+                && beta >= Q::zero()
+            {
+                let le = self.next_index();
+                self.der.push(Line {
+                    name: format!("prb{le}"),
+                    sense: 'L',
+                    rhs: -beta,
+                    coefs: Some(vec![(y, Q::one())]),
+                    reason: format!("lin 1 {idx} -1"),
+                    refs: vec![idx],
+                });
+                self.gup[y] = Some(le);
+                ub[y] = 0.0;
+                self.work.set_bounds(Var(y), (lb[y], 0.0));
+                self.data = LpData::from_model(&self.work);
+                self.invalidate();
+                any_fixed = true;
+            }
+        }
+        if any_fixed {
+            self.propagate_bounds();
+        }
+        Ok(())
+    }
+
     /// Derive the bound of column `j` implied by row `i` (coefficient `a`)
     /// and the other columns' bounds (rounded for an integer column);
     /// records it as the column's bound and returns it as a float no

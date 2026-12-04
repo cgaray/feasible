@@ -630,6 +630,11 @@ pub struct Basis {
 }
 
 impl Basis {
+    /// Construct a simplex warm-start basis from constraint-slack and variable statuses.
+    pub fn new(constrs: Vec<BasisStatus>, vars: Vec<BasisStatus>) -> Self {
+        Self { constrs, vars }
+    }
+
     /// Basis status of variable `v`.
     pub fn var_status(&self, v: Var) -> BasisStatus {
         self.vars[v.0]
