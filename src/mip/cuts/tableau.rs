@@ -220,7 +220,7 @@ pub(crate) fn gmi_splits_from_engine(
                     continue 'rows;
                 }
                 let dv = v - l;
-                if dv.abs() > 1e-9 * (1.0 + l.abs()) {
+                if dv.abs() > 1e-7 + 16.0 * f64::EPSILON * l.abs() {
                     beta += alpha * dv;
                 }
                 continue; // s_k = 0 whatever the multiplier
@@ -250,7 +250,7 @@ pub(crate) fn gmi_splits_from_engine(
             }
             // (a variable at its complementing bound counts as exactly there)
             let s_cur = dir * (v - bound);
-            if s_cur.abs() > 1e-9 * (1.0 + bound.abs()) {
+            if s_cur.abs() > 1e-7 + 16.0 * f64::EPSILON * bound.abs() {
                 beta += a * s_cur;
             }
             terms.push((k, a, dir, bound));

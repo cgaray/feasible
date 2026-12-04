@@ -73,10 +73,13 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     }
     let threads = crate::time::worker_threads(opts.threads, 16);
     let is_lp = !prob.has_integers() || opts.relax_integrality;
+    let valid_warm = is_lp
+        && opts.warm_start.as_ref().is_some_and(|b| b.constrs.len() == prob.num_constrs() && b.vars.len() == prob.num_vars());
     if !is_lp
         && opts.mip_start.is_none()
         && opts.objective_cutoff.is_none()
         && opts.internal.tree.is_none()
+        && opts.internal.lazy_cuts.is_none()
         && is_network_tu(prob)
     {
         if opts.verbose {
@@ -111,7 +114,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     if !is_lp && let Some(start) = opts.mip_start.as_ref() {
         return solve_from_start(prob, start, opts);
     }
-    if opts.presolve && opts.warm_start.is_none() {
+    if opts.presolve && !valid_warm {
         let start = Instant::now();
         let remaining = || opts.time_limit.map(|t| t.saturating_sub(start.elapsed()));
         if is_lp {
@@ -274,7 +277,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
         && opts.method == crate::Method::Auto
         && is_lp
         && threads > 1
-        && opts.warm_start.is_none()
+        && !valid_warm
         && prob.num_constrs() + prob.num_vars() >= 1000
     {
         // dual simplex vs barrier + crossover on the (already presolved) model
@@ -340,8 +343,8 @@ fn solve_from_start(prob: &Problem, start: &[f64], opts: &Options) -> Result<Out
                 return solve_problem(prob, &base);
             }
             let (l, u) = prob.bounds(v);
-            let il = l.ceil();
-            let iu = u.floor();
+            let il = (l - opts.primal_tol * (1.0 + l.abs())).ceil();
+            let iu = (u + opts.primal_tol * (1.0 + u.abs())).floor();
             if il > iu {
                 return solve_problem(prob, &base);
             }
@@ -356,11 +359,12 @@ fn solve_from_start(prob: &Problem, start: &[f64], opts: &Options) -> Result<Out
     let obj = start_sol.objective();
     if let Some(uc) = opts.objective_cutoff {
         let tol = 1e-9 * (1.0 + uc.abs());
-        let violates = match prob.sense() {
-            Sense::Minimize => obj > uc + tol,
-            Sense::Maximize => obj < uc - tol,
+        // `objective_cutoff` requires strictly better solutions (`< uc` for Min, `> uc` for Max).
+        let not_strictly_better = match prob.sense() {
+            Sense::Minimize => obj >= uc - tol,
+            Sense::Maximize => obj <= uc + tol,
         };
-        if violates {
+        if not_strictly_better {
             return solve_problem(prob, &Options { time_limit: remaining(), ..base });
         }
     }
@@ -387,6 +391,15 @@ fn solve_from_start(prob: &Problem, start: &[f64], opts: &Options) -> Result<Out
     };
     Ok(match solve_problem(prob, &search)? {
         Outcome::Infeasible => {
+            let b = f64::from_bits(bound_slot.load(std::sync::atomic::Ordering::SeqCst));
+            start_sol.stats.best_bound = if b.is_finite() {
+                match prob.sense() {
+                    Sense::Minimize => b.min(obj),
+                    Sense::Maximize => b.max(obj),
+                }
+            } else {
+                obj
+            };
             start_sol.stats.solve_time = t0.elapsed();
             Outcome::Optimal(start_sol)
         }
@@ -433,8 +446,9 @@ fn solve_concurrent(prob: &Problem, opts: &Options, k: usize) -> Result<Outcome,
             ..opts.clone()
         })
         .collect();
+    let t0 = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
+    let res = std::thread::scope(|scope| {
         for (v, o) in variants.iter().enumerate() {
             let tx = tx.clone();
             scope.spawn(move || {
@@ -443,18 +457,33 @@ fn solve_concurrent(prob: &Problem, opts: &Options, k: usize) -> Result<Outcome,
         }
         drop(tx);
         let mut first: Option<Result<Outcome, Error>> = None;
-        let mut fallback: Option<Result<Outcome, Error>> = None;
+        let mut stopped_fallback: Option<Result<Outcome, Error>> = None;
+        let mut err_fallback: Option<Result<Outcome, Error>> = None;
         for (_, r) in rx.iter() {
-            let interrupted = matches!(r, Ok(Outcome::Stopped { limit: crate::Limit::Time, .. })) && flag.load(Ordering::SeqCst);
-            if first.is_none() && !interrupted && r.is_ok() {
+            let cancelled = matches!(r, Ok(Outcome::Stopped { limit: crate::Limit::Time, .. })) && flag.load(Ordering::SeqCst);
+            let conclusive = matches!(
+                r,
+                Ok(Outcome::Optimal(_) | Outcome::Infeasible | Outcome::Unbounded)
+                    | Ok(Outcome::Stopped { limit: crate::Limit::Time | crate::Limit::Interrupted, .. })
+            );
+            if first.is_none() && !cancelled && conclusive {
                 flag.store(true, Ordering::SeqCst);
                 first = Some(r);
-            } else if fallback.is_none() {
-                fallback = Some(r);
+            } else if !cancelled && r.is_ok() && stopped_fallback.is_none() {
+                stopped_fallback = Some(r);
+            } else if err_fallback.is_none() {
+                err_fallback = Some(r);
             }
         }
-        first.or(fallback).expect("at least one variant")
-    })
+        first.or(stopped_fallback).or(err_fallback).expect("at least one variant")
+    });
+    if res.is_err() && opts.interrupt.as_ref().is_none_or(|i| !i.is_triggered()) {
+        // Both racers errored (e.g. Barrier abandoned on flop cap while Simplex
+        // hit a single-seed numerical issue): retry sequentially with full fallbacks.
+        let rem = opts.time_limit.map(|t| t.saturating_sub(t0.elapsed()));
+        return solve_problem(prob, &Options { concurrent: false, time_limit: rem, ..opts.clone() });
+    }
+    res
 }
 
 pub(crate) fn lp_params(opts: &Options, start: Instant) -> LpParams {
