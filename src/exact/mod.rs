@@ -268,7 +268,7 @@ fn to_f64(r: &BigRational) -> f64 {
 enum Hint {
     Optimal(Option<Vec<St>>),
     Infeasible,
-    Unbounded,
+    Unbounded(Option<Vec<St>>),
     Stopped(Limit),
 }
 
@@ -279,11 +279,12 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    fn refine(&mut self, model: &Problem, start: Option<Vec<St>>) -> Result<(LpData, CoreOutcome), Error> {
+    fn refine(&mut self, model: &Problem, start: Option<Vec<St>>, fallback_slack: bool) -> Result<(LpData, CoreOutcome), Error> {
         let ex = LpData::from_model(model);
         let sc = LpData::from_model_scaled(model);
         let params = crate::solve::lp_params(self.opts, self.start);
-        let out = Refiner { ex: &ex, sc: &sc, params, stats: &mut self.stats, verbose: self.opts.verbose }.run(start)?;
+        let out = Refiner { ex: &ex, sc: &sc, params, stats: &mut self.stats, verbose: self.opts.verbose, fallback_slack }
+            .run(start)?;
         Ok((ex, out))
     }
 
@@ -319,7 +320,7 @@ impl Ctx<'_> {
                 }
             }
         }
-        let (aex, out) = self.refine(&aux, None)?;
+        let (aex, out) = self.refine(&aux, None, true)?;
         match out {
             CoreOutcome::Optimal(stat, pt) => {
                 if Self::objective(&aex, &pt).signum() <= 0 {
@@ -347,14 +348,18 @@ impl Ctx<'_> {
     }
 
     /// `Ok(Ok((point, ray)))` if unbounded, `Ok(Err(hint))` otherwise.
-    fn prove_unbounded(&mut self, model: &Problem) -> Result<Result<(Vec<BigRational>, Vec<BigRational>), Hint>, Error> {
+    fn prove_unbounded(
+        &mut self,
+        model: &Problem,
+        feas_hint: Option<Vec<St>>,
+    ) -> Result<Result<(Vec<BigRational>, Vec<BigRational>), Hint>, Error> {
         let n = model.num_vars();
         let m = model.num_constrs();
         let mut feas = model.clone();
         for c in &mut feas.cols {
             c.obj = 0.0;
         }
-        let (fex, out) = self.refine(&feas, None)?;
+        let (fex, out) = self.refine(&feas, feas_hint, false)?;
         let (point, feas_basis) = match out {
             CoreOutcome::Optimal(stat, pt) => {
                 if !verify::primal_feasible(&fex, &pt.x, &pt.xden) {
@@ -364,7 +369,7 @@ impl Ctx<'_> {
             }
             CoreOutcome::Infeasible => return Ok(Err(Hint::Infeasible)),
             CoreOutcome::Stopped(l) => return Ok(Err(Hint::Stopped(l))),
-            CoreOutcome::Unbounded => return Err(Error::Numerical("exact: zero-objective LP reported unbounded".into())),
+            CoreOutcome::Unbounded(_) => return Err(Error::Numerical("exact: zero-objective LP reported unbounded".into())),
         };
         // ray LP: minimize c^T w over the recession cone within a unit box
         let mut ray = model.clone();
@@ -379,7 +384,7 @@ impl Ctx<'_> {
         for r in &mut ray.rows {
             (r.lb, r.ub) = cone(r.lb, r.ub);
         }
-        let (_, out) = self.refine(&ray, None)?;
+        let (_, out) = self.refine(&ray, None, true)?;
         match out {
             CoreOutcome::Optimal(_, pt) => {
                 let ex = LpData::from_model(model);
@@ -440,23 +445,30 @@ pub(crate) fn solve_exact_problem(prob: &Problem, opts: &Options) -> Result<Exac
     for c in &mut model.cols {
         c.integer = false;
     }
+    let map_limit = |l: Limit| {
+        if l == Limit::Time && opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) { Limit::Interrupted } else { l }
+    };
     let mut ctx = Ctx { opts, start, stats: ExactStats::default() };
-    let first = crate::solve::solve_problem(&model, &Options { warm_start: None, relax_integrality: true, ..opts.clone() });
+    let first = crate::solve::solve_problem(
+        &model,
+        &Options { warm_start: None, objective_cutoff: None, relax_integrality: true, ..opts.clone() },
+    );
     ctx.stats.float_solves += 1;
     let mut hint = match first {
         Ok(Outcome::Optimal(sol)) => {
             Hint::Optimal(sol.basis.as_ref().and_then(|b| b.to_internal(model.num_constrs(), model.num_vars())))
         }
         Ok(Outcome::Infeasible) => Hint::Infeasible,
-        Ok(Outcome::Unbounded) => Hint::Unbounded,
-        Ok(Outcome::Stopped { limit, .. }) => return Ok(ExactOutcome::Stopped(limit)),
+        Ok(Outcome::Unbounded) => Hint::Unbounded(None),
+        Ok(Outcome::Stopped { limit, .. }) => return Ok(ExactOutcome::Stopped(map_limit(limit))),
         Err(_) => Hint::Optimal(None),
     };
     let m = model.num_constrs();
     let sign = if model.sense == Sense::Maximize { -1.0 } else { 1.0 };
-    for _attempt in 0..4 {
+    let mut known_feas_basis: Option<Vec<St>> = None;
+    for _attempt in 0..5 {
         hint = match hint {
-            Hint::Optimal(basis) => match ctx.refine(&model, basis)? {
+            Hint::Optimal(basis) => match ctx.refine(&model, basis.or_else(|| known_feas_basis.clone()), false)? {
                 (ex, CoreOutcome::Optimal(stat, pt)) => {
                     let obj = Ctx::objective(&ex, &pt);
                     let obj = ratio(&obj, &pt.xden);
@@ -475,8 +487,8 @@ pub(crate) fn solve_exact_problem(prob: &Problem, opts: &Options) -> Result<Exac
                     }));
                 }
                 (_, CoreOutcome::Infeasible) => Hint::Infeasible,
-                (_, CoreOutcome::Unbounded) => Hint::Unbounded,
-                (_, CoreOutcome::Stopped(l)) => return Ok(ExactOutcome::Stopped(l)),
+                (_, CoreOutcome::Unbounded(b)) => Hint::Unbounded(b.or_else(|| known_feas_basis.clone())),
+                (_, CoreOutcome::Stopped(l)) => return Ok(ExactOutcome::Stopped(map_limit(l))),
             },
             Hint::Infeasible => match ctx.prove_infeasible(&model)? {
                 Ok(y) => {
@@ -487,18 +499,30 @@ pub(crate) fn solve_exact_problem(prob: &Problem, opts: &Options) -> Result<Exac
                         stats: ctx.stats,
                     }));
                 }
-                Err(Hint::Stopped(l)) => return Ok(ExactOutcome::Stopped(l)),
+                Err(Hint::Stopped(l)) => return Ok(ExactOutcome::Stopped(map_limit(l))),
+                Err(Hint::Optimal(b)) => {
+                    if b.is_some() {
+                        known_feas_basis.clone_from(&b);
+                    }
+                    Hint::Optimal(b)
+                }
                 Err(h) => h,
             },
-            Hint::Unbounded => match ctx.prove_unbounded(&model)? {
+            Hint::Unbounded(feas_b) => match ctx.prove_unbounded(&model, feas_b.or_else(|| known_feas_basis.clone()))? {
                 Ok((point, ray)) => {
                     ctx.stats.solve_time = start.elapsed();
                     return Ok(ExactOutcome::Unbounded(UnboundedCertificate { point, ray, stats: ctx.stats }));
                 }
-                Err(Hint::Stopped(l)) => return Ok(ExactOutcome::Stopped(l)),
+                Err(Hint::Stopped(l)) => return Ok(ExactOutcome::Stopped(map_limit(l))),
+                Err(Hint::Optimal(b)) => {
+                    if b.is_some() {
+                        known_feas_basis.clone_from(&b);
+                    }
+                    Hint::Optimal(b)
+                }
                 Err(h) => h,
             },
-            Hint::Stopped(l) => return Ok(ExactOutcome::Stopped(l)),
+            Hint::Stopped(l) => return Ok(ExactOutcome::Stopped(map_limit(l))),
         };
     }
     Err(Error::Numerical("exact: floating-point statuses are inconsistent".into()))

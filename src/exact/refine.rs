@@ -59,8 +59,9 @@ pub(crate) enum CoreOutcome {
     Optimal(Vec<St>, ExactPoint),
     /// The floating-point simplex reported infeasibility (a hint only).
     Infeasible,
-    /// The floating-point simplex reported unboundedness (a hint only).
-    Unbounded,
+    /// The floating-point simplex or exact primal step reported unboundedness,
+    /// optionally carrying a verified primal-feasible basis.
+    Unbounded(Option<Vec<St>>),
     Stopped(Limit),
 }
 
@@ -72,6 +73,10 @@ pub(crate) struct Refiner<'a> {
     pub params: LpParams,
     pub stats: &'a mut ExactStats,
     pub verbose: bool,
+    /// When true (phase-1 and recession-ray LPs, which are guaranteed feasible
+    /// and bounded), fall back to the slack basis if an un-warm-started float
+    /// solve spuriously reports infeasible or unbounded.
+    pub fallback_slack: bool,
 }
 
 impl Refiner<'_> {
@@ -103,7 +108,7 @@ impl Refiner<'_> {
     fn non_optimal(status: LpStatus) -> CoreOutcome {
         match status {
             LpStatus::Infeasible => CoreOutcome::Infeasible,
-            LpStatus::Unbounded => CoreOutcome::Unbounded,
+            LpStatus::Unbounded => CoreOutcome::Unbounded(None),
             LpStatus::IterationLimit => CoreOutcome::Stopped(Limit::Iterations),
             LpStatus::Optimal | LpStatus::TimeLimit | LpStatus::Cutoff => CoreOutcome::Stopped(Limit::Time),
         }
@@ -121,11 +126,16 @@ impl Refiner<'_> {
             // of the data within a modest range keeps the corrected LP well
             // conditioned (it is only a guide to the next basis; every
             // basis is checked exactly)
-            let clip = |v: f64| if v.is_finite() { v.clamp(-CLIP, CLIP) } else { v };
-            let lo = clip(dp * shifted(self.ex.lb[k], &pt.x[k], &pt.xden));
-            let hi = clip(dp * shifted(self.ex.ub[k], &pt.x[k], &pt.xden));
-            cd.lb[k] = if lo.is_nan() { f64::NEG_INFINITY } else { lo / s };
-            cd.ub[k] = if hi.is_nan() { f64::INFINITY } else { hi / s };
+            cd.lb[k] = if self.ex.lb[k].is_finite() {
+                (dp * shifted(self.ex.lb[k], &pt.x[k], &pt.xden)).clamp(-CLIP, CLIP) / s
+            } else {
+                f64::NEG_INFINITY
+            };
+            cd.ub[k] = if self.ex.ub[k].is_finite() {
+                (dp * shifted(self.ex.ub[k], &pt.x[k], &pt.xden)).clamp(-CLIP, CLIP) / s
+            } else {
+                f64::INFINITY
+            };
             if cd.lb[k] > cd.ub[k] {
                 // rounding of a tiny range: keep it consistent
                 cd.ub[k] = cd.lb[k];
@@ -140,15 +150,23 @@ impl Refiner<'_> {
     /// exactly optimal basis.
     pub fn run(&mut self, start: Option<Vec<St>>) -> Result<CoreOutcome, Error> {
         let (m, n) = (self.ex.m, self.ex.n);
+        let slack_basis = || {
+            let mut s = vec![St::AtLower; m + n];
+            s[..m].fill(St::Basic);
+            normalize_statuses(self.ex, &mut s);
+            s
+        };
         let mut stat = match start {
             Some(s) if s.len() == m + n && s.iter().filter(|&&v| v == St::Basic).count() == m => s,
-            _ => {
-                let r = self.float_solve(self.sc, None)?;
-                if r.status != LpStatus::Optimal {
-                    return Ok(Self::non_optimal(r.status));
+            _ => match self.float_solve(self.sc, None) {
+                Ok(r) if r.status == LpStatus::Optimal => r.stat,
+                Ok(r) if self.fallback_slack && !matches!(r.status, LpStatus::TimeLimit | LpStatus::IterationLimit) => {
+                    slack_basis()
                 }
-                r.stat
-            }
+                Ok(r) => return Ok(Self::non_optimal(r.status)),
+                Err(_) if self.fallback_slack => slack_basis(),
+                Err(e) => return Err(e),
+            },
         };
         let mut seen: HashMap<Vec<St>, usize> = HashMap::new();
         let mut exact_mode = false;
@@ -159,6 +177,9 @@ impl Refiner<'_> {
         let mut float_rounds = 0usize;
         let mut exact_pivots = 0usize;
         loop {
+            if self.params.interrupted() || self.params.deadline.is_some_and(|d| crate::time::Instant::now() >= d) {
+                return Ok(CoreOutcome::Stopped(Limit::Time));
+            }
             self.stats.refinement_rounds += 1;
             let t = crate::time::Instant::now();
             let kernel = Kernel::new(self.ex, &mut stat);
@@ -285,7 +306,7 @@ impl Refiner<'_> {
                     }
                     // a dual simplex step proves infeasibility whatever the costs
                     Step::Infeasible => return Ok(CoreOutcome::Infeasible),
-                    Step::Unbounded => return Ok(CoreOutcome::Unbounded),
+                    Step::Unbounded => return Ok(CoreOutcome::Unbounded(Some(stat))),
                     Step::NotApplicable => {
                         if let Some(status) = pending_hint.take() {
                             return Ok(Self::non_optimal(status));
@@ -298,8 +319,8 @@ impl Refiner<'_> {
             if float_rounds > MAX_ROUNDS {
                 return Err(Error::Numerical("exact: iterative refinement did not converge".into()));
             }
-            let dp = scale_factor(pv, max_abs_shift(self.ex, &pt, true));
-            let dd = scale_factor(dv, max_abs_shift(self.ex, &pt, false));
+            let dp = scale_factor(pv);
+            let dd = scale_factor(dv);
             let cd = self.corrected(&pt, dp, dd);
             // the corrected LPs start next to their optimum; an iteration cap
             // guards against the floating-point simplex stalling on them
@@ -341,34 +362,12 @@ impl Refiner<'_> {
     }
 }
 
-/// Largest finite magnitude among the shifted bounds (`primal`) or reduced
-/// costs, to keep the scaled data finite.
-fn max_abs_shift(lp: &LpData, pt: &ExactPoint, primal: bool) -> f64 {
-    let mut mx = 0.0f64;
-    for k in 0..lp.m + lp.n {
-        if primal {
-            for b in [lp.lb[k], lp.ub[k]] {
-                let v = shifted(b, &pt.x[k], &pt.xden).abs();
-                if v.is_finite() {
-                    mx = mx.max(v);
-                }
-            }
-        } else {
-            mx = mx.max(pt.d[k].to_f64_div(&pt.dden).abs());
-        }
-    }
-    mx
-}
-
-/// `Δ = 2^round(-log2 viol)` (1 if there is no violation), limited so the
-/// scaled data stays well inside the floating-point range.
-fn scale_factor(viol: f64, max_abs: f64) -> f64 {
+/// `Δ = 2^round(-log2 viol)` (1 if there is no violation), clamped inside the
+/// finite `f64` exponent range (`corrected` clips magnified values to `CLIP`).
+fn scale_factor(viol: f64) -> f64 {
     if viol == 0.0 {
         return 1.0;
     }
-    let mut e = (-viol.log2()).round() as i32;
-    if max_abs > 0.0 && max_abs.is_finite() {
-        e = e.min(900 - max_abs.log2().ceil() as i32);
-    }
+    let e = (-viol.log2()).round() as i32;
     2f64.powi(e.clamp(-200, 900))
 }

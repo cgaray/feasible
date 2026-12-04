@@ -151,15 +151,40 @@ impl Model {
     /// `opts.node_limit` the proof's nodes, and `opts.interrupt` stops it;
     /// a proof that stops early returns an error and writes nothing.
     pub fn write_certificate(&self, opts: &Options, mut out: impl Write) -> Result<(Outcome, CertificateStats), Error> {
+        if self.prob.has_quadratic() {
+            return Err(Error::Unsupported("certificates do not support quadratic objectives".into()));
+        }
         let started = crate::time::Instant::now();
         let outcome = self.solve(opts)?;
         let solve_time = started.elapsed();
+        let relaxed;
+        let prob = if opts.relax_integrality && self.prob.has_integers() {
+            relaxed = {
+                let mut p = self.prob.clone();
+                for c in &mut p.cols {
+                    c.integer = false;
+                }
+                p
+            };
+            &relaxed
+        } else {
+            &self.prob
+        };
+        if opts.objective_cutoff.is_some() && matches!(outcome, Outcome::Infeasible) {
+            let mut no_cut = opts.clone();
+            no_cut.objective_cutoff = None;
+            if !matches!(crate::solve::solve_problem(prob, &no_cut)?, Outcome::Infeasible) {
+                return Err(Error::Unsupported(
+                    "certificates cannot prove cutoff-induced infeasibility of a feasible model".into(),
+                ));
+            }
+        }
         #[cfg(target_family = "wasm")]
         let stats = {
             let cut_budget = (2 * solve_time).max(std::time::Duration::from_secs(300));
-            let deadline = opts.time_limit.map(|t| started + t);
-            let tree = record_tree(&self.prob, opts, &outcome, solve_time, deadline);
-            let mut c = Certifier::new(&self.prob, opts, cut_budget, deadline, tree);
+            let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
+            let tree = record_tree(prob, opts, &outcome, solve_time, deadline);
+            let mut c = Certifier::new(prob, opts, cut_budget, deadline, tree);
             let mut w = std::io::BufWriter::with_capacity(1 << 20, &mut out);
             match &outcome {
                 Outcome::Optimal(sol) => c.certify_optimal(sol.values(), &mut w)?,
@@ -184,9 +209,9 @@ impl Model {
                         // decides when they stop; certifying a cut costs two
                         // LPs, so a round can take seconds)
                         let cut_budget = (2 * solve_time).max(std::time::Duration::from_secs(300));
-                        let deadline = opts.time_limit.map(|t| started + t);
-                        let tree = record_tree(&self.prob, opts, &outcome, solve_time, deadline);
-                        let mut c = Certifier::new(&self.prob, opts, cut_budget, deadline, tree);
+                        let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
+                        let tree = record_tree(prob, opts, &outcome, solve_time, deadline);
+                        let mut c = Certifier::new(prob, opts, cut_budget, deadline, tree);
                         let mut w = std::io::BufWriter::with_capacity(1 << 20, Chunks(tx));
                         match &outcome {
                             Outcome::Optimal(sol) => c.certify_optimal(sol.values(), &mut w)?,
@@ -256,6 +281,9 @@ struct Certifier<'a> {
     cut_budget: std::time::Duration,
     /// End of `opts.time_limit` (counted from the start of the solve).
     deadline: Option<crate::time::Instant>,
+    /// Exact internal objective target `c_int x >= target_q` for `bnb` when
+    /// certifying optimality (never rounded through `f64`).
+    target_q: Option<Q>,
     /// The solver's recorded splits by node id: `(column, k, down, up)`.
     tree: std::collections::HashMap<u64, (usize, f64, u64, u64)>,
     /// A simplex engine on `data` kept across the search's LPs (warm
@@ -295,7 +323,7 @@ impl<'a> Certifier<'a> {
             work: model.clone(),
             opts,
             data: LpData::from_model(model),
-            params: LpParams { threads: 1, ..LpParams::default() },
+            params: LpParams { threads: 1, deadline, stop: opts.interrupt.as_ref().map(|i| i.0.clone()), ..LpParams::default() },
             rows_q: rows.iter().map(|r| r.iter().map(|&(j, a)| (j, q(a))).collect()).collect(),
             cost_q,
             num_con_bounds: 0,
@@ -317,6 +345,7 @@ impl<'a> Certifier<'a> {
             round_basis: None,
             cut_budget,
             deadline,
+            target_q: None,
             tree,
             eng: None,
         };
@@ -489,21 +518,37 @@ impl<'a> Certifier<'a> {
         // VIPR 1.0 OBJ has no constant offset; all derivations and RTP range
         // bounds are in terms of `c^T x` without `obj_offset`.
         let zq: Q = (0..n).map(|j| q(self.model.cols[j].obj) * &sol[j]).sum();
-        let z = num_traits::ToPrimitive::to_f64(&zq).unwrap_or(f64::NAN);
-        // internal (minimization) objective value and the target bound
-        let zi = self.sign * z;
-        // on a lattice of step F the bound only has to pass the point below
-        // the optimum (rounded up after the search), when that is no
-        // stricter than the gap (or F >= 1)
-        let slack = self.opts.mip_gap.max(1e-9) * zi.abs().max(1.0);
-        let lattice = self.objective_lattice().filter(|l| {
-            let f = num_traits::ToPrimitive::to_f64(&l.step).unwrap_or(0.0);
-            f >= slack.min(1.0)
-        });
-        let target = match &lattice {
-            Some(l) => zi - num_traits::ToPrimitive::to_f64(&l.step).unwrap_or(0.0) * (1.0 - 1e-6),
-            None => zi - slack,
+        // internal (minimization) objective value in exact rationals
+        let zi_q = if self.sign > 0.0 { zq.clone() } else { -zq.clone() };
+        let zu_q = (&zq + q(self.model.obj_offset)).abs();
+        let gap_q = if self.opts.mip_gap == 0.0 { Q::zero() } else { q(self.opts.mip_gap) * &zu_q };
+        // Pure LP with mip_gap == 0: try an exact zero-gap dual proof first.
+        if !self.model.has_integers() && self.opts.mip_gap == 0.0 {
+            self.target_q = Some(zi_q.clone());
+            let tf = super::to_f64(&zi_q);
+            let lbs: Vec<f64> = self.data.lb[self.data.m..].to_vec();
+            let ubs: Vec<f64> = self.data.ub[self.data.m..].to_vec();
+            let saved_der = self.der.len();
+            let saved_nodes = self.stats.nodes;
+            if self.bnb(lbs, ubs, &mut Vec::new(), &mut Vec::new(), Some(tf), None, None).is_ok() {
+                let zs = fmt(&zq);
+                return Ok(self.render(&format!("range {zs} {zs}"), Some(&sol), w)?);
+            }
+            self.der.truncate(saved_der);
+            self.stats.nodes = saved_nodes;
+        }
+        // On a lattice of step F >= gap_q, proving `c_int x >= zi - F*(1 - 1e-6)`
+        // and rounding up proves exact optimality without exceeding `mip_gap`.
+        let lattice = self.objective_lattice().filter(|l| l.step >= gap_q);
+        let target_q = match &lattice {
+            Some(l) => &zi_q - &l.step * Q::new(999_999.into(), 1_000_000.into()),
+            None => {
+                let min_tol = Q::new(1.into(), 1_000_000_000.into()) * (Q::one() + zi_q.abs().max(zu_q));
+                &zi_q - gap_q.max(min_tol)
+            }
         };
+        let target = super::to_f64(&target_q);
+        self.target_q = Some(target_q.clone());
         self.propagate_bounds();
         self.tighten_rows()?;
         self.root_cuts(CUT_ROUNDS, Some(target))?;
@@ -512,12 +557,12 @@ impl<'a> Certifier<'a> {
         let root = self.bnb(lbs, ubs, &mut Vec::new(), &mut Vec::new(), Some(target), None, Some(0))?;
         // the final constraint: OBJ >= bound (min) / OBJ <= bound (max), in
         // the model's objective (without the constant offset)
-        let mut proven_internal = q(target);
+        let mut proven_internal = target_q.clone();
         let mut last = root;
         if let Some(l) = lattice {
             // (c/F) x + nu * row = w x >= T/F + nu b, rounded; then back:
             // F * (w x) - F nu * row = c x
-            let (sense, t_model) = self.objective_constraint(&q(target));
+            let (sense, t_model) = self.objective_constraint(&target_q);
             let (row_idx, nu, b) = match &l.row {
                 Some((i, nu, b)) => (Some(*i), nu.clone(), b.clone()),
                 None => (None, Q::zero(), Q::zero()),
@@ -556,6 +601,13 @@ impl<'a> Certifier<'a> {
     }
 
     fn certify_infeasible(&mut self, w: &mut impl Write) -> Result<(), Error> {
+        self.target_q = None;
+        for c in &mut self.work.cols {
+            c.obj = 0.0;
+        }
+        self.data.c.fill(0.0);
+        self.cost_q.fill(Q::zero());
+        self.invalidate();
         self.propagate_bounds();
         self.tighten_rows()?;
         self.root_cuts(CUT_ROUNDS, None)?;
@@ -578,13 +630,22 @@ impl<'a> Certifier<'a> {
     fn exact_solution(&self, x: &[f64]) -> Result<Vec<Q>, Error> {
         let n = self.n();
         let rounded: Vec<f64> = (0..n).map(|j| if self.model.cols[j].integer { x[j].round() } else { x[j] }).collect();
-        let cand: Vec<Q> = rounded.iter().map(|&v| q(v)).collect();
-        if self.exactly_feasible(&cand) {
-            return Ok(cand);
+        if rounded.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Numerical("certificate: non-finite primal value".into()));
+        }
+        if self.model.has_integers() || self.opts.mip_gap > 0.0 {
+            let cand: Vec<Q> = rounded.iter().map(|&v| q(v)).collect();
+            if self.exactly_feasible(&cand) {
+                return Ok(cand);
+            }
         }
         let mut fixed = self.model.clone();
         for j in 0..n {
             if self.model.cols[j].integer {
+                let (l, u) = self.model.bounds(Var(j));
+                if rounded[j] < l || rounded[j] > u {
+                    return Err(Error::Numerical("certificate: rounded integer violates variable bounds".into()));
+                }
                 fixed.set_bounds(Var(j), rounded[j]);
             }
         }
@@ -600,12 +661,29 @@ impl<'a> Certifier<'a> {
         {
             return Ok(v);
         }
-        let o = Options { relax_integrality: true, mip_start: None, warm_start: None, progress: None, ..self.opts.clone() };
+        let o = Options {
+            relax_integrality: true,
+            objective_cutoff: None,
+            mip_start: None,
+            warm_start: None,
+            progress: None,
+            ..self.opts.clone()
+        };
         if let ExactOutcome::Optimal(sol) = super::solve_exact_problem(&fixed, &o)? {
+            if let Some(st) = sol.basis().to_internal(fixed.num_constrs(), n)
+                && let Some(v) = self.exact_primal(&fixed, &st)
+                && self.exactly_feasible(&v)
+            {
+                return Ok(v);
+            }
             let v = sol.values();
             if self.exactly_feasible(&v) {
                 return Ok(v);
             }
+        }
+        let cand: Vec<Q> = rounded.iter().map(|&v| q(v)).collect();
+        if self.exactly_feasible(&cand) {
+            return Ok(cand);
         }
         Err(Error::Numerical("certificate: no exactly feasible version of the solution".into()))
     }
@@ -722,13 +800,11 @@ impl<'a> Certifier<'a> {
         if self.opts.node_limit.is_some_and(|l| self.stats.nodes > l) {
             return Err(Error::Unsupported("certificate: node limit reached before the proof was complete".into()));
         }
-        if self.stats.nodes.is_multiple_of(32) {
-            if self.deadline.is_some_and(|d| crate::time::Instant::now() >= d) {
-                return Err(Error::Unsupported("certificate: time limit reached before the proof was complete".into()));
-            }
-            if self.opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
-                return Err(Error::Unsupported("certificate: interrupted before the proof was complete".into()));
-            }
+        if self.deadline.is_some_and(|d| crate::time::Instant::now() >= d) {
+            return Err(Error::Unsupported("certificate: time limit reached before the proof was complete".into()));
+        }
+        if self.opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
+            return Err(Error::Unsupported("certificate: interrupted before the proof was complete".into()));
         }
         // numerical trouble from the warm start: retry from scratch
         let r = match self.node_lp(&lb, &ub, basis.as_deref(), u64::MAX) {
@@ -790,6 +866,7 @@ impl<'a> Certifier<'a> {
             && self.model.cols[j].integer
             && k.is_finite()
             && k.fract() == 0.0
+            && k.abs() < 9_007_199_254_740_992.0
             && lb[j] <= k
             && k + 1.0 <= ub[j]
         {
@@ -825,7 +902,7 @@ impl<'a> Certifier<'a> {
         if k >= ub[j] {
             k = (ub[j] - 1.0).ceil();
         }
-        if !k.is_finite() || k.fract() != 0.0 {
+        if !k.is_finite() || k.fract() != 0.0 || k.abs() >= 9_007_199_254_740_992.0 {
             return Err(Error::Numerical("certificate: non-integer split value".into()));
         }
         self.split(j, k, lb, ub, asm_lo, asm_up, target, Some(r.stat), [None, None])
@@ -860,7 +937,7 @@ impl<'a> Certifier<'a> {
         if k >= ub[j] {
             k = (ub[j] - 1.0).ceil();
         }
-        if !k.is_finite() || k.fract() != 0.0 {
+        if !k.is_finite() || k.fract() != 0.0 || k.abs() >= 9_007_199_254_740_992.0 {
             return Err(err);
         }
         self.split(j, k, lb, ub, asm_lo, asm_up, target, None, [None, None])
@@ -903,7 +980,7 @@ impl<'a> Certifier<'a> {
         self.der.push(Line {
             name: format!("a{a_right}"),
             sense: 'G',
-            rhs: q(k + 1.0),
+            rhs: q(k) + &one,
             coefs: Some(vec![(j, one)]),
             reason: "asm".into(),
             refs: vec![],
@@ -916,7 +993,8 @@ impl<'a> Certifier<'a> {
         let idx = self.next_index();
         let (sense, rhs, coefs) = match target {
             Some(t) => {
-                let (s, b) = self.objective_constraint(&q(t));
+                let tq = self.target_q.clone().unwrap_or_else(|| q(t));
+                let (s, b) = self.objective_constraint(&tq);
                 (s, b, None)
             }
             None => ('G', Q::from_integer(1.into()), Some(vec![])),
@@ -1189,7 +1267,7 @@ impl<'a> Certifier<'a> {
         asm_up: &[(usize, usize)],
         target: f64,
     ) -> Option<usize> {
-        let tq = q(target);
+        let tq = self.target_q.clone().unwrap_or_else(|| q(target));
         let best = ys
             .iter()
             .filter_map(|y| self.derive(&self.cost_q, y, asm_lo, asm_up))

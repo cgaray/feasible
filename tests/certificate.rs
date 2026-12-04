@@ -192,3 +192,90 @@ fn an_interrupted_proof_is_an_error() {
     let r = m.write_certificate(&Options::default().threads(1).interrupt(&stop), &mut out);
     assert!(r.is_err(), "{:?}", r.map(|(o, s)| (o, s.nodes)));
 }
+
+#[test]
+fn vipr_edge_cases_and_checker_soundness() {
+    if !python() {
+        eprintln!("python3 not found: skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("feasible-vipr-edges-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let check_vipr = |path: &std::path::Path| -> bool {
+        Command::new("python3").arg("tools/vipr_check.py").arg(path).output().unwrap().status.success()
+    };
+
+    // 1. relax_integrality(true) on a MIP certifies the continuous LP optimum (3.5).
+    let mut rel = Model::new(Sense::Maximize);
+    let rx = rel.add_int_var(0.0..=10.0, 1.0);
+    rel.add_constr(2.0 * rx, ..=7.0);
+    let p_rel = dir.join("relax.vipr");
+    let (out_rel, _) = rel
+        .write_certificate(&Options::default().relax_integrality(true).threads(1), std::fs::File::create(&p_rel).unwrap())
+        .unwrap();
+    assert!((out_rel.into_optimal().unwrap().objective() - 3.5).abs() < 1e-9);
+    assert!(check_vipr(&p_rel), "relaxed MIP certificate failed vipr_check");
+
+    // 2. Infeasible MIP whose LP relaxation has an unbounded objective ray:
+    //    min -y s.t. y >= 0, 2 x = 1, x binary => Infeasible.
+    let mut inf_unb = Model::new(Sense::Minimize);
+    let x_bin = inf_unb.add_bin_var(0.0);
+    let _y_ray = inf_unb.add_var(0.0.., -1.0);
+    inf_unb.add_constr(2.0 * x_bin, 1.0);
+    let p_inf = dir.join("inf_unb.vipr");
+    let (out_inf, _) = inf_unb.write_certificate(&Options::default().threads(1), std::fs::File::create(&p_inf).unwrap()).unwrap();
+    assert!(matches!(out_inf, Outcome::Infeasible));
+    assert!(check_vipr(&p_inf), "infeasible MIP with unbounded LP ray failed vipr_check");
+
+    // 3. Suboptimal MIP stopped via mip_gap(0.5) certifies its proven dual bound cleanly.
+    let mut sub = Model::new(Sense::Minimize);
+    let s0 = sub.add_bin_var(10.0);
+    let s1 = sub.add_bin_var(12.0);
+    let s2 = sub.add_bin_var(15.0);
+    sub.add_constr(s0 + s1 + s2, 2.0..);
+    let p_sub = dir.join("subopt.vipr");
+    let (out_sub, _) =
+        sub.write_certificate(&Options::default().mip_gap(0.5).threads(1), std::fs::File::create(&p_sub).unwrap()).unwrap();
+    assert!(matches!(out_sub, Outcome::Optimal(_)));
+    assert!(check_vipr(&p_sub), "suboptimal mip_gap certificate failed vipr_check");
+
+    // 4. Negative soundness checks for tools/vipr_check.py:
+    //    - `inf` multiplier in DER linear combination must be rejected.
+    //    - out-of-range variable index (>= n) must be rejected.
+    let bad_inf = "\
+VER 1.0
+VAR 1
+x0
+INT 0
+OBJ min
+ 0
+CON 1 0
+c0 L 1 1 0 1
+RTP infeas
+SOL 0
+DER 1
+d0 G 1 0 { lin 1 0 inf } -1
+";
+    let p_bad_inf = dir.join("bad_inf.vipr");
+    std::fs::write(&p_bad_inf, bad_inf).unwrap();
+    assert!(!check_vipr(&p_bad_inf), "vipr_check accepted inf multiplier in DER");
+
+    let bad_idx = "\
+VER 1.0
+VAR 1
+x0
+INT 0
+OBJ min
+ 1 5 1
+CON 0 0
+RTP range -inf inf
+SOL 0
+DER 0
+";
+    let p_bad_idx = dir.join("bad_idx.vipr");
+    std::fs::write(&p_bad_idx, bad_idx).unwrap();
+    assert!(!check_vipr(&p_bad_idx), "vipr_check accepted out-of-range variable index");
+
+    std::fs::remove_dir_all(&dir).ok();
+}

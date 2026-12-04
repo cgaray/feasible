@@ -593,6 +593,28 @@ fn dixon_handles_basis_divisible_by_initial_primes() {
     assert_eq!(sol.objective(), &BigRational::from_integer(3.into()));
 }
 
+#[test]
+fn large_inactive_bound_does_not_mask_tiny_violation_and_interrupt_stops() {
+    // 1. An inactive 1e280 upper bound on `z` must not clamp `max_abs_shift` and
+    //    mask a 2^-40 infeasibility on `x + y >= 2 + 2^-40` (`x, y in [0, 1]`).
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0..=1.0, 1.0);
+    let y = m.add_var(0.0..=1.0, 1.0);
+    let z = m.add_var(0.0..=1e280, 0.0);
+    m.add_constr(x + y, (2.0 + 2f64.powi(-40))..);
+    m.add_constr(z, ..=10.0);
+    match solve_checked(&m) {
+        ExactOutcome::Infeasible(_) => {}
+        other => panic!("expected exact Infeasible, got {other:?}"),
+    }
+
+    // 2. Pre-triggered Interrupt returns ExactOutcome::Stopped(Limit::Interrupted).
+    let stop = feasible::Interrupt::new();
+    stop.trigger();
+    let out = m.solve_exact(&opts().interrupt(&stop)).unwrap();
+    assert!(matches!(out, ExactOutcome::Stopped(feasible::Limit::Interrupted)), "got {out:?}");
+}
+
 /// Independent checks on MPS files: `EXACT_MPS="a.mps b.mps" (or
 /// EXACT_MPS=@list.txt) cargo test
 /// --release --features exact --test exact mps_files -- --ignored`.
