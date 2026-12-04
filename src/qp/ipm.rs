@@ -530,7 +530,12 @@ pub(crate) fn run(
             stall = 0;
         } else {
             stall += 1;
-            if stall >= 15 && p_rel <= 1e-5 && d_rel <= 1e-5 && gap_rel <= 1e-4 && mu_rel <= 1e-5 {
+            if stall >= 15
+                && p_rel <= 1e-4
+                && d_rel <= 1e-4
+                && mu_rel <= 1e-4
+                && (gap_rel <= 1e-4 || (p_rel <= 1e-6 && d_rel <= 1e-6 && mu_rel <= 1e-8))
+            {
                 return QpResult { status: QpStatus::Optimal, x, y, iterations: it as u64 };
             }
             if stall >= 35 {

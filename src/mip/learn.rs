@@ -625,9 +625,10 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        // Collapse interval coefficients `beta_iv[j]` to midpoints `beta[j]`,
-        // absorbing `(beta_iv[j] - beta[j]) * x[j]` outward into `[lo, hi]`
-        // over global bounds.
+        // Collapse interval coefficients `beta_iv[j]` to scalar `beta[j]`,
+        // outward-relaxing `[lo, hi]` over global bounds (picking the boundary
+        // endpoint on semi-infinite `[l, +inf)` or `(-inf, u]` domains so one-sided
+        // Farkas rows stay finite).
         let mut beta = vec![0.0; self.n];
         let b = self.sh.bounds.read().unwrap();
         for j in 0..self.n {
@@ -638,23 +639,46 @@ impl<'a> Worker<'a> {
             if !biv.lo.is_finite() || !biv.hi.is_finite() {
                 return None;
             }
-            let mid = biv.midpoint();
-            beta[j] = mid;
+            let (lj, uj) = (b.0[j], b.1[j]);
+            let chosen = if biv.lo == biv.hi || (lj.is_finite() && uj.is_finite()) {
+                biv.midpoint()
+            } else if !lo.is_finite() && hi.is_finite() {
+                // Only `sum beta_j x_j <= hi` is active: pick endpoint keeping `hi` finite.
+                if lj.is_finite() { biv.lo } else { biv.hi }
+            } else if lo.is_finite() && !hi.is_finite() {
+                // Only `sum beta_j x_j >= lo` is active: pick endpoint keeping `lo` finite.
+                if lj.is_finite() { biv.hi } else { biv.lo }
+            } else {
+                biv.midpoint()
+            };
+            beta[j] = chosen;
             if biv.lo < biv.hi {
-                let err = Iv::new((mid - biv.hi).next_down(), (mid - biv.lo).next_up()).mul_range(b.0[j], b.1[j]);
+                // We replaced `tilde_b in [biv.lo, biv.hi]` by `chosen`, shifting `sum` by `(chosen - tilde_b) * x_j`.
+                let diff = Iv::new((chosen - biv.hi).next_down(), (chosen - biv.lo).next_up());
+                let err = if lj.is_finite() && uj.is_finite() {
+                    diff.mul_range(lj, uj)
+                } else if lj.is_finite() {
+                    // `x_j = lj + s_j` (`s_j >= 0`): `diff * x_j = diff * lj + diff * s_j`.
+                    let base = diff.mul_point(lj);
+                    Iv::new(
+                        if diff.lo < 0.0 { f64::NEG_INFINITY } else { base.lo },
+                        if diff.hi > 0.0 { f64::INFINITY } else { base.hi },
+                    )
+                } else if uj.is_finite() {
+                    // `x_j = uj - s_j` (`s_j >= 0`): `diff * x_j = diff * uj - diff * s_j`.
+                    let base = diff.mul_point(uj);
+                    Iv::new(
+                        if diff.hi > 0.0 { f64::NEG_INFINITY } else { base.lo },
+                        if diff.lo < 0.0 { f64::INFINITY } else { base.hi },
+                    )
+                } else {
+                    Iv::new(f64::NEG_INFINITY, f64::INFINITY)
+                };
                 if lo.is_finite() {
-                    if err.lo.is_finite() {
-                        lo = Iv::point(lo).add(Iv::point(err.lo)).lo;
-                    } else {
-                        lo = f64::NEG_INFINITY;
-                    }
+                    lo = if err.lo.is_finite() { Iv::point(lo).add(Iv::point(err.lo)).lo } else { f64::NEG_INFINITY };
                 }
                 if hi.is_finite() {
-                    if err.hi.is_finite() {
-                        hi = Iv::point(hi).add(Iv::point(err.hi)).hi;
-                    } else {
-                        hi = f64::INFINITY;
-                    }
+                    hi = if err.hi.is_finite() { Iv::point(hi).add(Iv::point(err.hi)).hi } else { f64::INFINITY };
                 }
             }
         }
@@ -682,16 +706,24 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 if v.abs() <= 1e-9 * bmax {
-                    // Relax the dropped term outward with global bounds; if an
-                    // unbounded side is hit, widen that side of `[lo, hi]` to ±inf.
+                    // Relax the dropped term outward with global bounds unless
+                    // dropping it would destroy all finite sides of `[lo, hi]`.
                     let rng = Iv::point(v).mul_range(b.0[j], b.1[j]);
-                    if lo.is_finite() {
-                        lo = if rng.hi.is_finite() { Iv::point(lo).sub(Iv::point(rng.hi)).lo } else { f64::NEG_INFINITY };
+                    let next_lo = if lo.is_finite() && rng.hi.is_finite() {
+                        Iv::point(lo).sub(Iv::point(rng.hi)).lo
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    let next_hi = if hi.is_finite() && rng.lo.is_finite() {
+                        Iv::point(hi).sub(Iv::point(rng.lo)).hi
+                    } else {
+                        f64::INFINITY
+                    };
+                    if next_lo.is_finite() || next_hi.is_finite() {
+                        lo = next_lo;
+                        hi = next_hi;
+                        continue;
                     }
-                    if hi.is_finite() {
-                        hi = if rng.lo.is_finite() { Iv::point(hi).sub(Iv::point(rng.lo)).hi } else { f64::INFINITY };
-                    }
-                    continue;
                 }
                 idx.push(j);
                 val.push(v);
@@ -879,23 +911,44 @@ impl<'a> Worker<'a> {
                 if biv.lo == 0.0 && biv.hi == 0.0 {
                     continue;
                 }
+                let (lj, uj) = (b.0[j], b.1[j]);
                 let mid = biv.midpoint();
                 if is_roundoff(mid, bmax) && biv.lo.abs().max(biv.hi.abs()) <= 1e-12 * bmax.max(1.0) {
-                    // Drop round-off term only if its lower bound over `[b.0, b.1]` is finite.
-                    let cmin = biv.mul_range(b.0[j], b.1[j]).lo;
-                    if !cmin.is_finite() {
-                        return None;
+                    let cmin = biv.mul_range(lj, uj).lo;
+                    if cmin.is_finite() {
+                        rhs_iv = rhs_iv.sub(Iv::point(cmin));
+                        continue;
                     }
-                    rhs_iv = rhs_iv.sub(Iv::point(cmin));
-                    continue;
                 }
-                beta[j] = mid;
-                if biv.lo < biv.hi {
-                    let err = Iv::new((biv.lo - mid).next_down(), (biv.hi - mid).next_up()).mul_range(b.0[j], b.1[j]);
+                if biv.lo == biv.hi {
+                    beta[j] = biv.lo;
+                } else if lj.is_finite() && uj.is_finite() {
+                    beta[j] = mid;
+                    let err = Iv::new((biv.lo - mid).next_down(), (biv.hi - mid).next_up()).mul_range(lj, uj);
                     if !err.lo.is_finite() {
                         return None;
                     }
                     rhs_iv = rhs_iv.sub(Iv::point(err.lo));
+                } else if lj.is_finite() {
+                    // `x_j >= lj` (`uj = +inf`): pick `beta[j] = biv.lo <= tilde_b` so `(tilde_b - beta[j])(x_j - lj) >= 0`.
+                    beta[j] = biv.lo;
+                    let w = (biv.hi - biv.lo).next_up();
+                    let err = Iv::new(0.0, w).mul_point(lj);
+                    if !err.lo.is_finite() {
+                        return None;
+                    }
+                    rhs_iv = rhs_iv.sub(Iv::point(err.lo));
+                } else if uj.is_finite() {
+                    // `x_j <= uj` (`lj = -inf`): pick `beta[j] = biv.hi >= tilde_b` so `(tilde_b - beta[j])(x_j - uj) >= 0`.
+                    beta[j] = biv.hi;
+                    let w = (biv.hi - biv.lo).next_up();
+                    let err = Iv::new(-w, 0.0).mul_point(uj);
+                    if !err.lo.is_finite() {
+                        return None;
+                    }
+                    rhs_iv = rhs_iv.sub(Iv::point(err.lo));
+                } else {
+                    return None;
                 }
             }
         }

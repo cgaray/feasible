@@ -18,6 +18,36 @@ fn div_scale_iv(iv: Iv, s: f64) -> Iv {
     Iv { lo: if lo * s == iv.lo { lo } else { lo.next_down() }, hi: if hi * s == iv.hi { hi } else { hi.next_up() } }
 }
 
+/// Collapse an interval coefficient `civ` in a `>=` cut (`sum_j c_j x_j >= rhs`)
+/// over `x_j in [l, u]` into `(c_j, rhs_penalty >= 0)` such that
+/// `c_j * x_j + rhs_penalty >= tilde_c * x_j` for all `tilde_c in civ` and `x_j in [l, u]`.
+#[inline]
+fn collapse_ge_coef(civ: Iv, l: f64, u: f64) -> Option<(f64, f64)> {
+    if !civ.lo.is_finite() || !civ.hi.is_finite() {
+        return None;
+    }
+    if civ.lo == civ.hi {
+        return Some((civ.lo, 0.0));
+    }
+    if l.is_finite() && u.is_finite() {
+        let c = civ.midpoint();
+        let delta = Iv::new((civ.lo - c).next_down(), (civ.hi - c).next_up()).mul_range(l, u);
+        return delta.hi.is_finite().then_some((c, delta.hi.max(0.0)));
+    }
+    let w = (civ.hi - civ.lo).next_up();
+    if l.is_finite() {
+        // Choose `c = civ.hi >= tilde_c` so `(tilde_c - c)(x - l) <= 0` for all `x >= l`.
+        let delta = Iv::new(-w, 0.0).mul_point(l);
+        return delta.hi.is_finite().then_some((civ.hi, delta.hi.max(0.0)));
+    }
+    if u.is_finite() {
+        // Choose `c = civ.lo <= tilde_c` so `(tilde_c - c)(x - u) <= 0` for all `x <= u`.
+        let delta = Iv::new(0.0, w).mul_point(u);
+        return delta.hi.is_finite().then_some((civ.lo, delta.hi.max(0.0)));
+    }
+    None
+}
+
 /// Finalize structural interval coefficients `pi_struct` and lower-bounded RHS
 /// `rhs_iv` (`sum_j pi_j x_j >= rhs`) into a model-space `Cut` by unscaling,
 /// absorbing interval widths over global bounds, and outward-relaxing tiny entries.
@@ -43,17 +73,10 @@ fn finalize_ge_cut(
             continue;
         }
         let civ = div_scale_iv(raw, data.col_scale[jj]);
-        if !civ.lo.is_finite() || !civ.hi.is_finite() {
-            return None;
-        }
-        let c = civ.midpoint();
-        if civ.lo < civ.hi {
-            let (l, u) = (clb[m + jj] * data.col_scale[jj], cub[m + jj] * data.col_scale[jj]);
-            let delta = Iv::new((c - civ.hi).next_down(), (c - civ.lo).next_up()).mul_range(l, u);
-            if !delta.hi.is_finite() {
-                return None;
-            }
-            rhs = (rhs - delta.hi).next_down();
+        let (l, u) = (clb[m + jj] * data.col_scale[jj], cub[m + jj] * data.col_scale[jj]);
+        let (c, penalty) = collapse_ge_coef(civ, l, u)?;
+        if penalty > 0.0 {
+            rhs = (rhs - penalty).next_down();
         }
         if c != 0.0 {
             coefs.push((jj, c));
@@ -63,7 +86,6 @@ fn finalize_ge_cut(
     if cmax == 0.0 || !rhs.is_finite() {
         return None;
     }
-    let mut ok = true;
     coefs.retain(|&(jj, c)| {
         if c.abs() > 1e-9 * cmax {
             return true;
@@ -72,16 +94,17 @@ fn finalize_ge_cut(
         let hi_term = Iv::point(c).mul_range(l, u).hi;
         if hi_term.is_finite() {
             rhs = (rhs - hi_term).next_down();
+            false
         } else {
-            ok = false;
+            // Keep tiny soundness-guard entry when variable is unbounded in `c`'s direction.
+            true
         }
-        false
     });
-    if !ok || coefs.is_empty() || !rhs.is_finite() {
+    if coefs.is_empty() || !rhs.is_finite() {
         return None;
     }
-    let cmin = coefs.iter().fold(f64::INFINITY, |a, &(_, c)| a.min(c.abs()));
-    if cmax / cmin > 1e6 {
+    let cmin = coefs.iter().filter(|&&(_, c)| c.abs() > 1e-9 * cmax).fold(f64::INFINITY, |a, &(_, c)| a.min(c.abs()));
+    if !cmin.is_finite() || cmax / cmin > 1e6 {
         return None;
     }
     let norm = coefs.iter().map(|&(_, c)| c * c).sum::<f64>().sqrt();
@@ -221,22 +244,18 @@ pub(crate) fn tmir_from_engine(
                 }
                 if eng.status(k) == St::Basic {
                     let c = sk.neg().mul_range(clb[k], cub[k]);
-                    if !c.hi.is_finite() {
-                        row_ok = false;
-                        break;
+                    if c.hi.is_finite() {
+                        rhs_iv = rhs_iv.add(Iv::point(c.hi));
+                        continue;
                     }
-                    rhs_iv = rhs_iv.add(c);
-                    continue;
                 }
-                let cmid = sk.midpoint();
-                agg[k] = cmid;
-                if sk.lo < sk.hi {
-                    let delta = Iv::new((cmid - sk.hi).next_down(), (cmid - sk.lo).next_up()).mul_range(clb[k], cub[k]);
-                    if !delta.hi.is_finite() {
-                        row_ok = false;
-                        break;
-                    }
-                    rhs_iv = rhs_iv.add(Iv::point(delta.hi));
+                let Some((neg_a, penalty)) = collapse_ge_coef(sk.neg(), clb[k], cub[k]) else {
+                    row_ok = false;
+                    break;
+                };
+                agg[k] = -neg_a;
+                if penalty > 0.0 {
+                    rhs_iv = rhs_iv.add(Iv::point(penalty));
                 }
             }
             if !row_ok || !rhs_iv.hi.is_finite() {
@@ -388,15 +407,16 @@ pub(crate) fn gmi_splits_from_engine(
                     continue 'rows;
                 }
                 let contrib = gk.neg().mul_range(l, u);
-                if !contrib.lo.is_finite() || !contrib.hi.is_finite() {
-                    continue 'rows;
+                if contrib.lo.is_finite() && contrib.hi.is_finite() {
+                    beta_iv = beta_iv.add(contrib);
+                    continue;
                 }
-                beta_iv = beta_iv.add(contrib);
-                continue;
+                // Semi-infinite basic variable (e.g. `[0, +inf)`): keep on the LHS
+                // via its finite bound `s_k >= 0` (Cook-Dash-Fukasawa-Goycoolea 2009).
             }
             let v = eng.value(k);
             let at_upper = match st {
-                St::Basic => unreachable!(),
+                St::Basic => !l.is_finite() || (u.is_finite() && (u - v).abs() < (v - l).abs()),
                 St::AtLower => false,
                 St::AtUpper => true,
                 St::Fixed | St::Free => (u - v).abs() < (v - l).abs(),

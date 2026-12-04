@@ -570,11 +570,18 @@ pub(crate) fn solve(
 /// Consecutive weak root cut rounds before the loop stops. Cutting-plane
 /// progress is often lumpy (several near-flat rounds before a bound jump),
 /// so a short patience window avoids stopping prematurely.
-const CUT_STALL_ROUNDS: usize = 3;
+const CUT_STALL_ROUNDS: usize = 4;
 
 /// Race cold Dual Simplex against Barrier + Crossover on large root LPs,
-/// returning whichever proves optimality first with a valid simplex basis.
-fn race_root_lp(d: &LpData, params: &LpParams, lb: &[f64], ub: &[f64], iterations: &mut u64) -> Option<LpResult> {
+/// returning whichever proves optimality first with a valid simplex basis
+/// (plus DSE weights when Dual Simplex wins).
+fn race_root_lp(
+    d: &LpData,
+    params: &LpParams,
+    lb: &[f64],
+    ub: &[f64],
+    iterations: &mut u64,
+) -> Option<(LpResult, Option<Vec<f64>>)> {
     let stop_bar = std::sync::Arc::new(AtomicBool::new(false));
     let stop_dual = std::sync::Arc::new(AtomicBool::new(false));
     let mut p_dual = params.clone();
@@ -590,7 +597,7 @@ fn race_root_lp(d: &LpData, params: &LpParams, lb: &[f64], ub: &[f64], iteration
             let r = solve_lp(d, &p_bar, Some((lb, ub)), None, f64::INFINITY).ok()?;
             if r.status == LpStatus::Optimal {
                 stop_dual.store(true, AO::Relaxed);
-                Some(r)
+                Some((r, None))
             } else {
                 None
             }
@@ -605,7 +612,11 @@ fn race_root_lp(d: &LpData, params: &LpParams, lb: &[f64], ub: &[f64], iteration
                 let stat: Vec<St> = (0..m + n).map(|k| eng.status(k)).collect();
                 let obj = (0..m + n).map(|k| d.c[k] * x_vals[k]).sum::<f64>();
                 let iters = eng.iterations();
-                Some(LpResult { status: LpStatus::Optimal, obj, x: x_vals, d: Vec::new(), stat, iterations: iters })
+                let weights = eng.weights_by_var();
+                Some((
+                    LpResult { status: LpStatus::Optimal, obj, x: x_vals, d: Vec::new(), stat, iterations: iters },
+                    Some(weights),
+                ))
             }
             Ok(_) => {
                 stop_bar.store(true, AO::Relaxed);
@@ -711,15 +722,17 @@ fn root_cuts(
         let t_lp = Instant::now();
         let can_race = round == 0
             && basis.is_none()
-            && m + n >= 1000
+            && m >= 5_000
+            && d.vals.len() >= 50_000
             && params.method == crate::Method::Auto
             && params.interrupt.is_none()
             && opts.internal.heuristic_depth == 0
             && crate::lp::resolve_threads(opts.threads) >= 2;
         let (res, mut eng_opt) = if can_race {
-            let Some(raced) = race_root_lp(&d, params, &lb, &ub, iterations) else {
+            let Some((raced, raced_weights)) = race_root_lp(&d, params, &lb, &ub, iterations) else {
                 return Ok(None);
             };
+            prev_weights = raced_weights;
             (raced, None)
         } else if use_engine {
             let mut eng = Engine::new(&d, params, LuFactor::new(), Some((&lb, &ub)), basis.as_deref());
@@ -769,8 +782,8 @@ fn root_cuts(
             }
         }
         // stop when the last few rounds contributed little to the total progress
-        let stalled_step = obj_step > 0.0 && rounded <= prev_rounded + 1e-9 * obj_step && gain < 0.05 * obj_step;
-        let weak = gain <= 0.01 * total.max(1e-4 * (1.0 + obj.abs())) || stalled_step;
+        let stalled_step = obj_step > 0.0 && rounded <= prev_rounded + 1e-9 * obj_step && gain < 0.02 * obj_step;
+        let weak = gain <= 0.003 * total.max(1e-5 * (1.0 + obj.abs())) || stalled_step;
         // With no progress at all yet (degenerate or zero-objective root LPs),
         // keep separating for a short patience window.
         let patience = if zero_obj { 4 } else { 10 };
@@ -790,12 +803,13 @@ fn root_cuts(
         let sep = sep.get_or_insert_with(|| self::cuts::SepData::new(model, &lbm, &ubm, params.deadline));
         let lp_time = t_lp.elapsed();
         if round == 0 {
-            // Scale root cut budget to the initial LP solve time (and at most
-            // 25% of the user's time limit) so small MIPs don't over-cut and
-            // large MIPs reach tree search promptly.
-            let mut b = (20.0 * lp_time.as_secs_f64()).clamp(0.05, 15.0);
+            // Scale root cut budget to the initial LP solve time (with a 1.5s
+            // floor when time permits so fast-LP MIPs that gain strongly from
+            // cuts are not cut off after 50ms, while `weak_run` still stops
+            // stalled root loops within milliseconds).
+            let mut b = (50.0 * lp_time.as_secs_f64()).clamp(1.5, 15.0);
             if let Some(tl) = opts.time_limit {
-                b = b.min((0.25 * tl.as_secs_f64()).max(0.5));
+                b = b.min((0.20 * tl.as_secs_f64()).max(0.2));
             }
             root_cut_budget = b;
         }

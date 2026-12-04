@@ -39,7 +39,7 @@ pub(crate) fn solve_lp(
     }
     if params.method == Method::Barrier && basis.is_none() && cutoff == f64::INFINITY {
         return match ipm::solve(data, params, col_bounds) {
-            Err(Error::Numerical(ref msg)) if params.interrupt.is_none() && msg.starts_with("barrier abandoned:") => {
+            Err(Error::Numerical(ref msg)) if !params.interrupted() && msg.starts_with("barrier abandoned:") => {
                 pdlp::solve(data, params, col_bounds)
             }
             other => other,

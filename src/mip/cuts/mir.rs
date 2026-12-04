@@ -143,12 +143,12 @@ pub(super) fn mir_cuts_rows(
                     let cj = agg[j];
                     let mut best: Option<(f64, usize, f64)> = None;
                     for &(i, a) in &col_rows[j] {
-                        if used.contains(&i) || rows[i].len() > if int_elim { 200 } else { 300 } {
+                        if used.contains(&i) || (int_elim && rows[i].len() > 200) {
                             continue;
                         }
                         let Some(s) = tight(i) else { continue };
                         let lambda = -cj / a;
-                        if !(1e-4..=1e4).contains(&lambda.abs()) {
+                        if int_elim && !(1e-4..=1e4).contains(&lambda.abs()) {
                             continue;
                         }
                         let ok = match s {
