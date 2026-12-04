@@ -153,6 +153,10 @@ impl Ldl {
         ))
     }
 
+    pub(crate) fn set_threads(&mut self, threads: usize) {
+        self.threads = resolve_threads(threads);
+    }
+
     /// Zero out the numeric matrix buffer before assembling a new KKT matrix.
     pub(crate) fn clear_values(&mut self) {
         self.ax.fill(0.0);
@@ -587,22 +591,49 @@ pub(crate) fn is_psd(n: usize, quad: &[(usize, usize, f64)], sign: f64) -> bool 
         return true;
     }
     let mut diag = vec![0.0f64; n];
+    let mut diag_abs = vec![0.0f64; n];
     let mut off_sum = vec![0.0f64; n];
     for &(i, j, q) in quad {
         let v = sign * q;
+        let av = v.abs();
         if i == j {
             diag[i] += v;
+            diag_abs[i] += av;
         } else {
-            let av = v.abs();
             off_sum[i] += av;
             off_sum[j] += av;
         }
     }
-    if diag.iter().any(|&d| d < -1e-9 * qmax) {
-        return false;
+    for i in 0..n {
+        if diag[i] < -1e-14 * diag_abs[i] {
+            return false;
+        }
+        if diag[i] < 0.0 {
+            diag[i] = 0.0;
+        }
+        // Any PSD matrix with zero (or negligible) i-th diagonal must have zero i-th row/column.
+        if off_sum[i] > 0.0 && diag[i] <= 1e-15 * off_sum[i] {
+            return false;
+        }
     }
-    // Gershgorin fast path: diagonally dominant symmetric matrix is guaranteed PSD.
-    if (0..n).all(|i| diag[i] + 1e-9 * qmax >= off_sum[i]) {
+    // Jacobi diagonal congruence `D^{-1/2} Q D^{-1/2}` preserves Sylvester inertia
+    // and normalizes all active diagonals to 1.0 so multi-scale curvatures cannot
+    // hide O(1) negative eigenvalues inside a global `qmax` tolerance.
+    let mut inv_sqrt = vec![0.0f64; n];
+    for i in 0..n {
+        if diag[i] > 0.0 {
+            inv_sqrt[i] = 1.0 / diag[i].sqrt();
+        }
+    }
+    let mut scaled_off = vec![0.0f64; n];
+    for &(i, j, q) in quad {
+        if i != j {
+            let av = (sign * q).abs() * inv_sqrt[i] * inv_sqrt[j];
+            scaled_off[i] += av;
+            scaled_off[j] += av;
+        }
+    }
+    if (0..n).all(|i| diag[i] == 0.0 || scaled_off[i] <= 1.0 + 1e-11) {
         return true;
     }
     let mut col_id = vec![NONE; n];
@@ -610,7 +641,7 @@ pub(crate) fn is_psd(n: usize, quad: &[(usize, usize, f64)], sign: f64) -> bool 
     let mut pairs = Vec::with_capacity(quad.len());
     let mut vals = Vec::with_capacity(quad.len());
     for &(i, j, q) in quad {
-        let v = sign * q;
+        let v = (sign * q) * inv_sqrt[i] * inv_sqrt[j];
         if v == 0.0 {
             continue;
         }
@@ -638,15 +669,16 @@ pub(crate) fn is_psd(n: usize, quad: &[(usize, usize, f64)], sign: f64) -> bool 
     let Some((mut ldl, map)) = Ldl::analyze(nq, &pairs, &orig_sign, &|| false) else {
         return false;
     };
+    ldl.set_threads(1);
     ldl.clear_values();
-    let shift = 1e-10 * qmax;
+    let shift = 1e-11;
     for (idx, &v) in vals.iter().enumerate() {
         ldl.add_at(map[idx], v);
     }
     for k in 0..nq {
         ldl.add_diag(k, shift);
     }
-    ldl.factorize_strict(1e-8 * qmax).is_ok()
+    ldl.factorize_strict(1e-9).is_ok()
 }
 
 #[cfg(test)]

@@ -212,6 +212,18 @@ impl RowView {
                 break;
             }
         }
+        // Collapse any tiny `0 < lb - ub <= BOUND_TOL` ULP inversions left by
+        // floating-point division so downstream callers always see `lb <= ub`.
+        for j in 0..n {
+            if lb[j] > ub[j] {
+                if prob.cols[j].integer || lb[j] - ub[j] > BOUND_TOL {
+                    return false;
+                }
+                let mid = (0.5 * (lb[j] + ub[j])).clamp(prob.cols[j].lb, prob.cols[j].ub);
+                lb[j] = mid;
+                ub[j] = mid;
+            }
+        }
         true
     }
 }
@@ -278,7 +290,9 @@ fn try_rounding_heuristic(
     has_cont: bool,
     int_tol: f64,
     remaining_time: Option<Duration>,
+    iter_limit: Option<u64>,
     interrupt: Option<&Interrupt>,
+    threads: usize,
 ) -> Option<(Vec<f64>, u64)> {
     let mut cand = x_rel.to_vec();
     for &j in int_vars {
@@ -299,7 +313,7 @@ fn try_rounding_heuristic(
     if !rows.propagate(prob, &mut sub_lb, &mut sub_ub) {
         return None;
     }
-    let res = solve_qp_bounds(prob, &sub_lb, &sub_ub, false, remaining_time, Some(100), interrupt, false).ok()?;
+    let res = solve_qp_bounds(prob, &sub_lb, &sub_ub, false, remaining_time, iter_limit, interrupt, threads, false).ok()?;
     if let Outcome::Optimal(sol) = res {
         let mut x = sol.x;
         for &j in int_vars {
@@ -340,18 +354,6 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
         }
     }
 
-    // Solve root QP relaxation (with PSD convexity verification).
-    let root_out = solve_qp_bounds(
-        prob,
-        &root_lb,
-        &root_ub,
-        true,
-        remaining(),
-        opts.iteration_limit,
-        opts.interrupt.as_ref(),
-        opts.verbose,
-    )?;
-
     let mut total_iters = 0u64;
     let mut nodes_done = 0u64;
     let mut best_inc_min = opts.objective_cutoff.map_or(f64::INFINITY, |c| sign * c);
@@ -367,26 +369,53 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
                 best_inc_min = z_min;
                 best_x = Some(start_x.clone());
             }
-        } else if let Some((x_h, iters)) = try_rounding_heuristic(
-            prob,
-            &rows,
-            start_x,
-            &root_lb,
-            &root_ub,
-            &int_vars,
-            has_cont,
-            opts.int_tol,
-            remaining(),
-            opts.interrupt.as_ref(),
-        ) {
-            total_iters += iters;
-            let z_min = sign * prob.eval_objective(&x_h);
-            if z_min < best_inc_min {
-                best_inc_min = z_min;
-                best_x = Some(x_h);
+        } else {
+            let h_cap = opts.iteration_limit.map(|l| l.min(100)).or(Some(100));
+            if let Some((x_h, iters)) = try_rounding_heuristic(
+                prob,
+                &rows,
+                start_x,
+                &root_lb,
+                &root_ub,
+                &int_vars,
+                has_cont,
+                opts.int_tol,
+                remaining(),
+                h_cap,
+                opts.interrupt.as_ref(),
+                opts.threads,
+            ) {
+                total_iters += iters;
+                let z_min = sign * prob.eval_objective(&x_h);
+                if z_min < best_inc_min {
+                    best_inc_min = z_min;
+                    best_x = Some(x_h);
+                }
             }
         }
     }
+
+    if opts.node_limit == Some(0) {
+        if !super::ldl::is_psd(n, &prob.quad, sign) {
+            return Err(Error::Unsupported("non-convex quadratic objective (Q is not positive semidefinite)".into()));
+        }
+        let best = best_x.map(|x| build_solution(prob, x, total_iters, 0, start, f64::NEG_INFINITY, sign));
+        return Ok(Outcome::Stopped { limit: Limit::Nodes, best });
+    }
+
+    // Solve root QP relaxation (with PSD convexity verification).
+    let root_iter_rem = opts.iteration_limit.map(|l| l.saturating_sub(total_iters));
+    let root_out = solve_qp_bounds(
+        prob,
+        &root_lb,
+        &root_ub,
+        true,
+        remaining(),
+        root_iter_rem,
+        opts.interrupt.as_ref(),
+        opts.threads,
+        opts.verbose,
+    )?;
 
     let root_sol = match root_out {
         Outcome::Infeasible => return Ok(Outcome::Infeasible),
@@ -433,38 +462,55 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
         }
     };
 
-    // Check if root relaxation is already integer-feasible.
-    if let Some((bvar, frac_val)) = select_branch_var(&root_sol.x, &int_vars, &q_diag, &[], &[], &[], &[], opts) {
-        // Try root rounding heuristic.
-        if let Some((x_h, iters)) = try_rounding_heuristic(
-            prob,
-            &rows,
-            &root_sol.x,
-            &root_lb,
-            &root_ub,
-            &int_vars,
-            has_cont,
-            opts.int_tol,
-            remaining(),
-            opts.interrupt.as_ref(),
-        ) {
-            total_iters += iters;
-            let z_min = sign * prob.eval_objective(&x_h);
-            if z_min < best_inc_min {
-                best_inc_min = z_min;
-                best_x = Some(x_h);
-                emit_progress(ProgressEvent::Solution, nodes_done, 0, total_iters, best_inc_min, global_bound_min);
-            }
+    // Try root rounding / continuous QP completion whether or not integer
+    // variables are already within `int_tol`: rounding a variable within
+    // `int_tol` that carries a large constraint coefficient can otherwise
+    // violate linear constraints or change the objective.
+    let h_cap = opts.iteration_limit.map(|l| l.saturating_sub(total_iters).min(100)).or(Some(100));
+    if let Some((x_h, iters)) = try_rounding_heuristic(
+        prob,
+        &rows,
+        &root_sol.x,
+        &root_lb,
+        &root_ub,
+        &int_vars,
+        has_cont,
+        opts.int_tol,
+        remaining(),
+        h_cap,
+        opts.interrupt.as_ref(),
+        opts.threads,
+    ) {
+        total_iters += iters;
+        let z_min = sign * prob.eval_objective(&x_h);
+        if z_min < best_inc_min {
+            best_inc_min = z_min;
+            best_x = Some(x_h);
+            emit_progress(ProgressEvent::Solution, nodes_done, 0, total_iters, best_inc_min, global_bound_min);
         }
-        emit_progress(ProgressEvent::Root, nodes_done, 0, total_iters, best_inc_min, global_bound_min);
+    }
+    emit_progress(ProgressEvent::Root, nodes_done, 0, total_iters, best_inc_min, global_bound_min);
 
-        if rel_gap(best_inc_min, global_bound_min) <= opts.mip_gap
-            && let Some(x) = best_x
-        {
-            let sol = build_solution(prob, x, total_iters, nodes_done, start, global_bound_min, sign);
-            return Ok(Outcome::Optimal(sol));
-        }
+    if rel_gap(best_inc_min, global_bound_min) <= opts.mip_gap
+        && let Some(x) = best_x
+    {
+        let bnd = global_bound_min.min(best_inc_min);
+        let sol = build_solution(prob, x, total_iters, nodes_done, start, bnd, sign);
+        return Ok(Outcome::Optimal(sol));
+    }
 
+    let root_branch = select_branch_var(&root_sol.x, &int_vars, &q_diag, &[], &[], &[], &[], opts).or_else(|| {
+        int_vars
+            .iter()
+            .copied()
+            .filter(|&j| root_lb[j] < root_ub[j])
+            .max_by(|&a, &b| {
+                (root_sol.x[a] - root_sol.x[a].round()).abs().total_cmp(&(root_sol.x[b] - root_sol.x[b].round()).abs())
+            })
+            .map(|j| (j, root_sol.x[j]))
+    });
+
+    if let Some((bvar, frac_val)) = root_branch {
         // Outer Approximation (Duran & Grossmann 1986; Fletcher & Leyffer 1994):
         // linearize the convex quadratic term `0.5 * x^T (sign * Q) x <= eta` via
         // globally valid gradient cuts and solve MILP masters with our parallel
@@ -511,6 +557,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
 
         let mut current: Option<Node> = None;
         let mut stop_limit: Option<Limit> = None;
+        let mut min_pruned_bound = f64::INFINITY;
         let mut last_heartbeat = Instant::now();
 
         loop {
@@ -551,6 +598,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
 
             // Prune by bound before solving.
             if node.bound_min >= cutoff_min(best_inc_min, opts.mip_gap) {
+                min_pruned_bound = min_pruned_bound.min(node.bound_min);
                 continue;
             }
 
@@ -561,7 +609,8 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
             }
 
             let iter_rem = opts.iteration_limit.map(|l| l.saturating_sub(total_iters));
-            let res = solve_qp_bounds(prob, &n_lb, &n_ub, false, remaining(), iter_rem, opts.interrupt.as_ref(), false);
+            let res =
+                solve_qp_bounds(prob, &n_lb, &n_ub, false, remaining(), iter_rem, opts.interrupt.as_ref(), opts.threads, false);
             let sol = match res {
                 Ok(Outcome::Optimal(s)) => s,
                 Ok(Outcome::Infeasible) => continue,
@@ -595,12 +644,60 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
             }
 
             if node_obj_min >= cutoff_min(best_inc_min, opts.mip_gap) {
+                min_pruned_bound = min_pruned_bound.min(node_obj_min);
                 continue;
             }
 
-            if let Some((cj, cval)) =
-                select_branch_var(&sol.x, &int_vars, &q_diag, &pc_down_sum, &pc_down_cnt, &pc_up_sum, &pc_up_cnt, opts)
-            {
+            let mut node_branch =
+                select_branch_var(&sol.x, &int_vars, &q_diag, &pc_down_sum, &pc_down_cnt, &pc_up_sum, &pc_up_cnt, opts);
+            if node_branch.is_none() {
+                // All integer variables are within `int_tol`: solve/verify the exact
+                // rounded completion rather than trusting unrounded continuous values.
+                let h_cap = opts.iteration_limit.map(|l| l.saturating_sub(total_iters).min(100)).or(Some(100));
+                if let Some((x_h, iters)) = try_rounding_heuristic(
+                    prob,
+                    &rows,
+                    &sol.x,
+                    &n_lb,
+                    &n_ub,
+                    &int_vars,
+                    has_cont,
+                    opts.int_tol,
+                    remaining(),
+                    h_cap,
+                    opts.interrupt.as_ref(),
+                    opts.threads,
+                ) {
+                    total_iters += iters;
+                    let z_min = sign * prob.eval_objective(&x_h);
+                    if z_min < best_inc_min {
+                        best_inc_min = z_min;
+                        best_x = Some(x_h);
+                        emit_progress(
+                            ProgressEvent::Solution,
+                            nodes_done,
+                            heap.len(),
+                            total_iters,
+                            best_inc_min,
+                            global_bound_min,
+                        );
+                    }
+                }
+                if node_obj_min >= cutoff_min(best_inc_min, opts.mip_gap) {
+                    min_pruned_bound = min_pruned_bound.min(node_obj_min);
+                    continue;
+                }
+                // If the rounded completion was infeasible or did not close the
+                // node's bound gap, split any remaining unfixed integer variable.
+                node_branch = int_vars
+                    .iter()
+                    .copied()
+                    .filter(|&j| n_lb[j] < n_ub[j])
+                    .max_by(|&a, &b| (sol.x[a] - sol.x[a].round()).abs().total_cmp(&(sol.x[b] - sol.x[b].round()).abs()))
+                    .map(|j| (j, sol.x[j]));
+            }
+
+            if let Some((cj, cval)) = node_branch {
                 // Periodic rounding heuristic.
                 if (nodes_done <= 16 || nodes_done.is_multiple_of(8))
                     && let Some((x_h, iters)) = try_rounding_heuristic(
@@ -613,7 +710,9 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
                         has_cont,
                         opts.int_tol,
                         remaining(),
+                        opts.iteration_limit.map(|l| l.saturating_sub(total_iters).min(100)).or(Some(100)),
                         opts.interrupt.as_ref(),
+                        opts.threads,
                     )
                 {
                     total_iters += iters;
@@ -630,6 +729,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
                             global_bound_min,
                         );
                         if node_obj_min >= cutoff_min(best_inc_min, opts.mip_gap) {
+                            min_pruned_bound = min_pruned_bound.min(node_obj_min);
                             continue;
                         }
                     }
@@ -654,27 +754,6 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
                         }
                     }
                 }
-            } else {
-                // Integer-feasible relaxation solution!
-                let mut x_int = sol.x;
-                for &j in &int_vars {
-                    x_int[j] = x_int[j].round();
-                }
-                if is_mip_feasible(prob, &x_int, opts.int_tol) {
-                    let z_min = sign * prob.eval_objective(&x_int);
-                    if z_min < best_inc_min {
-                        best_inc_min = z_min;
-                        best_x = Some(x_int);
-                        emit_progress(
-                            ProgressEvent::Solution,
-                            nodes_done,
-                            heap.len(),
-                            total_iters,
-                            best_inc_min,
-                            global_bound_min,
-                        );
-                    }
-                }
             }
 
             if last_heartbeat.elapsed() >= Duration::from_secs(1) {
@@ -696,33 +775,36 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
         }
         match best_x {
             Some(x) => {
-                let bnd = if heap.is_empty() && current.is_none() { best_inc_min } else { global_bound_min.min(best_inc_min) };
+                let open_min = heap
+                    .peek()
+                    .map_or(f64::INFINITY, |n| n.bound_min)
+                    .min(current.as_ref().map_or(f64::INFINITY, |n| n.bound_min));
+                let bnd = open_min.min(min_pruned_bound).min(best_inc_min);
                 Ok(Outcome::Optimal(build_solution(prob, x, total_iters, nodes_done, start, bnd, sign)))
             }
             None => Ok(Outcome::Infeasible),
         }
     } else {
-        // Root relaxation is already integer-feasible!
-        let mut x_int = root_sol.x;
-        for &j in &int_vars {
-            x_int[j] = x_int[j].round();
-        }
-        let z_min = sign * prob.eval_objective(&x_int);
-        if z_min < best_inc_min {
-            best_inc_min = z_min;
-            best_x = Some(x_int);
-        }
-        emit_progress(ProgressEvent::Root, nodes_done, 0, total_iters, best_inc_min, root_obj_min);
+        // All integer variables were already fixed at the root.
         match best_x {
-            Some(x) => Ok(Outcome::Optimal(build_solution(prob, x, total_iters, nodes_done, start, best_inc_min, sign))),
+            Some(x) => {
+                let bnd = root_obj_min.min(best_inc_min);
+                Ok(Outcome::Optimal(build_solution(prob, x, total_iters, nodes_done, start, bnd, sign)))
+            }
             None => Ok(Outcome::Infeasible),
         }
     }
 }
 
 fn make_children(lb: &[f64], ub: &[f64], var: usize, val: f64, parent_obj_min: f64, depth: u32) -> (Node, Node) {
-    let fl = val.floor();
-    let cl = val.ceil();
+    let mut fl = val.floor();
+    if lb[var].is_finite() && fl < lb[var] {
+        fl = lb[var];
+    }
+    if ub[var].is_finite() && fl >= ub[var] {
+        fl = ub[var] - 1.0;
+    }
+    let cl = fl + 1.0;
     let mut l_ub = ub.to_vec();
     l_ub[var] = fl;
     let left = Node {
@@ -887,7 +969,8 @@ fn build_oa_cut_ge(
 ) -> (Vec<(usize, f64)>, f64) {
     let (quad_val, qx) = eval_quad_entries(n, quad, x_k);
     let g_max = qx.iter().fold(1.0f64, |m, &g| m.max(g.abs()));
-    let tiny = 1e-6 * g_max;
+    let tiny = 1e-10 * g_max;
+    let max_shift = 1e-8 * quad_val.abs().max(1e-6);
     let mut coefs = Vec::new();
     let mut rhs = -quad_val;
     for (j, &g) in qx.iter().enumerate() {
@@ -895,10 +978,10 @@ fn build_oa_cut_ge(
             continue;
         }
         if g.abs() < tiny {
-            // Drop `-g * x_j` from LHS by relaxing RHS using its maximum possible value:
-            // `eta - sum_{kept} g_j x_j >= rhs - max(-g_j x_j) = rhs + min(g_j x_j)`.
+            // Only relax `-g * x_j` to a global bound when the RHS shift at `x_k`
+            // is negligible; otherwise keep the term so the cut remains tight at `x_k`.
             let bd = if g > 0.0 { root_lb[j] } else { root_ub[j] };
-            if bd.is_finite() {
+            if bd.is_finite() && (g * (bd - x_k[j])).abs() <= max_shift {
                 rhs += g * bd;
                 continue;
             }
@@ -1063,7 +1146,7 @@ fn try_outer_approximation(
         }
     }
     let (diag_terms, rem_quad): (Vec<(usize, f64)>, Vec<(usize, usize, f64)>) = if !has_off_diag {
-        let terms: Vec<(usize, f64)> = diag.iter().enumerate().filter(|&(_, &q)| q > 1e-15).map(|(j, &q)| (j, q)).collect();
+        let terms: Vec<(usize, f64)> = diag.iter().enumerate().filter(|&(_, &q)| q > 0.0).map(|(j, &q)| (j, q)).collect();
         if terms.len() >= 2 || (terms.len() == 1 && indicators[terms[0].0].is_some()) {
             (terms, Vec::new())
         } else {
@@ -1286,7 +1369,7 @@ fn try_outer_approximation(
             if !cb_rows.propagate(&cb_prob, &mut sub_lb, &mut sub_ub) {
                 leaf_resolved = true;
             } else {
-                match solve_qp_bounds(&cb_prob, &sub_lb, &sub_ub, false, rem, None, cb_interrupt.as_ref(), false) {
+                match solve_qp_bounds(&cb_prob, &sub_lb, &sub_ub, false, rem, None, cb_interrupt.as_ref(), 1, false) {
                     Ok(Outcome::Optimal(sub_sol)) => {
                         cb_qp_iters_ref.fetch_add(sub_sol.stats.iterations, AO::Relaxed);
                         let mut x_sub = sub_sol.x;
@@ -1313,7 +1396,7 @@ fn try_outer_approximation(
             let et = x_full[n + t];
             let ind = cb_ind[j];
             let zj = ind.map_or(1.0, |z| x_k[z]);
-            let tol = 1e-6 * (1.0 + qk + et.abs());
+            let tol = 1e-7 * (qk + et.abs()).max(1e-6);
             let mut cut_added = false;
             if let Some(ref x_sub) = x_sub_opt {
                 let xs = x_sub[j];
@@ -1339,7 +1422,7 @@ fn try_outer_approximation(
         if has_rem {
             let eta_rem = x_full[n + n_diag];
             let (q_rem, _) = eval_quad_entries(n, &cb_rem, &x_k);
-            let tol = 1e-6 * (1.0 + q_rem.abs() + eta_rem.abs());
+            let tol = 1e-7 * (q_rem.abs() + eta_rem.abs()).max(1e-6);
             let mut rem_cut_added = false;
             if let Some(ref x_sub) = x_sub_opt {
                 let (q_sub, qx_sub) = eval_quad_entries(n, &cb_rem, x_sub);
@@ -1361,6 +1444,7 @@ fn try_outer_approximation(
         LazyCutResult { cuts, polished, leaf_resolved }
     }));
 
+    let bound_slot = Arc::new(AtomicU64::new(f64::NEG_INFINITY.to_bits()));
     let mut master_opts = Options {
         threads: opts.threads,
         int_tol: opts.int_tol,
@@ -1376,26 +1460,41 @@ fn try_outer_approximation(
         verbose: opts.verbose,
         time_limit: remaining(),
         interrupt: opts.interrupt.clone(),
+        progress: opts.progress.as_ref().map(|cb| {
+            let cb = cb.clone();
+            crate::solution::ProgressCallback(Arc::new(move |p: &Progress| {
+                if sign > 0.0 {
+                    (cb.0)(p);
+                } else {
+                    let mapped = Progress {
+                        event: p.event,
+                        elapsed: p.elapsed,
+                        nodes: p.nodes,
+                        open_nodes: p.open_nodes,
+                        iterations: p.iterations,
+                        incumbent: p.incumbent.map(|z| -z),
+                        bound: -p.bound,
+                    };
+                    (cb.0)(&mapped);
+                }
+            }))
+        }),
         ..Options::default()
     };
     master_opts.internal.lazy_cuts = Some(lazy_cb);
-    if let Some(inc) = best_x.as_ref() {
-        let mut ms = Vec::with_capacity(n + n_eta);
-        ms.extend_from_slice(inc);
-        for &(j, qj) in &diag_terms {
-            ms.push(0.5 * qj * inc[j] * inc[j]);
-        }
-        if has_rem {
-            let (q_rem, _) = eval_quad_entries(n, &rem_quad, inc);
-            ms.push(q_rem);
-        }
-        master_opts.mip_start = Some(ms);
+    master_opts.internal.best_bound_out = Some(Arc::clone(&bound_slot));
+    // Install the exact QP-evaluated incumbent objective directly as `objective_cutoff`
+    // rather than passing `mip_start` (which would invoke linear `solve_from_start`
+    // without `lazy_cuts` and compute an invalid under-approximated LP cutoff).
+    if best_x.is_some() {
+        master_opts.objective_cutoff = Some(cutoff_min(*best_inc_min, opts.mip_gap));
     } else if best_inc_min.is_finite() {
         master_opts.objective_cutoff = Some(*best_inc_min);
     }
 
     let mres = mip_solver(&master, &master_opts)?;
     *total_iters += cb_qp_iters.load(AO::Relaxed);
+    let slot_bnd = f64::from_bits(bound_slot.load(AO::SeqCst));
 
     match mres {
         Outcome::Unbounded => {
@@ -1407,7 +1506,13 @@ fn try_outer_approximation(
             if master_opts.objective_cutoff.is_some() {
                 match best_x.take() {
                     Some(x) => {
-                        Ok(Some(Outcome::Optimal(build_solution(prob, x, *total_iters, *nodes_done, start, *best_inc_min, sign))))
+                        let proven = if slot_bnd.is_finite() {
+                            (*global_bound_min).max(slot_bnd)
+                        } else {
+                            (*global_bound_min).max(cutoff_min(*best_inc_min, opts.mip_gap))
+                        };
+                        let bnd = proven.min(*best_inc_min);
+                        Ok(Some(Outcome::Optimal(build_solution(prob, x, *total_iters, *nodes_done, start, bnd, sign))))
                     }
                     None => Ok(Some(Outcome::Infeasible)),
                 }
@@ -1426,10 +1531,32 @@ fn try_outer_approximation(
             for &j in int_vars {
                 x_opt[j] = x_opt[j].round();
             }
-            let z_opt = sign * prob.eval_objective(&x_opt);
-            if z_opt < *best_inc_min {
-                *best_inc_min = z_opt;
-                *best_x = Some(x_opt);
+            if is_mip_feasible(prob, &x_opt, opts.int_tol) {
+                let z_opt = sign * prob.eval_objective(&x_opt);
+                if z_opt < *best_inc_min {
+                    *best_inc_min = z_opt;
+                    *best_x = Some(x_opt);
+                }
+            } else if let Some((x_h, iters)) = try_rounding_heuristic(
+                prob,
+                rows,
+                &x_opt,
+                root_lb,
+                root_ub,
+                int_vars,
+                has_cont,
+                opts.int_tol,
+                remaining(),
+                Some(100),
+                opts.interrupt.as_ref(),
+                opts.threads,
+            ) {
+                *total_iters += iters;
+                let z_opt = sign * prob.eval_objective(&x_h);
+                if z_opt < *best_inc_min {
+                    *best_inc_min = z_opt;
+                    *best_x = Some(x_h);
+                }
             }
             let lb = msol.stats.best_bound.min(msol.objective());
             if lb.is_finite() {

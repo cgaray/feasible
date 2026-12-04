@@ -906,4 +906,51 @@ fn qp_and_miqp_invariant_counterexamples() {
     big_rhs.add_constr(xb + sb, 1e11..=1e11);
     let out_rhs = big_rhs.solve(&Options::default()).unwrap();
     assert!(!matches!(out_rhs, Outcome::Unbounded), "bounded QP falsely reported Unbounded");
+
+    // 6. Scale-invariant PSD check: -1e-8 * x^2 + 1e6 * y^2 has a negative
+    //    eigenvalue despite the 1e14 diagonal spread and must be rejected.
+    let mut mixed_nc = Model::new(Sense::Minimize);
+    let mx = mixed_nc.add_var(0.0..=10.0, 0.0);
+    let my = mixed_nc.add_var(0.0..=10.0, 0.0);
+    mixed_nc.add_quad_term(mx, mx, -1e-8);
+    mixed_nc.add_quad_term(my, my, 1e6);
+    assert!(matches!(mixed_nc.solve(&Options::default()), Err(Error::Unsupported(_))));
+
+    // 7. Coupled unbounded convex QP: min 0.5 * x^2 - y s.t. x + y >= 1, x, y >= 0
+    //    recedes along (0, 1) with Q r = 0 and c^T r = -1 < 0 => Unbounded.
+    let mut unb_c = Model::new(Sense::Minimize);
+    let ux = unb_c.add_var(0.0.., 0.0);
+    let uy = unb_c.add_var(0.0.., -1.0);
+    unb_c.add_quad_term(ux, ux, 0.5);
+    unb_c.add_constr(ux + uy, 1.0..);
+    assert!(matches!(unb_c.solve(&Options::default()).unwrap(), Outcome::Unbounded));
+
+    // 8. Loose int_tol (1e-2) on MIQP with large integer linking coefficient:
+    //    relaxation has z = 0.004 (within int_tol=1e-2 of 0), 1000 z + y = 4, y in [0, 3].
+    //    z = 0 is infeasible (needs y = 4 > 3); solver must return integral z = 1, y = 0.
+    let mut tol_miqp = Model::new(Sense::Minimize);
+    let tz = tol_miqp.add_bin_var(10.0);
+    let ty = tol_miqp.add_var(0.0..=3.0, 0.0);
+    tol_miqp.add_quad_term(ty, ty, 1.0);
+    tol_miqp.add_constr(1000.0 * tz + ty, 4.0);
+    // Wait: at z=1, 1000 + y = 4 => y = -996, allow y in [-1000, 3] so z=1 is feasible (y = -996)!
+    tol_miqp.set_bounds(ty, -1000.0..=3.0);
+    let mut t_opts = Options::default();
+    t_opts.int_tol = 1e-2;
+    let tsol = tol_miqp.solve(&t_opts).unwrap().into_optimal().unwrap();
+    assert!((tsol[tz] - 1.0).abs() < 1e-8, "expected z=1, got {}", tsol[tz]);
+    assert!((1000.0 * tsol[tz] + tsol[ty] - 4.0).abs() < 1e-5);
+
+    // 9. Single-tree MIQP OA with suboptimal mip_start must not use an under-estimated
+    //    linear objective cutoff that prunes the true QP optimum.
+    //    min -20 z + 50 x^2 s.t. x >= z, z in {0, 1}, x in [0, 2]:
+    //    at z = 0, x = 0 => QP obj = 0; at z = 1, x = 1 => QP obj = 30 (LP part is -20!).
+    //    Passing mip_start = [1.0, 1.0] (QP obj 30, LP part -20) must still find z = 0, x = 0 (obj 0).
+    let mut oa_start = Model::new(Sense::Minimize);
+    let ox = oa_start.add_var(0.0..=2.0, 0.0);
+    let oz = oa_start.add_bin_var(-20.0);
+    oa_start.add_quad_term(ox, ox, 50.0);
+    oa_start.add_constr(ox - oz, 0.0..);
+    let osol = oa_start.solve(&Options::default().mip_start(vec![1.0, 1.0])).unwrap().into_optimal().unwrap();
+    assert!(osol.objective().abs() < 1e-5, "mip_start pruned true optimum: obj={}", osol.objective());
 }
