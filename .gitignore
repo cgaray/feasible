@@ -10,7 +10,10 @@ Highs.log
 /playground/wasm/target
 /playground/dist
 /fuzz/target
+/fuzz/Cargo.lock
 /fuzz/corpus
 /fuzz/artifacts
+/integrations/good_lp/target
+/integrations/good_lp/Cargo.lock
 __pycache__/
 .pytest_cache/
