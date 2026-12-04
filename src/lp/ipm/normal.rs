@@ -314,14 +314,16 @@ impl Normal {
             x.fill(0.0);
             return 0.0;
         }
+        let target_delta = self.delta.min(1e-12);
         precond_apply(m, &self.perm, &self.fac, k, &self.v, &self.s, &mut self.tmp, &mut self.t, b, x);
-        apply_normal(self.delta, p, theta, x, &mut self.q, &mut self.wn);
+        apply_normal(target_delta, p, theta, x, &mut self.q, &mut self.wn);
         for i in 0..m {
             self.r[i] = b[i] - self.q[i];
         }
         let tol = 1e-12 * bnorm;
         let mut rn = simd::inf_norm(&self.r);
-        let maxit = 4 + k.min(50);
+        let extra = if self.fac.huge > 0 || self.delta > 1e-10 { 8 } else { 4 };
+        let maxit = extra + k.min(50);
         if rn <= tol {
             return rn / bnorm;
         }
@@ -331,7 +333,7 @@ impl Normal {
         self.d.copy_from_slice(&self.z);
         let mut rz = simd::dot(&self.r, &self.z);
         for _ in 0..maxit {
-            apply_normal(self.delta, p, theta, &self.d, &mut self.q, &mut self.wn);
+            apply_normal(target_delta, p, theta, &self.d, &mut self.q, &mut self.wn);
             let dq = simd::dot(&self.d, &self.q);
             if !(dq > 0.0) || !(rz > 0.0) {
                 break;

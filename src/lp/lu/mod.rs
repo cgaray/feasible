@@ -597,6 +597,23 @@ impl LuFactor {
             || self.u_nnz + self.r.idx.len() > 2 * (self.u_nnz0 + self.l.idx.len()) + self.m
     }
 
+    /// True when `U`'s diagonal has a large spread (`max / min > 1e7`),
+    /// indicating basis ill-conditioning that benefits from compensated
+    /// iterative refinement on `ftran` and `btran`.
+    pub(crate) fn is_ill_conditioned(&self) -> bool {
+        if !self.valid || self.m == 0 {
+            return false;
+        }
+        let mut lo = f64::INFINITY;
+        let mut hi = 0.0f64;
+        for &d in &self.diag[..self.m] {
+            let a = d.abs();
+            lo = lo.min(a);
+            hi = hi.max(a);
+        }
+        lo == 0.0 || !hi.is_finite() || hi > 1e7 * lo
+    }
+
     /// Fold update solve work accumulated in external workspaces into the
     /// refactorization heuristic.
     #[inline]

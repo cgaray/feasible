@@ -38,6 +38,7 @@ mod normal;
 
 use crate::time::Instant;
 
+use super::certify::verify_lpdata_farkas;
 use super::crossover;
 use super::data::LpData;
 use super::engine::{Engine, Stop as EStop};
@@ -377,6 +378,41 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
     }
     let mut rem_params = params.clone();
     rem_params.iteration_limit = params.iteration_limit.saturating_sub(res.iterations as u64);
+    if matches!(res.status, ipm::Status::Infeasible | ipm::Status::Unbounded) {
+        // Attempt outward-rounded Farkas primal-infeasibility certification on `LpData`
+        // directly from the barrier ray before falling back to simplex.
+        let mut y_cand = vec![0.0; m0];
+        if !p.dualized && res.status == ipm::Status::Infeasible {
+            for i in 0..m0 {
+                if p.row_of[i] != NONE {
+                    y_cand[i] = res.y[p.row_of[i]];
+                }
+            }
+        } else if p.dualized && res.status == ipm::Status::Unbounded {
+            for i in 0..m0 {
+                let (c1, c2) = p.row_y[i];
+                if c1 != NONE {
+                    y_cand[i] += res.x[c1];
+                }
+                if c2 != NONE {
+                    y_cand[i] += res.x[c2];
+                }
+            }
+        }
+        if verify_lpdata_farkas(data, &lb, &ub, &y_cand) {
+            return Ok(LpResult {
+                status: LpStatus::Infeasible,
+                obj: f64::NAN,
+                x: vec![0.0; m0 + n0],
+                d: vec![0.0; m0 + n0],
+                stat: (0..m0 + n0)
+                    .map(|k| if k < m0 { BasisStatus::Basic } else { nonbasic_status(lb[k], ub[k], BasisStatus::AtLower) })
+                    .collect(),
+                iterations: res.iterations as u64,
+            });
+        }
+        return simplex(data, &rem_params, col_bounds, None, res.iterations as u64);
+    }
     if res.status == ipm::Status::Failed {
         let r = simplex(data, &rem_params, col_bounds, None, res.iterations as u64);
         if verbose && let Ok(r) = &r {
