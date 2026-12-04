@@ -201,11 +201,11 @@ impl Work {
                     nl = (nl - 1e-6).ceil();
                     nu = (nu + 1e-6).floor();
                 }
-                if nl > lb[j] + 1e-6 * (1.0 + lb[j].abs()) && nl.abs() < 1e9 {
+                if (!lb[j].is_finite() || nl > lb[j] + 1e-6 * (1.0 + lb[j].abs())) && nl.is_finite() && nl.abs() < 1e9 {
                     lb[j] = nl;
                     tightened = true;
                 }
-                if nu < ub[j] - 1e-6 * (1.0 + ub[j].abs()) && nu.abs() < 1e9 {
+                if (!ub[j].is_finite() || nu < ub[j] - 1e-6 * (1.0 + ub[j].abs())) && nu.is_finite() && nu.abs() < 1e9 {
                     ub[j] = nu;
                     tightened = true;
                 }
@@ -246,7 +246,13 @@ impl Work {
     /// Updates `self.is_int` internally without mutating the output `Problem`'s
     /// integer flags, so B&B still does not branch on implied integers.
     fn mark_primal_implied_integers(&mut self) -> Result<usize, ()> {
-        let integral = |v: f64| v.is_finite() && v.abs() <= 1e9 && (v - v.round()).abs() <= 1e-12;
+        let integral_scaled = |v: f64, scale: f64| {
+            if !v.is_finite() || v.abs() > 1e9 {
+                return false;
+            }
+            let err = (v - v.round()).abs();
+            if scale.is_finite() { err * scale.max(1.0) <= 1e-12 } else { err == 0.0 }
+        };
         let mut marked = 0usize;
         for _ in 0..3 {
             let mut found = 0usize;
@@ -259,10 +265,12 @@ impl Work {
                         return false;
                     }
                     let a = self.rows[i][p].1;
-                    if a.abs() < 1e-12 || !integral(self.rl[i] / a) {
+                    if a.abs() < 1e-12 || !integral_scaled(self.rl[i] / a, 1.0) {
                         return false;
                     }
-                    self.rows[i].iter().all(|&(k, b)| k == j || (self.is_int[k] && integral(b / a)))
+                    self.rows[i].iter().all(|&(k, b)| {
+                        k == j || (self.is_int[k] && integral_scaled(b / a, self.lb[k].abs().max(self.ub[k].abs())))
+                    })
                 });
                 if primal {
                     self.is_int[j] = true;
@@ -997,10 +1005,10 @@ impl Work {
                                 continue;
                             }
                             let tol = |b: f64| 1e-6 * (1.0 + b.abs());
-                            if ub[k] < self.ub[k] - tol(self.ub[k]) {
+                            if ub[k].is_finite() && (!self.ub[k].is_finite() || ub[k] < self.ub[k] - tol(self.ub[k])) {
                                 imp.push(Implication { bin: j, val: v == 1, col: k, upper: true, bound: ub[k] });
                             }
-                            if lb[k] > self.lb[k] + tol(self.lb[k]) {
+                            if lb[k].is_finite() && (!self.lb[k].is_finite() || lb[k] > self.lb[k] + tol(self.lb[k])) {
                                 imp.push(Implication { bin: j, val: v == 1, col: k, upper: false, bound: lb[k] });
                             }
                         }
@@ -1013,11 +1021,11 @@ impl Work {
                     }
                     let l = lb0[k].min(lb1[k]);
                     let u = ub0[k].max(ub1[k]);
-                    if l > self.lb[k] + 1e-6 * (1.0 + self.lb[k].abs()) {
+                    if l.is_finite() && (!self.lb[k].is_finite() || l > self.lb[k] + 1e-6 * (1.0 + self.lb[k].abs())) {
                         self.lb[k] = l;
                         tightened.push(k);
                     }
-                    if u < self.ub[k] - 1e-6 * (1.0 + self.ub[k].abs()) {
+                    if u.is_finite() && (!self.ub[k].is_finite() || u < self.ub[k] - 1e-6 * (1.0 + self.ub[k].abs())) {
                         self.ub[k] = u;
                         tightened.push(k);
                     }
@@ -1465,7 +1473,16 @@ pub(crate) fn presolve_with_budget(model: &Problem, deadline: Option<Instant>, p
 /// Integral columns strengthen the cuts (they can be rounded) and, when
 /// they carry the objective, make objective values integral.
 pub(crate) fn mark_implied_integers(m: &mut Problem) -> usize {
-    let integral = |v: f64| !v.is_finite() || (v.abs() <= 1e9 && (v - v.round()).abs() <= 1e-12);
+    let integral_scaled = |v: f64, scale: f64| {
+        if !v.is_finite() {
+            return true;
+        }
+        if v.abs() > 1e9 {
+            return false;
+        }
+        let err = (v - v.round()).abs();
+        if scale.is_finite() { err * scale.max(1.0) <= 1e-12 } else { err == 0.0 }
+    };
     let nrows = m.rows.len();
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nrows];
     for (j, c) in m.cols.iter().enumerate() {
@@ -1479,7 +1496,11 @@ pub(crate) fn mark_implied_integers(m: &mut Problem) -> usize {
     // integral data on its other (integer) columns and integral bounds
     let fits = |m: &Problem, i: usize, j: usize, a: f64| -> bool {
         let r = &m.rows[i];
-        integral(r.lb / a) && integral(r.ub / a) && rows[i].iter().all(|&(k, b)| k == j || (m.cols[k].integer && integral(b / a)))
+        integral_scaled(r.lb / a, 1.0)
+            && integral_scaled(r.ub / a, 1.0)
+            && rows[i].iter().all(|&(k, b)| {
+                k == j || (m.cols[k].integer && integral_scaled(b / a, m.cols[k].lb.abs().max(m.cols[k].ub.abs())))
+            })
     };
     let mut marked = 0;
     // repeat: a newly integral column can make further rows qualify
@@ -1492,8 +1513,8 @@ pub(crate) fn mark_implied_integers(m: &mut Problem) -> usize {
             }
             let primal = c.coefs.iter().any(|&(i, a)| a != 0.0 && m.rows[i].lb == m.rows[i].ub && fits(m, i, j, a));
             let dual = c.coefs.len() == 1
-                && integral(c.lb)
-                && integral(c.ub)
+                && integral_scaled(c.lb, 1.0)
+                && integral_scaled(c.ub, 1.0)
                 && c.coefs[0].1 != 0.0
                 && fits(m, c.coefs[0].0, j, c.coefs[0].1);
             if primal || dual {

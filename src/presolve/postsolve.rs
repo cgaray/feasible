@@ -108,7 +108,8 @@ impl PostState<'_> {
                 };
                 (xj, xk, stat_of(xj, bj), stat_of(xk, bk))
             };
-            if xj.is_finite() && xk.is_finite() && (xj + lambda * xk - v).abs() <= 1e-7 * (1.0 + v.abs()) {
+            let tol_sum = 1e-7 * (1.0 + v.abs() + xj.abs() + (lambda * xk).abs());
+            if xj.is_finite() && xk.is_finite() && (xj + lambda * xk - v).abs() <= tol_sum {
                 self.x[j] = xj;
                 self.x[k] = xk;
                 self.cstat[j] = sj;
@@ -117,9 +118,14 @@ impl PostState<'_> {
             }
         }
         // Put x_k on a bound that leaves x_j feasible; x_j stays basic.
+        let viol = |val: f64, b: (f64, f64)| {
+            let lo_v = if b.0.is_finite() { (b.0 - val).max(0.0) } else { 0.0 };
+            let hi_v = if b.1.is_finite() { (val - b.1).max(0.0) } else { 0.0 };
+            lo_v.max(hi_v)
+        };
         let fits = |xk: f64| {
             let xj = v - lambda * xk;
-            xj >= bj.0 - FEAS_TOL * (1.0 + xj.abs()) && xj <= bj.1 + FEAS_TOL * (1.0 + xj.abs())
+            viol(xj, bj) <= FEAS_TOL * (1.0 + xj.abs())
         };
         if let Some(xk) = [bk.0, bk.1].into_iter().find(|&b| b.is_finite() && fits(b)) {
             self.x[k] = xk;
@@ -127,17 +133,43 @@ impl PostState<'_> {
             self.cstat[k] = stat_of(xk, bk);
             self.cstat[j] = St::Basic;
         } else {
-            let xj = if bj.0.is_finite() {
-                bj.0
-            } else if bj.1.is_finite() {
-                bj.1
+            // Neither k-bound fits within FEAS_TOL (e.g. solver tolerance `1e-7`):
+            // pick whichever finite bound of k or j minimizes bound violation.
+            let mut best: Option<(bool, f64, f64, f64)> = None; // (k_on_bound, xj, xk, max_viol)
+            for xk in [bk.0, bk.1] {
+                if xk.is_finite() {
+                    let xj = v - lambda * xk;
+                    let mv = viol(xj, bj);
+                    if best.is_none_or(|b| mv < b.3) {
+                        best = Some((true, xj, xk, mv));
+                    }
+                }
+            }
+            for xj in [bj.0, bj.1] {
+                if xj.is_finite() {
+                    let xk = (v - xj) / lambda;
+                    let mv = viol(xk, bk);
+                    if best.is_none_or(|b| mv < b.3) {
+                        best = Some((false, xj, xk, mv));
+                    }
+                }
+            }
+            if let Some((k_on_bnd, xj, xk, _)) = best {
+                self.x[j] = xj;
+                self.x[k] = xk;
+                if k_on_bnd {
+                    self.cstat[k] = stat_of(xk, bk);
+                    self.cstat[j] = St::Basic;
+                } else {
+                    self.cstat[j] = stat_of(xj, bj);
+                    self.cstat[k] = St::Basic;
+                }
             } else {
-                0.0
-            };
-            self.x[j] = xj;
-            self.x[k] = (v - xj) / lambda;
-            self.cstat[j] = if bj.0.is_finite() || bj.1.is_finite() { stat_of(xj, bj) } else { St::Free };
-            self.cstat[k] = St::Basic;
+                self.x[j] = 0.0;
+                self.x[k] = v / lambda;
+                self.cstat[j] = St::Free;
+                self.cstat[k] = St::Basic;
+            }
         }
     }
 
@@ -210,10 +242,10 @@ impl PostState<'_> {
             Some(lower) if from_k(lower) => {
                 self.y[i] = colj.reduced_cost(self.sense, self.y, i) / a;
                 self.cstat[j] = St::Basic;
-                let tol = FEAS_TOL * (1.0 + self.x[k].abs());
+                let k_lower = if (a > 0.0) == (b > 0.0) { !lower } else { lower };
                 self.cstat[k] = if kb.0 == kb.1 {
                     St::Fixed
-                } else if (self.x[k] - kb.0).abs() <= tol {
+                } else if k_lower {
                     St::AtLower
                 } else {
                     St::AtUpper
