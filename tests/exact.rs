@@ -7,7 +7,7 @@
 #![allow(clippy::needless_range_loop)] // index loops over several arrays at once
 #![cfg(feature = "exact")]
 
-use feasible::{BigInt, BigRational, Error, ExactOutcome, ExactSolution, Model, Options, Outcome, Sense};
+use feasible::{BigInt, BigRational, ExactOutcome, ExactSolution, Model, Options, Outcome, Sense};
 use num_traits::{FromPrimitive, One, Signed, Zero};
 
 fn q(v: f64) -> BigRational {
@@ -372,14 +372,35 @@ fn unbounded_lp() {
 }
 
 #[test]
-fn mip_is_rejected_unless_relaxed() {
+fn exact_mip_and_lp_relaxation() {
     let mut m = Model::new(Sense::Maximize);
     let x = m.add_int_var(0.0..=10.0, 1.0);
     m.add_constr(2.0 * x, ..=7.0);
-    assert!(matches!(m.solve_exact(&opts()), Err(Error::Unsupported(_))));
+    let mip_sol = m.solve_exact(&opts()).unwrap().into_optimal().unwrap();
+    assert_eq!(mip_sol.value(x), frac(3, 1));
+    assert_eq!(*mip_sol.objective(), frac(3, 1));
+
     let o = opts().relax_integrality(true);
     let sol = m.solve_exact(&o).unwrap().into_optimal().unwrap();
     assert_eq!(sol.value(x), frac(7, 2));
+
+    // Mixed-integer exact solve with continuous slack + sub-ULP fractionality:
+    // min -x - 0.5*y  s.t.  3*x + 2*y <= 10, x integer, y >= 0 => x=0..3:
+    //   x=0 => y=5 => -2.5;  x=1 => y=3.5 => -2.75;  x=2 => y=2 => -3.0;  x=3 => y=0.5 => -3.25!
+    let mut m2 = Model::new(Sense::Minimize);
+    let ix = m2.add_int_var(0.0..=10.0, -1.0);
+    let cy = m2.add_var(0.0.., -0.5);
+    m2.add_constr(3.0 * ix + 2.0 * cy, ..=10.0);
+    let s2 = m2.solve_exact(&opts()).unwrap().into_optimal().unwrap();
+    assert_eq!(s2.value(ix), frac(3, 1));
+    assert_eq!(s2.value(cy), frac(1, 2));
+    assert_eq!(*s2.objective(), frac(-13, 4));
+
+    // Integer-infeasible MIP whose LP relaxation is feasible (`2*x = 1`, x integer).
+    let mut inf_m = Model::new(Sense::Minimize);
+    let z = inf_m.add_int_var(0.0..=5.0, 1.0);
+    inf_m.add_constr(2.0 * z, 1.0);
+    assert!(matches!(inf_m.solve_exact(&opts()).unwrap(), ExactOutcome::Infeasible(_)));
 }
 
 #[test]

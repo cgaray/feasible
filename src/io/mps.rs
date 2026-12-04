@@ -57,7 +57,7 @@ use std::fmt::Write as _;
 use super::{Bnd, classify};
 use super::{Error, fmt_num, parse_err};
 use crate::model::Model;
-use crate::problem::{LinExpr, Names, Problem, Sense, Var};
+use crate::problem::{LinExpr, Names, Problem, Sense, SosKind, Var};
 
 /// MPS dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -80,6 +80,9 @@ enum Section {
     Bounds,
     QuadObj,
     QMatrix,
+    QcMatrix(usize, bool),
+    Sos,
+    Indicators,
 }
 
 struct RowInfo {
@@ -150,6 +153,10 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
     let mut bnd_set: Option<String> = None;
     let mut quad_entries: Vec<(usize, usize, f64)> = Vec::new();
     let mut qmatrix_seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut qc_rows: HashMap<usize, Vec<(usize, usize, f64)>> = HashMap::new();
+    let mut qc_seen: HashSet<(usize, usize, usize)> = HashSet::new();
+    let mut sos_sets: Vec<(SosKind, Vec<(usize, f64)>)> = Vec::new();
+    let mut ind_rows: HashMap<usize, (usize, bool)> = HashMap::new();
     let mut section = Section::None;
     let mut ended = false;
 
@@ -204,6 +211,15 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                 "BOUNDS" => Section::Bounds,
                 "QUADOBJ" => Section::QuadObj,
                 "QMATRIX" => Section::QMatrix,
+                "QCMATRIX" | "QSECTION" => {
+                    let rname = rest.first().copied().unwrap_or("");
+                    let Some(&ri) = row_ix.get(rname) else {
+                        return parse_err(ln, format!("unknown row '{rname}' in {head}"));
+                    };
+                    Section::QcMatrix(ri, head == "QSECTION")
+                }
+                "SOS" => Section::Sos,
+                "INDICATORS" => Section::Indicators,
                 "ENDATA" => {
                     ended = true;
                     break;
@@ -490,6 +506,89 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                     quad_entries.push((a, b, v));
                 }
             }
+            Section::QcMatrix(ri, half_scaled) => {
+                let fs: &[&str] = match format {
+                    MpsFormat::Fixed => &f[1..6],
+                    MpsFormat::Free => &f,
+                };
+                let c1 = fs.first().copied().unwrap_or("");
+                if c1.is_empty() {
+                    return parse_err(ln, "missing column name in QCMATRIX");
+                }
+                let Some(&i) = col_ix.get(c1) else {
+                    return parse_err(ln, format!("unknown column '{c1}'"));
+                };
+                for pair in fs[1..].chunks(2) {
+                    if pair.iter().all(|s| s.is_empty()) {
+                        continue;
+                    }
+                    if pair.len() != 2 || pair[1].is_empty() {
+                        return parse_err(ln, "column name without value in QCMATRIX");
+                    }
+                    let Some(&j) = col_ix.get(pair[0]) else {
+                        return parse_err(ln, format!("unknown column '{}'", pair[0]));
+                    };
+                    let v = num(pair[1], ln)?;
+                    if v == 0.0 {
+                        continue;
+                    }
+                    let (a, b) = if i <= j { (i, j) } else { (j, i) };
+                    if !qc_seen.insert((ri, a, b)) {
+                        continue;
+                    }
+                    // `QCMATRIX` gives `x^T M x` (so `(i,i)` is `M_ii`, `(i,j)+(j,i)` is `2 M_ij`),
+                    // while `QSECTION` gives `0.5 * x^T Q x`. `try_add_quad_constr` expects `coef * x_i * x_j`.
+                    let coef = match (half_scaled, a == b) {
+                        (false, true) => v,
+                        (false, false) => 2.0 * v,
+                        (true, true) => 0.5 * v,
+                        (true, false) => v,
+                    };
+                    qc_rows.entry(ri).or_default().push((a, b, coef));
+                }
+            }
+            Section::Sos => {
+                let typ = field(0).to_ascii_uppercase();
+                if typ == "S1" || typ == "S2" {
+                    let kind = if typ == "S1" { SosKind::Sos1 } else { SosKind::Sos2 };
+                    sos_sets.push((kind, Vec::new()));
+                } else {
+                    let Some((_, members)) = sos_sets.last_mut() else {
+                        return parse_err(ln, "SOS member before S1/S2 header");
+                    };
+                    let cname = if format == MpsFormat::Fixed { field(2) } else { field(0) };
+                    let w_str = if format == MpsFormat::Fixed { field(3) } else { field(1) };
+                    let Some(&j) = col_ix.get(cname) else {
+                        return parse_err(ln, format!("unknown SOS column '{cname}'"));
+                    };
+                    let w = if w_str.is_empty() { (members.len() + 1) as f64 } else { num(w_str, ln)? };
+                    members.push((j, w));
+                }
+            }
+            Section::Indicators => {
+                let tag = field(0).to_ascii_uppercase();
+                if tag != "IF" {
+                    return parse_err(ln, format!("unsupported indicator type '{tag}' (expected IF)"));
+                }
+                let rname = field(1);
+                let cname = field(2);
+                let v_str = field(3);
+                let Some(&ri) = row_ix.get(rname) else {
+                    return parse_err(ln, format!("unknown indicator row '{rname}'"));
+                };
+                let Some(&ci) = col_ix.get(cname) else {
+                    return parse_err(ln, format!("unknown indicator binary column '{cname}'"));
+                };
+                let aval = if v_str.is_empty() { 1.0 } else { num(v_str, ln)? };
+                let active_val = if (aval - 1.0).abs() == 0.0 {
+                    true
+                } else if aval == 0.0 {
+                    false
+                } else {
+                    return parse_err(ln, "indicator active value must be 0 or 1");
+                };
+                ind_rows.insert(ri, (ci, active_val));
+            }
         }
     }
     if !ended {
@@ -506,7 +605,10 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
         nm.obj_name = Some(o.clone());
     }
     p.set_obj_offset(obj_const);
-    for (rname, info) in &rows {
+    // Partition rows into standard linear rows vs QCMATRIX / INDICATORS rows.
+    let mut row_bounds = Vec::with_capacity(rows.len());
+    let mut lin_row_map = vec![usize::MAX; rows.len()];
+    for (ri, (rname, info)) in rows.iter().enumerate() {
         let r = info.rhs;
         let (l, u) = match (info.kind, info.range) {
             ('N', _) => (f64::NEG_INFINITY, f64::INFINITY),
@@ -522,9 +624,14 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
         if l.is_nan() || u.is_nan() || l == f64::INFINITY || u == f64::NEG_INFINITY || l > u {
             return parse_err(0, format!("invalid bounds on row '{rname}'"));
         }
-        let c = p.add_constr(LinExpr::new(), (l, u));
-        nm.constr_names.insert(c.0, rname.clone());
+        row_bounds.push((l, u));
+        if !qc_rows.contains_key(&ri) && !ind_rows.contains_key(&ri) {
+            let c = p.add_constr(LinExpr::new(), (l, u));
+            lin_row_map[ri] = c.0;
+            nm.constr_names.insert(c.0, rname.clone());
+        }
     }
+    let mut special_row_terms: HashMap<usize, Vec<(usize, f64)>> = HashMap::new();
     for mut c in cols {
         if c.int && !c.ub_set && c.lb <= 1.0 {
             c.ub = 1.0;
@@ -539,11 +646,68 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
         }
         coefs.retain(|&(_, a)| a != 0.0);
         let v = if c.int { p.add_int_var((c.lb, c.ub), c.obj) } else { p.add_var((c.lb, c.ub), c.obj) };
-        p.cols[v.0].coefs = coefs;
+        let mut mapped_coefs = Vec::with_capacity(coefs.len());
+        for (ri, a) in coefs {
+            let mi = lin_row_map[ri];
+            if mi != usize::MAX {
+                mapped_coefs.push((mi, a));
+            } else {
+                special_row_terms.entry(ri).or_default().push((v.0, a));
+            }
+        }
+        p.cols[v.0].coefs = mapped_coefs;
         nm.var_names.insert(v.0, c.name);
     }
     for (i, j, q) in quad_entries {
         if let Err(msg) = p.try_add_hessian_entry(Var(i), Var(j), q) {
+            return parse_err(0, msg);
+        }
+    }
+    let mut qc_indices: Vec<usize> = qc_rows.keys().copied().collect();
+    qc_indices.sort_unstable();
+    for ri in qc_indices {
+        let qraw = &qc_rows[&ri];
+        let (lo, hi) = row_bounds[ri];
+        if lo.is_finite() && hi.is_finite() {
+            return parse_err(0, format!("quadratic row '{}' cannot be an equality or ranged row", rows[ri].0));
+        }
+        let mut lin_e = LinExpr::new();
+        if let Some(lt) = special_row_terms.get(&ri) {
+            for &(j, a) in lt {
+                lin_e.add_term(Var(j), a);
+            }
+        }
+        let (qv, le, rhs) = if hi.is_finite() {
+            let qv: Vec<(Var, Var, f64)> = qraw.iter().map(|&(u, v, c)| (Var(u), Var(v), c)).collect();
+            (qv, lin_e, hi)
+        } else {
+            let qv: Vec<(Var, Var, f64)> = qraw.iter().map(|&(u, v, c)| (Var(u), Var(v), -c)).collect();
+            (qv, -lin_e, -lo)
+        };
+        if let Err(msg) = p.try_add_quad_constr(&qv, le, rhs) {
+            return parse_err(0, msg);
+        }
+    }
+    let mut ind_indices: Vec<usize> = ind_rows.keys().copied().collect();
+    ind_indices.sort_unstable();
+    for ri in ind_indices {
+        if qc_rows.contains_key(&ri) {
+            return parse_err(0, "indicator row cannot also have a QCMATRIX");
+        }
+        let (bcol, active_val) = ind_rows[&ri];
+        let mut lin_e = LinExpr::new();
+        if let Some(lt) = special_row_terms.get(&ri) {
+            for &(j, a) in lt {
+                lin_e.add_term(Var(j), a);
+            }
+        }
+        if let Err(msg) = p.try_add_indicator(Var(bcol), active_val, lin_e, row_bounds[ri]) {
+            return parse_err(0, msg);
+        }
+    }
+    for (kind, members) in sos_sets {
+        let mv: Vec<(Var, f64)> = members.into_iter().map(|(j, w)| (Var(j), w)).collect();
+        if let Err(msg) = p.try_add_sos(kind, &mv) {
             return parse_err(0, msg);
         }
     }
@@ -675,6 +839,38 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
         }
     }
 
+    // Allocate unique row names for quadratic constraints and indicator rows.
+    let mut qc_rnames = Vec::with_capacity(p.qconstrs.len());
+    for k in 0..p.qconstrs.len() {
+        let mut cand = format!("QC{}", k + 1);
+        while !used_rnames.insert(cand.clone()) {
+            next_split += 1;
+            cand = format!("Q{next_split}");
+        }
+        qc_rnames.push(cand);
+    }
+    let mut ind_rnames = Vec::with_capacity(p.indicators.len());
+    for k in 0..p.indicators.len() {
+        let mut cand = format!("IN{}", k + 1);
+        while !used_rnames.insert(cand.clone()) {
+            next_split += 1;
+            cand = format!("I{next_split}");
+        }
+        ind_rnames.push(cand);
+    }
+
+    let mut col_extra_rows: Vec<Vec<(String, f64)>> = vec![Vec::new(); p.num_vars()];
+    for (qi, qc) in p.qconstrs.iter().enumerate() {
+        for &(j, a) in &qc.lin {
+            col_extra_rows[j].push((qc_rnames[qi].clone(), a));
+        }
+    }
+    for (ii, ind) in p.indicators.iter().enumerate() {
+        for &(j, a) in &ind.terms {
+            col_extra_rows[j].push((ind_rnames[ii].clone(), a));
+        }
+    }
+
     let mut w = Writer { out: String::new(), fixed };
     let _ = writeln!(w.out, "* Problem written by feasible");
     let prob_name: String =
@@ -696,6 +892,18 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
         if let Some(ref u_name) = split_upper[i] {
             w.line(&["L", u_name]);
         }
+    }
+    for qr in &qc_rnames {
+        w.line(&["L", qr]);
+    }
+    for (ii, ind) in p.indicators.iter().enumerate() {
+        let t = match classify(ind.lb, ind.ub) {
+            Bnd::Free => "N",
+            Bnd::Lower(_) | Bnd::Double(..) => "G",
+            Bnd::Upper(_) => "L",
+            Bnd::Fixed(_) => "E",
+        };
+        w.line(&[t, &ind_rnames[ii]]);
     }
 
     w.out.push_str("COLUMNS\n");
@@ -720,6 +928,9 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
             if let Some(ref u_name) = split_upper[i] {
                 entries.push((u_name, a));
             }
+        }
+        for (er, ea) in &col_extra_rows[j] {
+            entries.push((er.as_str(), *ea));
         }
         if entries.is_empty() {
             entries.push((&obj, 0.0));
@@ -763,14 +974,37 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
             w.line(&["", "RHS", u_name, &vu]);
         }
         if let Some(r) = range {
-            ranges.push((i, r));
+            ranges.push((rnames[i].as_str(), r));
+        }
+    }
+    for (qi, qc) in p.qconstrs.iter().enumerate() {
+        let rhs = if qc.soc_rhs.is_some() { 0.0 } else { qc.ub };
+        if rhs != 0.0 {
+            let v = w.num(rhs);
+            w.line(&["", "RHS", &qc_rnames[qi], &v]);
+        }
+    }
+    for (ii, ind) in p.indicators.iter().enumerate() {
+        let (rhs, range) = match classify(ind.lb, ind.ub) {
+            Bnd::Free => continue,
+            Bnd::Lower(v) | Bnd::Upper(v) | Bnd::Fixed(v) => (v, None),
+            Bnd::Double(l, u) => (l, Some(u - l)),
+        };
+        if rhs != 0.0 {
+            let v = w.num(rhs);
+            w.line(&["", "RHS", &ind_rnames[ii], &v]);
+        }
+        if let Some(r) = range
+            && r.is_finite()
+        {
+            ranges.push((ind_rnames[ii].as_str(), r));
         }
     }
     if !ranges.is_empty() {
         w.out.push_str("RANGES\n");
-        for (i, r) in ranges {
+        for (rn_s, r) in ranges {
             let v = w.num(r);
-            w.line(&["", "RNG", &rnames[i], &v]);
+            w.line(&["", "RNG", rn_s, &v]);
         }
     }
 
@@ -822,6 +1056,47 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
         for &(i, j, q) in &p.quad {
             let v = w.num(q);
             w.line(&["", &cnames[i], &cnames[j], &v]);
+        }
+    }
+    for (qi, qc) in p.qconstrs.iter().enumerate() {
+        let _ = writeln!(w.out, "QCMATRIX   {}", qc_rnames[qi]);
+        for &(i, j, q) in &qc.q {
+            let m_val = 0.5 * q;
+            let v = w.num(m_val);
+            w.line(&["", &cnames[i], &cnames[j], &v]);
+            if i != j {
+                w.line(&["", &cnames[j], &cnames[i], &v]);
+            }
+        }
+        if let Some((t, beta)) = qc.soc_rhs {
+            let v = w.num(-(beta * beta));
+            w.line(&["", &cnames[t], &cnames[t], &v]);
+        }
+    }
+    if !p.sos.is_empty() {
+        w.out.push_str("SOS\n");
+        for (si, s) in p.sos.iter().enumerate() {
+            let stype = match s.kind {
+                SosKind::Sos1 => "S1",
+                SosKind::Sos2 => "S2",
+            };
+            let sname = format!("SOS{}", si + 1);
+            w.line(&[stype, &sname]);
+            for &(j, wt) in &s.members {
+                let ws = w.num(wt);
+                if w.fixed {
+                    w.line(&["", "", &cnames[j], &ws]);
+                } else {
+                    w.line(&[&cnames[j], &ws]);
+                }
+            }
+        }
+    }
+    if !p.indicators.is_empty() {
+        w.out.push_str("INDICATORS\n");
+        for (ii, ind) in p.indicators.iter().enumerate() {
+            let aval = if ind.active_val { "1" } else { "0" };
+            w.line(&["IF", &ind_rnames[ii], &cnames[ind.bin], aval]);
         }
     }
     w.out.push_str("ENDATA\n");
@@ -984,6 +1259,26 @@ ENDATA
             let m3 = parse(&s, fmt).unwrap_or_else(|e| panic!("{e}\n{s}"));
             assert!((m3.eval_objective(&pt) - expected).abs() < 1e-12);
             assert_eq!(m1.hessian_entries().collect::<Vec<_>>(), m3.hessian_entries().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn qcmatrix_sos_and_indicators_round_trip() {
+        let mut m = Model::new(Sense::Minimize);
+        let x = m.add_var(.., -1.0);
+        let y = m.add_var(.., -2.0);
+        let z = m.add_bin_var(5.0);
+        m.add_quad_constr(&[(x, x, 1.0), (y, y, 1.0)], 0.0, 4.0);
+        m.add_indicator(z, true, x + y, 2.5..);
+        m.add_sos1(&[(x, 1.0), (y, 2.0)]);
+        for fmt in [MpsFormat::Free, MpsFormat::Fixed] {
+            let text = to_string(&m, fmt);
+            let m2 = parse(&text, fmt).unwrap_or_else(|e| panic!("{e}\n{text}"));
+            assert_eq!(m2.num_quad_constrs(), 1);
+            assert_eq!(m2.num_indicators(), 1);
+            assert_eq!(m2.num_sos(), 1);
+            let s = m2.solve(&crate::Options::default()).unwrap().into_optimal().unwrap();
+            assert!((s.objective() - (-4.0)).abs() < 1e-5, "got {}", s.objective());
         }
     }
 }

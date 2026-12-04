@@ -17,6 +17,9 @@
 
 use std::time::Duration;
 
+#[path = "mip_extra.rs"]
+mod mip_extra;
+
 use crate::time::Instant;
 
 use crate::problem::{Problem, Sense};
@@ -1573,6 +1576,14 @@ pub(crate) fn presolve_with_budget(model: &Problem, deadline: Option<Instant>, p
         if w.tighten_all() == Prop::Infeasible {
             return MipPresolve::Infeasible;
         }
+        let pair_tightened = if round <= 1 && on("bounds") {
+            match w.two_row_bound_tightening(200_000) {
+                Ok(t) => t,
+                Err(()) => return MipPresolve::Infeasible,
+            }
+        } else {
+            0
+        };
         let r = w.drop_redundant_sides();
         if r > 0 {
             rhs_changed = true;
@@ -1613,7 +1624,7 @@ pub(crate) fn presolve_with_budget(model: &Problem, deadline: Option<Instant>, p
                 Ok(n) => scc_fixed = n,
                 Err(()) => return MipPresolve::Infeasible,
             }
-        } else if c + f + set_dropped + set_fixed + clq_dropped + clq_coefs == 0 {
+        } else if c + f + set_dropped + set_fixed + clq_dropped + clq_coefs + pair_tightened == 0 {
             break;
         }
         if round == 0 && set_fixed + scc_fixed > 0 {
@@ -1889,5 +1900,18 @@ mod tests {
         assert!(!red.rows[1].ub.is_finite(), "clique-redundant row side should be dropped");
         assert!(stats.coefs > 0, "clique-strengthened coef tightening should fire");
         assert!(red.rows[2].ub < 12.0, "clique-strengthened RHS should shrink");
+
+        // 4) Two-row cancellation bound tightening:
+        //    x + y <= 10 and x - y <= 0 on [0, 10]^2 is untouched by single-row
+        //    activity propagation, whereas cancelling `y` gives `2*x <= 10 => x <= 5`.
+        let mut m4 = Model::new(Sense::Maximize);
+        let x = m4.add_int_var(0.0..=10.0, 2.0);
+        let y = m4.add_int_var(0.0..=10.0, 0.0);
+        m4.add_constr(x + y, ..=10.0);
+        m4.add_constr(x - y, ..=0.0);
+        let super::MipPresolve::Reduced(red, _) = super::presolve_with_budget(&m4.prob, None, 0) else {
+            panic!("expected two-row cancellation bound tightening");
+        };
+        assert_eq!(red.cols[x.index()].ub, 5.0);
     }
 }

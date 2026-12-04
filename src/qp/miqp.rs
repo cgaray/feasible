@@ -790,6 +790,7 @@ fn build_solution(
     let _ = sign;
     let b = if bound_min.is_finite() { bound_min } else { f64::NEG_INFINITY };
     let best_bound = crate::solution::ObjTransform::of(prob).signed_min_to_user(b);
+    let pool = vec![(objective, x.clone())];
     Solution {
         objective,
         x,
@@ -799,6 +800,7 @@ fn build_solution(
         basis: None,
         certified: None,
         stats: Stats { iterations, nodes, solve_time: start.elapsed(), best_bound },
+        pool,
     }
 }
 

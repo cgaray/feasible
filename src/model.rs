@@ -1,6 +1,6 @@
 //! Model building: public [`Model`] handle over [`Problem`] and [`Names`].
 
-pub use crate::problem::{Constr, IntoBounds, LinExpr, Sense, Var};
+pub use crate::problem::{Constr, IntoBounds, LinExpr, Sense, SosKind, Var};
 use crate::problem::{Names, Problem};
 
 /// A linear, quadratic, or mixed-integer optimization model.
@@ -247,6 +247,63 @@ impl Model {
     /// Total number of non-zero entries in the linear constraint matrix.
     pub fn num_nonzeros(&self) -> usize {
         self.prob.num_nonzeros()
+    }
+
+    // ----- indicators, SOS, and quadratic / SOCP constraints ------------------------
+
+    /// Add an indicator constraint: `bin == active_val  ==>  bounds` on `expr`
+    /// (`bin` must be a binary variable).
+    pub fn add_indicator(&mut self, bin: Var, active_val: bool, expr: impl Into<LinExpr>, bounds: impl IntoBounds) {
+        if let Err(msg) = self.prob.try_add_indicator(bin, active_val, expr.into(), bounds.into_bounds()) {
+            panic!("{msg}");
+        }
+    }
+
+    /// Number of indicator constraints in the model.
+    pub fn num_indicators(&self) -> usize {
+        self.prob.indicators.len()
+    }
+
+    /// Add a Special Ordered Set of type 1 (`SOS1`): at most one variable in
+    /// `members` may be non-zero (`(variable, distinct_weight)` pairs).
+    pub fn add_sos1(&mut self, members: &[(Var, f64)]) {
+        if let Err(msg) = self.prob.try_add_sos(SosKind::Sos1, members) {
+            panic!("{msg}");
+        }
+    }
+
+    /// Add a Special Ordered Set of type 2 (`SOS2`): at most two variables in
+    /// `members` may be non-zero, and any two non-zero variables must be
+    /// adjacent in ascending weight order.
+    pub fn add_sos2(&mut self, members: &[(Var, f64)]) {
+        if let Err(msg) = self.prob.try_add_sos(SosKind::Sos2, members) {
+            panic!("{msg}");
+        }
+    }
+
+    /// Number of SOS1/SOS2 sets in the model.
+    pub fn num_sos(&self) -> usize {
+        self.prob.sos.len()
+    }
+
+    /// Add a convex quadratic constraint `sum_k coef_k * u_k * v_k + lin <= ub`.
+    pub fn add_quad_constr(&mut self, quad_terms: &[(Var, Var, f64)], lin: impl Into<LinExpr>, ub: f64) {
+        if let Err(msg) = self.prob.try_add_quad_constr(quad_terms, lin.into(), ub) {
+            panic!("{msg}");
+        }
+    }
+
+    /// Add a second-order cone (Lorentz) constraint `|| (alpha_1 x_1, ..., alpha_k x_k) ||_2 <= rhs`
+    /// (with `rhs >= 0` enforced automatically).
+    pub fn add_soc_constr(&mut self, terms: &[(Var, f64)], rhs: Var) {
+        if let Err(msg) = self.prob.try_add_soc_constr(terms, rhs, 1.0) {
+            panic!("{msg}");
+        }
+    }
+
+    /// Number of quadratic and second-order cone constraints in the model.
+    pub fn num_quad_constrs(&self) -> usize {
+        self.prob.qconstrs.len()
     }
 
     /// Whether the model contains any integer or binary variables.

@@ -31,12 +31,15 @@
 mod basic;
 mod dixon;
 mod dy;
+mod mip;
 mod modp;
 mod refine;
 mod verify;
 mod vipr;
+mod vipr_check;
 
 pub use vipr::CertificateStats;
+pub use vipr_check::{ViprClaim, ViprVerifySummary, verify_vipr};
 
 use std::time::Duration;
 
@@ -405,15 +408,13 @@ impl Ctx<'_> {
 
 #[cfg_attr(docsrs, doc(cfg(feature = "exact")))]
 impl Model {
-    /// Solve an LP exactly in rational arithmetic.
+    /// Solve an LP or MIP exactly in rational arithmetic.
     ///
     /// Every coefficient, bound and cost is taken as the exact rational value
-    /// of its `f64`. The result is the exact optimum (with exact duals and
-    /// an optimal basis), or an exact certificate of infeasibility or
-    /// unboundedness; all are verified in exact arithmetic before they are
-    /// returned. MIPs are rejected unless
-    /// [`Options::relax_integrality`] is set, which solves the LP
-    /// relaxation.
+    /// of its `f64`. For continuous LPs (or when [`Options::relax_integrality`]
+    /// is set), returns the exact optimum (with exact duals and an optimal
+    /// basis), or an exact certificate of infeasibility or unboundedness. For
+    /// MIPs, solves via hybrid safe-bound + exact rational branch-and-bound.
     ///
     /// ```
     /// use feasible::{BigRational, BigInt, Model, Options, Sense};
@@ -432,14 +433,16 @@ impl Model {
 }
 
 pub(crate) fn solve_exact_problem(prob: &Problem, opts: &Options) -> Result<ExactOutcome, Error> {
-    if prob.has_quadratic() {
-        return Err(Error::Unsupported("exact solver does not support quadratic objectives".into()));
+    if prob.has_quadratic() || prob.has_extensions() {
+        return Err(Error::Unsupported("exact solver does not support quadratic, indicator, or SOS constraints".into()));
     }
     if prob.has_integers() && !opts.relax_integrality {
-        return Err(Error::Unsupported(
-            "exact MIP is not yet supported (set relax_integrality to solve the LP relaxation exactly)".into(),
-        ));
+        return mip::solve_exact_mip(prob, opts);
     }
+    solve_exact_lp(prob, opts)
+}
+
+pub(super) fn solve_exact_lp(prob: &Problem, opts: &Options) -> Result<ExactOutcome, Error> {
     let start = Instant::now();
     let mut model = prob.clone();
     for c in &mut model.cols {

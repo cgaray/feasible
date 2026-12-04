@@ -1030,6 +1030,26 @@ impl<'a> Worker<'a> {
             }
         }
         let z = self.internal_obj(&x);
+        if self.opts.pool_limit > 1 && self.opts.internal.heuristic_depth == 0 {
+            let cap = self.opts.pool_limit;
+            let mut sp = self.sh.sol_pool.lock().unwrap();
+            let dup = sp.iter().any(|(_, y)| {
+                self.branch_cols.iter().all(|&j| (x[j] - y[j]).abs() <= 1e-5)
+                    && (0..self.n).all(|j| (x[j] - y[j]).abs() <= 1e-4 * (1.0 + y[j].abs()))
+            });
+            if !dup && (sp.len() < cap || z < sp[cap - 1].0 - 1e-9 * (1.0 + z.abs())) {
+                sp.push((z, x.clone()));
+                sp.sort_by(|a, b| a.0.total_cmp(&b.0));
+                sp.truncate(cap);
+                if sp.len() >= cap {
+                    let zk = sp[cap - 1].0;
+                    let cur_p = f64::from_bits(self.sh.z_prune.load(AO::Relaxed));
+                    if zk < cur_p {
+                        self.sh.z_prune.store(zk.to_bits(), AO::SeqCst);
+                    }
+                }
+            }
+        }
         {
             let mut inc = self.sh.incumbent.lock().unwrap();
             if z >= self.z_inc() - 1e-9 * (1.0 + z.abs()) {
@@ -1037,6 +1057,10 @@ impl<'a> Worker<'a> {
             }
             *inc = Some(x);
             self.sh.z_inc.store(z.to_bits(), AO::SeqCst);
+            if self.opts.pool_limit <= 1 || self.opts.internal.heuristic_depth > 0 {
+                self.sh.z_prune.store(z.to_bits(), AO::SeqCst);
+            }
+            self.sh.last_inc_nodes.store(self.sh.nodes.load(AO::Relaxed), AO::Relaxed);
         }
         if self.opts.verbose {
             eprintln!(
@@ -1106,7 +1130,7 @@ impl<'a> Worker<'a> {
     pub(super) fn reduced_cost_fixing(&self) {
         let root = self.sh.root.lock().unwrap();
         let Some((z_root, _x_root, d_root, stat_root)) = root.as_ref() else { return };
-        let z_inc = self.z_inc();
+        let z_inc = self.z_prune();
         let gap = Iv::point(z_inc).sub(Iv::point(*z_root)).hi;
         if !gap.is_finite() || gap < 0.0 {
             return;

@@ -352,15 +352,15 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
         _ => None,
     };
     let Some(res) = run else {
-        return simplex(data, params, col_bounds, None, 0);
+        return simplex_finish(data, params, col_bounds, None, 0);
     };
     let p = prob.as_ref().unwrap();
     if verbose {
         eprintln!("ipm: {:?} after {} iterations, {:.3}s", res.status, res.iterations, start.elapsed().as_secs_f64());
     }
     if res.status == ipm::Status::Abandoned {
-        // Racing: step aside and leave memory bandwidth to simplex rather than
-        // launching PDLP, which is also memory-bound and competes for bandwidth.
+        // Step aside on fill-prohibitive normal equations; standalone Barrier
+        // callers fall back to matrix-free PDLP in `lp::solve_lp`.
         return Err(crate::Error::Numerical("barrier abandoned: normal-equations factor too large".into()));
     }
     if matches!(res.status, ipm::Status::TimeLimit | ipm::Status::IterationLimit) {
@@ -411,10 +411,10 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
                 iterations: res.iterations as u64,
             });
         }
-        return simplex(data, &rem_params, col_bounds, None, res.iterations as u64);
+        return simplex_finish(data, &rem_params, col_bounds, None, res.iterations as u64);
     }
     if res.status == ipm::Status::Failed {
-        let r = simplex(data, &rem_params, col_bounds, None, res.iterations as u64);
+        let r = simplex_finish(data, &rem_params, col_bounds, None, res.iterations as u64);
         if verbose && let Ok(r) = &r {
             eprintln!("simplex fallback: {:?}", r.status);
         }
@@ -476,7 +476,7 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
     if verbose {
         eprintln!("crossover: {:.3}s", t1.elapsed().as_secs_f64());
     }
-    let r = simplex(data, &rem_params, col_bounds, Some(&basis), res.iterations as u64);
+    let r = simplex_finish(data, &rem_params, col_bounds, Some(&basis), res.iterations as u64);
     if verbose && let Ok(r) = &r {
         eprintln!("simplex clean-up: {:?}, {} iterations total, {:.3}s", r.status, r.iterations, start.elapsed().as_secs_f64());
     }
@@ -484,7 +484,7 @@ pub(crate) fn solve(data: &LpData, params: &LpParams, col_bounds: Option<(&[f64]
 }
 
 /// Run the dual simplex engine, optionally from a starting basis.
-fn simplex(
+pub(super) fn simplex_finish(
     data: &LpData,
     params: &LpParams,
     col_bounds: Option<(&[f64], &[f64])>,

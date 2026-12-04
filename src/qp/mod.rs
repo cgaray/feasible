@@ -15,6 +15,7 @@
 mod ipm;
 mod ldl;
 mod miqp;
+pub(crate) mod qcp;
 
 use std::time::Duration;
 
@@ -155,6 +156,12 @@ enum ElimKind {
 pub(crate) type MipSolver<'a> = &'a dyn Fn(&Problem, &Options) -> Result<Outcome, Error>;
 
 /// Solve a continuous convex QP or mixed-integer convex QP (MIQP).
+/// Check whether the `n x n` symmetric matrix with upper-triangular entries `q`
+/// (`i <= j`) is positive semidefinite within numerical tolerance.
+pub(crate) fn is_psd_matrix(n: usize, q: &[(usize, usize, f64)]) -> bool {
+    ldl::is_psd(n, q, 1.0)
+}
+
 pub(crate) fn solve_qp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'_>) -> Result<Outcome, Error> {
     if prob.has_integers() && !opts.relax_integrality {
         return miqp::solve_miqp(prob, opts, mip_solver);
@@ -567,6 +574,7 @@ pub(crate) fn solve_qp_bounds(
             let safe_min = crate::lp::certify::safe_qp_dual_bound_min(prob, &x, &duals, init_lb, init_ub);
             let certified = safe_min.is_finite().then_some(sign * safe_min);
             let stats = Stats { iterations: res.iterations, nodes: 0, solve_time: start.elapsed(), best_bound: objective };
+            let pool = vec![(objective, x.clone())];
             Ok(Outcome::Optimal(Solution {
                 objective,
                 x,
@@ -576,6 +584,7 @@ pub(crate) fn solve_qp_bounds(
                 basis: None,
                 certified,
                 stats,
+                pool,
             }))
         }
         QpStatus::Infeasible => {

@@ -27,6 +27,7 @@ USAGE:
     feasible iis FILE                   explain an infeasible model: a minimal set
                                         of constraints and bounds that conflict
     feasible convert IN OUT             convert between MPS and LP files
+    feasible verify CERT.vipr           verify a VIPR 1.0 certificate in exact arithmetic
     feasible mcp                        run an MCP (Model Context Protocol) server over stdio
     feasible completions SHELL          print shell completions (bash, zsh, fish)
 
@@ -113,6 +114,7 @@ fn run() -> Result<ExitCode, CliError> {
         Some("info") => return info(&args[1..]),
         Some("convert") => return convert(&args[1..]),
         Some("iis") => return iis(&args[1..]),
+        Some("verify") => return verify_cmd(&args[1..]),
         Some("mcp") => {
             if args[1..].iter().any(|a| a == "-h" || a == "--help") {
                 print!("{HELP}");
@@ -1118,6 +1120,53 @@ fn solve_exact(
     _: Option<&str>,
 ) -> Result<ExitCode, CliError> {
     eprintln!("--exact needs the `exact` feature (cargo run --features exact --bin feasible)");
+    Ok(ExitCode::from(2))
+}
+
+#[cfg(feature = "exact")]
+fn verify_cmd(args: &[String]) -> Result<ExitCode, CliError> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{HELP}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let [file] = args else { return Err(CliError::Args("usage: feasible verify CERT.vipr".into())) };
+    let s = Style::stdout();
+    let res = if file == "-" {
+        let stdin = std::io::stdin();
+        feasible::verify_vipr(stdin.lock())
+    } else {
+        let f = std::fs::File::open(file).map_err(|e| CliError::Runtime(format!("{file}: {e}")))?;
+        feasible::verify_vipr(std::io::BufReader::new(f))
+    };
+    match res {
+        Ok(sum) => {
+            match sum.claim {
+                feasible::ViprClaim::Infeasible => {
+                    println!("{} VALID: infeasible ({} derivations)", s.green("✓"), sum.derivations);
+                }
+                feasible::ViprClaim::Range { lower, upper } => {
+                    let lo = lower.map_or_else(|| "-inf".to_string(), |v| v.to_string());
+                    let hi = upper.map_or_else(|| "+inf".to_string(), |v| v.to_string());
+                    let best = sum.best_objective.map_or_else(|| "none".to_string(), |v| v.to_string());
+                    println!(
+                        "{} VALID: objective in [{lo}, {hi}], best solution {best} ({} derivations)",
+                        s.green("✓"),
+                        sum.derivations
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            println!("{} INVALID: {e}", s.red("✗"));
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+#[cfg(not(feature = "exact"))]
+fn verify_cmd(_: &[String]) -> Result<ExitCode, CliError> {
+    eprintln!("`feasible verify` needs the `exact` feature (cargo run --features exact --bin feasible -- verify CERT.vipr)");
     Ok(ExitCode::from(2))
 }
 
