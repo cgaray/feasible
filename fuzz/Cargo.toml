@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 feasible = { path = ".." }
+serde_json = "1"
 
 [workspace]
 members = ["."]
@@ -38,6 +39,13 @@ bench = false
 [[bin]]
 name = "parse_mcp"
 path = "fuzz_targets/parse_mcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "solve_structured"
+path = "fuzz_targets/solve_structured.rs"
 test = false
 doc = false
 bench = false

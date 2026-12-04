@@ -1,5 +1,9 @@
 #![no_main]
 
+#[path = "../../src/bin/feasible/report.rs"]
+#[allow(dead_code)]
+mod report;
+
 #[path = "../../src/bin/feasible/mcp.rs"]
 #[allow(dead_code)]
 mod mcp;
