@@ -495,7 +495,8 @@ function renderSolutionTable() {
     const bv = lastSolve.violations.bound.toExponential(1);
     const cv = lastSolve.violations.constraint.toExponential(1);
     const iv = lastSolve.violations.integrality !== undefined ? ` · int ${lastSolve.violations.integrality.toExponential(1)}` : '';
-    els.violationsNote.textContent = `max viol: bound ${bv} · row ${cv}${iv}`;
+    const dv = lastSolve.violations.dual !== undefined ? ` · dual ${lastSolve.violations.dual.toExponential(1)}` : '';
+    els.violationsNote.textContent = `max viol: bound ${bv} · row ${cv}${iv}${dv}`;
   } else {
     els.violationsNote.textContent = isExact ? 'exact rational verification passed' : '';
   }

@@ -9,8 +9,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use feasible::io::{MpsFormat, lp, mps};
-use feasible::{IisMember, Limit, Method, Model, Options, Outcome};
+use feasible::{IisMember, Method, Model, Options};
 use serde_json::{Map, Value, json};
+
+use crate::report::{json_num, outcome_status, unique_constr_names, unique_var_names};
 
 /// Maximum JSON-RPC request line length accepted over stdio (64 MiB).
 const MAX_LINE_BYTES: u64 = 64 * 1024 * 1024;
@@ -395,81 +397,40 @@ fn solve_model(model: &Model, args: &JsonObj) -> Result<Value, String> {
     let outcome = model.solve(&opts).map_err(|e| e.to_string())?;
     let elapsed = t0.elapsed().as_secs_f64();
 
-    let status = match &outcome {
-        Outcome::Optimal(_) => "optimal",
-        Outcome::Infeasible => "infeasible",
-        Outcome::Unbounded => "unbounded",
-        Outcome::Stopped { limit: Limit::Time, .. } => "time_limit",
-        Outcome::Stopped { limit: Limit::Nodes, .. } => "node_limit",
-        Outcome::Stopped { limit: Limit::Iterations, .. } => "iteration_limit",
-        Outcome::Stopped { limit: Limit::Interrupted, .. } => "interrupted",
-        Outcome::Stopped { .. } => "stopped",
-    };
+    let status = outcome_status(&outcome);
 
     let mut out = Map::new();
     out.insert("status".into(), json!(status));
     out.insert("time_sec".into(), json!(elapsed));
 
     if let Some(sol) = outcome.solution() {
-        out.insert("objective".into(), json!(sol.objective()));
+        out.insert("objective".into(), json_num(sol.objective()));
         let st = sol.stats();
         if st.best_bound.is_finite() {
-            out.insert("bound".into(), json!(st.best_bound));
+            out.insert("bound".into(), json_num(st.best_bound));
         }
         out.insert("iterations".into(), json!(st.iterations));
         out.insert("nodes".into(), json!(st.nodes));
 
         let include_zeros = model.num_vars() <= 50;
-        let mut used_vnames = std::collections::HashSet::with_capacity(model.num_vars());
-        for v in model.vars() {
-            if let Some(n) = model.var_name(v) {
-                used_vnames.insert(n.to_string());
-            }
-        }
-        let mut next_v = 0usize;
+        let vnames = unique_var_names(model);
         let mut vals = Map::new();
         for v in model.vars() {
             let val = sol.value(v);
             if include_zeros || val.abs() > 1e-12 {
-                let name = if let Some(n) = model.var_name(v) {
-                    n.to_string()
-                } else {
-                    let mut cand = format!("x{}", v.index());
-                    while !used_vnames.insert(cand.clone()) {
-                        cand = format!("_x{next_v}");
-                        next_v += 1;
-                    }
-                    cand
-                };
-                vals.insert(name, json!(val));
+                vals.insert(vnames[v.index()].clone(), json_num(val));
             }
         }
         out.insert("values".into(), Value::Object(vals));
 
         if sol.duals().is_some() {
-            let mut used_cnames = std::collections::HashSet::with_capacity(model.num_constrs());
-            for c in model.constrs() {
-                if let Some(n) = model.constr_name(c) {
-                    used_cnames.insert(n.to_string());
-                }
-            }
-            let mut next_c = 0usize;
+            let cnames = unique_constr_names(model);
             let mut duals = Map::new();
             for c in model.constrs() {
                 if let Some(d) = sol.dual(c)
                     && (model.num_constrs() <= 50 || d.abs() > 1e-12)
                 {
-                    let name = if let Some(n) = model.constr_name(c) {
-                        n.to_string()
-                    } else {
-                        let mut cand = format!("c{}", c.index());
-                        while !used_cnames.insert(cand.clone()) {
-                            cand = format!("_c{next_c}");
-                            next_c += 1;
-                        }
-                        cand
-                    };
-                    duals.insert(name, json!(d));
+                    duals.insert(cnames[c.index()].clone(), json_num(d));
                 }
             }
             if !duals.is_empty() {
