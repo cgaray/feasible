@@ -510,7 +510,7 @@ impl<'a> Worker<'a> {
             && best_nfrac > 0
             && best_nfrac <= self.int_cols.len() / 2
         {
-            let _ = self.fix_and_sub_mip(0.5, false, 300, |j| {
+            let _ = self.fix_and_sub_mip(0.5, false, 300, 0.02, |j| {
                 let v = bx[j];
                 if (v - v.round()).abs() < 1e-6 {
                     Some((v.round(), v.round()))
@@ -569,6 +569,15 @@ impl<'a> Worker<'a> {
         Ok(self.try_incumbent(&x))
     }
 
+    /// Adaptive stall factor in `[0.0, 1.0]` measuring how long tree search has
+    /// progressed since the last incumbent improvement.
+    fn lns_stall_factor(&self) -> f64 {
+        let cur = self.sh.nodes.load(AO::Relaxed);
+        let last = self.sh.last_inc_nodes.load(AO::Relaxed);
+        let stall = cur.saturating_sub(last) as f64;
+        (stall / 2000.0).clamp(0.0, 1.0)
+    }
+
     /// Build a restricted sub-MIP by applying per-integer bound overrides
     /// (`Some((l, u))` to restrict; counted as fixed when `l == u`) and solve
     /// it if at least `min_frac` of integer variables are fixed.
@@ -577,6 +586,7 @@ impl<'a> Worker<'a> {
         min_frac: f64,
         require_unfixed: bool,
         node_limit: u64,
+        min_budget: f64,
         mut bound_for: impl FnMut(usize) -> Option<(f64, f64)>,
     ) -> Result<bool, Error> {
         if self.opts.internal.heuristic_depth > 0 {
@@ -595,25 +605,35 @@ impl<'a> Worker<'a> {
         if (require_unfixed && fixed == self.int_cols.len()) || (fixed as f64) < min_frac * self.int_cols.len() as f64 {
             return Ok(false);
         }
-        self.sub_mip(sub, node_limit, 0.02)
+        self.sub_mip(sub, node_limit, min_budget)
     }
 
-    /// RINS: fix integer variables where the LP solution and incumbent agree.
+    /// RINS: fix integer variables where the LP solution and incumbent agree,
+    /// widening the neighbourhood and node budget as search stalls.
     pub(super) fn rins(&mut self, x_lp: &[f64]) -> Result<bool, Error> {
         let Some(inc) = self.sh.incumbent.lock().unwrap().clone() else { return Ok(false) };
-        self.fix_and_sub_mip(0.3, true, 500, |j| ((x_lp[j] - inc[j]).abs() < 1e-6).then_some((inc[j], inc[j])))
+        let s = self.lns_stall_factor();
+        let min_frac = 0.35 - 0.20 * s;
+        let nodes = (400.0 + 600.0 * s) as u64;
+        let budget = 0.02 + 0.02 * s;
+        self.fix_and_sub_mip(min_frac, true, nodes, budget, |j| ((x_lp[j] - inc[j]).abs() < 1e-6).then_some((inc[j], inc[j])))
     }
 
     /// DINS (Ghosh 2007): fix integer variables where root LP, node LP, and incumbent agree.
     pub(super) fn dins(&mut self, x_lp: &[f64]) -> Result<bool, Error> {
         let Some(inc) = self.sh.incumbent.lock().unwrap().clone() else { return Ok(false) };
         let Some(x_root) = self.sh.root.lock().unwrap().as_ref().map(|r| r.1.clone()) else { return Ok(false) };
-        self.fix_and_sub_mip(0.25, true, 400, |j| {
-            ((x_lp[j] - inc[j]).abs() < 1e-6 && (x_root[j] - inc[j]).abs() < 0.1).then_some((inc[j], inc[j]))
+        let s = self.lns_stall_factor();
+        let min_frac = 0.28 - 0.16 * s;
+        let root_tol = 0.1 + 0.15 * s;
+        let nodes = (350.0 + 550.0 * s) as u64;
+        let budget = 0.02 + 0.02 * s;
+        self.fix_and_sub_mip(min_frac, true, nodes, budget, |j| {
+            ((x_lp[j] - inc[j]).abs() < 1e-6 && (x_root[j] - inc[j]).abs() < root_tol).then_some((inc[j], inc[j]))
         })
     }
 
-    /// Local Branching (Fischetti & Lodi 2003): restrict search to a small
+    /// Local Branching (Fischetti & Lodi 2003): restrict search to an adaptive
     /// Hamming ball around the current incumbent's binary assignments.
     pub(super) fn local_branching(&mut self) -> Result<bool, Error> {
         if self.opts.internal.heuristic_depth > 0 {
@@ -629,7 +649,10 @@ impl<'a> Worker<'a> {
         if bins.len() < 10 {
             return Ok(false);
         }
-        let radius = (bins.len() / 10).clamp(10, 25) as f64;
+        let s = self.lns_stall_factor();
+        let max_rad = (20.0 + 20.0 * s) as usize;
+        let radius = ((bins.len() as f64 * (0.08 + 0.08 * s)) as usize).clamp(10, max_rad).min(bins.len() - 1) as f64;
+        let nodes = (250.0 + 500.0 * s) as u64;
         let mut sub = self.searched_model();
         let mut expr = crate::LinExpr::new();
         let mut ones = 0.0f64;
@@ -643,23 +666,47 @@ impl<'a> Worker<'a> {
         }
         // sum_{inc=0} x_j + sum_{inc=1} (1 - x_j) <= radius  <=>  expr <= radius - ones
         sub.add_constr(expr, (f64::NEG_INFINITY, radius - ones));
-        self.sub_mip(sub, 250, 0.02)
+        self.sub_mip(sub, nodes, 0.02 + 0.02 * s)
     }
 
-    /// Cycle through sub-MIP primal neighborhoods (RINS, DINS, Local Branching).
+    /// Select and run a sub-MIP primal neighbourhood (RINS, DINS, Local Branching)
+    /// using UCB1 bandit scoring over historical incumbent improvements.
     pub(super) fn run_alns(&mut self, x_lp: &[f64]) -> Result<bool, Error> {
-        let arm = self.sh.alns_turn.fetch_add(1, AO::Relaxed) % 3;
-        match arm {
-            0 => self.rins(x_lp),
-            1 => self.dins(x_lp),
-            _ => self.local_branching(),
+        let turn = self.sh.alns_turn.fetch_add(1, AO::Relaxed);
+        let arm = if turn < 3 {
+            turn
+        } else {
+            let total = (turn as f64).max(1.0).ln();
+            let mut best_arm = 0usize;
+            let mut best_ucb = f64::NEG_INFINITY;
+            for a in 0..3 {
+                let calls = self.sh.alns_calls[a].load(AO::Relaxed) as f64;
+                let hits = self.sh.alns_hits[a].load(AO::Relaxed) as f64;
+                let mean = (hits + 0.5) / (calls + 1.5);
+                let ucb = mean + 0.35 * (total / (calls + 1.0)).sqrt();
+                if ucb > best_ucb {
+                    best_ucb = ucb;
+                    best_arm = a;
+                }
+            }
+            best_arm
+        };
+        self.sh.alns_calls[arm].fetch_add(1, AO::Relaxed);
+        let improved = match arm {
+            0 => self.rins(x_lp)?,
+            1 => self.dins(x_lp)?,
+            _ => self.local_branching()?,
+        };
+        if improved {
+            self.sh.alns_hits[arm].fetch_add(1, AO::Relaxed);
         }
+        Ok(improved)
     }
 
     /// RENS (Berthold 2014): fix integral variables and restrict fractional
     /// ones to their rounding interval.
     pub(super) fn rens(&mut self, x_lp: &[f64], lb: &[f64], ub: &[f64]) -> Result<bool, Error> {
-        self.fix_and_sub_mip(0.5, false, 1000, |j| {
+        self.fix_and_sub_mip(0.5, false, 1000, 0.02, |j| {
             let v = x_lp[j];
             if (v - v.round()).abs() < 1e-6 {
                 Some((v.round(), v.round()))

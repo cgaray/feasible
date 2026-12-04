@@ -38,6 +38,12 @@ impl Model {
         }
         solve_problem(&self.prob, opts)
     }
+
+    /// Compute objective-coefficient and constraint-RHS stability intervals for
+    /// an optimal LP [`Solution`] carrying a simplex [`Basis`].
+    pub fn sensitivity(&self, sol: &Solution) -> Result<crate::lp::sensitivity::Sensitivity, Error> {
+        crate::lp::sensitivity::compute_sensitivity(&self.prob, sol)
+    }
 }
 
 pub(crate) fn solve_problem(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
@@ -64,6 +70,9 @@ pub(crate) fn solve_problem(prob: &Problem, opts: &Options) -> Result<Outcome, E
 }
 
 fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
+    if prob.has_extensions() {
+        return crate::qp::qcp::solve_extended(prob, opts, &solve_problem);
+    }
     if prob.has_quadratic() {
         return crate::qp::solve_qp(prob, opts, &solve_problem);
     }
@@ -81,6 +90,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     let valid_warm = is_lp
         && opts.warm_start.as_ref().is_some_and(|b| b.constrs.len() == prob.num_constrs() && b.vars.len() == prob.num_vars());
     if !is_lp
+        && opts.pool_limit <= 1
         && opts.mip_start.is_none()
         && opts.objective_cutoff.is_none()
         && opts.internal.tree.is_none()
@@ -119,7 +129,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     if !is_lp && let Some(start) = opts.mip_start.as_ref() {
         return solve_from_start(prob, start, opts);
     }
-    if opts.presolve && !valid_warm {
+    if opts.presolve && !valid_warm && (is_lp || opts.pool_limit <= 1) {
         let start = Instant::now();
         let remaining = || opts.time_limit.map(|t| t.saturating_sub(start.elapsed()));
         if is_lp {
@@ -153,8 +163,10 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
                     );
                     let mut stats = sol.stats.clone();
                     stats.solve_time = start.elapsed();
+                    let objective = prob.eval_objective(&r.x);
+                    let pool = vec![(objective, r.x.clone())];
                     Solution {
-                        objective: prob.eval_objective(&r.x),
+                        objective,
                         activities: prob.eval_activities(&r.x),
                         x: r.x,
                         certified: r.duals.as_deref().map(|y| certify::safe_dual_bound(prob, y)).filter(|b| b.is_finite()),
@@ -162,6 +174,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
                         reduced_costs: r.reduced_costs,
                         basis: r.basis.map(|(constrs, vars)| Basis { constrs, vars }),
                         stats,
+                        pool,
                     }
                 };
                 match solve_problem(&pre.model, &sub) {
@@ -299,8 +312,10 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
                     }
                     let mut stats = sol.stats.clone();
                     stats.solve_time = start.elapsed();
+                    let objective = prob.eval_objective(&x);
+                    let pool = vec![(objective, x.clone())];
                     Solution {
-                        objective: prob.eval_objective(&x),
+                        objective,
                         activities: prob.eval_activities(&x),
                         x,
                         certified: None,
@@ -308,6 +323,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
                         reduced_costs: None,
                         basis: None,
                         stats,
+                        pool,
                     }
                 };
                 let tf = ObjTransform::of(prob);
@@ -576,8 +592,10 @@ pub(crate) fn lp_solution(model: &Problem, data: &LpData, res: &LpResult, stats:
     let m = data.m;
     let (activities, x) = data.unscale_primal(&res.x);
     let (duals, reduced_costs) = data.unscale_dual(&res.d);
+    let objective = model.eval_objective(&x);
+    let pool = vec![(objective, x.clone())];
     Solution {
-        objective: model.eval_objective(&x),
+        objective,
         activities,
         x,
         certified: Some(certify::safe_dual_bound(model, &duals)).filter(|b| b.is_finite()),
@@ -585,6 +603,7 @@ pub(crate) fn lp_solution(model: &Problem, data: &LpData, res: &LpResult, stats:
         reduced_costs: Some(reduced_costs),
         basis: Some(Basis { constrs: res.stat[..m].to_vec(), vars: res.stat[m..].to_vec() }),
         stats,
+        pool,
     }
 }
 

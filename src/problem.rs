@@ -285,6 +285,61 @@ impl<E: Into<LinExpr>> std::iter::Sum<E> for LinExpr {
     }
 }
 
+/// Special Ordered Set kind ([`SosKind::Sos1`] or [`SosKind::Sos2`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SosKind {
+    /// At most one variable in the set may take a non-zero value.
+    Sos1,
+    /// At most two variables in the set may take non-zero values, and any two
+    /// non-zero variables must be adjacent in weight order.
+    Sos2,
+}
+
+/// Indicator constraint: `bin == active_val  ==>  lb <= sum a_j x_j <= ub`.
+#[derive(Debug, Clone)]
+pub(crate) struct Indicator {
+    pub bin: usize,
+    pub active_val: bool,
+    pub terms: Vec<(usize, f64)>,
+    pub lb: f64,
+    pub ub: f64,
+}
+
+/// Special Ordered Set (`members` sorted by strictly increasing weight).
+#[derive(Debug, Clone)]
+pub(crate) struct Sos {
+    pub kind: SosKind,
+    pub members: Vec<(usize, f64)>,
+}
+
+/// Convex quadratic or second-order cone constraint:
+/// - `soc_rhs == None`: `0.5 * x^T Q x + lin^T x <= ub` (`Q` symmetric PSD, upper-triangular `(i, j, q_ij)`).
+/// - `soc_rhs == Some((t, beta))`: `sqrt(sum_k (alpha_k x_{j_k})^2) <= beta * x_t` (`x_t >= 0`),
+///   with `(j_k, j_k, 2 * alpha_k^2)` stored in `q` (or `lin` unused, `ub == 0.0`).
+#[derive(Debug, Clone)]
+pub(crate) struct QuadConstr {
+    pub q: Vec<(usize, usize, f64)>,
+    pub lin: Vec<(usize, f64)>,
+    pub ub: f64,
+    pub soc_rhs: Option<(usize, f64)>,
+}
+
+impl QuadConstr {
+    /// Evaluate lhs value (constrained to be `<= self.ub`).
+    pub(crate) fn eval(&self, x: &[f64]) -> f64 {
+        if let Some((t, beta)) = self.soc_rhs {
+            let sq: f64 = self.q.iter().map(|&(j, _, qjj)| 0.5 * qjj * x[j] * x[j]).sum();
+            sq.max(0.0).sqrt() - beta * x[t]
+        } else {
+            let mut s: f64 = self.lin.iter().map(|&(j, a)| a * x[j]).sum();
+            for &(i, j, q) in &self.q {
+                s += if i == j { 0.5 * q * x[i] * x[i] } else { q * x[i] * x[j] };
+            }
+            s
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Column {
     pub lb: f64,
@@ -321,6 +376,9 @@ pub(crate) struct Problem {
     /// objective `0.5 * x^T Q x`: sorted `(i, j, q_ij)` with `i <= j` and
     /// `q_ij != 0.0`.
     pub quad: Vec<(usize, usize, f64)>,
+    pub indicators: Vec<Indicator>,
+    pub sos: Vec<Sos>,
+    pub qconstrs: Vec<QuadConstr>,
 }
 
 impl Problem {
@@ -534,6 +592,160 @@ impl Problem {
 
     pub fn has_integers(&self) -> bool {
         self.cols.iter().any(|c| c.integer)
+    }
+
+    pub(crate) fn has_extensions(&self) -> bool {
+        !self.indicators.is_empty() || !self.sos.is_empty() || !self.qconstrs.is_empty()
+    }
+
+    pub(crate) fn try_add_indicator(
+        &mut self,
+        bin: Var,
+        active_val: bool,
+        expr: LinExpr,
+        bounds: (f64, f64),
+    ) -> Result<(), &'static str> {
+        if bin.0 >= self.cols.len() {
+            return Err("indicator binary variable does not belong to this model");
+        }
+        let bc = &self.cols[bin.0];
+        if !bc.integer || bc.lb < 0.0 || bc.ub > 1.0 {
+            return Err("indicator control variable must be binary (integer in [0, 1])");
+        }
+        let (terms, constant) = expr.normalized();
+        if !constant.is_finite() {
+            return Err("indicator constant must be finite");
+        }
+        for &(j, a) in &terms {
+            if j >= self.cols.len() {
+                return Err("variable in indicator constraint does not belong to this model");
+            }
+            if !a.is_finite() {
+                return Err("indicator coefficient must be finite");
+            }
+        }
+        let (lb, ub) = (bounds.0 - constant, bounds.1 - constant);
+        if lb.is_nan() || ub.is_nan() || lb == f64::INFINITY || ub == f64::NEG_INFINITY || lb > ub {
+            return Err("inconsistent indicator constraint bounds");
+        }
+        self.indicators.push(Indicator { bin: bin.0, active_val, terms, lb, ub });
+        Ok(())
+    }
+
+    pub(crate) fn try_add_sos(&mut self, kind: SosKind, members: &[(Var, f64)]) -> Result<(), &'static str> {
+        if members.is_empty() {
+            return Err("SOS set must not be empty");
+        }
+        let mut sorted: Vec<(usize, f64)> = Vec::with_capacity(members.len());
+        for &(v, w) in members {
+            if v.0 >= self.cols.len() {
+                return Err("SOS member variable does not belong to this model");
+            }
+            if !w.is_finite() {
+                return Err("SOS weight must be finite");
+            }
+            sorted.push((v.0, w));
+        }
+        sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for w in sorted.windows(2) {
+            if w[0].0 == w[1].0 {
+                return Err("duplicate variable in SOS set");
+            }
+            if (w[1].1 - w[0].1).abs() <= 0.0 {
+                return Err("SOS weights must be distinct");
+            }
+        }
+        self.sos.push(Sos { kind, members: sorted });
+        Ok(())
+    }
+
+    pub(crate) fn try_add_quad_constr(
+        &mut self,
+        quad_terms: &[(Var, Var, f64)],
+        lin: LinExpr,
+        ub: f64,
+    ) -> Result<(), &'static str> {
+        if !ub.is_finite() {
+            return Err("quadratic constraint right-hand side must be finite");
+        }
+        let (lin_terms, constant) = lin.normalized();
+        if !constant.is_finite() {
+            return Err("quadratic constraint constant must be finite");
+        }
+        for &(j, a) in &lin_terms {
+            if j >= self.cols.len() {
+                return Err("variable in quadratic constraint does not belong to this model");
+            }
+            if !a.is_finite() {
+                return Err("quadratic constraint linear coefficient must be finite");
+            }
+        }
+        let rhs = ub - constant;
+        if !rhs.is_finite() {
+            return Err("quadratic constraint right-hand side must be finite");
+        }
+        let mut q: Vec<(usize, usize, f64)> = Vec::new();
+        for &(u, v, coef) in quad_terms {
+            if u.0 >= self.cols.len() || v.0 >= self.cols.len() {
+                return Err("variable in quadratic constraint does not belong to this model");
+            }
+            if !coef.is_finite() {
+                return Err("quadratic constraint coefficient must be finite");
+            }
+            if coef == 0.0 {
+                continue;
+            }
+            let (i, j) = if u.0 <= v.0 { (u.0, v.0) } else { (v.0, u.0) };
+            let qv = if i == j { 2.0 * coef } else { coef };
+            if !qv.is_finite() {
+                return Err("quadratic constraint coefficient overflow");
+            }
+            match q.binary_search_by_key(&(i, j), |&(a, b, _)| (a, b)) {
+                Ok(p) => {
+                    q[p].2 += qv;
+                    if !q[p].2.is_finite() {
+                        return Err("quadratic constraint coefficient overflow");
+                    }
+                    if q[p].2 == 0.0 {
+                        q.remove(p);
+                    }
+                }
+                Err(p) => q.insert(p, (i, j, qv)),
+            }
+        }
+        self.qconstrs.push(QuadConstr { q, lin: lin_terms, ub: rhs, soc_rhs: None });
+        Ok(())
+    }
+
+    pub(crate) fn try_add_soc_constr(&mut self, terms: &[(Var, f64)], rhs: Var, rhs_scale: f64) -> Result<(), &'static str> {
+        if rhs.0 >= self.cols.len() {
+            return Err("SOC right-hand variable does not belong to this model");
+        }
+        if !rhs_scale.is_finite() || rhs_scale <= 0.0 {
+            return Err("SOC right-hand scale must be finite and positive");
+        }
+        let mut q: Vec<(usize, usize, f64)> = Vec::new();
+        for &(v, alpha) in terms {
+            if v.0 >= self.cols.len() {
+                return Err("SOC variable does not belong to this model");
+            }
+            if !alpha.is_finite() {
+                return Err("SOC coefficient must be finite");
+            }
+            if alpha == 0.0 {
+                continue;
+            }
+            let qjj = 2.0 * alpha * alpha;
+            if !qjj.is_finite() {
+                return Err("SOC coefficient overflow");
+            }
+            match q.binary_search_by_key(&v.0, |&(a, _, _)| a) {
+                Ok(p) => q[p].2 += qjj,
+                Err(p) => q.insert(p, (v.0, v.0, qjj)),
+            }
+        }
+        self.qconstrs.push(QuadConstr { q, lin: Vec::new(), ub: 0.0, soc_rhs: Some((rhs.0, rhs_scale)) });
+        Ok(())
     }
 
     pub fn eval_objective(&self, x: &[f64]) -> f64 {

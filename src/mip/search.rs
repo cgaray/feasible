@@ -235,7 +235,7 @@ impl<'a> Worker<'a> {
         let node_lp_iters = (lp_total as u64).saturating_sub(self.root_iterations);
         let avg = node_lp_iters / nodes;
         let sb_iters = if self.zero_obj { (2 * avg).clamp(15, 50) } else { (2 * avg).clamp(15, 200) };
-        let cutoff_val = self.z_inc() - self.prune_tol();
+        let cutoff_val = self.z_prune() - self.prune_tol();
         let orb_keys = self.sym.filter(|s| s.has_dynamic() && !self.free_worker()).map(|s| s.dyn_orbit_keys(branch_path));
         let mut seen_orbits: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
         let mut cur_path: Vec<(usize, u8)> = branch_path.to_vec();
@@ -783,7 +783,7 @@ impl<'a> Worker<'a> {
                 self.sh.trace_event("AcquireExit", self.id, p.len(), p.active, p.done);
                 return None;
             }
-            let cutoff = self.z_inc() - self.prune_tol();
+            let cutoff = self.z_prune() - self.prune_tol();
             while let Some(n) = p.pop() {
                 if n.bound >= cutoff {
                     self.sh.record_pruned_bound(n.bound);
@@ -843,7 +843,7 @@ impl<'a> Worker<'a> {
     }
 
     pub(super) fn push(&self, n: Node) {
-        if self.opts.internal.tree.is_none() && n.bound >= self.z_inc() - self.prune_tol() {
+        if self.opts.internal.tree.is_none() && n.bound >= self.z_prune() - self.prune_tol() {
             self.sh.record_pruned_bound(n.bound);
             self.ev(Ev::PruneBound);
             return;
@@ -999,7 +999,7 @@ impl<'a> Worker<'a> {
     /// Run primal heuristics at a node (rounding, ZI-Round, diving, RENS, FP, ALNS).
     #[allow(clippy::too_many_arguments)]
     fn run_node_heuristics(&mut self, is_root: bool, z: f64, x: &[f64], frac: &[usize], stat: &[St], lb: &[f64], ub: &[f64]) {
-        let closed = |this: &Self| z >= this.z_inc() - this.prune_tol();
+        let closed = |this: &Self| z >= this.z_prune() - this.prune_tol();
         if closed(self) {
             return;
         }
@@ -1075,6 +1075,7 @@ impl<'a> Worker<'a> {
     fn should_restart(&self, is_root: bool, z: f64) -> bool {
         let check_restart = is_root || (self.id == 0 && self.local_nodes <= 2000 && self.local_nodes.is_multiple_of(1000));
         if !check_restart
+            || self.opts.pool_limit > 1
             || self.opts.internal.restart_depth >= MAX_RESTARTS
             || self.opts.internal.heuristic_depth != 0
             || self.sym.is_some()
@@ -1108,7 +1109,7 @@ impl<'a> Worker<'a> {
 
     /// Process one node; returns the child to continue with (plunging).
     pub(super) fn process(&mut self, node: Node, lb: &mut [f64], ub: &mut [f64]) -> Result<Option<Node>, Error> {
-        if node.bound >= self.z_inc() - self.prune_tol() {
+        if node.bound >= self.z_prune() - self.prune_tol() {
             self.sh.record_pruned_bound(node.bound);
             self.ev(Ev::PrunePop);
             return Ok(None);
@@ -1266,7 +1267,7 @@ impl<'a> Worker<'a> {
                 }
                 LpStatus::Cutoff => {
                     let safe_z = self.safe_lp_bound(&r, lb, ub);
-                    if self.round_bound(safe_z) >= self.z_inc() - self.prune_tol() {
+                    if self.round_bound(safe_z) >= self.z_prune() - self.prune_tol() {
                         self.ev(Ev::PruneLpCutoff);
                         self.record_cutoff(&node);
                         self.learn_cutoff(&r, lb, ub);
@@ -1454,10 +1455,10 @@ impl<'a> Worker<'a> {
         // A child's feasible region is a subset of its parent's, so the parent's
         // proven lower bound never weakens even if cuts were dropped on jump.
         let z = lp_z.max(node.bound);
-        if z >= self.z_inc() - self.prune_tol() {
+        if z >= self.z_prune() - self.prune_tol() {
             self.sh.record_pruned_bound(z);
             self.ev(Ev::PruneBound);
-            if lp_z >= self.z_inc() - self.prune_tol() {
+            if lp_z >= self.z_prune() - self.prune_tol() {
                 self.learn_cutoff(&r, lb, ub);
             }
             return Ok(None);
@@ -1486,7 +1487,9 @@ impl<'a> Worker<'a> {
         if frac.is_empty() {
             if !force_branch_unfixed {
                 self.try_incumbent(x);
-                return Ok(None);
+                if self.opts.pool_limit <= 1 || self.opts.internal.heuristic_depth > 0 || z >= self.z_prune() - self.prune_tol() {
+                    return Ok(None);
+                }
             }
             if let Some(&j) = self.branch_cols.iter().find(|&&j| lb[j] < ub[j]) {
                 frac.push(j);
@@ -1496,7 +1499,7 @@ impl<'a> Worker<'a> {
         }
         self.run_node_heuristics(is_root, z, x, &frac, &r.stat, lb, ub);
         // heuristics may have found an incumbent that prunes this node
-        if z >= self.z_inc() - self.prune_tol() {
+        if z >= self.z_prune() - self.prune_tol() {
             self.sh.record_pruned_bound(z);
             return Ok(None);
         }
@@ -1553,7 +1556,7 @@ impl<'a> Worker<'a> {
         let branch_cands = &unfixed_frac[..];
         let (j, k_split, sb_gains, sb_decisions) =
             self.select_branch(branch_cands, x, lb, ub, &r.stat, r.obj, &branch_path, rc_fixed)?;
-        if z >= self.z_inc() - self.prune_tol() {
+        if z >= self.z_prune() - self.prune_tol() {
             self.sh.record_pruned_bound(z);
             return Ok(None);
         }

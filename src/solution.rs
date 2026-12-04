@@ -16,8 +16,8 @@ pub enum Method {
     /// Interior point (barrier) method followed by crossover to an optimal
     /// basis. Falls back to the dual simplex when warm starting.
     Barrier,
-    /// Retained for API compatibility; delegates to the interior-point /
-    /// automatic LP solver.
+    /// Matrix-free restarted Primal–Dual Hybrid Gradient (PDLP) method followed
+    /// by crossover + simplex clean-up to an optimal basis.
     Pdlp,
 }
 
@@ -119,6 +119,9 @@ pub struct Options {
     /// Detect symmetric MIP formulations and skip symmetric parts of the
     /// search (default on).
     pub symmetry: bool,
+    /// Maximum number of distinct feasible MIP solutions retained in
+    /// [`Solution::pool`] (default `1`, keeping only the best incumbent).
+    pub pool_limit: usize,
     /// Print progress to stderr.
     pub verbose: bool,
     /// Stop the solve when this handle is triggered (from another thread);
@@ -512,6 +515,12 @@ impl Options {
         self.node_selection = selection;
         self
     }
+    /// Maximum number of distinct feasible MIP solutions retained in [`Solution::pool`].
+    pub fn pool_limit(mut self, limit: usize) -> Self {
+        assert!(limit >= 1, "pool_limit must be at least 1");
+        self.pool_limit = limit;
+        self
+    }
     /// Print progress to stderr.
     pub fn verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
@@ -542,6 +551,7 @@ impl Default for Options {
             objective_cutoff: None,
             seed: 0x2545F4914F6CDD1D,
             symmetry: true,
+            pool_limit: 1,
             verbose: false,
             interrupt: None,
             progress: None,
@@ -679,6 +689,8 @@ pub struct Solution {
     pub(crate) stats: Stats,
     /// Proven bound on the optimal value (LP only), see [`Solution::certified_bound`].
     pub(crate) certified: Option<f64>,
+    /// Retained feasible solutions `(objective, values)` ordered best-first.
+    pub(crate) pool: Vec<(f64, Vec<f64>)>,
 }
 
 impl Solution {
@@ -748,6 +760,12 @@ impl Solution {
     pub fn certified_bound(&self) -> Option<f64> {
         self.certified
     }
+
+    /// Pool of feasible solutions `(objective, variable_values)` found during
+    /// the solve, ordered from best to worst objective (up to [`Options::pool_limit`]).
+    pub fn pool(&self) -> &[(f64, Vec<f64>)] {
+        &self.pool
+    }
 }
 
 impl Index<Var> for Solution {
@@ -806,8 +824,76 @@ impl Violations {
             rv = rv.max(e);
             rvr = rvr.max(e / (1.0 + a.abs()));
         }
+        for qc in &prob.qconstrs {
+            if let Some((t, _)) = qc.soc_rhs {
+                let te = (-x[t]).max(0.0);
+                rv = rv.max(te);
+                rvr = rvr.max(te / (1.0 + x[t].abs()));
+            }
+            let val = qc.eval(x);
+            let e = (val - qc.ub).max(0.0);
+            rv = rv.max(e);
+            rvr = rvr.max(e / (1.0 + val.abs().max(qc.ub.abs())));
+        }
+        if !relax_integrality {
+            for ind in &prob.indicators {
+                let z = x[ind.bin];
+                let active = if ind.active_val { z >= 0.5 } else { z <= 0.5 };
+                if active {
+                    let a: f64 = ind.terms.iter().map(|&(j, c)| c * x[j]).sum();
+                    let e = box_viol(a, ind.lb, ind.ub);
+                    rv = rv.max(e);
+                    rvr = rvr.max(e / (1.0 + a.abs()));
+                }
+            }
+            for s in &prob.sos {
+                let e = sos_viol(s, x);
+                rv = rv.max(e);
+                let scale: f64 = s.members.iter().fold(0.0f64, |m, &(j, _)| m.max(x[j].abs()));
+                rvr = rvr.max(e / (1.0 + scale));
+            }
+        }
         let dual = sol.duals().map(|duals| eval_dual_viol(prob, x, &act, duals));
         Violations { bound: bv, bound_rel: bvr, constr: rv, constr_rel: rvr, integrality: check_int.then_some(iv), dual }
+    }
+}
+
+fn sos_viol(s: &crate::problem::Sos, x: &[f64]) -> f64 {
+    let k = s.members.len();
+    match s.kind {
+        crate::problem::SosKind::Sos1 => {
+            if k <= 1 {
+                return 0.0;
+            }
+            let mut max1 = 0.0f64;
+            let mut max2 = 0.0f64;
+            for &(j, _) in &s.members {
+                let v = x[j].abs();
+                if v >= max1 {
+                    max2 = max1;
+                    max1 = v;
+                } else if v > max2 {
+                    max2 = v;
+                }
+            }
+            max2
+        }
+        crate::problem::SosKind::Sos2 => {
+            if k <= 2 {
+                return 0.0;
+            }
+            let mut best_outside = f64::INFINITY;
+            for pair in 0..k - 1 {
+                let mut outside = 0.0f64;
+                for (idx, &(j, _)) in s.members.iter().enumerate() {
+                    if idx != pair && idx != pair + 1 {
+                        outside = outside.max(x[j].abs());
+                    }
+                }
+                best_outside = best_outside.min(outside);
+            }
+            best_outside
+        }
     }
 }
 

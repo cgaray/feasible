@@ -151,8 +151,8 @@ impl Model {
     /// `opts.node_limit` the proof's nodes, and `opts.interrupt` stops it;
     /// a proof that stops early returns an error and writes nothing.
     pub fn write_certificate(&self, opts: &Options, mut out: impl Write) -> Result<(Outcome, CertificateStats), Error> {
-        if self.prob.has_quadratic() {
-            return Err(Error::Unsupported("certificates do not support quadratic objectives".into()));
+        if self.prob.has_quadratic() || self.prob.has_extensions() {
+            return Err(Error::Unsupported("certificates do not support quadratic, indicator, or SOS constraints".into()));
         }
         let started = crate::time::Instant::now();
         let outcome = self.solve(opts)?;

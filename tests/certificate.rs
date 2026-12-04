@@ -102,6 +102,14 @@ fn random_certificates_pass_the_checker() {
             _ => unreachable!(),
         }
         let text = std::fs::read_to_string(&path).unwrap();
+        feasible::verify_vipr(std::io::Cursor::new(text.as_bytes()))
+            .unwrap_or_else(|e| panic!("trial {trial}: rust verify_vipr rejected valid cert: {e}"));
+        if trial < 15 {
+            // Exercise parallel root split-cut certification (`threads = 4`) as well.
+            let mut par_buf = Vec::new();
+            model.write_certificate(&Options::default().threads(4), &mut par_buf).unwrap();
+            feasible::verify_vipr(std::io::Cursor::new(&par_buf)).unwrap();
+        }
         // a cut certified on a split over several columns (MIR)
         general += usize::from(text.lines().any(|l| {
             let t: Vec<&str> = l.split_whitespace().collect();
@@ -128,7 +136,12 @@ fn random_certificates_pass_the_checker() {
                 format!("RTP range {} {}", parts[2], shift(parts[3], -1))
             };
             let bad = dir.join(format!("t{trial}-bad.vipr"));
-            std::fs::write(&bad, text.replace(&line, &bad_line)).unwrap();
+            let bad_text = text.replace(&line, &bad_line);
+            assert!(
+                feasible::verify_vipr(std::io::Cursor::new(bad_text.as_bytes())).is_err(),
+                "trial {trial}: rust verify_vipr accepted stronger claim!"
+            );
+            std::fs::write(&bad, bad_text).unwrap();
             manifest.push_str(&format!("invalid\t{trial}\t{}\n", bad.display()));
         }
     }

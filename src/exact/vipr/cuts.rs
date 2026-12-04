@@ -506,14 +506,16 @@ impl Certifier<'_> {
                     .collect();
             let mut pending: Vec<(Vec<(usize, f64)>, usize, f64)> = Vec::new();
             let (tried, mut general) = (cuts.len(), 0);
-            for (cut, pi, k) in cuts {
+            let presolved = self.presolve_split_lps(&cuts, &x, &lb, &ub);
+            for ((cut, pi, k), pre_lps) in cuts.into_iter().zip(presolved) {
                 if self.deadline.is_some_and(|d| crate::time::Instant::now() >= d) {
                     return Err(Error::Unsupported("certificate: time limit reached before the proof was complete".into()));
                 }
                 if self.opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
                     return Err(Error::Unsupported("certificate: interrupted before the proof was complete".into()));
                 }
-                let Some((idx, rhs)) = self.certify_split(&cut.coefs, &pi, k, &lb, &ub)? else { continue };
+                let Some(lps) = pre_lps else { continue };
+                let Some((idx, rhs)) = self.certify_split_with(&cut.coefs, &pi, k, &lb, &ub, Some(lps))? else { continue };
                 // keep only cuts that still cut off the LP point
                 let act: f64 = cut.coefs.iter().map(|&(jj, a)| a * x[jj]).sum();
                 let rhs_f = num_traits::ToPrimitive::to_f64(&rhs).unwrap_or(f64::NEG_INFINITY);
@@ -557,6 +559,121 @@ impl Certifier<'_> {
     /// The split is `pi x <= k | pi x >= k + 1` (integer `pi` on integer
     /// columns, integer `k`): a single column is split by its bounds,
     /// anything else by a temporary row of the working model.
+    /// Evaluate `(down_lp, up_lp)` for all candidate root splits concurrently
+    /// across worker threads, discarding splits whose float LP bound cannot cut
+    /// off `x` before emitting any `DER` lines.
+    #[allow(clippy::type_complexity)]
+    fn presolve_split_lps(
+        &self,
+        cuts: &[(crate::mip::cuts::Cut, Vec<(usize, f64)>, f64)],
+        x: &[f64],
+        lb: &[f64],
+        ub: &[f64],
+    ) -> Vec<Option<[crate::lp::LpResult; 2]>> {
+        let len = cuts.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        let data = &self.data;
+        let model = self.model;
+        let deadline = self.deadline;
+        let params = &self.params;
+        let round_basis = self.round_basis.as_deref();
+        let eval_one = |(cut, pi, k_ref): &(crate::mip::cuts::Cut, Vec<(usize, f64)>, f64)| -> Option<[crate::lp::LpResult; 2]> {
+            let k = *k_ref;
+            if !k.is_finite()
+                || k.abs() >= 9_007_199_254_740_992.0
+                || pi.iter().any(|&(j, p)| !model.cols[j].integer || p.fract() != 0.0)
+                || k.fract() != 0.0
+            {
+                return None;
+            }
+            if deadline.is_some_and(|d| crate::time::Instant::now() >= d) || params.interrupted() {
+                return None;
+            }
+            let unit = match pi.as_slice() {
+                [(j, p)] if *p == 1.0 => Some(*j),
+                _ => None,
+            };
+            let mut p_worker = params.clone();
+            p_worker.threads = 1;
+            let eval_side = |up: bool| -> Option<crate::lp::LpResult> {
+                let (mut l2, mut u2) = (lb.to_vec(), ub.to_vec());
+                let (mut sd, basis) = match unit {
+                    Some(j) => {
+                        if up {
+                            l2[j] = k + 1.0;
+                        } else {
+                            u2[j] = k;
+                        }
+                        let b = round_basis.filter(|b| b.len() == data.m + data.n).map(ToOwned::to_owned);
+                        (data.clone(), b)
+                    }
+                    None => {
+                        let (cols, vals): (Vec<usize>, Vec<f64>) = pi.iter().copied().unzip();
+                        let (rl, ru) = if up { (k + 1.0, f64::INFINITY) } else { (f64::NEG_INFINITY, k) };
+                        let sd = LpData::with_rows(data, std::iter::once((&cols[..], &vals[..], rl, ru)));
+                        let mut b = round_basis.filter(|b| b.len() == data.m + data.n).map(ToOwned::to_owned);
+                        if let Some(bv) = &mut b {
+                            bv.insert(data.m, St::Basic);
+                        }
+                        (sd, b)
+                    }
+                };
+                sd.sign = 1.0;
+                sd.c.fill(0.0);
+                for &(jj, a) in &cut.coefs {
+                    sd.c[sd.m + jj] = a;
+                }
+                match solve_lp(&sd, &p_worker, Some((&l2, &u2)), basis.as_deref(), f64::INFINITY) {
+                    Ok(r) => Some(r),
+                    Err(_) if basis.is_some() => solve_lp(&sd, &p_worker, Some((&l2, &u2)), None, f64::INFINITY).ok(),
+                    Err(_) => None,
+                }
+            };
+            let r0 = eval_side(false)?;
+            let r1 = eval_side(true)?;
+            let act: f64 = cut.coefs.iter().map(|&(jj, a)| a * x[jj]).sum();
+            let b0 = match r0.status {
+                LpStatus::Optimal => r0.obj,
+                LpStatus::Infeasible => f64::INFINITY,
+                _ => return None,
+            };
+            let b1 = match r1.status {
+                LpStatus::Optimal => r1.obj,
+                LpStatus::Infeasible => f64::INFINITY,
+                _ => return None,
+            };
+            if b0.min(b1) <= act + 5e-7 * (1.0 + act.abs()) {
+                return None;
+            }
+            Some([r0, r1])
+        };
+
+        let nt = crate::time::worker_threads(self.opts.threads, 8);
+        if nt <= 1 || len < 4 {
+            return cuts.iter().map(eval_one).collect();
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out: Vec<std::sync::Mutex<Option<[crate::lp::LpResult; 2]>>> =
+            (0..len).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..nt.min(len) {
+                s.spawn(|| {
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= len {
+                            break;
+                        }
+                        let res = eval_one(&cuts[idx]);
+                        *out[idx].lock().unwrap() = res;
+                    }
+                });
+            }
+        });
+        out.into_iter().map(|m| m.into_inner().unwrap()).collect()
+    }
+
     fn certify_split(
         &mut self,
         alpha: &[(usize, f64)],
@@ -564,6 +681,18 @@ impl Certifier<'_> {
         k: f64,
         lb: &[f64],
         ub: &[f64],
+    ) -> Result<Option<(usize, Q)>, Error> {
+        self.certify_split_with(alpha, pi, k, lb, ub, None)
+    }
+
+    fn certify_split_with(
+        &mut self,
+        alpha: &[(usize, f64)],
+        pi: &[(usize, f64)],
+        k: f64,
+        lb: &[f64],
+        ub: &[f64],
+        pre_lps: Option<[crate::lp::LpResult; 2]>,
     ) -> Result<Option<(usize, Q)>, Error> {
         if !k.is_finite()
             || k.abs() >= 9_007_199_254_740_992.0
@@ -583,6 +712,7 @@ impl Certifier<'_> {
         }
         // per side: (derived constraint, assumption, proven beta or None if
         // the side is infeasible)
+        let mut pre_iter = pre_lps.map(IntoIterator::into_iter);
         let mut sides: Vec<(usize, usize, Option<Q>)> = Vec::new();
         for up in [false, true] {
             let a_idx = self.next_index();
@@ -610,7 +740,8 @@ impl Certifier<'_> {
                 }
                 None => Some(self.push_temp_row(pi, if up { (k + 1.0, f64::INFINITY) } else { (f64::NEG_INFINITY, k) }, a_idx)),
             };
-            let side = self.prove_side(alpha, &coefs, &t, &l2, &u2, &asm_lo, &asm_up);
+            let pre_r = pre_iter.as_mut().and_then(Iterator::next);
+            let side = self.prove_side(alpha, &coefs, &t, &l2, &u2, &asm_lo, &asm_up, pre_r);
             if let Some(saved) = saved {
                 self.pop_temp_row(saved);
             }
@@ -635,30 +766,36 @@ impl Certifier<'_> {
         u2: &[f64],
         asm_lo: &[(usize, usize)],
         asm_up: &[(usize, usize)],
+        pre_res: Option<crate::lp::LpResult>,
     ) -> Result<Option<(usize, Option<Q>)>, Error> {
         // the working LP with objective alpha (unscaled data: plain costs),
         // warm started from the round's basis when the rows are the same
-        let mut sd = self.data.clone();
-        sd.sign = 1.0;
-        sd.c.fill(0.0);
-        for &(jj, a) in alpha {
-            sd.c[sd.m + jj] = a;
-        }
-        let basis = self.round_basis.as_deref().filter(|b| b.len() == sd.m + sd.n);
-        let r = match solve_lp(&sd, &self.params, Some((l2, u2)), basis, f64::INFINITY) {
-            Ok(r) => r,
-            Err(_) if basis.is_some() => match solve_lp(&sd, &self.params, Some((l2, u2)), None, f64::INFINITY) {
+        let sd_m = self.data.m;
+        let r = if let Some(pr) = pre_res {
+            pr
+        } else {
+            let mut sd = self.data.clone();
+            sd.sign = 1.0;
+            sd.c.fill(0.0);
+            for &(jj, a) in alpha {
+                sd.c[sd.m + jj] = a;
+            }
+            let basis = self.round_basis.as_deref().filter(|b| b.len() == sd.m + sd.n);
+            match solve_lp(&sd, &self.params, Some((l2, u2)), basis, f64::INFINITY) {
                 Ok(r) => r,
+                Err(_) if basis.is_some() => match solve_lp(&sd, &self.params, Some((l2, u2)), None, f64::INFINITY) {
+                    Ok(r) => r,
+                    Err(_) => return Ok(None),
+                },
                 Err(_) => return Ok(None),
-            },
-            Err(_) => return Ok(None),
+            }
         };
         match r.status {
             LpStatus::Infeasible => Ok(Some((self.leaf_infeasible(l2, u2, asm_lo, asm_up, None)?, None))),
             LpStatus::Optimal => {
                 // the side's bound: float duals (the better of the two sign
                 // conventions), else exact basis duals
-                let mut found = float_duals(&r.d[..sd.m], 32)
+                let mut found = float_duals(&r.d[..sd_m], 32)
                     .into_iter()
                     .filter_map(|y| self.derive(t, &y, asm_lo, asm_up))
                     .max_by(|a, b| a.1.cmp(&b.1))
@@ -667,7 +804,7 @@ impl Certifier<'_> {
                     });
                 if found.is_none() {
                     let cols = self.work_cols();
-                    let Some(y) = exact_duals(sd.m, &r.stat, &cols, t) else { return Ok(None) };
+                    let Some(y) = exact_duals(sd_m, &r.stat, &cols, t) else { return Ok(None) };
                     found = self
                         .derive(t, &y, asm_lo, asm_up)
                         .or_else(|| self.derive(t, &self.repair(t, y, asm_lo, asm_up), asm_lo, asm_up));
