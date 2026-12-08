@@ -29,6 +29,7 @@
 //!    unscaled model data before it is returned.
 
 mod basic;
+mod decimal;
 mod dixon;
 mod dy;
 mod mip;
@@ -411,7 +412,10 @@ impl Model {
     /// Solve an LP or MIP exactly in rational arithmetic.
     ///
     /// Every coefficient, bound and cost is taken as the exact rational value
-    /// of its `f64`. For continuous LPs (or when [`Options::relax_integrality`]
+    /// of its `f64`, unless [`Options::exact_decimal`] is set, which reads each
+    /// as the decimal it was written as. The two can differ completely: a model
+    /// with decimal coefficients that cancel exactly (`0.1 + 0.2 - 0.3`) does not
+    /// cancel in binary. For continuous LPs (or when [`Options::relax_integrality`]
     /// is set), returns the exact optimum (with exact duals and an optimal
     /// basis), or an exact certificate of infeasibility or unboundedness. For
     /// MIPs, solves via hybrid safe-bound + exact rational branch-and-bound.
@@ -436,6 +440,14 @@ pub(crate) fn solve_exact_problem(prob: &Problem, opts: &Options) -> Result<Exac
     if prob.has_quadratic() || prob.has_extensions() {
         return Err(Error::Unsupported("exact solver does not support quadratic, indicator, or SOS constraints".into()));
     }
+    if opts.exact_decimal {
+        return decimal::solve(prob, opts);
+    }
+    solve_exact_scaled(prob, opts)
+}
+
+/// Solve the model exactly, every `f64` taken as the rational it is.
+fn solve_exact_scaled(prob: &Problem, opts: &Options) -> Result<ExactOutcome, Error> {
     if prob.has_integers() && !opts.relax_integrality {
         return mip::solve_exact_mip(prob, opts);
     }

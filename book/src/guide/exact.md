@@ -18,6 +18,19 @@ Every `f64` in the model is a rational number (a binary fraction), and the solve
 - `ExactOutcome::Infeasible`: an exact Farkas certificate, a combination of the constraints that proves no solution exists.
 - `ExactOutcome::Unbounded`: an exact feasible point and an exact improving ray.
 
+## Decimal data
+
+That reading can change the answer of a model written in decimals. Three balance rows with coefficients `0.1`, `0.2` and `-0.3` on one variable `p` cancel as written and leave `p` free. As `f64`s they sum to `5.6e-17 p = 0`, which fixes `p` at zero: the exact optimum of the stored model is 0 where the model that was meant has 10.
+
+`Options::exact_decimal(true)` reads each `f64` as the shortest decimal that rounds to it, which is the number that was typed or parsed (`0.1` is `1/10`), and solves that model exactly. Values, duals and certificates are exact for the decimal model.
+
+```rust,noplayground
+let opts = Options::default().exact_decimal(true);
+let outcome = model.solve_exact(&opts)?;
+```
+
+Use it for models typed in or read from LP and MPS files. A number produced by floating-point arithmetic (`0.1 + 0.2`) has no shorter decimal than its own digits and is read as itself.
+
 ## How it works
 
 Solving everything in rational arithmetic would be very slow. Instead, `solve_exact` uses **iterative refinement** (Gleixner, Steffy and Wolter, 2016): it solves in floating point, computes the remaining error exactly, solves a scaled correction problem in floating point again, and repeats until the error is zero. The final basis is then verified with exact linear algebra (a sparse LU factorization modulo a prime and p-adic lifting).
@@ -27,5 +40,5 @@ On the 93 Netlib LPs this is typically 2 to 5 times slower than the floating-poi
 ## Limitations
 
 - Linear and mixed-integer linear programs only. Models with quadratic objectives or quadratic/conic constraints return `Error::Unsupported`.
-- The model's data are the `f64` values you pass. Decimal data such as `0.1` are not exact in binary; reproducing a decimal model digit for digit would need rational input.
+- `exact_decimal` needs the model to become integral within `2^53` after scaling by powers of ten; a model with many decimal places next to large numbers returns `Error::Unsupported`.
 - `time_limit` is checked between refinement rounds and branch-and-bound nodes, not inside a single exact LU factorization.
