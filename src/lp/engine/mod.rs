@@ -468,6 +468,9 @@ pub(crate) struct Engine<'a, F: Factor> {
     seed: u64,
     /// Dual tolerances before polishing.
     base_dtol: Vec<f64>,
+    /// Primal bound tolerance of each variable in scaled space: never tighter than
+    /// `params.tol_bnd`, and looser where scaling magnified the variable.
+    ptol: Vec<f64>,
     /// Iteration count at which the current solve must stop.
     iter_cap: u64,
     /// Iteration count at the start of the current solve.
@@ -577,8 +580,23 @@ impl<'a, F: Factor> Engine<'a, F> {
             // unscaled reduced cost = d_j / s_j
             dtol[m + j] = params.tol_dj * data.col_scale[j].min(1.0);
         }
+        // The bound tolerance is the caller's, in the unscaled model. Where scaling magnified
+        // a row or column, applying it to the scaled value would hold the variable to a
+        // tighter tolerance than was asked for, one that can lie below the rounding noise of
+        // the values it is computed from; there the tolerance is magnified with it. Elsewhere
+        // it is left as it is, so no variable is held to a looser one than before.
+        let mut ptol = vec![params.tol_bnd; nt];
+        for i in 0..m {
+            // unscaled activity = x_i / r_i
+            ptol[i] = params.tol_bnd * data.row_scale[i].max(1.0);
+        }
+        for j in 0..data.n {
+            // unscaled value = x_j * s_j
+            ptol[m + j] = params.tol_bnd * (1.0 / data.col_scale[j]).max(1.0);
+        }
         let cost = data.c.clone();
         Engine {
+            ptol,
             data,
             params: params.clone(),
             dtol: dtol.clone(),
@@ -1104,7 +1122,7 @@ impl<'a, F: Factor> Engine<'a, F> {
     }
 
     fn primal_infeasible(&self, k: usize) -> f64 {
-        infeasibility(self.x[k], self.lb[k], self.ub[k], self.params.tol_bnd)
+        infeasibility(self.x[k], self.lb[k], self.ub[k], self.ptol[k])
     }
 
     /// Rebuild the primal infeasibility list from scratch.
@@ -1262,6 +1280,57 @@ impl<'a, F: Factor> Engine<'a, F> {
         }
         if !ok || self.factor.needs_refactor() {
             self.refactor();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lp::LuFactor;
+    use crate::{Model, Sense};
+
+    #[test]
+    fn bound_tolerance_is_the_callers_in_the_unscaled_model() {
+        // Coefficients spread over six orders of magnitude, so that scaling magnifies some
+        // rows and columns and shrinks others.
+        let mut m = Model::new(Sense::Minimize);
+        let x = m.add_var(0.0..=10.0, 1.0);
+        let y = m.add_var(0.0..=10.0, 1.0);
+        let z = m.add_var(0.0..=10.0, 1.0);
+        m.add_constr(1000.0 * x + y + 0.001 * z, 1.0..);
+        m.add_constr(2000.0 * x + 3.0 * y, ..=50.0);
+        m.add_constr(0.002 * y + 0.000_004 * z, ..=1.0);
+        let data = LpData::from_model_scaled(&m.prob);
+        let params = LpParams::default();
+        let tol = params.tol_bnd;
+        let mut e = Engine::new(&data, &params, LuFactor::new(), None, None);
+        let rows = data.m;
+
+        let magnified_col = (0..data.n).find(|&j| data.col_scale[j] < 1.0).expect("scaling magnifies a column");
+        let magnified_row = (0..rows).find(|&i| data.row_scale[i] > 1.0).expect("scaling magnifies a row");
+        for i in 0..rows {
+            // unscaled activity = scaled value / row scale
+            assert_eq!(e.ptol[i], tol * data.row_scale[i].max(1.0), "row {i}");
+        }
+        for j in 0..data.n {
+            // unscaled value = scaled value * column scale
+            assert_eq!(e.ptol[rows + j], tol * (1.0 / data.col_scale[j]).max(1.0), "column {j}");
+        }
+        assert!(e.ptol.iter().all(|&t| t >= tol), "no variable is held to a tighter tolerance than the caller's");
+
+        // A violation is judged by its size in the unscaled model: half a tolerance there is
+        // feasible and two are not, whatever scaling made of it.
+        for (k, to_unscaled) in
+            [(rows + magnified_col, data.col_scale[magnified_col]), (magnified_row, 1.0 / data.row_scale[magnified_row])]
+        {
+            // step out of whichever bound the variable has
+            let (bound, out) = if e.lb[k].is_finite() { (e.lb[k], -1.0) } else { (e.ub[k], 1.0) };
+            assert!(bound.is_finite());
+            e.x[k] = bound + out * 0.5 * tol / to_unscaled;
+            assert_eq!(e.primal_infeasible(k), 0.0, "half a tolerance outside the bound of variable {k}");
+            e.x[k] = bound + out * 2.0 * tol / to_unscaled;
+            assert!(e.primal_infeasible(k) * out > 0.0, "two tolerances outside the bound of variable {k}");
         }
     }
 }
