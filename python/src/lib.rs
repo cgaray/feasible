@@ -39,7 +39,7 @@ fn map_err(e: ::feasible::Error) -> PyErr {
 }
 
 /// Opaque simplex basis handle usable as a warm start for subsequent LP solves.
-#[pyclass(name = "Basis", frozen)]
+#[pyclass(name = "Basis", frozen, skip_from_py_object)]
 #[derive(Clone)]
 struct PyBasis {
     inner: RsBasis,
@@ -293,14 +293,14 @@ impl PyViprSummary {
 
 #[pyfunction]
 fn verify_vipr_text(py: Python<'_>, text: &str) -> PyResult<PyViprSummary> {
-    let sum = py.allow_threads(|| ::feasible::verify_vipr(std::io::Cursor::new(text.as_bytes()))).map_err(map_err)?;
+    let sum = py.detach(|| ::feasible::verify_vipr(std::io::Cursor::new(text.as_bytes()))).map_err(map_err)?;
     Ok(PyViprSummary::from(sum))
 }
 
 #[pyfunction]
 fn verify_vipr_path(py: Python<'_>, path: &str) -> PyResult<PyViprSummary> {
     let sum = py
-        .allow_threads(|| -> Result<ViprVerifySummary, ::feasible::Error> {
+        .detach(|| -> Result<ViprVerifySummary, ::feasible::Error> {
             let f = std::fs::File::open(path)?;
             ::feasible::verify_vipr(std::io::BufReader::new(f))
         })
@@ -911,7 +911,7 @@ impl PyModel {
         if let Some(ws) = warm_start {
             opts.warm_start = Some(ws.inner.clone());
         }
-        let outcome = py.allow_threads(|| self.inner.solve(&opts)).map_err(map_err)?;
+        let outcome = py.detach(|| self.inner.solve(&opts)).map_err(map_err)?;
         py.check_signals()?;
         Ok(PySolveResult::from_outcome(outcome))
     }
@@ -927,13 +927,13 @@ impl PyModel {
         if let Some(t) = threads {
             opts.threads = t;
         }
-        let iis = py.allow_threads(|| self.inner.compute_iis(&opts)).map_err(map_err)?;
+        let iis = py.detach(|| self.inner.compute_iis(&opts)).map_err(map_err)?;
         Ok(iis.map(PyIis::from))
     }
 
     fn sensitivity(&self, py: Python<'_>, result: PyRef<'_, PySolveResult>) -> PyResult<PySensitivity> {
         let sol = result.sol_inner.as_ref().ok_or_else(|| PyValueError::new_err("SolveResult does not contain a solution"))?;
-        let sens = py.allow_threads(|| self.inner.sensitivity(sol)).map_err(map_err)?;
+        let sens = py.detach(|| self.inner.sensitivity(sol)).map_err(map_err)?;
         Ok(PySensitivity::from(sens))
     }
 
@@ -955,7 +955,7 @@ impl PyModel {
         if let Some(t) = threads {
             opts.threads = t;
         }
-        let outcome = py.allow_threads(|| self.inner.solve_exact(&opts)).map_err(map_err)?;
+        let outcome = py.detach(|| self.inner.solve_exact(&opts)).map_err(map_err)?;
         py.check_signals()?;
         Ok(PyExactResult::from_exact(outcome, self.inner.num_vars()))
     }
@@ -979,7 +979,7 @@ impl PyModel {
         }
         if let Some(p) = path {
             let outcome = py
-                .allow_threads(|| -> Result<Outcome, ::feasible::Error> {
+                .detach(|| -> Result<Outcome, ::feasible::Error> {
                     let f = std::io::BufWriter::new(std::fs::File::create(p)?);
                     let (out, _) = self.inner.write_certificate(&opts, f)?;
                     Ok(out)
@@ -989,7 +989,7 @@ impl PyModel {
             Ok((PySolveResult::from_outcome(outcome), None))
         } else {
             let (outcome, text) = py
-                .allow_threads(|| -> Result<(Outcome, String), ::feasible::Error> {
+                .detach(|| -> Result<(Outcome, String), ::feasible::Error> {
                     let mut buf = Vec::new();
                     let (out, _) = self.inner.write_certificate(&opts, &mut buf)?;
                     let s = String::from_utf8(buf)
