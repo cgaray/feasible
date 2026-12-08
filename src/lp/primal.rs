@@ -396,7 +396,7 @@ impl<'a> Lp<'a> {
                     // The multipliers come from reduced costs within the dual tolerance, so
                     // allow that much on the side of a bound a variable does not have.
                     let (tol_bnd, tol_dj) = (self.params.tol_bnd, self.params.tol_dj);
-                    if farkas_proves_infeasible(self.data, &self.lb, &self.ub, &self.ray, tol_bnd, tol_dj) {
+                    if farkas_proves_infeasible(self.data, &self.lb, &self.ub, &self.ray, tol_bnd, tol_dj, None) {
                         return Ok(LpStatus::Infeasible);
                     }
                     return Err(Stop::Unproven);
