@@ -39,8 +39,9 @@ jobs:
           cargo kani setup
       - name: Run Kani proof harnesses
         run: |
+          set -o pipefail
           mkdir -p kani-results
-          cargo kani --features exact --lib --output-format terse | tee kani-results/kani.log
+          cargo kani -Z unstable-options --ignore-global-asm --features exact --lib --output-format terse 2>&1 | tee kani-results/kani.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:
