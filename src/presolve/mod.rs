@@ -174,8 +174,8 @@ pub(crate) struct Presolved {
     /// The reduced model.
     pub model: Problem,
     /// Original index of each reduced row / column.
-    row_map: Vec<usize>,
-    col_map: Vec<usize>,
+    pub(crate) row_map: Vec<usize>,
+    pub(crate) col_map: Vec<usize>,
     ops: Vec<Op>,
     m: usize,
     n: usize,
@@ -1842,6 +1842,65 @@ pub(crate) fn presolve(model: &Problem) -> Option<Presolved> {
 #[cfg(test)]
 mod tests {
     use crate::{Model, Options, Outcome, Sense};
+
+    #[test]
+    fn a_warm_basis_projects_onto_the_reduced_model() {
+        use crate::solution::{Basis, BasisStatus};
+
+        // `fixed` is at a single value, so presolve removes its column; the two rows over `a`
+        // and `b` are neither singletons nor redundant, so they and their columns survive
+        let mut m = Model::new(Sense::Maximize);
+        let fixed = m.add_var(2.0..=2.0, 1.0);
+        let a = m.add_var(0.0..=5.0, 1.0);
+        let b = m.add_var(0.0..=5.0, 3.0);
+        m.add_constr(fixed + a + b, ..=6.0);
+        m.add_constr(a + 2.0 * b, ..=7.0);
+        let pre = super::presolve(&m.prob).expect("a fixed column is a reduction");
+        assert_eq!(pre.model.num_vars(), 2, "the fixed column should be gone and the rest kept");
+        assert_eq!(pre.model.num_constrs(), 2);
+
+        // the status of every row and column the reduction kept carries over
+        let basis = Basis::new(
+            vec![BasisStatus::Basic, BasisStatus::AtUpper],
+            vec![BasisStatus::Basic, BasisStatus::AtUpper, BasisStatus::Basic],
+        );
+        let (rstat, cstat) = pre.project_basis(&basis.constrs, &basis.vars).expect("the basis fits the model");
+        assert_eq!(rstat, vec![BasisStatus::Basic, BasisStatus::AtUpper]);
+        assert_eq!(cstat, vec![BasisStatus::AtUpper, BasisStatus::Basic]);
+
+        // and what comes back is a basis: as many basic variables as the reduced model has rows
+        let basic = rstat.iter().chain(&cstat).filter(|&&s| s == BasisStatus::Basic).count();
+        assert_eq!(basic, pre.model.num_constrs());
+
+        // a basis of some other model is not projected
+        assert!(pre.project_basis(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn a_projection_with_too_many_basic_variables_is_repaired() {
+        use crate::solution::{Basis, BasisStatus};
+
+        let mut m = Model::new(Sense::Maximize);
+        let fixed = m.add_var(2.0..=2.0, 1.0);
+        let a = m.add_var(0.0..=5.0, 1.0);
+        let b = m.add_var(0.0..=5.0, 3.0);
+        m.add_constr(fixed + a + b, ..=6.0);
+        m.add_constr(a + 2.0 * b, ..=7.0);
+        let pre = super::presolve(&m.prob).expect("a fixed column is a reduction");
+
+        // everything basic at once is not a basis of a model with two rows
+        let basis = Basis::new(vec![BasisStatus::Basic; 2], vec![BasisStatus::Basic; 3]);
+        let (rstat, cstat) = pre.project_basis(&basis.constrs, &basis.vars).expect("the basis fits the model");
+        let basic = rstat.iter().chain(&cstat).filter(|&&s| s == BasisStatus::Basic).count();
+        assert_eq!(basic, pre.model.num_constrs(), "a surplus of basic variables must be repaired");
+
+        // nothing basic at all is not one either, and the row slacks make it up
+        let basis = Basis::new(vec![BasisStatus::AtUpper; 2], vec![BasisStatus::AtLower; 3]);
+        let (rstat, cstat) = pre.project_basis(&basis.constrs, &basis.vars).expect("the basis fits the model");
+        let basic = rstat.iter().chain(&cstat).filter(|&&s| s == BasisStatus::Basic).count();
+        assert_eq!(basic, pre.model.num_constrs(), "a shortfall must be made up from the slacks");
+        assert!(rstat.iter().all(|&s| s == BasisStatus::Basic), "the slacks are what is made basic");
+    }
 
     #[test]
     fn lp_presolve_depth_rules() {

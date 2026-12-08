@@ -393,6 +393,50 @@ impl Presolved {
         Restored { x, duals: with_duals.then_some(y), reduced_costs, basis: with_basis.then_some((rstat, cstat)) }
     }
 
+    /// Project a basis of the original model forward onto the reduced one.
+    ///
+    /// Every row and column the reduction kept keeps the status it had, and the ones it
+    /// removed are dropped. The basic count is then repaired to the reduced row count, so
+    /// what comes back is a basis of the reduced model: presolve removes rows and columns
+    /// independently, so a projection is not one by itself. A surplus leaves the basis at a
+    /// bound, columns before rows, because a basic row slack says only that its row was not
+    /// tight; a shortfall is made up out of the row slacks, which is where the simplex starts
+    /// when it is given no basis at all.
+    ///
+    /// The result is a starting point, not an optimal basis of the reduced model: the
+    /// reductions substitute columns out and merge rows, so no projection could be.
+    ///
+    /// `None` if the basis given is not one of this model.
+    pub(crate) fn project_basis(&self, constrs: &[St], vars: &[St]) -> Option<(Vec<St>, Vec<St>)> {
+        if constrs.len() != self.m || vars.len() != self.n {
+            return None;
+        }
+        let mut rstat: Vec<St> = self.row_map.iter().map(|&i| constrs[i]).collect();
+        let mut cstat: Vec<St> = self.col_map.iter().map(|&j| vars[j]).collect();
+        let want = rstat.len();
+        let mut basic = rstat.iter().chain(cstat.iter()).filter(|&&s| s == St::Basic).count();
+        for s in cstat.iter_mut().rev().chain(rstat.iter_mut().rev()) {
+            if basic <= want {
+                break;
+            }
+            if *s == St::Basic {
+                *s = St::AtLower;
+                basic -= 1;
+            }
+        }
+        for s in rstat.iter_mut() {
+            if basic >= want {
+                break;
+            }
+            if *s != St::Basic {
+                *s = St::Basic;
+                basic += 1;
+            }
+        }
+        debug_assert_eq!(basic, want, "the projection was not repaired into a basis");
+        Some((rstat, cstat))
+    }
+
     /// Map a debug witness `x_orig` forward into the reduced model's column
     /// space. Returns `None` if a dual reduction (`FixCol` or inequality
     /// `FreeColSingleton`) chose an alternate optimal face away from `x_orig`.

@@ -129,7 +129,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     if !is_lp && let Some(start) = opts.mip_start.as_ref() {
         return solve_from_start(prob, start, opts);
     }
-    if opts.presolve && !valid_warm && (is_lp || opts.pool_limit <= 1) {
+    if opts.presolve && (!valid_warm || opts.presolve_warm_start) && (is_lp || opts.pool_limit <= 1) {
         let start = Instant::now();
         let remaining = || opts.time_limit.map(|t| t.saturating_sub(start.elapsed()));
         if is_lp {
@@ -151,6 +151,14 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
             }
             if let Some(pre) = pre {
                 let mut sub = sub;
+                // the warm basis is one of the original model, so it only reaches the reduced
+                // solve projected onto it; where it does not project, the reduced solve starts
+                // from the logical basis, as it does with no warm start at all
+                sub.warm_start = opts
+                    .warm_start
+                    .as_ref()
+                    .and_then(|b| pre.project_basis(&b.constrs, &b.vars))
+                    .map(|(constrs, vars)| Basis { constrs, vars });
                 if let Some(dx) = sub.internal.debug_x.as_deref() {
                     sub.internal.debug_x = pre.project_debug_solution(dx);
                 }

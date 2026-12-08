@@ -202,6 +202,37 @@ fn warm_start_reuses_basis() {
 }
 
 #[test]
+fn presolve_runs_on_a_warm_solve_when_it_is_asked_to() {
+    // A chain of doubleton equations, which presolve substitutes out into almost nothing and
+    // which the simplex otherwise has to pivot along one row at a time.
+    let mut m = Model::new(Sense::Maximize);
+    let xs: Vec<Var> = (0..100).map(|_| m.add_var(0.0..=10.0, 0.0)).collect();
+    m.set_obj(xs[99], 1.0);
+    for k in 0..99 {
+        m.add_constr(xs[k + 1] - xs[k], 0.0);
+    }
+    m.add_constr(xs[0] + 0.0 * xs[99], ..=3.0);
+
+    // the logical basis: a basis of this model, and a poor place to start from
+    let logical = feasible::Basis::new(
+        vec![feasible::BasisStatus::Basic; m.num_constrs()],
+        vec![feasible::BasisStatus::AtLower; m.num_vars()],
+    );
+
+    let skipped = m.solve(&Options::default().warm_start(logical.clone())).unwrap().into_optimal().unwrap();
+    let presolved = m.solve(&Options::default().warm_start(logical).presolve_warm_start(true)).unwrap().into_optimal().unwrap();
+
+    assert!((skipped.objective() - 3.0).abs() < 1e-9, "warm solve gave {}", skipped.objective());
+    assert!((presolved.objective() - 3.0).abs() < 1e-9, "presolved warm solve gave {}", presolved.objective());
+    assert!(
+        presolved.stats().iterations < skipped.stats().iterations,
+        "presolve did not run: {} iterations with it, {} without",
+        presolved.stats().iterations,
+        skipped.stats().iterations
+    );
+}
+
+#[test]
 fn random_lps_satisfy_kkt() {
     let mut rng = Rng(0x9E3779B97F4A7C15);
     let mut solved = 0;
@@ -896,6 +927,40 @@ fn presolve_matches_and_restores_duals_and_basis() {
         }
     }
     assert!(compared > 100, "only {compared} optimal instances");
+}
+
+#[test]
+fn presolve_with_a_warm_start_keeps_the_answer() {
+    let mut rng = Rng(0xBEEF);
+    let mut compared = 0;
+    let lim = Some(std::time::Duration::from_secs(20));
+    for trial in 0..1000 {
+        let model = presolvable_lp(&mut rng);
+        // the answer to beat, from the reductions and the basis both left out
+        let Ok(Outcome::Optimal(cold)) = model.solve(&Options::default().presolve(false).time_limit(lim)) else {
+            continue;
+        };
+        let Some(basis) = cold.basis().cloned() else { continue };
+        let opts = Options::default().warm_start(basis).presolve_warm_start(true).time_limit(lim);
+        let Ok(Outcome::Optimal(warm)) = model.solve(&opts) else {
+            panic!("trial {trial}: presolve with a warm start lost the optimum");
+        };
+        let tol = 1e-6 * (1.0 + cold.objective().abs());
+        assert!(
+            (warm.objective() - cold.objective()).abs() < tol,
+            "trial {trial}: {} with the reductions and the basis, {} with neither",
+            warm.objective(),
+            cold.objective()
+        );
+        check_kkt(&model, &warm, 1e-7);
+        // what comes back is still a basis of the original model, not of the reduced one
+        let b = warm.basis().expect("an optimal LP solve has a basis");
+        let nb = model.constrs().filter(|&c| b.constr_status(c) == feasible::BasisStatus::Basic).count()
+            + model.vars().filter(|&v| b.var_status(v) == feasible::BasisStatus::Basic).count();
+        assert_eq!(nb, model.num_constrs(), "trial {trial}: basis has {nb} basic variables");
+        compared += 1;
+    }
+    assert!(compared > 50, "only {compared} of 1000 trials had an optimum to compare");
 }
 
 #[test]
