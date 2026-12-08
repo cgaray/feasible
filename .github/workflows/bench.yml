@@ -4,7 +4,8 @@ name: Benchmarks
 # (or the solve must hit the time limit). Timings from shared runners are
 # noisy, so they are uploaded for reference only and never gate anything.
 on:
-  # manual only (free-tier minutes)
+  schedule:
+    - cron: "0 6 * * 0"
   workflow_dispatch:
 
 # a newer run (e.g. a manual one) replaces an older one still in progress
