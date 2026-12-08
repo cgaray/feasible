@@ -591,7 +591,7 @@ impl<F: Factor> Engine<'_, F> {
                         End::Optimal => {
                             if self.perturbed {
                                 self.perturbed = false;
-                                self.cost.copy_from_slice(&self.data.c);
+                                self.cost.copy_from_slice(&self.base_cost);
                                 self.compute_dual();
                             }
                             self.w.fill(1.0);
@@ -759,6 +759,13 @@ impl<F: Factor> Engine<'_, F> {
         r
     }
 
+    /// Replace the objective: the costs of the columns, in internal space
+    /// (minimization, scaled). Takes effect at the next [`Self::resolve`].
+    pub fn set_col_costs(&mut self, col_cost: &[f64]) {
+        let m = self.m;
+        self.base_cost[m..].copy_from_slice(col_cost);
+    }
+
     /// Re-solve with new column bounds, reusing the current factorization
     /// unless `basis` has a different set of basic variables.
     pub fn resolve(
@@ -772,9 +779,11 @@ impl<F: Factor> Engine<'_, F> {
         self.resolve_inner(col_lb, col_ub, None, basis, cutoff, iteration_limit)
     }
 
-    /// Re-solve with new column bounds and column objective costs (internal
-    /// space), reusing the current factorization and basis. The next call to
-    /// [`Self::resolve`] automatically restores `data.c`.
+    /// Re-solve with new column bounds and, for this solve only, other column
+    /// costs (internal space) as the working costs, reusing the current
+    /// factorization and basis. The engine's objective stays what it was (see
+    /// [`Self::set_col_costs`] to change it): the next call to [`Self::resolve`]
+    /// works with it again.
     pub fn resolve_with_costs(
         &mut self,
         col_lb: &[f64],
@@ -801,14 +810,14 @@ impl<F: Factor> Engine<'_, F> {
         self.farkas = None;
         self.iter_cap = self.iterations.saturating_add(iteration_limit);
         // reset per-solve state
-        let had_cost_change = col_cost.is_some() || self.perturbed || (0..self.nt).any(|k| self.cost[k] != self.data.c[k]);
+        let had_cost_change = col_cost.is_some() || self.perturbed || (0..self.nt).any(|k| self.cost[k] != self.base_cost[k]);
         let had_shifts = !self.shifts.is_empty();
         match col_cost {
             Some(c_cols) => {
                 self.cost[..m].fill(0.0);
                 self.cost[m..].copy_from_slice(c_cols);
             }
-            None => self.cost.copy_from_slice(&self.data.c),
+            None => self.cost.copy_from_slice(&self.base_cost),
         }
         self.perturbed = false;
         self.perturb_scale = 1.0;
@@ -920,6 +929,23 @@ impl<F: Factor> Engine<'_, F> {
         // within them; Bixby 2002, Koberstein 2005 4.2) or solve the
         // auxiliary problem of minimizing the dual infeasibilities.
         let mut art: Vec<(usize, f64, f64)> = Vec::new();
+        // A basis that is primal feasible and only dual infeasible, as after a change of
+        // the objective alone, is where the primal simplex starts from: it keeps the
+        // basis feasible and walks to the new optimum, where the dual simplex would
+        // first have to buy dual feasibility with artificial bounds.
+        if self.primal_first
+            && cutoff.is_infinite()
+            && !(0..self.nt).any(|k| self.primal_infeasible(k) != 0.0)
+            && (0..self.nt).any(|k| self.dual_infeasible(k))
+        {
+            self.w.fill(1.0);
+            match self.primal_loop()? {
+                End::Optimal => return self.polish(cutoff),
+                End::Unbounded => return Ok(LpStatus::Unbounded),
+                // it lost feasibility on the way: leave it to the dual simplex
+                End::Infeasible | End::Cutoff => {}
+            }
+        }
         if !self.flip_to_dual_feasible() {
             if cutoff.is_infinite() {
                 self.artificial_bounds(&mut art);
@@ -986,7 +1012,7 @@ impl<F: Factor> Engine<'_, F> {
             }
             if self.perturbed {
                 self.perturbed = false;
-                self.cost.copy_from_slice(&self.data.c);
+                self.cost.copy_from_slice(&self.base_cost);
             }
             self.compute_primal();
             self.compute_dual();
@@ -1003,25 +1029,28 @@ impl<F: Factor> Engine<'_, F> {
         }
         if self.perturbed {
             self.perturbed = false;
-            self.cost.copy_from_slice(&self.data.c);
+            self.cost.copy_from_slice(&self.base_cost);
             self.compute_dual();
         }
-        // Polish: tighten the dual tolerance so that tiny reduced costs on
-        // wide-ranging variables do not leave a visible objective gap.
+        self.polish(cutoff)
+    }
+
+    /// Polish an optimal basis: tighten the dual tolerance so that tiny reduced
+    /// costs on wide-ranging variables do not leave a visible objective gap, and
+    /// let the primal simplex remove what that uncovers.
+    fn polish(&mut self, cutoff: f64) -> Result<LpStatus, Stop> {
         if cutoff.is_infinite() || self.force_polish {
             for t in self.dtol.iter_mut() {
                 *t *= 0.01;
             }
         }
-        {
-            if (0..self.nt).any(|k| self.dual_infeasible(k)) {
-                self.w.fill(1.0);
-                match self.primal_loop()? {
-                    End::Optimal => {}
-                    End::Infeasible => return Ok(LpStatus::Infeasible),
-                    End::Unbounded => return Ok(LpStatus::Unbounded),
-                    End::Cutoff => unreachable!(),
-                }
+        if (0..self.nt).any(|k| self.dual_infeasible(k)) {
+            self.w.fill(1.0);
+            match self.primal_loop()? {
+                End::Optimal => {}
+                End::Infeasible => return Ok(LpStatus::Infeasible),
+                End::Unbounded => return Ok(LpStatus::Unbounded),
+                End::Cutoff => unreachable!(),
             }
         }
         Ok(LpStatus::Optimal)
@@ -1090,7 +1119,7 @@ impl<F: Factor> Engine<'_, F> {
         self.lb.copy_from_slice(&self.orig_lb);
         self.ub.copy_from_slice(&self.orig_ub);
         if self.perturbed {
-            self.cost.copy_from_slice(&self.data.c);
+            self.cost.copy_from_slice(&self.base_cost);
             self.perturbed = false;
             self.compute_dual();
         }
@@ -1128,7 +1157,7 @@ impl<F: Factor> Engine<'_, F> {
             _ => return Ok(LpStatus::Infeasible),
         }
         self.perturbed = false;
-        self.cost.copy_from_slice(&self.data.c);
+        self.cost.copy_from_slice(&self.base_cost);
         self.compute_dual();
         self.w.fill(1.0);
         Ok(match self.primal_loop()? {
@@ -1264,8 +1293,8 @@ impl<F: Factor> Engine<'_, F> {
         }
         let (mut cr, mut cmag) = (0.0, 0.0);
         for k in 0..self.nt {
-            cr += self.data.c[k] * r[k];
-            cmag += (self.data.c[k] * r[k]).abs();
+            cr += self.base_cost[k] * r[k];
+            cmag += (self.base_cost[k] * r[k]).abs();
         }
         cr < -1e-9 * (1.0 + cmag)
     }
@@ -1396,7 +1425,7 @@ impl<F: Factor> Engine<'_, F> {
                 md = md.max(self.d[k].abs());
             }
         }
-        let costs_differ = (0..self.nt).filter(|&k| self.cost[k] != self.data.c[k]).count();
+        let costs_differ = (0..self.nt).filter(|&k| self.cost[k] != self.base_cost[k]).count();
         format!(
             "primal infeas {np} (max {mp:.2e}), dual infeas {nd} (max {md:.2e}), shifted costs {costs_differ}, bound shifts {}",
             self.shifts.len()
@@ -1408,7 +1437,7 @@ impl<F: Factor> Engine<'_, F> {
     }
 
     /// Whether the current basis is unperturbed and dual-feasible for the
-    /// original objective `data.c` (so `c^T x` is a valid dual lower bound).
+    /// engine's objective (so `c^T x` is a valid dual lower bound).
     pub fn is_dual_feasible(&self) -> bool {
         !self.perturbed && self.shifts.is_empty() && !(0..self.nt).any(|k| self.dual_infeasible(k))
     }
@@ -1422,7 +1451,7 @@ impl<F: Factor> Engine<'_, F> {
                 *v = 0.0;
             }
         }
-        let obj = (0..self.nt).map(|k| self.data.c[k] * x[k]).sum();
+        let obj = (0..self.nt).map(|k| self.base_cost[k] * x[k]).sum();
         LpResult { status, obj, x, d, stat: self.stat.clone(), iterations: self.iterations - self.iter_start }
     }
 
@@ -1434,7 +1463,7 @@ impl<F: Factor> Engine<'_, F> {
                 *v = 0.0;
             }
         }
-        let obj = (0..self.nt).map(|k| self.data.c[k] * x[k]).sum();
+        let obj = (0..self.nt).map(|k| self.base_cost[k] * x[k]).sum();
         LpResult { status, obj, x, d, stat: self.stat, iterations: self.iterations }
     }
 }

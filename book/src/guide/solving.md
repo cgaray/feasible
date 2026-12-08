@@ -89,6 +89,43 @@ reductions substitute columns out and merge rows, so no projection could be. A r
 an unchanged model therefore costs a few pivots rather than none, which is why this is off by
 default.
 
+## Solving one model many times
+
+A warm start carries a basis from one solve to the next, and nothing else: each `solve` still
+builds and scales the program and factorizes the basis again. When one matrix is solved
+hundreds or thousands of times with a small change in between, a `Solver` keeps all of that
+alive. `Model::solver` makes one, the objective and the bounds of variables can be changed on
+it, and each `resolve` continues from the basis and the factorization of the last:
+
+```rust,noplayground
+{{#include ../../../examples/resolve.rs:deletion}}
+```
+
+After a change of bounds the last basis is still dual feasible and the dual simplex repairs
+it; after a change of the objective alone it is still primal feasible and the primal simplex
+walks from it to the new optimum. Either way an unchanged program costs no iterations.
+
+```rust,noplayground
+{{#include ../../../examples/resolve.rs:variability}}
+```
+
+On the `iJR904` program above, removing each of the 1075 reactions in turn takes about half
+the time per solve of a warm started `solve`, and a seventh of a cold one; the range of each
+flux on the optimal face takes about a quarter of the warm started time.
+
+What a `Solver` does not do:
+
+- It never presolves, so that one solve's basis is the next one's. A program that presolve
+  shrinks a great deal may still solve faster cold through `Model::solve`.
+- It always uses the simplex; `method` and `concurrent` are not used. Tolerances, limits, the
+  seed and the interrupt handle are, and limits count for each `resolve` on its own.
+- It takes linear programs only, and the constraints and the sense are fixed when it is made.
+
+Each `resolve` normally starts where the last one ended. When the solves are variations on
+one reference point rather than a chain, `set_basis` starts the next one from a basis of your
+choosing instead. If the simplex fails numerically on a solve, that solve is done again from
+scratch as `Model::solve` would, and the solver carries on from its result.
+
 ## Limits and the result
 
 When a limit stops the solver, the outcome is `Outcome::Stopped { limit, best }`: `limit` says which one (`Limit::Time`, `Limit::Iterations`, `Limit::Nodes`, `Limit::Interrupted`), and `best` holds the best solution found, if any. For a MIP, `best.stats().best_bound` tells you how far from optimal it might be.

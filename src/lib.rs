@@ -426,3 +426,4 @@ pub use solution::{
     Basis, BasisStatus, Branching, Interrupt, Limit, Method, NodeSelection, Options, Outcome, Progress, ProgressCallback,
     ProgressEvent, Solution, Stats, Violations,
 };
+pub use solve::Solver;

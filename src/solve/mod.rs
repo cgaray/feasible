@@ -11,6 +11,10 @@ use crate::presolve::mip as mip_presolve;
 use crate::problem::Problem;
 use crate::solution::{Basis, Error, Internal, Limit, ObjTransform, Options, Outcome, Solution, Stats};
 
+mod solver;
+
+pub use solver::Solver;
+
 impl Model {
     /// Solve the model (LP, QP, MIP, or MIQP).
     ///
@@ -46,6 +50,19 @@ impl Model {
     }
 }
 
+impl Options {
+    /// A stop requested through the interrupt handle comes out of the algorithms as a
+    /// time limit: report it as what it was.
+    pub(crate) fn surface_interrupt(&self, out: Outcome) -> Outcome {
+        match out {
+            Outcome::Stopped { limit: Limit::Time, best } if self.interrupt.as_ref().is_some_and(|i| i.is_triggered()) => {
+                Outcome::Stopped { limit: Limit::Interrupted, best }
+            }
+            other => other,
+        }
+    }
+}
+
 pub(crate) fn solve_problem(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     let out = if opts.progress.is_some() && opts.internal.started.is_none() {
         let mut o = opts.clone();
@@ -54,14 +71,7 @@ pub(crate) fn solve_problem(prob: &Problem, opts: &Options) -> Result<Outcome, E
     } else {
         solve_impl(prob, opts)?
     };
-    // a stop requested through the interrupt handle surfaces as a time
-    // limit from the algorithms
-    let out = match out {
-        Outcome::Stopped { limit: Limit::Time, best } if opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) => {
-            Outcome::Stopped { limit: Limit::Interrupted, best }
-        }
-        other => other,
-    };
+    let out = opts.surface_interrupt(out);
     #[cfg(any(test, debug_assertions))]
     if let Some(dx) = opts.internal.debug_x.as_deref() {
         verify_debug_outcome(prob, dx, opts, &out);
