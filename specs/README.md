@@ -16,7 +16,7 @@ TLA+ models of `feasible`'s concurrent and iterative-refinement protocols, check
 - **`ExactRefine.tla`** (`ExactRefine.cfg`): Models iterative LP refinement and exact `BigRational` certification (`Refiner::run` in `src/exact/mod.rs`) — `Hint::{Auto, Primal, Dual}` transitions, `known_feas_basis` preservation across Phase-I and ray subproblems, and stop limits.
   - **Safety**: `TypeOK`, `SoundnessInvariant`, `FeasBasisMonotonic`, `ConsistentFeasibility`.
   - **Liveness**: `EventuallyDecidesOrStops`.
-- **`ParallelBnBTrace.tla`** (`ParallelBnBTrace.cfg`) & **`ConcurrentLPTrace.tla`** (`ConcurrentLPTrace.cfg`): Abstracted protocol specs for `everystate conform` trace conformance checking of real multi-threaded `feasible` executions.
+- **`ParallelBnBTrace.tla`** (`ParallelBnBTrace.cfg`), **`ConcurrentLPTrace.tla`** (`ConcurrentLPTrace.cfg`), & **`ExactRefineTrace.tla`** (`ExactRefineTrace.cfg`): Abstracted protocol specs for `everystate conform` trace conformance checking of real `feasible` executions.
 
 ## Running
 
@@ -26,6 +26,8 @@ everystate -workers auto specs/ParallelBnB.tla
 everystate -workers auto specs/ConcurrentLP.tla
 everystate -workers auto specs/LazyOaBnB.tla
 everystate -workers auto specs/ExactRefine.tla
+everystate -workers auto specs/ExactRefineTrace.tla
 cargo test --release --lib mip::tla_tests::parallel_bnb_trace_conforms_to_tla_spec
 cargo test --release --lib solve::tests::concurrent_lp_trace_conforms_to_tla_spec
+cargo test --release --features exact --lib exact::tla_tests::exact_refine_trace_conforms_to_tla_spec
 ```
