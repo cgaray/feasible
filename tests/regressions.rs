@@ -782,10 +782,10 @@ fn magnified_columns_at_wide_bounds_solve_without_presolve() {
             m.set_obj(v, 1.0);
             let tag = format!("column {t}, {sense:?}");
             let out = m.solve(&Options::default().presolve(false).threads(1)).unwrap_or_else(|e| panic!("{tag}: {e}"));
-            if let Outcome::Optimal(sol) = &out {
-                let viol = m.violations(sol, true);
-                assert!(viol.bound_rel <= 1e-7 && viol.constr_rel <= 1e-7, "{tag}: violations {viol:?}");
-            }
+            // feasible and bounded by construction: anything but an optimum is wrong
+            let Outcome::Optimal(sol) = &out else { panic!("{tag}: {out:?}") };
+            let viol = m.violations(sol, true);
+            assert!(viol.bound_rel <= 1e-7 && viol.constr_rel <= 1e-7, "{tag}: violations {viol:?}");
             m.set_obj(v, 0.0);
         }
     }
