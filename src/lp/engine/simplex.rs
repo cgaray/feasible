@@ -296,7 +296,7 @@ impl<F: Factor> Engine<'_, F> {
             let wp = self.w[p];
             if self.col.sparse {
                 // update x_B on the column's pattern, and its infeasibilities
-                let tol = self.params.tol_bnd;
+                let ptol = &self.ptol;
                 // (for a dense column, rebuilding the list in the next
                 // CHUZR is cheaper than tracking it entry by entry)
                 let track = self.inf_ok && self.col.idx.len() * INF_TRACK_DENSITY < self.m;
@@ -318,7 +318,7 @@ impl<F: Factor> Engine<'_, F> {
                     let ratio = v * inv_alpha;
                     w[i] = (w[i] - 2.0 * ratio * tau[i] + ratio * ratio * wp).max(1e-4);
                     if track {
-                        let f = infeasibility(xn, lb[k], ub[k], tol);
+                        let f = infeasibility(xn, lb[k], ub[k], ptol[k]);
                         inf_sq[i] = f * f;
                         if f != 0.0 && !in_inf[i] {
                             in_inf[i] = true;
@@ -487,7 +487,6 @@ impl<F: Factor> Engine<'_, F> {
 
     fn primal_loop(&mut self) -> Result<End, Stop> {
         let tol_piv = self.params.tol_piv;
-        let tol_bnd = self.params.tol_bnd;
         let mut stalled = 0usize;
         let mut recoveries = 0usize;
         loop {
@@ -558,13 +557,14 @@ impl<F: Factor> Engine<'_, F> {
             // variable index under Bland's rule.
             let mut tmax = f64::INFINITY;
             {
-                let (col, head, x, lb, ub) = (&self.col, &self.head, &self.x, &self.lb, &self.ub);
-                let tol = if bland { 0.0 } else { tol_bnd };
+                let (col, head, x, lb, ub, ptol) = (&self.col, &self.head, &self.x, &self.lb, &self.ub, &self.ptol);
                 col.for_each(|i, a| {
                     if a.abs() <= tol_piv {
                         return;
                     }
                     let k = head[i];
+                    // the same tolerance the variable's feasibility is judged by
+                    let tol = if bland { 0.0 } else { ptol[k] };
                     let rate = -dir * a;
                     let r = if rate < 0.0 {
                         if lb[k].is_finite() { ((x[k] - lb[k] + tol) / -rate).max(0.0) } else { f64::INFINITY }

@@ -710,3 +710,83 @@ fn cancellation_big_m_safe_cuts_and_qp_certified_bound() {
         }
     }
 }
+
+/// A small network LP: balance rows over flows bounded at +-999999, sources and sinks, and
+/// one column whose coefficients span six orders of magnitude, which is what makes scaling
+/// magnify some columns several hundred times. Flux balance models of metabolic networks
+/// have this shape, and it is where issue #81 was found.
+fn wide_bounded_network_lp(seed: u64, nodes: usize, arcs: usize) -> (Model, Vec<feasible::Var>) {
+    use feasible::LinExpr;
+    let mut state = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1;
+    let mut int = |lo: i64, hi: i64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        lo + (state % (hi - lo + 1) as u64) as i64
+    };
+    let big = 999999.0;
+    let mut m = Model::new(Sense::Maximize);
+    let mut rows: Vec<LinExpr> = (0..nodes).map(|_| LinExpr::new()).collect();
+    let mut vars = Vec::new();
+    // sources and sinks: every node can drain, a few can be fed
+    for (i, row) in rows.iter_mut().enumerate() {
+        let v = m.add_var(if i % 7 == 0 { -10.0 } else { 0.0 }..=big, 0.0);
+        row.add_term(v, -1.0);
+        vars.push(v);
+    }
+    // arcs, a third of them reversible
+    for _ in 0..arcs {
+        let v = m.add_var(if int(0, 2) == 0 { -big } else { 0.0 }..=big, 0.0);
+        for t in 0..int(2, 4) {
+            let i = int(0, nodes as i64 - 1) as usize;
+            let c = [1.0, 1.0, 1.0, 2.0, 3.0, 4.0, 0.5][int(0, 6) as usize];
+            rows[i].add_term(v, if t % 2 == 0 { -c } else { c });
+        }
+        vars.push(v);
+    }
+    let drain = m.add_var(0.0..=big, 1.0);
+    for row in rows.iter_mut() {
+        if int(0, 2) == 0 {
+            row.add_term(drain, -(int(1, 6000) as f64) / 1000.0 * [1.0, 0.01, 0.0001, 50.0][int(0, 3) as usize]);
+        }
+    }
+    vars.push(drain);
+    for row in rows {
+        m.add_constr(row, 0.0);
+    }
+    (m, vars)
+}
+
+#[test]
+fn magnified_columns_at_wide_bounds_solve_without_presolve() {
+    // Issue #81. One column of the network is held at its optimum by an equality row and
+    // every other column is then maximised and minimised in turn, without presolve. Some of
+    // these solves failed with "no acceptable pivot in the dual simplex". The bound
+    // tolerance was applied to scaled values, so a column that scaling had magnified was
+    // held to a tighter tolerance than the caller's, below the rounding noise of flows
+    // sitting at their +-999999 bounds, and the dual simplex was left with an infeasibility
+    // it could neither pivot away nor prove.
+    //
+    // The tolerance itself is tested in `lp::engine`. This pins one model on which it was
+    // the cause, and is tied to the pivots taken: the equality row puts the model exactly on
+    // its optimal face, and other seeds of the same generator still fail for that reason
+    // alone.
+    let (mut m, vars) = wide_bounded_network_lp(8, 12, 30);
+    let first = m.solve(&Options::default()).unwrap().into_optimal().expect("the network LP has an optimum");
+    let held = *vars.last().unwrap();
+    m.add_constr(held, first.objective());
+    m.set_obj(held, 0.0);
+    for sense in [Sense::Maximize, Sense::Minimize] {
+        m.set_sense(sense);
+        for (t, &v) in vars.iter().enumerate() {
+            m.set_obj(v, 1.0);
+            let tag = format!("column {t}, {sense:?}");
+            let out = m.solve(&Options::default().presolve(false).threads(1)).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            if let Outcome::Optimal(sol) = &out {
+                let viol = m.violations(sol, true);
+                assert!(viol.bound_rel <= 1e-7 && viol.constr_rel <= 1e-7, "{tag}: violations {viol:?}");
+            }
+            m.set_obj(v, 0.0);
+        }
+    }
+}
