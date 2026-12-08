@@ -121,7 +121,7 @@ impl<F: Factor> Engine<'_, F> {
             let sigma = if to_upper { 1.0 } else { -1.0 };
             self.price();
             self.tick(3);
-            let (q, small_cands) = self.chuzc(delta, sigma);
+            let (q, small_cands) = self.chuzc(delta, sigma, self.ptol[leaving]);
             if q == NONE {
                 if !self.fresh {
                     self.refresh();
@@ -349,7 +349,9 @@ impl<F: Factor> Engine<'_, F> {
     /// CHUZC: bound-flipping ratio test with Harris tolerances on the pivot
     /// row in `row_val`/`row_idx`. Fills `flips`; returns the entering
     /// variable (or NONE) and whether only tiny pivots blocked the step.
-    fn chuzc(&mut self, delta: f64, sigma: f64) -> (usize, usize) {
+    /// `delta` is the bound violation of the leaving variable and `tol_leaving`
+    /// its bound tolerance.
+    fn chuzc(&mut self, delta: f64, sigma: f64, tol_leaving: f64) -> (usize, usize) {
         let tol_piv = self.params.tol_piv;
         let tol_dj = self.params.tol_dj;
         // CHUZC: bound-flipping ratio test. One pass over the row collects
@@ -464,7 +466,7 @@ impl<F: Factor> Engine<'_, F> {
             }
             // Flip the group only if the leaving variable stays clearly
             // infeasible afterwards; otherwise pivot within the group.
-            if slope - reduction > self.params.tol_bnd && reduction.is_finite() {
+            if slope - reduction > tol_leaving && reduction.is_finite() {
                 slope -= reduction;
                 for t in i..j {
                     self.flips.push(bf[t].2);
