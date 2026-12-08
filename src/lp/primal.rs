@@ -15,6 +15,7 @@ use crate::time::Instant;
 
 use super::basis::{BasisInverse, Singular};
 use super::data::LpData;
+use super::engine::farkas_proves_infeasible;
 use super::params::{LpParams, LpResult, LpStatus, nonbasic_status};
 use crate::solution::{BasisStatus as VarStatus, Error, Method};
 
@@ -24,21 +25,33 @@ pub(super) fn solve_primal(
     col_bounds: Option<(&[f64], &[f64])>,
     basis: Option<&[VarStatus]>,
     cutoff: f64,
-) -> Result<LpResult, Error> {
+) -> Result<PrimalEnd, Error> {
     let mut lp = Lp::new(data, col_bounds, basis, params);
     let status = match lp.run(cutoff) {
         Ok(s) => s,
         Err(Stop::IterationLimit) => LpStatus::IterationLimit,
         Err(Stop::TimeLimit) => LpStatus::TimeLimit,
         Err(Stop::Numerical(msg)) => return Err(Error::Numerical(msg.to_string())),
+        Err(Stop::Unproven) => return Ok(PrimalEnd::Unproven { iterations: lp.iterations }),
     };
-    Ok(lp.into_result(status))
+    Ok(PrimalEnd::Solved(lp.into_result(status)))
+}
+
+/// How the primal simplex ended.
+pub(super) enum PrimalEnd {
+    Solved(LpResult),
+    /// Phase 1 found no feasible point, but its multipliers do not prove that there is
+    /// none: the remaining violations may be rounding noise. Not a verdict.
+    Unproven {
+        iterations: u64,
+    },
 }
 
 enum Stop {
     IterationLimit,
     TimeLimit,
     Numerical(&'static str),
+    Unproven,
 }
 
 /// Internal outcome of one simplex phase.
@@ -69,6 +82,11 @@ struct Lp<'a> {
     x: Vec<f64>,
     d: Vec<f64>,
     iterations: u64,
+    /// How much scaling magnified each variable (at least 1): unscaled value = scaled
+    /// value / `mag`.
+    mag: Vec<f64>,
+    /// Row multipliers behind the last claim of infeasibility.
+    ray: Vec<f64>,
     // scratch
     alpha: Vec<f64>,
     work_m: Vec<f64>,
@@ -99,8 +117,17 @@ impl<'a> Lp<'a> {
         }
         let head: Vec<usize> = (0..m + n).filter(|&k| stat[k] == VarStatus::Basic).collect();
 
+        let mut mag = vec![1.0; m + n];
+        for i in 0..m {
+            mag[i] = data.row_scale[i].max(1.0);
+        }
+        for j in 0..n {
+            mag[m + j] = (1.0 / data.col_scale[j]).max(1.0);
+        }
         let mut lp = Lp {
             data,
+            mag,
+            ray: Vec::new(),
             params,
             m,
             n,
@@ -287,9 +314,12 @@ impl<'a> Lp<'a> {
         self.updates += 1;
     }
 
+    /// Tolerance on bound `bound` of variable `k`, relative to the bound's size. The
+    /// tolerance is the caller's in the unscaled model, so the absolute part is magnified
+    /// with a variable that scaling magnified (see `Engine::ptol`).
     #[inline]
-    fn tol_at(&self, bound: f64) -> f64 {
-        self.params.tol_bnd * (1.0 + bound.abs())
+    fn tol_at(&self, k: usize, bound: f64) -> f64 {
+        self.params.tol_bnd * (self.mag[k] + bound.abs())
     }
 
     fn check_limits(&self) -> Result<(), Stop> {
@@ -313,9 +343,9 @@ impl<'a> Lp<'a> {
         let mut s = 0.0;
         for &k in &self.head {
             let v = self.x[k];
-            if v < self.lb[k] - self.tol_at(self.lb[k]) {
+            if v < self.lb[k] - self.tol_at(k, self.lb[k]) {
                 s += self.lb[k] - v;
-            } else if v > self.ub[k] + self.tol_at(self.ub[k]) {
+            } else if v > self.ub[k] + self.tol_at(k, self.ub[k]) {
                 s += v - self.ub[k];
             }
         }
@@ -367,7 +397,17 @@ impl<'a> Lp<'a> {
                         return Ok(LpStatus::Optimal);
                     }
                 }
-                Outcome::NoFeasible => return Ok(LpStatus::Infeasible),
+                Outcome::NoFeasible => {
+                    // A phase 1 that stops short of feasibility by rounding noise is not a
+                    // proof: report infeasibility only on a certificate that holds.
+                    // The multipliers come from reduced costs within the dual tolerance, so
+                    // allow that much on the side of a bound a variable does not have.
+                    let (tol_bnd, tol_dj) = (self.params.tol_bnd, self.params.tol_dj);
+                    if farkas_proves_infeasible(self.data, &self.lb, &self.ub, &self.ray, tol_bnd, tol_dj) {
+                        return Ok(LpStatus::Infeasible);
+                    }
+                    return Err(Stop::Unproven);
+                }
                 Outcome::Unbounded => return Ok(LpStatus::Unbounded),
                 Outcome::Cutoff => return Ok(LpStatus::Cutoff),
                 Outcome::NotDualFeasible => unreachable!(),
@@ -412,10 +452,10 @@ impl<'a> Lp<'a> {
             let mut phase1 = false;
             for &k in &self.head {
                 let v = self.x[k];
-                if v < self.lb[k] - self.tol_at(self.lb[k]) {
+                if v < self.lb[k] - self.tol_at(k, self.lb[k]) {
                     cost[k] = -1.0;
                     phase1 = true;
-                } else if v > self.ub[k] + self.tol_at(self.ub[k]) {
+                } else if v > self.ub[k] + self.tol_at(k, self.ub[k]) {
                     cost[k] = 1.0;
                     phase1 = true;
                 }
@@ -447,7 +487,18 @@ impl<'a> Lp<'a> {
                     self.refactor();
                     continue;
                 }
-                return Ok(if phase1 { Outcome::NoFeasible } else { Outcome::Optimal });
+                if phase1 {
+                    // the phase 1 multipliers are the certificate
+                    for (pos, &k) in self.head.iter().enumerate() {
+                        self.cost_b[pos] = cost[k];
+                    }
+                    let mut pi = std::mem::take(&mut self.ray);
+                    pi.resize(self.m, 0.0);
+                    self.binv.btran_dense(&self.cost_b, &mut pi);
+                    self.ray = pi;
+                    return Ok(Outcome::NoFeasible);
+                }
+                return Ok(Outcome::Optimal);
             };
             self.ftran_col(q);
 
@@ -574,8 +625,8 @@ impl<'a> Lp<'a> {
             let rate = -dir * a; // d x_k / d t
             let v = self.x[k];
             let (l, u) = (self.lb[k], self.ub[k]);
-            let below = v < l - self.tol_at(l);
-            let above = v > u + self.tol_at(u);
+            let below = v < l - self.tol_at(k, l);
+            let above = v > u + self.tol_at(k, u);
             let target_upper = if rate < 0.0 {
                 // decreasing: blocks at ub if currently above it, else at lb
                 if above {
@@ -594,7 +645,7 @@ impl<'a> Lp<'a> {
             };
             let target = if target_upper { u } else { l };
             let dist = ((target - v) / rate).max(0.0);
-            let relaxed = ((target - v) / rate + self.tol_at(target) / rate.abs()).max(0.0);
+            let relaxed = ((target - v) / rate + self.tol_at(k, target) / rate.abs()).max(0.0);
             tmax = tmax.min(relaxed);
             cands.push((pos, dist, rate.abs(), target_upper));
         }
@@ -691,9 +742,9 @@ impl<'a> Lp<'a> {
                 let k = self.head[pos];
                 let v = self.x[k];
                 let (l, u) = (self.lb[k], self.ub[k]);
-                let (viol, to_upper) = if v < l - self.tol_at(l) {
+                let (viol, to_upper) = if v < l - self.tol_at(k, l) {
                     (l - v, false)
-                } else if v > u + self.tol_at(u) {
+                } else if v > u + self.tol_at(k, u) {
                     (v - u, true)
                 } else {
                     continue;
@@ -758,6 +809,8 @@ impl<'a> Lp<'a> {
                     self.refactor();
                     continue;
                 }
+                self.ray.clear();
+                self.ray.extend_from_slice(&rho);
                 return Ok(Outcome::NoFeasible);
             }
 

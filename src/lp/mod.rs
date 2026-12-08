@@ -46,7 +46,23 @@ pub(crate) fn solve_lp(
         };
     }
     if params.method == Method::Primal {
-        return primal::solve_primal(data, params, col_bounds, basis, cutoff);
+        let spent = match primal::solve_primal(data, params, col_bounds, basis, cutoff)? {
+            primal::PrimalEnd::Solved(res) => return Ok(res),
+            primal::PrimalEnd::Unproven { iterations } => iterations,
+        };
+        // The primal simplex found no feasible point and could not prove that there is
+        // none. The dual simplex can tell the two apart, so it is given the model.
+        let dual = LpParams { method: Method::Auto, ..params.clone() };
+        return match solve_lp(data, &dual, col_bounds, basis, cutoff) {
+            Ok(mut res) => {
+                res.iterations += spent;
+                Ok(res)
+            }
+            Err(Error::Numerical(msg)) => {
+                Err(Error::Numerical(format!("infeasibility could not be proven by the primal simplex, and then: {msg}")))
+            }
+            Err(e) => Err(e),
+        };
     }
     if col_bounds.is_none()
         && basis.is_none()
