@@ -846,3 +846,128 @@ fn exact_decimal_refuses_what_it_cannot_represent() {
     // the binary reading has no such limit
     assert!(m.solve_exact(&opts()).unwrap().into_optimal().is_some());
 }
+
+/// The kind of an outcome and, for an optimum, its exact objective.
+fn verdict(out: &ExactOutcome) -> (&'static str, Option<BigRational>) {
+    match out {
+        ExactOutcome::Optimal(s) => ("optimal", Some(s.objective().clone())),
+        ExactOutcome::Infeasible(_) => ("infeasible", None),
+        ExactOutcome::Unbounded(_) => ("unbounded", None),
+        ExactOutcome::Stopped(_) => ("stopped", None),
+    }
+}
+
+#[test]
+fn warm_start_from_the_optimal_basis_runs_no_simplex() {
+    // Issue #92: the basis given in `Options::warm_start` used to be dropped. It is now
+    // checked exactly before anything else, and an optimal one is the answer as it stands.
+    let mut optimal = 0;
+    for seed in 1..=60u64 {
+        let m = random_lp(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        let ExactOutcome::Optimal(cold) = solve_checked(&m) else { continue };
+        optimal += 1;
+        let ExactOutcome::Optimal(warm) = solve_checked_with(&m, &opts().warm_start(cold.basis().clone())) else {
+            panic!("seed {seed}: not optimal from its own optimal basis")
+        };
+        assert_eq!(warm.objective(), cold.objective(), "seed {seed}");
+        assert_eq!(warm.stats().float_solves, 0, "seed {seed}: no floating-point solve");
+        assert_eq!(warm.stats().simplex_iterations, 0, "seed {seed}");
+        assert_eq!(warm.stats().refinement_rounds, 1, "seed {seed}: one exact check of the basis");
+    }
+    assert!(optimal > 20, "{optimal}");
+}
+
+#[test]
+fn warm_start_from_a_changed_models_basis_gives_the_same_answer() {
+    // The repeated-solve workload: the basis of one model, given to the model after a few
+    // bounds and objective coefficients have moved. Whatever that does to the basis (still
+    // optimal, primal or dual infeasible, or the model now infeasible or unbounded), the
+    // answer must be the one a solve without it gives.
+    let mut kinds = std::collections::BTreeMap::new();
+    let mut cheaper = 0;
+    for seed in 1..=150u64 {
+        let m = random_lp(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        let ExactOutcome::Optimal(first) = solve_checked(&m) else { continue };
+        let mut r = Rng(seed ^ 0xABCDEF);
+        let mut changed = m.clone();
+        for v in m.vars() {
+            match r.below(5) {
+                0 => changed.set_obj(v, m.obj(v) + r.coef()),
+                1 => {
+                    let (l, u) = m.bounds(v);
+                    changed.set_bounds(v, (l - 1.0, u));
+                }
+                2 => {
+                    let (l, u) = m.bounds(v);
+                    if l.is_finite() {
+                        changed.set_bounds(v, (l, l.max(u - 2.0)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let cold = solve_checked(&changed);
+        let warm = solve_checked_with(&changed, &opts().warm_start(first.basis().clone()));
+        assert_eq!(verdict(&warm), verdict(&cold), "seed {seed}");
+        *kinds.entry(verdict(&cold).0).or_insert(0) += 1;
+        if let (ExactOutcome::Optimal(w), ExactOutcome::Optimal(c)) = (&warm, &cold) {
+            cheaper += usize::from(w.stats().float_solves < c.stats().float_solves);
+        }
+    }
+    assert!(kinds.get("optimal").is_some_and(|&n| n > 20), "{kinds:?}");
+    assert!(kinds.len() >= 2, "more than one kind of outcome: {kinds:?}");
+    assert!(cheaper > 0, "a warm start saves floating-point solves somewhere");
+}
+
+#[test]
+fn a_poor_warm_start_basis_does_not_change_the_answer() {
+    // the all-slack basis is a valid basis of any model, and nowhere near most optima
+    for seed in 1..=80u64 {
+        let m = random_lp(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        let slack = feasible::Basis::new(
+            vec![feasible::BasisStatus::Basic; m.num_constrs()],
+            vec![feasible::BasisStatus::AtLower; m.num_vars()],
+        );
+        let cold = solve_checked(&m);
+        let warm = solve_checked_with(&m, &opts().warm_start(slack));
+        assert_eq!(verdict(&warm), verdict(&cold), "seed {seed}");
+    }
+    // a basis of the wrong size is ignored, as in a floating-point solve
+    let m = random_lp(77);
+    let wrong = feasible::Basis::new(vec![feasible::BasisStatus::Basic; 1], vec![]);
+    assert_eq!(verdict(&solve_checked_with(&m, &opts().warm_start(wrong))), verdict(&solve_checked(&m)));
+}
+
+#[test]
+fn simplex_iterations_count_every_float_solve() {
+    // the first floating-point solve used to be left out of the count
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0.., 30.0);
+    let y = m.add_var(0.0.., 20.0);
+    m.add_constr(x + y, ..=100.0);
+    m.add_constr(10.0 * x + 4.0 * y, ..=600.0);
+    let sol = optimum_with(&m, &opts().presolve(false));
+    assert_eq!(sol.stats().float_solves, 1);
+    assert!(sol.stats().simplex_iterations > 0);
+}
+
+#[test]
+fn warm_start_and_decimal_reading_go_together() {
+    // the decimal reading rescales rows and columns by positive factors, which leaves a
+    // basis what it was
+    let m = random_decimal_lp(0x9E3779B97F4A7C15 | 1);
+    let o = opts().exact_decimal(true);
+    let ExactOutcome::Optimal(cold) = m.solve_exact(&o).unwrap() else { panic!("not optimal") };
+    let ExactOutcome::Optimal(warm) = m.solve_exact(&o.warm_start(cold.basis().clone())).unwrap() else {
+        panic!("not optimal from its own basis")
+    };
+    assert_eq!(warm.objective(), cold.objective());
+    assert_eq!(warm.stats().float_solves, 0);
+}
+
+fn optimum_with(m: &Model, o: &Options) -> ExactSolution {
+    match solve_checked_with(m, o) {
+        ExactOutcome::Optimal(s) => s,
+        other => panic!("expected optimal, got {other:?}"),
+    }
+}
