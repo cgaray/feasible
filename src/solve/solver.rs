@@ -83,11 +83,15 @@ impl Model {
     /// # Errors
     ///
     /// [`Error::Unsupported`] if the model has integer variables, a quadratic objective,
-    /// or quadratic, indicator or SOS constraints.
+    /// or quadratic, indicator or SOS constraints. [`Error::InvalidModel`] if
+    /// [`Options::warm_start`] holds a basis that does not have the model's dimensions.
     pub fn solver(&self, opts: &Options) -> Result<Solver, Error> {
         let prob = &self.prob;
         if prob.has_integers() || prob.has_quadratic() || prob.has_extensions() {
             return Err(Error::Unsupported("a Solver takes linear programs only".into()));
+        }
+        if let Some(basis) = &opts.warm_start {
+            basis.check_dimensions(prob.num_constrs(), prob.num_vars())?;
         }
         let data = Arc::new(LpData::from_model_scaled(prob));
         let (m, n) = (data.m, data.n);
@@ -144,13 +148,9 @@ impl Solver {
     /// [`Error::InvalidModel`] if the basis is not one of this model: its sizes differ
     /// from the numbers of constraints and variables.
     pub fn set_basis(&mut self, basis: &Basis) -> Result<(), Error> {
-        match basis.to_internal(self.data.m, self.data.n) {
-            Some(b) => {
-                self.start_basis = Some(b);
-                Ok(())
-            }
-            None => Err(Error::InvalidModel("the basis does not have the dimensions of the model".into())),
-        }
+        basis.check_dimensions(self.data.m, self.data.n)?;
+        self.start_basis = basis.to_internal(self.data.m, self.data.n);
+        Ok(())
     }
 
     /// The objective coefficient of `v` as it now stands.

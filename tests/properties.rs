@@ -1538,16 +1538,21 @@ fn prop_corrupted_warm_starts_and_isomorphic_negation() {
                 }
             }
 
-            // 3. Corrupted / adversarial warm-starts must never panic and must match cold start.
+            // 3. Corrupted / adversarial warm-starts must never panic. One of the model's
+            // dimensions must match a cold start; one of any other size is refused.
             if !is_qp && !is_mip {
                 for bad_basis in [
                     Basis::new(vec![BasisStatus::AtLower; m.num_constrs()], vec![BasisStatus::Basic; m.num_vars()]),
                     Basis::new(vec![BasisStatus::Free; m.num_constrs()], vec![BasisStatus::AtUpper; m.num_vars()]),
-                    Basis::new(vec![BasisStatus::Basic; 1], Vec::new()),
                 ] {
                     let warm =
                         m.solve(&base_opts.clone().warm_start(bad_basis)).map_err(|e| format!("corrupted basis solve: {e}"))?;
                     assert_outcomes_match("corrupted LP warm_start", &orig, &warm, 1e-4)?;
+                }
+                let wrong_size = Basis::new(vec![BasisStatus::Basic; m.num_constrs() + 1], Vec::new());
+                match m.solve(&base_opts.clone().warm_start(wrong_size)) {
+                    Err(feasible::Error::InvalidModel(_)) => {}
+                    other => return Err(format!("a basis of the wrong size was not refused: {other:?}")),
                 }
             } else if is_mip {
                 for bad_start in

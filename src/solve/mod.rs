@@ -18,9 +18,14 @@ pub use solver::Solver;
 impl Model {
     /// Solve the model (LP, QP, MIP, or MIQP).
     ///
-    /// Returns `Err` only on unrecoverable numerical failure; infeasibility,
-    /// unboundedness and limits are reported through [`Outcome`].
+    /// Returns `Err` on unrecoverable numerical failure, and for a
+    /// [`warm_start`](Options::warm_start) basis that does not have the dimensions of
+    /// the model; infeasibility, unboundedness and limits are reported through
+    /// [`Outcome`].
     pub fn solve(&self, opts: &Options) -> Result<Outcome, Error> {
+        if let Some(basis) = &opts.warm_start {
+            basis.check_dimensions(self.num_constrs(), self.num_vars())?;
+        }
         #[cfg(any(test, debug_assertions))]
         if opts.internal.debug_x.is_none()
             && let Some(path) = std::env::var_os("FEASIBLE_DEBUG_SOLUTION")

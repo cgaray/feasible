@@ -61,6 +61,8 @@ All methods end with an optimal basis, so duals, reduced costs and warm starts w
 
 After a solve, `sol.basis()` describes the optimal vertex. Passing it back in `Options::warm_start` lets the next solve start there, so a small change (a bound, a right-hand side, an objective coefficient) usually takes a handful of pivots instead of a full solve:
 
+The basis has to fit the model it is given to: one status for each constraint and each variable. A solve given a basis of any other size returns `Error::InvalidModel` instead of quietly starting cold, since a basis that has stopped fitting (a row added after it was taken, a model read back from a file in another order) would otherwise show only as slower solves.
+
 ```rust,noplayground
 {{#include ../../../examples/sensitivity.rs:warm}}
 ```
