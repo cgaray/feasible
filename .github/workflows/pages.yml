@@ -1,21 +1,28 @@
-name: Playground (GitHub Pages)
+name: Playground & Verification Report (GitHub Pages)
 
-# Builds the pure-Rust `feasible-wasm` module (LP, QP, MIP, MIQP, IIS, exact
-# rational LP, VIPR proofs, gzip) and deploys the static browser playground to
-# GitHub Pages at https://cgaray.github.io/feasible/.
+# Builds the pure-Rust `feasible-wasm` playground AND generates the
+# reproducible Verification & Benchmark Report (`report.html` + `report.json`),
+# deploying both to GitHub Pages at https://cgaray.github.io/feasible/.
 on:
   push:
     branches: [main]
     paths:
       - "playground/**"
+      - "scripts/generate_report.py"
+      - "specs/**"
       - "src/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/pages.yml"
+  workflow_run:
+    workflows: ["CI", "Benchmarks", "Kani"]
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
   pages: write
   id-token: write
 
@@ -28,6 +35,7 @@ env:
 
 jobs:
   build:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -36,8 +44,10 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "playground/wasm -> target"
-          shared-key: "wasm-playground"
+          workspaces: |
+            . -> target
+            playground/wasm -> target
+          shared-key: "pages-wasm-and-report"
       - name: Build feasible_wasm.wasm
         run: cargo build --manifest-path playground/wasm/Cargo.toml --release --target wasm32-unknown-unknown
       - name: Smoke test WASM module in Node
@@ -76,11 +86,97 @@ jobs:
             console.log('WASM smoke test OK:', r.objective_exact, 'VIPR derivations:', verRes.derivations);
           })();
           JS
-      - name: Assemble site
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/everystate
+          key: everystate-${{ runner.os }}-v1
+      - name: Run TLA+ model checking (everystate)
+        run: |
+          command -v everystate >/dev/null || cargo install everystate --locked
+          mkdir -p report-inputs/tla
+          for spec in ParallelBnB ConcurrentLP LazyOaBnB ExactRefine ExactRefineTrace; do
+            everystate -workers auto "specs/${spec}.tla" | tee "report-inputs/tla/${spec}.log"
+          done
+
+      - name: Run release test suite (exact + TLA+ trace conformance)
+        run: |
+          mkdir -p report-inputs
+          cargo test --release --features exact | tee report-inputs/tests.log
+
+      - name: Verify VIPR 1.0 certificates with upstream viprchk
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libgmp-dev g++ cmake >/dev/null
+          cargo build --release --features exact --bin feasible
+          git clone --depth 1 https://github.com/ambros-gleixner/VIPR /tmp/vipr
+          cmake -S /tmp/vipr -B /tmp/vipr/build >/dev/null
+          cmake --build /tmp/vipr/build --target viprchk -j >/dev/null
+          mkdir -p /tmp/vipr-cases report-inputs
+          cat <<'LP' > /tmp/vipr-cases/knapsack_opt.lp
+          Maximize
+           obj: 5 x + 4 y + 3 z
+          Subject To
+           c1: 2 x + 3 y + 2 z <= 5
+           c2: x + y + z <= 2
+          Binaries
+           x y z
+          End
+          LP
+          cat <<'LP' > /tmp/vipr-cases/infeasible_mip.lp
+          Minimize
+           obj: x + y
+          Subject To
+           c1: 2 x + 2 y = 3
+          Binaries
+           x y
+          End
+          LP
+          : > report-inputs/viprchk.log
+          for lp in /tmp/vipr-cases/*.lp; do
+            name=$(basename "$lp" .lp)
+            cert="/tmp/vipr-cases/${name}.vipr"
+            ./target/release/feasible solve --certificate "$cert" "$lp"
+            if out=$(/tmp/vipr/build/viprchk "$cert" 2>&1); then
+              echo "PASS ${name} $(echo "$out" | tr '\n' ' ' | sed 's/  */ /g')" >> report-inputs/viprchk.log
+            else
+              echo "FAIL ${name} $(echo "$out" | tr '\n' ' ' | sed 's/  */ /g')" >> report-inputs/viprchk.log
+              exit 1
+            fi
+          done
+          cat report-inputs/viprchk.log
+
+      - name: Download latest Benchmarks & Kani artifacts (if available)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p report-inputs/bench report-inputs/kani
+          bench_run=$(gh run list --workflow bench.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)
+          if [ -n "$bench_run" ]; then
+            gh run download "$bench_run" --dir report-inputs/bench || true
+          fi
+          kani_run=$(gh run list --workflow kani.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)
+          if [ -n "$kani_run" ]; then
+            gh run download "$kani_run" --dir report-inputs/kani || true
+          fi
+
+      - name: Assemble site & generate Verification Report
         run: |
           mkdir -p playground/dist
           cp playground/site/* playground/dist/
           cp playground/wasm/target/wasm32-unknown-unknown/release/feasible_wasm.wasm playground/dist/
+          extra_args=()
+          if [ -f report-inputs/kani/kani-results/kani.log ]; then
+            extra_args+=(--kani-log report-inputs/kani/kani-results/kani.log)
+          fi
+          while IFS= read -r csv; do
+            extra_args+=(--bench-csv "$csv")
+          done < <(find report-inputs/bench -name '*.csv' -type f | sort)
+          python3 -I scripts/generate_report.py \
+            --out-dir playground/dist \
+            --tla-dir report-inputs/tla \
+            --test-log report-inputs/tests.log \
+            --viprchk-log report-inputs/viprchk.log \
+            "${extra_args[@]}"
           ls -lh playground/dist/
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

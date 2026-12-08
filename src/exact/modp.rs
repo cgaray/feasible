@@ -318,3 +318,100 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// For the 31-bit prime `P = 2^31 - 1` used by Dixon lifting, `mul_mod`
+    /// never overflows `u64`, returns a canonical residue `< P`, and obeys
+    /// identity/zero laws.
+    #[kani::proof]
+    fn mul_mod_no_overflow_and_canonical() {
+        const P: u64 = 2147483647;
+        let a: u64 = kani::any();
+        let b: u64 = kani::any();
+        kani::assume(a < P && b < P);
+        let r = mul_mod(a, b, P);
+        assert!(r < P);
+        assert_eq!(mul_mod(a, 1, P), a);
+        assert_eq!(mul_mod(a, 0, P), 0);
+    }
+
+    /// For every non-zero residue `a in Z/31Z`, `inv_mod(a, 31)` is its
+    /// exact multiplicative inverse and an involution.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn inv_mod_is_multiplicative_inverse() {
+        const P: u64 = 31;
+        let a: u64 = kani::any();
+        kani::assume(a >= 1 && a < P);
+        let inv = inv_mod(a, P);
+        assert!(inv >= 1 && inv < P);
+        assert_eq!(mul_mod(a, inv, P), 1);
+        assert_eq!(inv_mod(inv, P), a);
+    }
+
+    /// For any valid `2x2` LU factorization over `Z/7Z` (arbitrary pivot
+    /// permutation, non-zero diagonal pivots, and off-diagonal L/U multipliers)
+    /// and any RHS `b`, `solve` satisfies `K x = b (mod P)` and `solve_t`
+    /// satisfies `K^T y = b (mod P)`.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn lu_solve_and_solve_t_2x2_exact() {
+        const P: u64 = 7;
+        let swap_r: bool = kani::any();
+        let swap_c: bool = kani::any();
+        let (r0, r1) = if swap_r { (1usize, 0usize) } else { (0usize, 1usize) };
+        let (c0, c1) = if swap_c { (1usize, 0usize) } else { (0usize, 1usize) };
+
+        let u00: u64 = kani::any();
+        let u01: u64 = kani::any();
+        let l10: u64 = kani::any();
+        let u11: u64 = kani::any();
+        let b0: u64 = kani::any();
+        let b1: u64 = kani::any();
+        kani::assume(u00 >= 1 && u00 < P);
+        kani::assume(u11 >= 1 && u11 < P);
+        kani::assume(u01 < P && l10 < P);
+        kani::assume(b0 < P && b1 < P);
+
+        // Exact inverses mod 7 (inv_mod itself is verified separately above).
+        const INV7: [u64; 7] = [0, 1, 4, 5, 2, 3, 6];
+        let inv0 = INV7[u00 as usize];
+        let inv1 = INV7[u11 as usize];
+
+        // Build `LuModP` directly matching the factor layout:
+        // K[r0, c0] = u00, K[r0, c1] = u01,
+        // K[r1, c0] = l10 * u00, K[r1, c1] = l10 * u01 + u11  (mod P).
+        let lu = LuModP {
+            p: P,
+            k: 2,
+            piv_row: vec![r0, r1],
+            piv_col: vec![c0, c1],
+            piv_inv: vec![inv0, inv1],
+            l_start: vec![0, 1, 1],
+            l_row: vec![r1 as u32],
+            l_val: vec![l10],
+            u_start: vec![0, 1, 1],
+            u_col: vec![c1 as u32],
+            u_val: vec![u01],
+        };
+
+        let mut k_mat = [[0u64; 2]; 2];
+        k_mat[r0][c0] = u00;
+        k_mat[r0][c1] = u01;
+        k_mat[r1][c0] = mul_mod(l10, u00, P);
+        k_mat[r1][c1] = (mul_mod(l10, u01, P) + u11) % P;
+
+        let mut rhs = [b0, b1];
+        let x = lu.solve(&mut rhs);
+        assert_eq!((mul_mod(k_mat[0][0], x[0], P) + mul_mod(k_mat[0][1], x[1], P)) % P, b0);
+        assert_eq!((mul_mod(k_mat[1][0], x[0], P) + mul_mod(k_mat[1][1], x[1], P)) % P, b1);
+
+        let mut rhs_t = [b0, b1];
+        let y = lu.solve_t(&mut rhs_t);
+        assert_eq!((mul_mod(k_mat[0][0], y[0], P) + mul_mod(k_mat[1][0], y[1], P)) % P, b0);
+        assert_eq!((mul_mod(k_mat[0][1], y[0], P) + mul_mod(k_mat[1][1], y[1], P)) % P, b1);
+    }
+}

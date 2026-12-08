@@ -71,6 +71,7 @@ jobs:
           everystate -workers auto specs/ConcurrentLP.tla
           everystate -workers auto specs/LazyOaBnB.tla
           everystate -workers auto specs/ExactRefine.tla
+          everystate -workers auto specs/ExactRefineTrace.tla
       - run: cargo test --release --features exact
       - run: python3 -I integrations/cvxpy/test_feasible_cvxpy.py
 

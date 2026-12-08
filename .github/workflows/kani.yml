@@ -1,0 +1,42 @@
+name: Kani
+
+# Bounded model checking of pure-Rust kernels (finite-field arithmetic, sparse
+# LU solve/transpose, CSC-to-CSR transpose) using Kani + CBMC.
+on:
+  # manual only (free-tier minutes)
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+          key: kani-${{ runner.os }}-v1
+      - name: Install & setup Kani
+        run: |
+          command -v cargo-kani >/dev/null || cargo install --locked kani-verifier
+          cargo kani setup
+      - name: Run Kani proof harnesses
+        run: |
+          mkdir -p kani-results
+          cargo kani --features exact --lib --output-format terse | tee kani-results/kani.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kani-results
+          path: kani-results/kani.log

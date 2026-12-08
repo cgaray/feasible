@@ -351,3 +351,72 @@ impl LpData {
         (duals, rc)
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// For any `2x2` CSC matrix with 2 non-zeros in arbitrary `(row, col)`
+    /// positions (covering empty rows, empty columns, and shared rows/columns),
+    /// `build_rows` produces a valid CSR transpose: `row_start` is monotone,
+    /// `row_start[m] == nnz`, and every `(i, j, v)` entry matches between CSC
+    /// and CSR.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn build_rows_matches_csc_transpose() {
+        const M: usize = 2;
+        const N: usize = 2;
+        const NNZ: usize = 2;
+
+        let col1_start: usize = kani::any();
+        let r0: usize = kani::any();
+        let r1: usize = kani::any();
+        kani::assume(col1_start <= NNZ && r0 < M && r1 < M);
+        // Distinct rows within the same column (valid CSC invariant).
+        kani::assume((col1_start == 1) || (r0 != r1));
+
+        let mut data = LpData {
+            m: M,
+            n: N,
+            col_start: vec![0, col1_start, NNZ],
+            row_idx: vec![r0, r1],
+            vals: vec![1.0, 2.0],
+            lb: Vec::new(),
+            ub: Vec::new(),
+            c: Vec::new(),
+            sign: 1.0,
+            row_scale: Vec::new(),
+            col_scale: Vec::new(),
+            row_start: Vec::new(),
+            col_idx: Vec::new(),
+            row_vals: Vec::new(),
+        };
+
+        data.build_rows();
+
+        assert_eq!(data.row_start.len(), M + 1);
+        assert_eq!(data.row_start[0], 0);
+        assert_eq!(data.row_start[M], NNZ);
+        assert_eq!(data.col_idx.len(), NNZ);
+        assert_eq!(data.row_vals.len(), NNZ);
+
+        let j0 = if col1_start == 0 { 1 } else { 0 };
+        let j1 = if col1_start <= 1 { 1 } else { 0 };
+
+        let check = |i: usize, j: usize, v: f64| {
+            let s = data.row_start[i];
+            let e = data.row_start[i + 1];
+            assert!(s <= e && e <= NNZ);
+            let mut found = false;
+            for q in s..e {
+                if data.col_idx[q] == j {
+                    assert_eq!(data.row_vals[q].to_bits(), v.to_bits());
+                    found = true;
+                }
+            }
+            assert!(found);
+        };
+        check(r0, j0, 1.0);
+        check(r1, j1, 2.0);
+    }
+}

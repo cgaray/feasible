@@ -442,6 +442,11 @@ pub(crate) fn solve_exact_problem(prob: &Problem, opts: &Options) -> Result<Exac
     solve_exact_lp(prob, opts)
 }
 
+#[cfg(test)]
+thread_local! {
+    static EXACT_REFINE_TLA_TRACE: std::cell::RefCell<Option<Vec<Vec<String>>>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn solve_exact_lp(prob: &Problem, opts: &Options) -> Result<ExactOutcome, Error> {
     let start = Instant::now();
     let mut model = prob.clone();
@@ -457,22 +462,68 @@ pub(super) fn solve_exact_lp(prob: &Problem, opts: &Options) -> Result<ExactOutc
         &Options { warm_start: None, objective_cutoff: None, relax_integrality: true, ..opts.clone() },
     );
     ctx.stats.float_solves += 1;
+    #[cfg(test)]
+    let mut trace_lines: Option<Vec<String>> = EXACT_REFINE_TLA_TRACE.with(|t| t.borrow().is_some()).then(Vec::new);
+    #[cfg(test)]
+    let mut ever_had_feas = false;
+    #[cfg(test)]
+    let push_trace = |lines: &mut Option<Vec<String>>,
+                      action: &str,
+                      attempt: usize,
+                      hint_name: &str,
+                      known_feas: bool,
+                      ever_feas: bool,
+                      verified: &str,
+                      status: &str| {
+        if let Some(ls) = lines.as_mut() {
+            ls.push(format!(
+                "{{\"action\":\"{action}\",\"state\":{{\"attempt\":{attempt},\"hint\":\"{hint_name}\",\"known_feas_basis\":{known_feas},\"ever_had_feas\":{ever_feas},\"verified\":\"{verified}\",\"status\":\"{status}\"}}}}"
+            ));
+        }
+    };
+    #[cfg(test)]
+    let flush_trace = |lines: Option<Vec<String>>| {
+        if let Some(ls) = lines {
+            EXACT_REFINE_TLA_TRACE.with(|t| t.borrow_mut().as_mut().unwrap().push(ls));
+        }
+    };
     let mut hint = match first {
         Ok(Outcome::Optimal(sol)) => {
             Hint::Optimal(sol.basis.as_ref().and_then(|b| b.to_internal(model.num_constrs(), model.num_vars())))
         }
         Ok(Outcome::Infeasible) => Hint::Infeasible,
         Ok(Outcome::Unbounded) => Hint::Unbounded(None),
-        Ok(Outcome::Stopped { limit, .. }) => return Ok(ExactOutcome::Stopped(map_limit(limit))),
+        Ok(Outcome::Stopped { limit, .. }) => {
+            #[cfg(test)]
+            flush_trace(trace_lines);
+            return Ok(ExactOutcome::Stopped(map_limit(limit)));
+        }
         Err(_) => Hint::Optimal(None),
     };
     let m = model.num_constrs();
     let sign = if model.sense == Sense::Maximize { -1.0 } else { 1.0 };
     let mut known_feas_basis: Option<Vec<St>> = None;
     for _attempt in 0..5 {
+        #[cfg(test)]
+        let step_num = _attempt + 1;
         hint = match hint {
             Hint::Optimal(basis) => match ctx.refine(&model, basis.or_else(|| known_feas_basis.clone()), false)? {
                 (ex, CoreOutcome::Optimal(stat, pt)) => {
+                    #[cfg(test)]
+                    {
+                        ever_had_feas = true;
+                        push_trace(
+                            &mut trace_lines,
+                            "StepOptimal",
+                            step_num,
+                            "Optimal",
+                            true,
+                            ever_had_feas,
+                            "Optimal",
+                            "Optimal",
+                        );
+                        flush_trace(trace_lines);
+                    }
                     let obj = Ctx::objective(&ex, &pt);
                     let obj = ratio(&obj, &pt.xden);
                     let objective = if sign < 0.0 { -obj } else { obj } + Dy::from_f64(model.obj_offset).to_ratio();
@@ -489,12 +540,68 @@ pub(super) fn solve_exact_lp(prob: &Problem, opts: &Options) -> Result<ExactOutc
                         stats: ctx.stats,
                     }));
                 }
-                (_, CoreOutcome::Infeasible) => Hint::Infeasible,
-                (_, CoreOutcome::Unbounded(b)) => Hint::Unbounded(b.or_else(|| known_feas_basis.clone())),
-                (_, CoreOutcome::Stopped(l)) => return Ok(ExactOutcome::Stopped(map_limit(l))),
+                (_, CoreOutcome::Infeasible) => {
+                    #[cfg(test)]
+                    push_trace(
+                        &mut trace_lines,
+                        "StepOptimal",
+                        step_num,
+                        "Infeasible",
+                        known_feas_basis.is_some(),
+                        ever_had_feas,
+                        "None",
+                        "Running",
+                    );
+                    Hint::Infeasible
+                }
+                (_, CoreOutcome::Unbounded(b)) => {
+                    #[cfg(test)]
+                    push_trace(
+                        &mut trace_lines,
+                        "StepOptimal",
+                        step_num,
+                        "Unbounded",
+                        known_feas_basis.is_some(),
+                        ever_had_feas,
+                        "None",
+                        "Running",
+                    );
+                    Hint::Unbounded(b.or_else(|| known_feas_basis.clone()))
+                }
+                (_, CoreOutcome::Stopped(l)) => {
+                    #[cfg(test)]
+                    {
+                        push_trace(
+                            &mut trace_lines,
+                            "StepOptimal",
+                            step_num,
+                            "Optimal",
+                            known_feas_basis.is_some(),
+                            ever_had_feas,
+                            "None",
+                            "Stopped",
+                        );
+                        flush_trace(trace_lines);
+                    }
+                    return Ok(ExactOutcome::Stopped(map_limit(l)));
+                }
             },
             Hint::Infeasible => match ctx.prove_infeasible(&model)? {
                 Ok(y) => {
+                    #[cfg(test)]
+                    {
+                        push_trace(
+                            &mut trace_lines,
+                            "StepInfeasible",
+                            step_num,
+                            "Infeasible",
+                            known_feas_basis.is_some(),
+                            ever_had_feas,
+                            "Infeasible",
+                            "Infeasible",
+                        );
+                        flush_trace(trace_lines);
+                    }
                     ctx.stats.solve_time = start.elapsed();
                     let one = BigInt::from(1);
                     return Ok(ExactOutcome::Infeasible(InfeasibilityCertificate {
@@ -502,31 +609,191 @@ pub(super) fn solve_exact_lp(prob: &Problem, opts: &Options) -> Result<ExactOutc
                         stats: ctx.stats,
                     }));
                 }
-                Err(Hint::Stopped(l)) => return Ok(ExactOutcome::Stopped(map_limit(l))),
+                Err(Hint::Stopped(l)) => {
+                    #[cfg(test)]
+                    {
+                        push_trace(
+                            &mut trace_lines,
+                            "StepInfeasible",
+                            step_num,
+                            "Infeasible",
+                            known_feas_basis.is_some(),
+                            ever_had_feas,
+                            "None",
+                            "Stopped",
+                        );
+                        flush_trace(trace_lines);
+                    }
+                    return Ok(ExactOutcome::Stopped(map_limit(l)));
+                }
                 Err(Hint::Optimal(b)) => {
                     if b.is_some() {
                         known_feas_basis.clone_from(&b);
+                        #[cfg(test)]
+                        {
+                            ever_had_feas = true;
+                        }
                     }
+                    #[cfg(test)]
+                    push_trace(
+                        &mut trace_lines,
+                        "StepInfeasible",
+                        step_num,
+                        "Optimal",
+                        known_feas_basis.is_some(),
+                        ever_had_feas,
+                        "None",
+                        "Running",
+                    );
                     Hint::Optimal(b)
                 }
                 Err(h) => h,
             },
             Hint::Unbounded(feas_b) => match ctx.prove_unbounded(&model, feas_b.or_else(|| known_feas_basis.clone()))? {
                 Ok((point, ray)) => {
+                    #[cfg(test)]
+                    {
+                        ever_had_feas = true;
+                        push_trace(
+                            &mut trace_lines,
+                            "StepUnbounded",
+                            step_num,
+                            "Unbounded",
+                            true,
+                            ever_had_feas,
+                            "Unbounded",
+                            "Unbounded",
+                        );
+                        flush_trace(trace_lines);
+                    }
                     ctx.stats.solve_time = start.elapsed();
                     return Ok(ExactOutcome::Unbounded(UnboundedCertificate { point, ray, stats: ctx.stats }));
                 }
-                Err(Hint::Stopped(l)) => return Ok(ExactOutcome::Stopped(map_limit(l))),
+                Err(Hint::Stopped(l)) => {
+                    #[cfg(test)]
+                    {
+                        push_trace(
+                            &mut trace_lines,
+                            "StepUnbounded",
+                            step_num,
+                            "Unbounded",
+                            known_feas_basis.is_some(),
+                            ever_had_feas,
+                            "None",
+                            "Stopped",
+                        );
+                        flush_trace(trace_lines);
+                    }
+                    return Ok(ExactOutcome::Stopped(map_limit(l)));
+                }
                 Err(Hint::Optimal(b)) => {
                     if b.is_some() {
                         known_feas_basis.clone_from(&b);
+                        #[cfg(test)]
+                        {
+                            ever_had_feas = true;
+                        }
                     }
+                    #[cfg(test)]
+                    push_trace(
+                        &mut trace_lines,
+                        "StepUnbounded",
+                        step_num,
+                        "Optimal",
+                        known_feas_basis.is_some(),
+                        ever_had_feas,
+                        "None",
+                        "Running",
+                    );
                     Hint::Optimal(b)
+                }
+                Err(Hint::Infeasible) => {
+                    #[cfg(test)]
+                    push_trace(
+                        &mut trace_lines,
+                        "StepUnbounded",
+                        step_num,
+                        "Infeasible",
+                        known_feas_basis.is_some(),
+                        ever_had_feas,
+                        "None",
+                        "Running",
+                    );
+                    Hint::Infeasible
                 }
                 Err(h) => h,
             },
-            Hint::Stopped(l) => return Ok(ExactOutcome::Stopped(map_limit(l))),
+            Hint::Stopped(l) => {
+                #[cfg(test)]
+                flush_trace(trace_lines);
+                return Ok(ExactOutcome::Stopped(map_limit(l)));
+            }
         };
     }
+    #[cfg(test)]
+    flush_trace(trace_lines);
     Err(Error::Numerical("exact: floating-point statuses are inconsistent".into()))
+}
+
+#[cfg(test)]
+mod tla_tests {
+    use super::*;
+
+    #[test]
+    fn exact_refine_trace_conforms_to_tla_spec() {
+        EXACT_REFINE_TLA_TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
+
+        // 1. Optimal LP
+        let mut m_opt = Model::new(Sense::Maximize);
+        let x = m_opt.add_var(0.0.., 10.0);
+        let y = m_opt.add_var(0.0.., 6.0);
+        m_opt.add_constr(x + y, ..=100.0);
+        m_opt.add_constr(10.0 * x + 4.0 * y, ..=600.0);
+        assert!(matches!(m_opt.solve_exact(&Options::default()).unwrap(), ExactOutcome::Optimal(_)));
+
+        // 2. Infeasible LP
+        let mut m_inf = Model::new(Sense::Minimize);
+        let x = m_inf.add_var(0.0..=1.0, 1.0);
+        m_inf.add_constr(x, 2.0..);
+        assert!(matches!(m_inf.solve_exact(&Options::default()).unwrap(), ExactOutcome::Infeasible(_)));
+
+        // 3. Unbounded LP
+        let mut m_unb = Model::new(Sense::Maximize);
+        let x = m_unb.add_var(0.0.., 1.0);
+        let y = m_unb.add_var(0.0.., 1.0);
+        m_unb.add_constr(x - y, ..=1.0);
+        assert!(matches!(m_unb.solve_exact(&Options::default()).unwrap(), ExactOutcome::Unbounded(_)));
+
+        let traces = EXACT_REFINE_TLA_TRACE.with(|t| t.borrow_mut().take().unwrap());
+        assert_eq!(traces.len(), 3, "expected 3 recorded exact refinement traces");
+        for lines in &traces {
+            assert!(!lines.is_empty(), "expected at least one refinement step per solve");
+        }
+
+        if std::process::Command::new("everystate").arg("--help").output().is_err() {
+            return;
+        }
+        let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("specs/ExactRefineTrace.tla");
+        if !spec.exists() {
+            return;
+        }
+        for (idx, lines) in traces.iter().enumerate() {
+            let path = std::env::temp_dir().join(format!("feasible-exact-refine-trace-{}-{idx}.jsonl", std::process::id()));
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            let out = std::process::Command::new("everystate")
+                .args(["conform", "-trace"])
+                .arg(&path)
+                .arg(&spec)
+                .output()
+                .expect("failed to run everystate conform");
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                out.status.success(),
+                "exact refine trace {idx} failed everystate conform (status {:?}):\nstdout: {}\nstderr: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
 }
