@@ -597,9 +597,9 @@ pub(crate) struct Engine<'a, F: Factor> {
     bcol_idx: Vec<usize>,
     bcol_val: Vec<f64>,
     flips: Vec<usize>,
-    /// Variables whose breakpoints the last CHUZC stepped past because their pivot
-    /// elements were too small to use.
-    passed: Vec<usize>,
+    /// Breakpoints the last CHUZC stepped past because their pivot elements were too
+    /// small to use: (ratio, |pivot element|, variable).
+    passed: Vec<(f64, f64, usize)>,
     bfrt: Vec<(f64, f64, usize, f64)>,
     /// Primal infeasibilities of the basic variables (Hall & McKinnon 2005):
     /// squared infeasibility per basis position, and a list containing every
@@ -674,15 +674,7 @@ impl<'a, F: Factor> Engine<'a, F> {
         // tighter tolerance than was asked for, one that can lie below the rounding noise of
         // the values it is computed from; there the tolerance is magnified with it. Elsewhere
         // it is left as it is, so no variable is held to a looser one than before.
-        let mut ptol = vec![params.tol_bnd; nt];
-        for i in 0..m {
-            // unscaled activity = x_i / r_i
-            ptol[i] = params.tol_bnd * data.row_scale[i].max(1.0);
-        }
-        for j in 0..data.n {
-            // unscaled value = x_j * s_j
-            ptol[m + j] = params.tol_bnd * (1.0 / data.col_scale[j]).max(1.0);
-        }
+        let ptol: Vec<f64> = data.magnification().into_iter().map(|mag| params.tol_bnd * mag).collect();
         let cost = data.c.clone();
         Engine {
             ptol,

@@ -29,6 +29,17 @@ pub(crate) struct LpData {
 }
 
 impl LpData {
+    /// How much scaling magnified each variable, rows then columns, and at least 1 (a
+    /// variable that scaling shrank counts as 1). The unscaled activity of row `i` is its
+    /// scaled value over `row_scale[i]`, and the unscaled value of column `j` its scaled
+    /// value times `col_scale[j]`. A bound tolerance multiplied by this is the caller's
+    /// tolerance in the unscaled model, and never tighter than it.
+    pub(crate) fn magnification(&self) -> Vec<f64> {
+        let rows = self.row_scale.iter().map(|&r| r.max(1.0));
+        let cols = self.col_scale.iter().map(|&s| (1.0 / s).max(1.0));
+        rows.chain(cols).collect()
+    }
+
     pub fn from_model(model: &Problem) -> LpData {
         let mut d = LpData::from_model_raw(model);
         d.build_rows();
