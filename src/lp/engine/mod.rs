@@ -763,6 +763,12 @@ impl<'a, F: Factor> Engine<'a, F> {
     }
 
     /// Set the time by which the solves that follow must stop (`None` for no limit).
+    /// Start a solve with the primal simplex when the basis it starts from is primal
+    /// feasible and only dual infeasible (see [`Self::new_resolving`]).
+    pub(crate) fn set_primal_first(&mut self, on: bool) {
+        self.primal_first = on;
+    }
+
     pub(crate) fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.params.deadline = deadline;
     }

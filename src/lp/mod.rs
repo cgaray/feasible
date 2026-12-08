@@ -45,7 +45,17 @@ pub(crate) fn solve_lp(
             other => other,
         };
     }
-    if params.method == Method::Primal {
+    // The primal simplex runs on the sparse factorization of the dual engine. The dense
+    // one of `primal` is kept behind it for what it is good at: on a program small enough
+    // for its `m x m` inverse it settles cases the engine gives up on, an infeasibility
+    // proof among them.
+    if params.method == Method::Primal
+        && cutoff == f64::INFINITY
+        && let Some(res) = solve_primal_sparse(data, params, col_bounds, basis)
+    {
+        return res;
+    }
+    if params.method == Method::Primal && data.m <= primal::DENSE_MAX_ROWS {
         let spent = match primal::solve_primal(data, params, col_bounds, basis, cutoff)? {
             primal::PrimalEnd::Solved(res) => return Ok(res),
             primal::PrimalEnd::Unproven { iterations } => iterations,
@@ -74,6 +84,10 @@ pub(crate) fn solve_lp(
         return Ok(res);
     }
     let mut e = Engine::new(data, params, LuFactor::new(), col_bounds, basis);
+    // A basis handed in is often the optimum of this program under another objective:
+    // primal feasible still, and no longer dual feasible. The primal simplex walks on from
+    // it, where the dual simplex would first have to make it dual feasible.
+    e.set_primal_first(basis.is_some());
     let status = match e.run(cutoff) {
         Ok(s) => s,
         Err(Stop::IterationLimit) => LpStatus::IterationLimit,
@@ -91,6 +105,51 @@ pub(crate) fn solve_lp(
         eprintln!("final: {}", e.quality());
     }
     Ok(e.into_result(status))
+}
+
+/// The primal simplex on the sparse factorization of the dual engine.
+///
+/// A feasible basis comes first: the program is solved with every cost at zero, for which
+/// any basis is dual feasible, so the dual simplex finds a feasible point or proves there
+/// is none. From there the primal simplex optimizes the real objective and keeps the
+/// basis feasible on the way. A start basis that is feasible already goes straight to the
+/// second step.
+///
+/// `None` when the simplex failed numerically, which leaves the program to the caller's
+/// other ways of solving it.
+fn solve_primal_sparse(
+    data: &LpData,
+    params: &LpParams,
+    col_bounds: Option<(&[f64], &[f64])>,
+    basis: Option<&[VarStatus]>,
+) -> Option<Result<LpResult, Error>> {
+    let m = data.m;
+    let (col_lb, col_ub) = col_bounds.unwrap_or((&data.lb[m..], &data.ub[m..]));
+    let mut e = Engine::new(data, params, LuFactor::new(), col_bounds, basis);
+    e.set_primal_first(true);
+    let stopped = |stop: Stop| match stop {
+        Stop::IterationLimit => Some(LpStatus::IterationLimit),
+        Stop::TimeLimit => Some(LpStatus::TimeLimit),
+        Stop::Numerical => None,
+    };
+    let zero = vec![0.0; data.n];
+    let feasible = match e.resolve_with_costs(col_lb, col_ub, &zero, None, f64::INFINITY, params.iteration_limit) {
+        Ok(status) => status,
+        Err(stop) => stopped(stop)?,
+    };
+    if feasible != LpStatus::Optimal {
+        // infeasible, or out of time or iterations: there is no second step
+        return Some(Ok(e.into_result(feasible)));
+    }
+    let left = params.iteration_limit.saturating_sub(e.iterations());
+    let status = match e.resolve(col_lb, col_ub, None, f64::INFINITY, left) {
+        Ok(status) => status,
+        Err(stop) => stopped(stop)?,
+    };
+    if std::env::var_os("FEASIBLE_DEBUG").is_some() {
+        eprintln!("engine (primal): {status:?} iterations={} {:?}", e.iterations(), e.diag);
+    }
+    Some(Ok(e.into_result(status)))
 }
 
 /// Auto-dualize a tall LP (`m > 2 * n`) so the dual simplex basis has size

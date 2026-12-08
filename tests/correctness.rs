@@ -990,3 +990,76 @@ fn mip_start_keeps_optimum() {
         }
     }
 }
+
+/// Issue #97. `Method::Primal` ran on a dense basis inverse and was two orders of
+/// magnitude slower an iteration than the dual simplex by a few hundred rows; it now runs
+/// on the engine's factorization. This holds its answers to those of `Method::Auto` on
+/// programs of that size, with and without presolve.
+#[test]
+fn the_primal_simplex_agrees_with_the_dual_on_programs_of_some_size() {
+    let mut rng = Rng(0x97_97_97);
+    let (mut optimal, mut other) = (0, 0);
+    for trial in 0..12 {
+        let model = random_lp(&mut rng, 260, 340, 0.03);
+        for presolve in [true, false] {
+            let opts = |method| Options::default().threads(1).concurrent(false).presolve(presolve).method(method);
+            let auto = model.solve(&opts(Method::Auto)).unwrap();
+            let primal = model.solve(&opts(Method::Primal)).unwrap();
+            match (&auto, &primal) {
+                (Outcome::Optimal(a), Outcome::Optimal(b)) => {
+                    optimal += 1;
+                    check_kkt(&model, b, 1e-6);
+                    let scale = 1.0 + a.objective().abs();
+                    assert!(
+                        (a.objective() - b.objective()).abs() < 1e-6 * scale,
+                        "trial {trial}: {} {}",
+                        a.objective(),
+                        b.objective()
+                    );
+                }
+                (Outcome::Infeasible, Outcome::Infeasible) | (Outcome::Unbounded, Outcome::Unbounded) => other += 1,
+                (a, b) => panic!("trial {trial}, presolve {presolve}: {a:?} against {b:?}"),
+            }
+        }
+    }
+    assert!(optimal >= 8, "only {optimal} optimal and {other} others: the generator no longer exercises this");
+}
+
+/// Issue #97. A basis that was optimal for another objective is primal feasible and only
+/// dual infeasible, and a solve started from it walks on with the primal simplex instead
+/// of first buying dual feasibility. On the flux variability loop this is taken from, the
+/// dual simplex took 373 pivots a solve. Random programs gain far less than that, so this
+/// holds only the answers and that the start is worth having.
+#[test]
+fn a_new_objective_from_the_old_optimal_basis_takes_few_pivots() {
+    let mut rng = Rng(0x97);
+    let (mut warm_total, mut cold_total, mut solved) = (0u64, 0u64, 0);
+    for _ in 0..6 {
+        let mut model = random_lp(&mut rng, 150, 220, 0.04);
+        let base = || Options::default().threads(1).concurrent(false).presolve(false);
+        let Outcome::Optimal(first) = model.solve(&base()).unwrap() else { continue };
+        let basis = first.basis().cloned().unwrap();
+        let vars: Vec<Var> = model.vars().collect();
+        for &v in &vars {
+            model.set_obj(v, 0.0);
+        }
+        for &v in vars.iter().step_by(11) {
+            model.set_obj(v, 1.0);
+            let cold = model.solve(&base()).unwrap();
+            let warm = model.solve(&base().warm_start(basis.clone())).unwrap();
+            if let (Outcome::Optimal(c), Outcome::Optimal(w)) = (&cold, &warm) {
+                assert!((c.objective() - w.objective()).abs() < 1e-6 * (1.0 + c.objective().abs()));
+                check_kkt(&model, w, 1e-6);
+                cold_total += c.stats().iterations;
+                warm_total += w.stats().iterations;
+                solved += 1;
+            } else {
+                assert_eq!(std::mem::discriminant(&cold), std::mem::discriminant(&warm));
+            }
+            model.set_obj(v, 0.0);
+        }
+    }
+    assert!(solved >= 20, "{solved} solved");
+    // 2995 against 5474 when this was written, and 3672 with the dual simplex doing it
+    assert!(warm_total < cold_total, "warm {warm_total} pivots against cold {cold_total} over {solved} solves");
+}
