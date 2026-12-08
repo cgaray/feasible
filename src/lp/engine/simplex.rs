@@ -9,8 +9,12 @@ use crate::solution::BasisStatus as St;
 
 /// The largest cost shift taken on to step past a breakpoint whose pivot element is too
 /// small to use. Shifts change the problem being solved until they are removed, so beyond
-/// this the row is given up on instead, as it was before. The engine's own cost
-/// perturbations are smaller by a few orders of magnitude.
+/// this the row is given up on instead, as it was before.
+///
+/// The value is the largest cost perturbation the engine applies itself (`perturb_costs`:
+/// 1e-7, raised tenfold at a time to at most 1e-4 when the simplex stalls), so a shift is
+/// never a larger change than one it already makes. The model of issue #79 needs shifts of
+/// up to 2.6e-5, at a tolerance of 1e-9.
 const PASS_SHIFT_CAP: f64 = 1e-4;
 
 impl<F: Factor> Engine<'_, F> {
@@ -358,7 +362,7 @@ impl<F: Factor> Engine<'_, F> {
     /// update: shift their costs so that they sit at zero instead.
     fn shift_passed_costs(&mut self) {
         for t in 0..self.passed.len() {
-            let k = self.passed[t];
+            let k = self.passed[t].2;
             let wrong = match self.stat[k] {
                 St::AtLower => self.d[k] < 0.0,
                 St::AtUpper => self.d[k] > 0.0,
@@ -468,8 +472,6 @@ impl<F: Factor> Engine<'_, F> {
         let mut slope = delta.abs();
         self.flips.clear();
         self.passed.clear();
-        // (ratio, |entry|) of the breakpoints stepped past
-        let mut passed_at: Vec<(f64, f64)> = Vec::new();
         let mut q = NONE;
         // Passes over the remaining candidates (Maros 2003, Koberstein
         // 2005): the Harris bound tmax is the minimum relaxed ratio; the
@@ -526,14 +528,13 @@ impl<F: Factor> Engine<'_, F> {
                 // Each is left dual infeasible by its entry times the extra step,
                 // which the caller removes by shifting its cost.
                 for t in i..j {
-                    self.passed.push(bf[t].2);
-                    passed_at.push((bf[t].0, bf[t].3.abs()));
+                    self.passed.push((bf[t].0, bf[t].3.abs(), bf[t].2));
                 }
                 i = j;
                 continue;
             }
             // each entry stepped past is shifted by itself times the extra step
-            if passed_at.iter().all(|&(r, b)| (best_r - r) * b <= PASS_SHIFT_CAP) {
+            if self.passed.iter().all(|&(r, b, _)| (best_r - r) * b <= PASS_SHIFT_CAP) {
                 q = best_k;
             }
             break;
@@ -1462,7 +1463,7 @@ mod tests {
             e.row.add(rows + j, a);
         }
         let (q, small_cands) = e.chuzc(1.0, 1.0, params.tol_bnd);
-        let passed: Vec<usize> = e.passed.iter().map(|&k| k - rows).collect();
+        let passed: Vec<usize> = e.passed.iter().map(|p| p.2 - rows).collect();
 
         // after the dual update the columns stepped past have the wrong sign, and the
         // shift puts each back at zero by moving its cost

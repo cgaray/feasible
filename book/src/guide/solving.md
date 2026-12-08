@@ -51,7 +51,7 @@ Each setting has a method of the same name; settings that are optional (`time_li
 | `Method` | Algorithm | Best for |
 |---|---|---|
 | `Auto` | Dual simplex (primal when the start basis calls for it) | Almost everything; the default. |
-| `Primal` | Primal simplex | Re-solving after the objective changes. |
+| `Primal` | Primal simplex (the dual simplex takes over if it finds no feasible point and cannot prove there is none) | Re-solving after the objective changes. |
 | `Barrier` | Interior point (Mehrotra predictor-corrector), then crossover | Very large, sparse LPs where the simplex needs many iterations. |
 | `Pdlp` | First-order primal-dual method (restarted PDHG), then crossover | Huge LPs where the barrier's factorization is too large to store. |
 

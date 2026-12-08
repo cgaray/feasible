@@ -82,8 +82,7 @@ struct Lp<'a> {
     x: Vec<f64>,
     d: Vec<f64>,
     iterations: u64,
-    /// How much scaling magnified each variable (at least 1): unscaled value = scaled
-    /// value / `mag`.
+    /// How much scaling magnified each variable (`LpData::magnification`).
     mag: Vec<f64>,
     /// Row multipliers behind the last claim of infeasibility.
     ray: Vec<f64>,
@@ -117,13 +116,7 @@ impl<'a> Lp<'a> {
         }
         let head: Vec<usize> = (0..m + n).filter(|&k| stat[k] == VarStatus::Basic).collect();
 
-        let mut mag = vec![1.0; m + n];
-        for i in 0..m {
-            mag[i] = data.row_scale[i].max(1.0);
-        }
-        for j in 0..n {
-            mag[m + j] = (1.0 / data.col_scale[j]).max(1.0);
-        }
+        let mag = data.magnification();
         let mut lp = Lp {
             data,
             mag,

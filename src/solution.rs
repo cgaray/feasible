@@ -11,7 +11,11 @@ pub enum Method {
     /// Dual simplex when the start basis is dual feasible, primal otherwise.
     #[default]
     Auto,
-    /// Primal simplex only.
+    /// Primal simplex.
+    ///
+    /// It reports a model infeasible only when it can prove it. If its first phase finds
+    /// no feasible point and the proof does not hold, as happens when the violations left
+    /// are rounding noise, the dual simplex solves the model instead.
     Primal,
     /// Interior point (barrier) method followed by crossover to an optimal
     /// basis. Falls back to the dual simplex when warm starting.
