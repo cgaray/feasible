@@ -10,8 +10,24 @@
 use feasible::{BigInt, BigRational, ExactOutcome, ExactSolution, Model, Options, Outcome, Sense};
 use num_traits::{FromPrimitive, One, Signed, Zero};
 
+thread_local! {
+    /// How the checks below read the model's numbers: as the binary rationals the `f64`s
+    /// are (the default), or as the decimals they print as.
+    static DECIMAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn q(v: f64) -> BigRational {
-    BigRational::from_f64(v).expect("finite")
+    if DECIMAL.get() { decimal(v) } else { BigRational::from_f64(v).expect("finite") }
+}
+
+/// The decimal `v` prints as, which is the shortest that rounds to it. Written here from
+/// the plain `Display` text, independently of the solver's own reading.
+fn decimal(v: f64) -> BigRational {
+    let text = format!("{v}");
+    assert!(!text.contains(['e', 'E', 'n', 'i']), "a plain decimal: {text}");
+    let (int, frac) = text.split_once('.').unwrap_or((&text, ""));
+    let digits: BigInt = format!("{int}{frac}").parse().expect("digits");
+    BigRational::new(digits, num_traits::pow(BigInt::from(10), frac.len()))
 }
 
 fn frac(n: i64, d: i64) -> BigRational {
@@ -154,7 +170,11 @@ fn check_unbounded(m: &Model, point: &[BigRational], ray: &[BigRational]) {
 
 /// Solve exactly, check whatever comes back, and return it.
 fn solve_checked(m: &Model) -> ExactOutcome {
-    let out = m.solve_exact(&opts().verbose(std::env::var_os("EXACT_VERBOSE").is_some())).expect("exact solve failed");
+    solve_checked_with(m, &opts())
+}
+
+fn solve_checked_with(m: &Model, o: &Options) -> ExactOutcome {
+    let out = m.solve_exact(&o.clone().verbose(std::env::var_os("EXACT_VERBOSE").is_some())).expect("exact solve failed");
     match &out {
         ExactOutcome::Optimal(sol) => check_optimal(m, sol),
         ExactOutcome::Infeasible(c) => check_farkas(m, c.farkas()),
@@ -660,4 +680,169 @@ fn mps_files() {
         };
         eprintln!("{f}: {kind} (independently verified) in {:.2}s", t.elapsed().as_secs_f64());
     }
+}
+
+/// Solve exactly with the numbers read as decimals, and check whatever comes back against
+/// the decimal model.
+fn solve_checked_decimal(m: &Model) -> ExactOutcome {
+    DECIMAL.set(true);
+    let out = solve_checked_with(m, &opts().exact_decimal(true));
+    DECIMAL.set(false);
+    out
+}
+
+#[test]
+fn decimal_cancellation_is_kept_with_exact_decimal() {
+    // Issue #93. Three balance rows whose coefficients on `p` cancel as written,
+    // 0.1 + 0.2 - 0.3 = 0, and not as stored: in binary the rows sum to 5.6e-17 p = 0,
+    // which fixes p at zero. Exact for the binary data, and not the model that was meant.
+    let mut m = Model::new(Sense::Maximize);
+    let p = m.add_var((0.0, 10.0), 1.0);
+    let x12 = m.add_var((-1000.0, 1000.0), 0.0);
+    let x23 = m.add_var((-1000.0, 1000.0), 0.0);
+    m.add_constr(0.1 * p - x12, 0.0);
+    m.add_constr(0.2 * p + x12 - x23, 0.0);
+    m.add_constr(-0.3 * p + x23, 0.0);
+
+    let binary = optimum(&m);
+    assert_eq!(*binary.objective(), frac(0, 1), "the binary model pins p at zero");
+
+    let ExactOutcome::Optimal(sol) = solve_checked_decimal(&m) else { panic!("not optimal") };
+    assert_eq!(*sol.objective(), frac(10, 1));
+    assert_eq!(sol.value(p), frac(10, 1));
+    assert_eq!(sol.value(x12), frac(1, 1));
+    assert_eq!(sol.value(x23), frac(3, 1));
+    let float = m.solve(&opts()).unwrap().into_optimal().unwrap();
+    assert!((float.objective() - 10.0).abs() < 1e-6, "and it is what the floating-point solve finds");
+}
+
+/// A random LP whose numbers are all short decimals, built in integers so that every
+/// `f64` in it is the nearest one to the decimal meant.
+fn random_decimal_lp(seed: u64) -> Model {
+    let mut r = Rng(seed);
+    let (rows, cols) = (2 + r.below(10) as usize, 2 + r.below(10) as usize);
+    let mut m = Model::new(if r.below(2) == 0 { Sense::Minimize } else { Sense::Maximize });
+    // a point in tenths, to build feasible rows around
+    let mut x0 = Vec::new();
+    for _ in 0..cols {
+        let v = r.below(61) as i64 - 30;
+        let (l, u) = match r.below(4) {
+            0 => (f64::NEG_INFINITY, f64::INFINITY),
+            1 => ((v - r.below(20) as i64) as f64 / 10.0, f64::INFINITY),
+            2 => ((v - r.below(20) as i64) as f64 / 10.0, (v + r.below(20) as i64) as f64 / 10.0),
+            _ => (f64::NEG_INFINITY, (v + r.below(20) as i64) as f64 / 10.0),
+        };
+        m.add_var((l, u), (r.below(41) as f64 - 20.0) / 100.0);
+        x0.push(v);
+    }
+    let infeasible = r.below(8) == 0;
+    for _ in 0..rows {
+        let mut e = feasible::LinExpr::new();
+        let mut act = 0i64; // in thousandths
+        for j in 0..cols {
+            if r.below(3) == 0 {
+                let a = r.below(401) as i64 - 200; // hundredths
+                if a != 0 {
+                    e.add_term(feasible::Var::from_index(j), a as f64 / 100.0);
+                    act += a * x0[j];
+                }
+            }
+        }
+        let slack = r.below(4000) as i64;
+        let at = |t: i64| t as f64 / 1000.0;
+        let b = match r.below(4) {
+            0 => (at(act - slack), f64::INFINITY),
+            1 => (f64::NEG_INFINITY, at(act + slack)),
+            2 => (at(act - slack), at(act + slack + 1)),
+            _ => (at(act), at(act)),
+        };
+        m.add_constr(e, b);
+    }
+    if infeasible {
+        let mut e = feasible::LinExpr::new();
+        for j in 0..cols {
+            e.add_term(feasible::Var::from_index(j), 0.1);
+        }
+        m.add_constr(e.clone(), 0.3..);
+        m.add_constr(e, ..=0.299);
+    }
+    m
+}
+
+#[test]
+fn random_decimal_lps() {
+    // every outcome is checked in rationals against the model read as decimals
+    let mut counts = [0usize; 3];
+    for seed in 1..=300u64 {
+        let m = random_decimal_lp(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        match solve_checked_decimal(&m) {
+            ExactOutcome::Optimal(sol) => {
+                counts[0] += 1;
+                if let Outcome::Optimal(f) = m.solve(&opts()).unwrap() {
+                    let tol = 1e-6 * (1.0 + f.objective().abs());
+                    assert!((sol.objective_f64() - f.objective()).abs() <= tol, "seed {seed}");
+                }
+            }
+            ExactOutcome::Infeasible(_) => counts[1] += 1,
+            ExactOutcome::Unbounded(_) => counts[2] += 1,
+            ExactOutcome::Stopped(_) => unreachable!(),
+        }
+    }
+    assert!(counts.iter().all(|&c| c > 5), "{counts:?}");
+}
+
+#[test]
+fn exact_decimal_agrees_with_binary_on_binary_data() {
+    // integers and halves are the same number read either way
+    for seed in 1..=60u64 {
+        let mut r = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        let mut m = Model::new(Sense::Maximize);
+        let vars: Vec<_> = (0..6).map(|_| m.add_var(0.0..=(r.below(20) as f64) / 2.0, r.below(9) as f64 - 4.0)).collect();
+        for _ in 0..5 {
+            let mut e = feasible::LinExpr::new();
+            for &v in &vars {
+                e.add_term(v, (r.below(13) as f64 - 6.0) / 2.0);
+            }
+            m.add_constr(e, ..=r.below(30) as f64 / 4.0);
+        }
+        let binary = optimum(&m);
+        let ExactOutcome::Optimal(dec) = solve_checked_decimal(&m) else { panic!("seed {seed}: not optimal") };
+        // the optimum need not be unique, so only its value is compared; the point and
+        // the duals were checked against the model by `solve_checked_decimal`
+        assert_eq!(dec.objective(), binary.objective(), "seed {seed}");
+    }
+}
+
+#[test]
+fn exact_decimal_mip() {
+    // maximize 0.7 x + 0.5 y with 0.3 x + 0.2 y <= 1.1, x and y integer and at most 3:
+    // 0.3 x + 0.2 y = 1.1 at (x, y) = (1, 4) is out of bounds; the best is (3, 1) at 2.6
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_int_var(0.0..=3.0, 0.7);
+    let y = m.add_int_var(0.0..=3.0, 0.5);
+    m.add_constr(0.3 * x + 0.2 * y, ..=1.1);
+    let sol = m.solve_exact(&opts().exact_decimal(true)).unwrap().into_optimal().unwrap();
+    assert_eq!((sol.value(x), sol.value(y)), (frac(3, 1), frac(1, 1)));
+    assert_eq!(*sol.objective(), frac(13, 5));
+
+    // relaxed, an integer column is a column like any other, fractional bounds and all
+    let mut r = Model::new(Sense::Maximize);
+    let z = r.add_int_var(0.0..=2.7, 0.1);
+    let o = opts().exact_decimal(true).relax_integrality(true);
+    let sol = r.solve_exact(&o).unwrap().into_optimal().unwrap();
+    assert_eq!((sol.value(z), sol.objective().clone()), (frac(27, 10), frac(27, 100)));
+    let sol = r.solve_exact(&opts().exact_decimal(true)).unwrap().into_optimal().unwrap();
+    assert_eq!((sol.value(z), sol.objective().clone()), (frac(2, 1), frac(1, 5)));
+}
+
+#[test]
+fn exact_decimal_refuses_what_it_cannot_represent() {
+    // 1e-12 next to 1e9 in one row needs integers of 1e21
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0..=1.0, 1.0);
+    let y = m.add_var(0.0..=1.0, 1.0);
+    m.add_constr(1e-12 * x + 1e9 * y, ..=1.0);
+    assert!(matches!(m.solve_exact(&opts().exact_decimal(true)), Err(feasible::Error::Unsupported(_))));
+    // the binary reading has no such limit
+    assert!(m.solve_exact(&opts()).unwrap().into_optimal().is_some());
 }

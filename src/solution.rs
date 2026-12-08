@@ -109,6 +109,21 @@ pub struct Options {
     /// and the basis is projected onto the reduced model, which makes it a starting point
     /// rather than the optimal basis it was.
     pub presolve_warm_start: bool,
+    /// Read the model's numbers as decimals in an exact solve (default off).
+    ///
+    /// `Model::solve_exact` takes every `f64` as the rational it is. A model typed or
+    /// parsed from decimals is a slightly different model once it is in `f64`s: `0.1`,
+    /// `0.2` and `-0.3` sum to zero as written and to `5.6e-17` as stored, which is
+    /// enough to turn a free variable into one fixed at zero. With this set, each
+    /// `f64` is read as the shortest decimal that rounds to it, which is the number
+    /// that was written, and the answer is exact for that model. Numbers that are
+    /// the result of floating-point arithmetic, rather than typed or parsed, have
+    /// no shorter decimal and are read as themselves.
+    ///
+    /// The solve fails with `Error::Unsupported` if the model cannot be made
+    /// integral within `2^53` by powers of ten (numbers with many decimal places
+    /// next to large ones). Floating-point solves ignore this option.
+    pub exact_decimal: bool,
     /// Generate cutting planes for MIPs (default on).
     pub cuts: bool,
     /// Threads to use in total: MIP tree-search workers and the threads of
@@ -391,6 +406,7 @@ impl Options {
             dual_tol: self.dual_tol,
             presolve: false,
             presolve_warm_start: false,
+            exact_decimal: self.exact_decimal,
             cuts: self.cuts,
             symmetry: false,
             mip_gap: self.mip_gap,
@@ -494,6 +510,11 @@ impl Options {
         self.presolve_warm_start = presolve_warm_start;
         self
     }
+    /// Read the model's numbers as decimals in an exact solve.
+    pub fn exact_decimal(mut self, exact_decimal: bool) -> Self {
+        self.exact_decimal = exact_decimal;
+        self
+    }
     /// Generate cutting planes for MIPs.
     pub fn cuts(mut self, cuts: bool) -> Self {
         self.cuts = cuts;
@@ -564,6 +585,7 @@ impl Default for Options {
             relax_integrality: false,
             presolve: true,
             presolve_warm_start: false,
+            exact_decimal: false,
             cuts: true,
             threads: 0,
             concurrent: true,
