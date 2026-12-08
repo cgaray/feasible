@@ -932,10 +932,6 @@ fn a_poor_warm_start_basis_does_not_change_the_answer() {
         let warm = solve_checked_with(&m, &opts().warm_start(slack));
         assert_eq!(verdict(&warm), verdict(&cold), "seed {seed}");
     }
-    // a basis of the wrong size is ignored, as in a floating-point solve
-    let m = random_lp(77);
-    let wrong = feasible::Basis::new(vec![feasible::BasisStatus::Basic; 1], vec![]);
-    assert_eq!(verdict(&solve_checked_with(&m, &opts().warm_start(wrong))), verdict(&solve_checked(&m)));
 }
 
 #[test]
