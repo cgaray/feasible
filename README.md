@@ -102,7 +102,7 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
   dual phase 1 on an auxiliary boxed problem, primal clean-up and a polishing
   pass with tightened dual tolerances (Koberstein 2005; Maros 2003).
 - Infeasibility and unboundedness are only reported with verified certificates
-  (Farkas proof / improving ray) — never on a tolerance guess.
+  (Farkas proof / improving ray), not on a tolerance guess.
 - Sparse LU: singleton passes, Markowitz threshold pivoting, Forrest–Tomlin
   updates, hypersparse triangular solves (Suhl & Suhl 1990; Forrest & Tomlin
   1972; Gilbert & Peierls 1988; Hall & McKinnon 2005).
@@ -205,8 +205,10 @@ property-based tests (`tests/properties.rs`), KKT optimality certificates on
 random LPs (also badly scaled ones), brute-force enumeration of random MIPs
 (serial and parallel search), presolve on/off equivalence with dual and basis
 checks over thousands of random models with planted reducible structure,
-independent VIPR certificate verification (`tools/vipr_check.py`), and TLA+
-trace conformance for parallel branch-and-bound (`specs/`).
+independent VIPR certificate verification (`tools/vipr_check.py`, plus upstream
+`viprchk` in CI), Kani bounded model checking harnesses (`cargo kani`), and TLA+
+trace conformance (`specs/`). CI publishes the live verification and benchmark
+report at [cgaray.github.io/feasible/report.html](https://cgaray.github.io/feasible/report.html).
 
 ## Development
 
