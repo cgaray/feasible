@@ -518,6 +518,13 @@ pub(crate) struct Engine<'a, F: Factor> {
     orig_ub: Vec<f64>,
     /// Working costs (possibly perturbed or zeroed).
     cost: Vec<f64>,
+    /// The objective: the costs the working `cost` is reset to and results are
+    /// reported for. `data.c` unless replaced (`set_col_costs`).
+    base_cost: Vec<f64>,
+    /// Start a solve with the primal simplex when its basis is primal feasible and only
+    /// dual infeasible, rather than with the dual simplex and artificial bounds (see
+    /// `new_resolving`).
+    primal_first: bool,
     /// Per-variable dual feasibility tolerance, tightened where scaling
     /// magnifies reduced costs so the tolerance holds on the unscaled model.
     dtol: Vec<f64>,
@@ -626,6 +633,16 @@ impl<'a, F: Factor> Engine<'a, F> {
         eng
     }
 
+    /// An engine for a program that is solved again and again with other costs and
+    /// column bounds (`set_col_costs`, `resolve`). After a change of the costs alone the
+    /// last basis is still primal feasible, and such a solve starts with the primal
+    /// simplex.
+    pub fn new_resolving(data: impl Into<DataRef<'a>>, params: &LpParams, factor: F) -> Self {
+        let mut eng = Self::new(data, params, factor, None, None);
+        eng.primal_first = true;
+        eng
+    }
+
     pub fn new(
         data: impl Into<DataRef<'a>>,
         params: &LpParams,
@@ -687,6 +704,8 @@ impl<'a, F: Factor> Engine<'a, F> {
             orig_ub: ub.clone(),
             lb,
             ub,
+            base_cost: cost.clone(),
+            primal_first: false,
             cost,
             x: vec![0.0; nt],
             d: vec![0.0; nt],
@@ -741,6 +760,11 @@ impl<'a, F: Factor> Engine<'a, F> {
             tau_avg: 0.0,
             closure_avg: 0.0,
         }
+    }
+
+    /// Set the time by which the solves that follow must stop (`None` for no limit).
+    pub(crate) fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.params.deadline = deadline;
     }
 
     pub(crate) fn enable_force_polish(&mut self) {
