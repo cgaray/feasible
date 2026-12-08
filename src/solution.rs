@@ -94,8 +94,17 @@ pub struct Options {
     /// Ignore integrality and solve the LP relaxation.
     pub relax_integrality: bool,
     /// Simplify the model before solving (default on; skipped when warm
-    /// starting).
+    /// starting, unless [`Options::presolve_warm_start`] is set).
     pub presolve: bool,
+    /// Presolve even when a warm basis is given (default off).
+    ///
+    /// A warm basis belongs to the model as it stands and presolve changes the model, so a
+    /// warm start ordinarily turns presolve off. On a model the reductions cut down sharply
+    /// that is a poor trade: the reduced model can be cheap enough to solve from scratch that
+    /// it beats solving the whole one from a good basis. With this set, presolve runs anyway
+    /// and the basis is projected onto the reduced model, which makes it a starting point
+    /// rather than the optimal basis it was.
+    pub presolve_warm_start: bool,
     /// Generate cutting planes for MIPs (default on).
     pub cuts: bool,
     /// Threads to use in total: MIP tree-search workers and the threads of
@@ -377,6 +386,7 @@ impl Options {
             primal_tol: self.primal_tol,
             dual_tol: self.dual_tol,
             presolve: false,
+            presolve_warm_start: false,
             cuts: self.cuts,
             symmetry: false,
             mip_gap: self.mip_gap,
@@ -475,6 +485,11 @@ impl Options {
         self.presolve = presolve;
         self
     }
+    /// Presolve even when a warm basis is given.
+    pub fn presolve_warm_start(mut self, presolve_warm_start: bool) -> Self {
+        self.presolve_warm_start = presolve_warm_start;
+        self
+    }
     /// Generate cutting planes for MIPs.
     pub fn cuts(mut self, cuts: bool) -> Self {
         self.cuts = cuts;
@@ -544,6 +559,7 @@ impl Default for Options {
             warm_start: None,
             relax_integrality: false,
             presolve: true,
+            presolve_warm_start: false,
             cuts: true,
             threads: 0,
             concurrent: true,
