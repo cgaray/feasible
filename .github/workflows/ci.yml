@@ -1,10 +1,7 @@
 name: CI
 
-# Feature branches are checked through their pull request only (no separate
-# push run); main is checked on every push. To stay within the free tier's
-# minutes, CI runs on Linux only, and pushes and pull requests run only lint,
-# spelling and the tests; the other checks run on manual dispatch ("Run
-# workflow").
+# Feature branches are checked through their pull request; main is checked on
+# every push. All jobs run automatically on pushes to main and pull requests.
 on:
   push:
     branches: [main]
@@ -27,8 +24,8 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  check:
-    name: check (typos + lint + test)
+  lint:
+    name: lint (typos + fmt + clippy + docs)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -37,29 +34,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "rust-linux"
+          shared-key: "rust-linux-lint"
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
-      - name: wasm32 check (default + exact + playground)
-        run: |
-          cargo check --lib --target wasm32-unknown-unknown
-          cargo check --lib --target wasm32-unknown-unknown --all-features
-          cargo clippy --manifest-path playground/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-      - name: fuzz targets & ecosystem integrations
-        run: |
-          cargo check --manifest-path fuzz/Cargo.toml --bins
-          cargo test --release --manifest-path integrations/good_lp/Cargo.toml
+      - run: cargo check --all-targets
       - name: docs (broken links and other rustdoc warnings)
         run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
-      # release mode: the randomized correctness tests solve thousands of
-      # models and are slow in debug builds. Check default features compile,
-      # then run the full suite once with --features exact (a strict superset).
-      - run: cargo check --all-targets
+
+  test:
+    name: test (TLA+ + nextest + cvxpy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-linux-test"
+      - uses: taiki-e/install-action@nextest
       - uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/everystate
@@ -72,12 +68,35 @@ jobs:
           everystate -workers auto specs/LazyOaBnB.tla
           everystate -workers auto specs/ExactRefine.tla
           everystate -workers auto specs/ExactRefineTrace.tla
-      - run: cargo test --release --features exact
+      - run: cargo nextest run --release --features exact
+      - run: cargo test --doc --release --features exact
       - run: python3 -I integrations/cvxpy/test_feasible_cvxpy.py
+
+  wasm-and-integrations:
+    name: wasm32 + fuzz + good_lp
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-linux-wasm"
+      - name: wasm32 check (default + exact + playground)
+        run: |
+          cargo check --lib --target wasm32-unknown-unknown
+          cargo check --lib --target wasm32-unknown-unknown --all-features
+          cargo clippy --manifest-path playground/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+      - name: fuzz targets & ecosystem integrations
+        run: |
+          cargo check --manifest-path fuzz/Cargo.toml --bins
+          cargo test --release --manifest-path integrations/good_lp/Cargo.toml
 
   deny:
     name: licenses + advisories
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -87,7 +106,6 @@ jobs:
   # The oldest Rust that builds the crate (rust-version in Cargo.toml).
   msrv:
     name: MSRV
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -99,7 +117,6 @@ jobs:
   # The default build must stay pure-Rust with only vetted direct dependencies.
   minimal-deps:
     name: default build has minimal pure-Rust dependencies
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -112,7 +129,6 @@ jobs:
   # Every Netlib LP must be solved and match the published optimum.
   netlib:
     name: Netlib LP correctness
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -129,25 +145,3 @@ jobs:
       - run: python3 -I bench/fetch.py --lp
       - run: cargo build --release --bin feasible
       - run: python3 -I bench/run.py --solvers ours --set lp --time-limit 120 --jobs 2 --require-solved --no-logs
-
-  # Model-check TLA+ concurrency specs and verify real multi-threaded B&B trace conformance.
-  tla:
-    name: TLA+ model checking + trace conformance
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v6
-        with:
-          path: ~/.cargo/bin/everystate
-          key: everystate-${{ runner.os }}-v1
-      - run: command -v everystate >/dev/null || cargo install everystate --locked
-      - run: everystate -workers auto specs/ParallelBnB.tla
-      - run: everystate -workers auto specs/ConcurrentLP.tla
-      - run: everystate -workers auto specs/LazyOaBnB.tla
-      - run: everystate -workers auto specs/ExactRefine.tla
-      - run: cargo test --release --lib mip::tla_tests::parallel_bnb_trace_conforms_to_tla_spec
-      - run: cargo test --release --lib solve::tests::concurrent_lp_trace_conforms_to_tla_spec

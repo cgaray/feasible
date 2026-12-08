@@ -9,10 +9,6 @@ on:
     paths:
       - "playground/**"
       - "scripts/generate_report.py"
-      - "specs/**"
-      - "src/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
       - ".github/workflows/pages.yml"
   workflow_run:
     workflows: ["CI", "Benchmarks", "Kani"]
@@ -104,13 +100,21 @@ jobs:
           mkdir -p report-inputs
           cargo test --release --features exact | tee report-inputs/tests.log
 
+      - uses: actions/cache@v6
+        with:
+          path: ~/.local/bin/viprchk
+          key: viprchk-${{ runner.os }}-v1
       - name: Verify VIPR 1.0 certificates with upstream viprchk
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq libgmp-dev g++ cmake >/dev/null
           cargo build --release --features exact --bin feasible
-          git clone --depth 1 https://github.com/ambros-gleixner/VIPR /tmp/vipr
-          cmake -S /tmp/vipr -B /tmp/vipr/build >/dev/null
-          cmake --build /tmp/vipr/build --target viprchk -j >/dev/null
+          if [ ! -x ~/.local/bin/viprchk ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq libgmp-dev g++ cmake >/dev/null
+            git clone --depth 1 https://github.com/ambros-gleixner/VIPR /tmp/vipr
+            cmake -S /tmp/vipr/code -B /tmp/vipr/build -DVIPRCOMP=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 >/dev/null
+            cmake --build /tmp/vipr/build --target viprchk -j >/dev/null
+            mkdir -p ~/.local/bin
+            cp /tmp/vipr/build/viprchk ~/.local/bin/viprchk
+          fi
           mkdir -p /tmp/vipr-cases report-inputs
           cat <<'LP' > /tmp/vipr-cases/knapsack_opt.lp
           Maximize
@@ -136,7 +140,7 @@ jobs:
             name=$(basename "$lp" .lp)
             cert="/tmp/vipr-cases/${name}.vipr"
             ./target/release/feasible solve --certificate "$cert" "$lp"
-            if out=$(/tmp/vipr/build/viprchk "$cert" 2>&1); then
+            if out=$(~/.local/bin/viprchk "$cert" 2>&1); then
               echo "PASS ${name} $(echo "$out" | tr '\n' ' ' | sed 's/  */ /g')" >> report-inputs/viprchk.log
             else
               echo "FAIL ${name} $(echo "$out" | tr '\n' ' ' | sed 's/  */ /g')" >> report-inputs/viprchk.log

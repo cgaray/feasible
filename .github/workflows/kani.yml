@@ -3,7 +3,13 @@ name: Kani
 # Bounded model checking of pure-Rust kernels (finite-field arithmetic, sparse
 # LU solve/transpose, CSC-to-CSR transpose) using Kani + CBMC.
 on:
-  # manual only (free-tier minutes)
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/kani.yml"
   workflow_dispatch:
 
 concurrency:
