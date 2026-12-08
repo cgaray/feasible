@@ -34,12 +34,19 @@ def run_cmd(cmd: list[str]) -> str:
         return ""
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
 def parse_tla_logs(tla_dir: str | None) -> list[dict[str, Any]]:
     if not tla_dir or not os.path.isdir(tla_dir):
         return []
     results = []
     for path in sorted(Path(tla_dir).glob("*.log")):
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = strip_ansi(path.read_text(encoding="utf-8", errors="replace"))
         spec = path.stem
         ok = "Model checking completed. No error has been found." in text
         m_states = re.search(
@@ -64,7 +71,7 @@ def parse_tla_logs(tla_dir: str | None) -> list[dict[str, Any]]:
 def parse_kani_log(kani_log: str | None) -> dict[str, Any] | None:
     if not kani_log or not os.path.isfile(kani_log):
         return None
-    text = Path(kani_log).read_text(encoding="utf-8", errors="replace")
+    text = strip_ansi(Path(kani_log).read_text(encoding="utf-8", errors="replace"))
     harnesses: list[dict[str, Any]] = []
     blocks = re.split(r"Checking harness\s+", text)
     for block in blocks[1:]:
@@ -109,11 +116,17 @@ def parse_viprchk_log(viprchk_log: str | None) -> dict[str, Any] | None:
         # Expected format written by CI step: "PASS <name> <detail>" or "FAIL <name> <detail>"
         m = re.match(r"^(PASS|FAIL)\s+(\S+)(?:\s+(.*))?$", line)
         if m:
+            raw_detail = (m.group(3) or "").strip()
+            m_sum = re.search(
+                r"((?:Successfully verified optimal value range \[[^\]]+\]|Infeasibility verified)\..*)",
+                raw_detail,
+            )
+            detail = m_sum.group(1) if m_sum else raw_detail
             entries.append(
                 {
                     "status": m.group(1),
                     "instance": m.group(2),
-                    "detail": (m.group(3) or "").strip(),
+                    "detail": detail,
                 }
             )
     passed = sum(1 for e in entries if e["status"] == "PASS")
