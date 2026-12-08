@@ -70,14 +70,18 @@ Presolve is skipped when warm starting, since the basis refers to the original m
 On a model the reductions cut down sharply, that is a trade worth reversing with
 `presolve_warm_start`: the reduced model can be cheap enough to solve from scratch that it
 beats solving the whole one from a good basis. The flux balance program of a genome scale
-metabolic network is the clearest case. Presolve takes `iJR904` from 762 rows and 1075
-columns to 163 and 391, and repeated solves of it, warm started from the first solve's basis
-with the objective held at its optimum and one coefficient moved, go from 158 ms each to
-15 ms:
+metabolic network is the clearest case. On a published *E. coli* model (`iJR904`, from the
+BiGG database), presolve takes 762 rows and 1075 columns down to 163 and 391. Over repeated
+solves of it, warm started from the first solve's basis with the objective held at its
+optimum and one coefficient moved, the flag takes about 205 simplex iterations a solve,
+against about 375 for presolve with no basis and about 535 for the basis with no presolve:
 
 ```rust,noplayground
 let opts = Options::default().warm_start(basis).presolve_warm_start(true);
 ```
+
+The flag pays off when presolve removes most of the rows and columns, which the `presolve:`
+line of a solve with `verbose` on and no warm start shows.
 
 The basis is projected onto the reduced model, which keeps a near-optimal basis worth
 starting from, but it is a starting point rather than the optimal basis it was: the
