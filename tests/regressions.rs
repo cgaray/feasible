@@ -790,3 +790,92 @@ fn magnified_columns_at_wide_bounds_solve_without_presolve() {
         }
     }
 }
+
+#[test]
+fn primal_simplex_does_not_call_a_feasible_program_infeasible() {
+    // Issue #79. One column at a time of a small network is fixed at zero (in a flux
+    // balance model, a reaction deletion) and the program solved with `Method::Primal`:
+    // warm from the basis of the unchanged network, cold, and cold without presolve. Every
+    // such program is feasible, since zero flow is, yet some were reported `Infeasible`:
+    // phase 1 stopped with violations of rounding-noise size on columns that scaling had
+    // magnified, and the verdict was never checked. It is now reported only on a Farkas
+    // certificate that holds; without one the dual simplex is given the model.
+    for seed in [22, 31, 52] {
+        let (base, vars) = wide_bounded_network_lp(seed, 12, 30);
+        for tol in [1e-8, 1e-9] {
+            let opts = |method| Options::default().method(method).threads(1).concurrent(false).tolerances(tol, tol, 1e-6);
+            let wild = base.solve(&opts(Method::Auto)).unwrap().into_optimal().unwrap();
+            let basis = wild.basis().cloned().unwrap();
+            for (column, &v) in vars.iter().enumerate() {
+                let mut m = base.clone();
+                m.set_bounds(v, (0.0, 0.0));
+                let expected = m.solve(&Options::default()).unwrap().into_optimal().unwrap().objective();
+                let runs = [
+                    ("warm", opts(Method::Primal).warm_start(basis.clone())),
+                    ("cold", opts(Method::Primal)),
+                    ("cold, no presolve", opts(Method::Primal).presolve(false)),
+                ];
+                for (name, o) in runs {
+                    let tag = format!("seed {seed}, tolerance {tol:e}, column {column}, {name}");
+                    match m.solve(&o) {
+                        Ok(Outcome::Optimal(sol)) => {
+                            let err = (sol.objective() - expected).abs() / (1.0 + expected.abs());
+                            assert!(err < 1e-5, "{tag}: objective {} instead of {expected}", sol.objective());
+                        }
+                        Ok(other) => panic!("{tag}: {other:?}"),
+                        Err(e) => panic!("{tag}: {e}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn primal_simplex_proves_infeasibility_with_unbounded_columns() {
+    // The other side of issue #79: `Method::Primal` reports `Infeasible` only on a
+    // certificate, and the certificate must not be lost to a reduced cost of 1e-16 on a
+    // column without an upper bound. Rows `a_i x <= b_i` over `x >= 0`, plus a nonnegative
+    // combination of them contradicted by one: infeasible by construction.
+    for seed in [41u64, 133, 194] {
+        let mut state = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1;
+        let mut int = |lo: i64, hi: i64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            lo + (state % (hi - lo + 1) as u64) as i64
+        };
+        let (rows, cols) = (30, 50);
+        let mut m = Model::new(Sense::Minimize);
+        let vars: Vec<_> = (0..cols).map(|_| m.add_var(0.0.., int(-3, 3) as f64)).collect();
+        let mut combination = vec![0.0; cols];
+        let mut rhs = 0.0;
+        for _ in 0..rows {
+            let mut row = feasible::LinExpr::new();
+            let weight = int(0, 3) as f64;
+            let b = int(1, 20) as f64;
+            for j in 0..cols {
+                if int(0, 3) == 0 {
+                    let c = int(-4, 4) as f64 * [1.0, 1.0, 0.01, 100.0][int(0, 3) as usize];
+                    row.add_term(vars[j], c);
+                    combination[j] += weight * c;
+                }
+            }
+            rhs += weight * b;
+            m.add_constr(row, ..=b);
+        }
+        let mut contradiction = feasible::LinExpr::new();
+        for j in 0..cols {
+            contradiction.add_term(vars[j], combination[j]);
+        }
+        m.add_constr(contradiction, rhs + 1.0..);
+        for presolve in [true, false] {
+            let opts = Options::default().method(Method::Primal).threads(1).concurrent(false).presolve(presolve);
+            match m.solve(&opts) {
+                Ok(Outcome::Infeasible) => {}
+                Ok(other) => panic!("seed {seed}, presolve {presolve}: {other:?}"),
+                Err(e) => panic!("seed {seed}, presolve {presolve}: {e}"),
+            }
+        }
+    }
+}

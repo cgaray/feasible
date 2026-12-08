@@ -2,9 +2,16 @@
 
 use super::super::params::{LpResult, LpStatus, nonbasic_status};
 use super::{
-    CHUZC_PRUNE_BETA, End, Engine, Factor, INF_TRACK_DENSITY, NONE, Stop, TAU_PARTIAL_GAIN, TAU_PROBE, WorkVec, infeasibility,
+    CHUZC_PRUNE_BETA, End, Engine, Factor, INF_TRACK_DENSITY, NONE, Stop, TAU_PARTIAL_GAIN, TAU_PROBE, WorkVec,
+    farkas_proves_infeasible, infeasibility,
 };
 use crate::solution::BasisStatus as St;
+
+/// The largest cost shift taken on to step past a breakpoint whose pivot element is too
+/// small to use. Shifts change the problem being solved until they are removed, so beyond
+/// this the row is given up on instead, as it was before. The engine's own cost
+/// perturbations are smaller by a few orders of magnitude.
+const PASS_SHIFT_CAP: f64 = 1e-4;
 
 impl<F: Factor> Engine<'_, F> {
     // ----- dual simplex --------------------------------------------------------------
@@ -288,6 +295,7 @@ impl<F: Factor> Engine<'_, F> {
                 self.d[k] -= theta_d * self.row.val[k];
             }
             self.d[leaving] = -theta_d;
+            self.shift_passed_costs();
 
             // primal update
             let bound = if to_upper { self.ub[leaving] } else { self.lb[leaving] };
@@ -346,12 +354,46 @@ impl<F: Factor> Engine<'_, F> {
         }
     }
 
+    /// The breakpoints CHUZC stepped past are slightly dual infeasible after the dual
+    /// update: shift their costs so that they sit at zero instead.
+    fn shift_passed_costs(&mut self) {
+        for t in 0..self.passed.len() {
+            let k = self.passed[t];
+            let wrong = match self.stat[k] {
+                St::AtLower => self.d[k] < 0.0,
+                St::AtUpper => self.d[k] > 0.0,
+                St::Free => self.d[k] != 0.0,
+                _ => false,
+            };
+            if wrong {
+                self.cost[k] -= self.d[k];
+                self.d[k] = 0.0;
+                self.perturbed = true;
+                self.diag.cost_shifts += 1;
+            }
+        }
+        self.passed.clear();
+    }
+
     /// CHUZC: bound-flipping ratio test with Harris tolerances on the pivot
     /// row in `row_val`/`row_idx`. Fills `flips`; returns the entering
     /// variable (or NONE) and whether only tiny pivots blocked the step.
     /// `delta` is the bound violation of the leaving variable and `tol_leaving`
     /// its bound tolerance.
     fn chuzc(&mut self, delta: f64, sigma: f64, tol_leaving: f64) -> (usize, usize) {
+        let (q, small_cands, passed) = self.chuzc_pass(delta, sigma, tol_leaving, true);
+        if !passed {
+            return (q, small_cands);
+        }
+        // Pruning keeps nothing beyond the first candidate that cannot flip, and the
+        // one that set that limit was stepped past: look again at the whole row.
+        let (q, small_cands, _) = self.chuzc_pass(delta, sigma, tol_leaving, false);
+        (q, small_cands)
+    }
+
+    /// One CHUZC over the pivot row, with or without pruning of the candidates
+    /// that cannot be reached. Also returns whether any breakpoint was stepped past.
+    fn chuzc_pass(&mut self, delta: f64, sigma: f64, tol_leaving: f64, prune: bool) -> (usize, usize, bool) {
         let tol_piv = self.params.tol_piv;
         let tol_dj = self.params.tol_dj;
         // CHUZC: bound-flipping ratio test. One pass over the row collects
@@ -362,7 +404,7 @@ impl<F: Factor> Engine<'_, F> {
         // safely above the noise level set it).
         let mut bf = std::mem::take(&mut self.bfrt);
         let mut row_max: f64;
-        let mut prune = true;
+        let mut prune = prune;
         loop {
             bf.clear();
             row_max = 0.0;
@@ -425,6 +467,9 @@ impl<F: Factor> Engine<'_, F> {
         let mut small_cands = 0usize;
         let mut slope = delta.abs();
         self.flips.clear();
+        self.passed.clear();
+        // (ratio, |entry|) of the breakpoints stepped past
+        let mut passed_at: Vec<(f64, f64)> = Vec::new();
         let mut q = NONE;
         // Passes over the remaining candidates (Maros 2003, Koberstein
         // 2005): the Harris bound tmax is the minimum relaxed ratio; the
@@ -475,14 +520,32 @@ impl<F: Factor> Engine<'_, F> {
                 continue;
             }
             if best_k == NONE {
-                // the step is blocked only by unacceptably small pivots
-                small_cands += 1;
+                // Only entries under the pivot tolerance bound the step here, and
+                // they cannot be flipped. As in the textbook Harris test, such
+                // entries do not limit the step: go on to the next breakpoint.
+                // Each is left dual infeasible by its entry times the extra step,
+                // which the caller removes by shifting its cost.
+                for t in i..j {
+                    self.passed.push(bf[t].2);
+                    passed_at.push((bf[t].0, bf[t].3.abs()));
+                }
+                i = j;
+                continue;
             }
-            q = best_k;
+            // each entry stepped past is shifted by itself times the extra step
+            if passed_at.iter().all(|&(r, b)| (best_r - r) * b <= PASS_SHIFT_CAP) {
+                q = best_k;
+            }
             break;
         }
+        let passed = !self.passed.is_empty();
+        if q == NONE && passed {
+            // the step is blocked only by unacceptably small pivots
+            small_cands += 1;
+            self.passed.clear();
+        }
         self.bfrt = bf;
-        (q, small_cands)
+        (q, small_cands, passed)
     }
 
     // ----- primal simplex (phase 2) -------------------------------------------------
@@ -1154,71 +1217,7 @@ impl<F: Factor> Engine<'_, F> {
     /// solution satisfies `sum_k g_k x_k = 0` with `g = y^T [I -A]`, so the
     /// problem is infeasible if that sum cannot be zero within the bounds.
     fn verify_infeasible(&self) -> bool {
-        let y = &self.rho.val;
-        let ymax = y.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-        if ymax == 0.0 || !ymax.is_finite() {
-            return false;
-        }
-        // Check both signs `s in {+1, -1}` to prove `sum_k (s * g_k) x_k <= hi < 0`.
-        // Clamping tiny wrong-sign entries on infinite-bound rows produces an exact
-        // modified multiplier `yc` for which `yc^T [I -A] x = 0` still holds.
-        let mut yc = vec![0.0; self.m];
-        for s in [1.0f64, -1.0f64] {
-            let mut any_nz = false;
-            for i in 0..self.m {
-                let yi = s * y[i];
-                let bad_inf = (yi > 0.0 && !self.ub[i].is_finite()) || (yi < 0.0 && !self.lb[i].is_finite());
-                yc[i] = if bad_inf && yi.abs() <= 1e-12 * ymax { 0.0 } else { yi };
-                any_nz |= yc[i] != 0.0;
-            }
-            if !any_nz {
-                continue;
-            }
-            let (mut hi, mut mag) = (0.0f64, 0.0f64);
-            let mut ok = true;
-            for k in 0..self.nt {
-                let (gk, col_mag) = if k < self.m {
-                    (yc[k], yc[k].abs())
-                } else {
-                    let j = k - self.m;
-                    let (mut sum, mut cm) = (0.0f64, 0.0f64);
-                    for p in self.data.col_start[j]..self.data.col_start[j + 1] {
-                        let term = -yc[self.data.row_idx[p]] * self.data.vals[p];
-                        sum += term;
-                        cm += term.abs();
-                    }
-                    (sum, cm)
-                };
-                // Only drop genuine multi-term dot-product cancellation noise, never
-                // an uncancelled small matrix entry (where `|gk| == col_mag`).
-                if gk == 0.0 || gk.abs() <= 1e-13 * col_mag {
-                    if self.lb[k].is_finite() && self.ub[k].is_finite() {
-                        let err = 1e-13 * col_mag * self.lb[k].abs().max(self.ub[k].abs());
-                        hi += err;
-                        mag = mag.max(err);
-                    }
-                    continue;
-                }
-                let (l, u) = (self.lb[k], self.ub[k]);
-                let b = if gk > 0.0 { gk * u } else { gk * l };
-                if !b.is_finite() && b > 0.0 {
-                    ok = false;
-                    break;
-                }
-                let err = 1e-13 * col_mag * (if gk > 0.0 { u.abs() } else { l.abs() });
-                hi += b + if err.is_finite() { err } else { 0.0 };
-                for v in [l, u] {
-                    if v.is_finite() {
-                        mag = mag.max((gk * v).abs());
-                    }
-                }
-            }
-            let tol = self.params.tol_bnd * (1.0 + 1e-2 * mag);
-            if ok && hi < -tol {
-                return true;
-            }
-        }
-        false
+        farkas_proves_infeasible(&self.data, &self.lb, &self.ub, &self.rho.val, self.params.tol_bnd, 0.0)
     }
 
     /// Certificate check for unboundedness along the ray where variable `q`
@@ -1436,5 +1435,82 @@ impl<F: Factor> Engine<'_, F> {
         }
         let obj = (0..self.nt).map(|k| self.data.c[k] * x[k]).sum();
         LpResult { status, obj, x, d, stat: self.stat, iterations: self.iterations }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lp::{LpData, LpParams, LuFactor};
+    use crate::{Model, Sense};
+
+    /// Run the dual ratio test on a hand-made pivot row: each entry is (row entry,
+    /// reduced cost) of a nonbasic column at its lower bound with no upper bound, so none
+    /// can be flipped. Returns the entering column and the columns stepped past.
+    fn ratio_test(entries: &[(f64, f64)]) -> (Option<usize>, Vec<usize>, usize) {
+        let mut m = Model::new(Sense::Minimize);
+        let vars: Vec<_> = entries.iter().map(|_| m.add_var(0.0.., 1.0)).collect();
+        m.add_constr(vars.iter().fold(crate::LinExpr::new(), |e, &v| e + v), 1.0..);
+        let data = LpData::from_model_scaled(&m.prob);
+        let params = LpParams::default();
+        let mut e = Engine::new(&data, &params, LuFactor::new(), None, None);
+        let rows = data.m;
+        e.row.clear();
+        for (j, &(a, d)) in entries.iter().enumerate() {
+            e.stat[rows + j] = St::AtLower;
+            e.d[rows + j] = d;
+            e.row.add(rows + j, a);
+        }
+        let (q, small_cands) = e.chuzc(1.0, 1.0, params.tol_bnd);
+        let passed: Vec<usize> = e.passed.iter().map(|&k| k - rows).collect();
+
+        // after the dual update the columns stepped past have the wrong sign, and the
+        // shift puts each back at zero by moving its cost
+        if q != NONE {
+            let theta = e.d[q] / e.row.val[q];
+            for (j, &(a, _)) in entries.iter().enumerate() {
+                e.d[rows + j] -= theta * a;
+            }
+            let before: Vec<f64> = e.cost.clone();
+            let wrong: Vec<f64> = passed.iter().map(|&j| e.d[rows + j]).collect();
+            e.shift_passed_costs();
+            for (&j, &w) in passed.iter().zip(&wrong) {
+                assert!(w < 0.0, "column {j} was left dual infeasible by the longer step");
+                assert_eq!(e.d[rows + j], 0.0);
+                assert_eq!(e.cost[rows + j], before[rows + j] - w);
+            }
+            assert!(e.d[rows..].iter().all(|&d| d >= -params.tol_dj), "dual feasible within tolerance after the shifts");
+            assert!(passed.is_empty() || e.perturbed);
+        }
+        ((q != NONE).then(|| q - rows), passed, small_cands)
+    }
+
+    #[test]
+    fn ratio_test_steps_past_entries_under_the_pivot_tolerance() {
+        let tol_piv = LpParams::default().tol_piv;
+        // Issue #79: the first breakpoint belongs to an entry too small to pivot on, and a
+        // usable pivot sits further along, beyond the Harris bound of the first. The row
+        // used to be given up on.
+        let tiny = 0.1 * tol_piv;
+        let (q, passed, small_cands) = ratio_test(&[(tiny, 0.0), (1.0, 100.0)]);
+        assert_eq!((q, passed, small_cands), (Some(1), vec![0], 0));
+
+        // The pivot tolerance is relative to the largest entry of the row, so an entry
+        // above the absolute tolerance can be too small as well. It is large enough to
+        // prune the candidates beyond it, which must not lose the usable pivot.
+        let (q, passed, small_cands) = ratio_test(&[(10.0 * tol_piv, 0.0), (1e4, 1e4)]);
+        assert_eq!((q, passed, small_cands), (Some(1), vec![0], 0));
+
+        // a usable pivot so far along that the shift would be large: given up on, as before
+        let (q, passed, small_cands) = ratio_test(&[(tiny, 0.0), (1.0, 1e6)]);
+        assert_eq!((q, passed, small_cands), (None, vec![], 1));
+
+        // nothing usable anywhere: reported as before, with nothing left to shift
+        let (q, passed, small_cands) = ratio_test(&[(tiny, 0.0), (2.0 * tiny, 1.0)]);
+        assert_eq!((q, passed, small_cands), (None, vec![], 1));
+
+        // an ordinary row is untouched
+        let (q, passed, small_cands) = ratio_test(&[(1.0, 2.0), (1.0, 1.0)]);
+        assert_eq!((q, passed, small_cands), (Some(1), vec![], 0));
     }
 }

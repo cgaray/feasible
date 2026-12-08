@@ -96,6 +96,92 @@ impl WorkVec {
     }
 }
 
+/// Certificate check for primal infeasibility with row multipliers `y`: every solution
+/// satisfies `sum_k g_k x_k = 0` with `g = y^T [I -A]`, so the problem is infeasible if that
+/// sum cannot be zero within the bounds `lb..ub` (of rows, then columns).
+///
+/// An entry of `g` that would need a bound the variable does not have defeats the proof,
+/// unless it is no larger than `tol_ray` times the largest multiplier. That is for
+/// multipliers which are dual feasible only to a tolerance (those of a phase 1, which
+/// stops on reduced costs within the dual tolerance); 0 asks for an exact proof.
+pub(in crate::lp) fn farkas_proves_infeasible(
+    data: &LpData,
+    lb: &[f64],
+    ub: &[f64],
+    y: &[f64],
+    tol_bnd: f64,
+    tol_ray: f64,
+) -> bool {
+    let (m, nt) = (data.m, data.m + data.n);
+    let ymax = y.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    if ymax == 0.0 || !ymax.is_finite() {
+        return false;
+    }
+    // Check both signs `s in {+1, -1}` to prove `sum_k (s * g_k) x_k <= hi < 0`.
+    // Clamping tiny wrong-sign entries on infinite-bound rows produces an exact
+    // modified multiplier `yc` for which `yc^T [I -A] x = 0` still holds.
+    let mut yc = vec![0.0; m];
+    for s in [1.0f64, -1.0f64] {
+        let mut any_nz = false;
+        for i in 0..m {
+            let yi = s * y[i];
+            let bad_inf = (yi > 0.0 && !ub[i].is_finite()) || (yi < 0.0 && !lb[i].is_finite());
+            yc[i] = if bad_inf && yi.abs() <= 1e-12 * ymax { 0.0 } else { yi };
+            any_nz |= yc[i] != 0.0;
+        }
+        if !any_nz {
+            continue;
+        }
+        let (mut hi, mut mag) = (0.0f64, 0.0f64);
+        let mut ok = true;
+        for k in 0..nt {
+            let (gk, col_mag) = if k < m {
+                (yc[k], yc[k].abs())
+            } else {
+                let j = k - m;
+                let (mut sum, mut cm) = (0.0f64, 0.0f64);
+                for p in data.col_start[j]..data.col_start[j + 1] {
+                    let term = -yc[data.row_idx[p]] * data.vals[p];
+                    sum += term;
+                    cm += term.abs();
+                }
+                (sum, cm)
+            };
+            // Only drop genuine multi-term dot-product cancellation noise, never
+            // an uncancelled small matrix entry (where `|gk| == col_mag`).
+            if gk == 0.0 || gk.abs() <= 1e-13 * col_mag {
+                if lb[k].is_finite() && ub[k].is_finite() {
+                    let err = 1e-13 * col_mag * lb[k].abs().max(ub[k].abs());
+                    hi += err;
+                    mag = mag.max(err);
+                }
+                continue;
+            }
+            let (l, u) = (lb[k], ub[k]);
+            let b = if gk > 0.0 { gk * u } else { gk * l };
+            if !b.is_finite() && b > 0.0 {
+                if gk.abs() <= tol_ray * ymax {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            let err = 1e-13 * col_mag * (if gk > 0.0 { u.abs() } else { l.abs() });
+            hi += b + if err.is_finite() { err } else { 0.0 };
+            for v in [l, u] {
+                if v.is_finite() {
+                    mag = mag.max((gk * v).abs());
+                }
+            }
+        }
+        let tol = tol_bnd * (1.0 + 1e-2 * mag);
+        if ok && hi < -tol {
+            return true;
+        }
+    }
+    false
+}
+
 /// Signed bound violation of value `v` in `[l, u]` beyond tolerance `t`.
 #[inline(always)]
 fn infeasibility(v: f64, l: f64, u: f64, t: f64) -> f64 {
@@ -511,6 +597,9 @@ pub(crate) struct Engine<'a, F: Factor> {
     bcol_idx: Vec<usize>,
     bcol_val: Vec<f64>,
     flips: Vec<usize>,
+    /// Variables whose breakpoints the last CHUZC stepped past because their pivot
+    /// elements were too small to use.
+    passed: Vec<usize>,
     bfrt: Vec<(f64, f64, usize, f64)>,
     /// Primal infeasibilities of the basic variables (Hall & McKinnon 2005):
     /// squared infeasibility per basis position, and a list containing every
@@ -650,6 +739,7 @@ impl<'a, F: Factor> Engine<'a, F> {
             bcol_idx: Vec::new(),
             bcol_val: Vec::new(),
             flips: Vec::new(),
+            passed: Vec::new(),
             bfrt: Vec::new(),
             inf_sq: vec![0.0; m],
             in_inf: vec![false; m],
