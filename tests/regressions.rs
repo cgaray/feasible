@@ -940,3 +940,36 @@ fn primal_simplex_proves_infeasibility_with_unbounded_columns() {
         }
     }
 }
+
+#[test]
+fn warm_start_basis_of_the_wrong_dimensions_is_an_error() {
+    // Issue #99. A basis that does not fit the model was dropped without a word and the
+    // solve ran cold, so a basis gone stale (a row added since, a model read back in
+    // another order) showed only as a loop of solves several times slower than it
+    // should be.
+    use feasible::{Basis, BasisStatus, Error};
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var((0.0, 1.0), 1.0);
+    m.add_constr(x, ..=0.5);
+    let first = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    let fits = first.basis().expect("an LP solve returns a basis").clone();
+
+    let wrong = [
+        Basis::new(vec![BasisStatus::Basic; 7], vec![BasisStatus::AtLower; 9]),
+        Basis::new(vec![BasisStatus::Basic; 2], vec![BasisStatus::AtLower; 1]),
+        Basis::new(vec![BasisStatus::Basic; 1], vec![]),
+    ];
+    for basis in &wrong {
+        let err = m.solve(&Options::default().warm_start(basis.clone())).expect_err("the basis does not fit");
+        let Error::InvalidModel(text) = &err else { panic!("{err:?}") };
+        assert!(text.contains("1 and 1"), "the message names the model's dimensions: {text}");
+        assert!(matches!(m.solver(&Options::default().warm_start(basis.clone())), Err(Error::InvalidModel(_))));
+        // with presolve too, which would otherwise never look at the basis
+        let o = Options::default().warm_start(basis.clone()).presolve_warm_start(true);
+        assert!(matches!(m.solve(&o), Err(Error::InvalidModel(_))));
+    }
+    // the model's own basis is taken, and stops fitting when the model grows a row
+    assert!(m.solve(&Options::default().warm_start(fits.clone())).unwrap().is_optimal());
+    m.add_constr(x, ..=0.25);
+    assert!(matches!(m.solve(&Options::default().warm_start(fits)), Err(Error::InvalidModel(_))));
+}

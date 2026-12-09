@@ -437,6 +437,9 @@ impl Model {
     /// assert_eq!(*sol.objective(), BigRational::new(BigInt::from(2200), BigInt::from(3)));
     /// ```
     pub fn solve_exact(&self, opts: &Options) -> Result<ExactOutcome, Error> {
+        if let Some(basis) = &opts.warm_start {
+            basis.check_dimensions(self.num_constrs(), self.num_vars())?;
+        }
         solve_exact_problem(&self.prob, opts)
     }
 }

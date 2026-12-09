@@ -100,6 +100,12 @@ pub struct Options {
     pub node_selection: NodeSelection,
     /// Start the simplex from this basis, e.g. [`Solution::basis`] of an
     /// earlier solve of a slightly different model.
+    ///
+    /// The basis must have one status for each constraint and each variable of the
+    /// model being solved; a solve given one of any other size returns
+    /// [`Error::InvalidModel`]. A basis stops fitting when the model changes shape: a
+    /// row or column added after it was taken, or a model read back from a file that
+    /// does not keep the order.
     pub warm_start: Option<Basis>,
     /// Ignore integrality and solve the LP relaxation.
     pub relax_integrality: bool,
@@ -482,7 +488,7 @@ impl Options {
         self.threads = threads;
         self
     }
-    /// Start the simplex from this basis.
+    /// Start the simplex from this basis, which must have the dimensions of the model.
     ///
     /// An exact solve (`Model::solve_exact`) checks the basis exactly first: if it is
     /// optimal for the model as it now is, its exact basic solution is returned without
@@ -705,6 +711,19 @@ impl Basis {
     /// Basis status of constraint `c`'s slack variable.
     pub fn constr_status(&self, c: Constr) -> BasisStatus {
         self.constrs[c.0]
+    }
+
+    /// `Err` unless the basis has one status for each of the model's `num_constrs`
+    /// constraints and `num_vars` variables.
+    pub(crate) fn check_dimensions(&self, num_constrs: usize, num_vars: usize) -> Result<(), Error> {
+        if self.constrs.len() == num_constrs && self.vars.len() == num_vars {
+            return Ok(());
+        }
+        Err(Error::InvalidModel(format!(
+            "the warm start basis is for {} constraints and {} variables, and the model has {num_constrs} and {num_vars}",
+            self.constrs.len(),
+            self.vars.len()
+        )))
     }
 
     /// Convert a public basis to internal order, if it fits the dimensions.
