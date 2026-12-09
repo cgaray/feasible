@@ -768,9 +768,8 @@ fn magnified_columns_at_wide_bounds_solve_without_presolve() {
     // it could neither pivot away nor prove.
     //
     // The tolerance itself is tested in `lp::engine`. This pins one model on which it was
-    // the cause, and is tied to the pivots taken: the equality row puts the model exactly on
-    // its optimal face, and other seeds of the same generator still fail for that reason
-    // alone.
+    // the cause. The equality row puts the model exactly on its optimal face, which was a
+    // cause of its own on other seeds: see `lp_held_on_its_optimal_face_is_solved`.
     let (mut m, vars) = wide_bounded_network_lp(8, 12, 30);
     let first = m.solve(&Options::default()).unwrap().into_optimal().expect("the network LP has an optimum");
     let held = *vars.last().unwrap();
@@ -788,6 +787,68 @@ fn magnified_columns_at_wide_bounds_solve_without_presolve() {
             assert!(viol.bound_rel <= 1e-7 && viol.constr_rel <= 1e-7, "{tag}: violations {viol:?}");
             m.set_obj(v, 0.0);
         }
+    }
+}
+
+/// Hold the last column of a network LP at `1 + past` times its optimum with an equality
+/// row, then maximise and minimise every column in turn without presolve, handing each
+/// outcome to `check`. With `past` zero the model is feasible only on its optimal face,
+/// that is, only to within rounding.
+fn each_solve_on_the_optimal_face(
+    (seed, nodes, arcs): (u64, usize, usize),
+    past: f64,
+    mut check: impl FnMut(&Model, String, Result<Outcome, feasible::Error>),
+) {
+    let (mut m, vars) = wide_bounded_network_lp(seed, nodes, arcs);
+    let first = m.solve(&Options::default()).unwrap().into_optimal().expect("the network LP has an optimum");
+    assert!(first.objective() > 1.0, "seed {seed}: an optimum worth holding");
+    let held = *vars.last().unwrap();
+    m.add_constr(held, first.objective() * (1.0 + past));
+    m.set_obj(held, 0.0);
+    for sense in [Sense::Maximize, Sense::Minimize] {
+        m.set_sense(sense);
+        for (t, &v) in vars.iter().enumerate() {
+            m.set_obj(v, 1.0);
+            let out = m.solve(&Options::default().presolve(false).threads(1));
+            check(&m, format!("seed {seed}, column {t}, {sense:?}"), out);
+            m.set_obj(v, 0.0);
+        }
+    }
+}
+
+#[test]
+fn lp_held_on_its_optimal_face_is_solved() {
+    // Issue #90. On these the dual simplex reached a row that was outside its bound by a
+    // little more than the tolerance and had no pivot, could not prove the model
+    // infeasible (it is not, to within tolerance), and failed with "no acceptable pivot
+    // in the dual simplex". Two shapes of it: a violation the tolerances of the row's
+    // other variables take up between them (seeds 16 and 32), and a row whose every
+    // candidate is a bound flip, which together bring it back to within rounding (seed
+    // 117 has those). The larger models have rows where a step that small is lost in the
+    // rounding of the value it moves.
+    for shape in [(16, 12, 30), (32, 12, 30), (117, 12, 30), (8, 20, 60), (40, 20, 60)] {
+        each_solve_on_the_optimal_face(shape, 0.0, |m, tag, out| {
+            let out = out.unwrap_or_else(|e| panic!("{tag}: {e}"));
+            // feasible and bounded by construction: anything but an optimum is wrong
+            let Outcome::Optimal(sol) = &out else { panic!("{tag}: {out:?}") };
+            let viol = m.violations(sol, true);
+            assert!(viol.bound_rel <= 1e-7 && viol.constr_rel <= 1e-7, "{tag}: violations {viol:?}");
+        });
+    }
+}
+
+#[test]
+fn lp_held_just_past_its_optimum_is_infeasible() {
+    // The other side of issue #90: the same models with the column held a billionth
+    // beyond its optimum. That is infeasible by thousands of tolerances, and by nothing
+    // next to the +-999999 bounds the proof is made of, so the proof was turned down and
+    // the solve failed the same way. A proof is now also taken when its margin is more
+    // than the tolerances of all the variables in it could make up.
+    for shape in [(16, 12, 30), (32, 12, 30), (8, 20, 60)] {
+        each_solve_on_the_optimal_face(shape, 1e-9, |_, tag, out| {
+            let out = out.unwrap_or_else(|e| panic!("{tag}: {e}"));
+            assert!(matches!(out, Outcome::Infeasible), "{tag}: {out:?}");
+        });
     }
 }
 

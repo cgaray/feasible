@@ -483,6 +483,10 @@ impl Options {
         self
     }
     /// Start the simplex from this basis, which must have the dimensions of the model.
+    ///
+    /// An exact solve (`Model::solve_exact`) checks the basis exactly first: if it is
+    /// optimal for the model as it now is, its exact basic solution is returned without
+    /// running the simplex; otherwise the refinement starts from it.
     pub fn warm_start(mut self, basis: impl Into<Option<Basis>>) -> Self {
         self.warm_start = basis.into();
         self

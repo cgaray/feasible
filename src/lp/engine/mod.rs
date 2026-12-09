@@ -69,6 +69,10 @@ const TAU_PARTIAL_GAIN: f64 = 2.0;
 /// step for pruning (above any noise level unless the row has entries
 /// beyond 1e5).
 const CHUZC_PRUNE_BETA: f64 = 1e-7;
+/// The part of a variable's bound tolerance the dual simplex may use up by moving the
+/// variable outside its bound on purpose (see `absorb_in_tolerances`). The rest is left
+/// for what round-off adds.
+const TOLERANCE_SHARE: f64 = 0.5;
 
 mod simplex;
 
@@ -104,6 +108,12 @@ impl WorkVec {
 /// unless it is no larger than `tol_ray` times the largest multiplier. That is for
 /// multipliers which are dual feasible only to a tolerance (those of a phase 1, which
 /// stops on reduced costs within the dual tolerance); 0 asks for an exact proof.
+///
+/// The margin a proof must have is by default relative to the largest term of the sum,
+/// which keeps the noise of wide bounds from passing for one. With `slack`, a tolerance
+/// for each variable's bounds, it is instead what the variables could make up between
+/// them by each going that far outside its bounds: a proof that no point satisfies the
+/// bounds even to within those tolerances, however small it is next to the terms.
 pub(in crate::lp) fn farkas_proves_infeasible(
     data: &LpData,
     lb: &[f64],
@@ -111,6 +121,7 @@ pub(in crate::lp) fn farkas_proves_infeasible(
     y: &[f64],
     tol_bnd: f64,
     tol_ray: f64,
+    slack: Option<&[f64]>,
 ) -> bool {
     let (m, nt) = (data.m, data.m + data.n);
     let ymax = y.iter().fold(0.0f64, |a, v| a.max(v.abs()));
@@ -132,7 +143,7 @@ pub(in crate::lp) fn farkas_proves_infeasible(
         if !any_nz {
             continue;
         }
-        let (mut hi, mut mag) = (0.0f64, 0.0f64);
+        let (mut hi, mut mag, mut reach) = (0.0f64, 0.0f64, 0.0f64);
         let mut ok = true;
         for k in 0..nt {
             let (gk, col_mag) = if k < m {
@@ -157,6 +168,9 @@ pub(in crate::lp) fn farkas_proves_infeasible(
                 }
                 continue;
             }
+            if let Some(slack) = slack {
+                reach += gk.abs() * slack[k];
+            }
             let (l, u) = (lb[k], ub[k]);
             let b = if gk > 0.0 { gk * u } else { gk * l };
             if !b.is_finite() && b > 0.0 {
@@ -174,7 +188,7 @@ pub(in crate::lp) fn farkas_proves_infeasible(
                 }
             }
         }
-        let tol = tol_bnd * (1.0 + 1e-2 * mag);
+        let tol = if slack.is_some() { reach } else { tol_bnd * (1.0 + 1e-2 * mag) };
         if ok && hi < -tol {
             return true;
         }
@@ -465,6 +479,10 @@ pub(crate) struct Diag {
     pub stalls: u64,
     pub refactor_needs: u64,
     pub shifts: u64,
+    /// Ratio tests without a pivot whose bound flips were applied.
+    pub pivotless_flips: u64,
+    /// Violations taken up within the tolerances of non-basic variables.
+    pub absorbed: u64,
     pub primal_iters: u64,
     pub primal_flips: u64,
     pub degenerate_dual: u64,
@@ -556,6 +574,12 @@ pub(crate) struct Engine<'a, F: Factor> {
     /// numerically insignificant infeasibilities.
     shifts: Vec<(usize, f64, f64)>,
     allow_shift: bool,
+    /// Non-basic variables whose bound was moved outwards, within its tolerance, to
+    /// take up a violation elsewhere; restored when the solve ends.
+    tolerance_shifts: Vec<usize>,
+    /// How much longer than the violation asks the next such move is made: raised
+    /// while moves are lost to rounding.
+    absorb_boost: f64,
     /// Magnitude multiplier and RNG state for cost perturbations.
     perturb_scale: f64,
     seed: u64,
@@ -724,6 +748,8 @@ impl<'a, F: Factor> Engine<'a, F> {
             ptaboo: vec![false; nt],
             ptaboo_list: Vec::new(),
             shifts: Vec::new(),
+            tolerance_shifts: Vec::new(),
+            absorb_boost: 1.0,
             allow_shift: true,
             perturb_scale: 1.0,
             seed: params.seed,
@@ -1438,5 +1464,28 @@ mod tests {
             e.x[k] = bound + out * 2.0 * tol / to_unscaled;
             assert!(e.primal_infeasible(k) * out > 0.0, "two tolerances outside the bound of variable {k}");
         }
+    }
+
+    #[test]
+    fn infeasibility_proof_measured_against_the_tolerances() {
+        // x <= 1e6 and x >= 1e6 + gap, as a row. The proof's margin is the gap, between
+        // two terms of a million.
+        let proves = |gap: f64, slack: Option<f64>| {
+            let mut m = Model::new(Sense::Minimize);
+            let x = m.add_var(0.0..=1e6, 0.0);
+            m.add_constr(1.0 * x, 1e6 + gap..);
+            let data = LpData::from_model(&m.prob);
+            let slack = slack.map(|t| vec![t; data.lb.len()]);
+            farkas_proves_infeasible(&data, &data.lb, &data.ub, &[1.0], 1e-7, 0.0, slack.as_deref())
+        };
+        // next to the terms, a gap of a thousandth is nothing and one of ten is something
+        assert!(!proves(1e-3, None));
+        assert!(proves(10.0, None));
+        // next to tolerances of 1e-7 on the row and on the column, a thousandth is plenty,
+        // and what the two could make up between them is not enough
+        assert!(proves(1e-3, Some(1e-7)));
+        assert!(proves(1e-6, Some(1e-7)));
+        assert!(!proves(1e-7, Some(1e-7)));
+        assert!(!proves(0.0, Some(1e-7)));
     }
 }

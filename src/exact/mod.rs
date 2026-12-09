@@ -65,7 +65,7 @@ pub struct ExactStats {
     pub refinement_rounds: usize,
     /// Floating-point LP solves (initial and corrected LPs, auxiliary LPs).
     pub float_solves: usize,
-    /// Simplex iterations of the floating-point solves after the first.
+    /// Simplex iterations of the floating-point solves.
     pub simplex_iterations: u64,
     /// Singular bases repaired.
     pub basis_repairs: usize,
@@ -420,6 +420,11 @@ impl Model {
     /// basis), or an exact certificate of infeasibility or unboundedness. For
     /// MIPs, solves via hybrid safe-bound + exact rational branch-and-bound.
     ///
+    /// For an LP, a basis given in [`Options::warm_start`] is checked exactly before
+    /// anything else. If it is optimal for the model, as it often still is after a change
+    /// of bounds or of the objective, its exact basic solution is the answer and no
+    /// simplex runs; otherwise the refinement starts from it.
+    ///
     /// ```
     /// use feasible::{BigRational, BigInt, Model, Options, Sense};
     ///
@@ -463,6 +468,23 @@ thread_local! {
 }
 
 pub(super) fn solve_exact_lp(prob: &Problem, opts: &Options) -> Result<ExactOutcome, Error> {
+    // A warm start basis is checked exactly before anything else: when a change of bounds
+    // or of the objective has left it optimal, its exact basic solution is the answer and
+    // no simplex runs at all. Otherwise the refinement starts from it.
+    let (m, n) = (prob.num_constrs(), prob.num_vars());
+    let warm =
+        opts.warm_start.as_ref().and_then(|b| b.to_internal(m, n)).filter(|b| b.iter().filter(|&&s| s == St::Basic).count() == m);
+    if warm.is_some() {
+        match solve_exact_lp_from(prob, opts, warm) {
+            // a basis the refinement cannot work from must not cost the caller the solve
+            Err(Error::Numerical(_)) => {}
+            other => return other,
+        }
+    }
+    solve_exact_lp_from(prob, opts, None)
+}
+
+fn solve_exact_lp_from(prob: &Problem, opts: &Options, warm: Option<Vec<St>>) -> Result<ExactOutcome, Error> {
     let start = Instant::now();
     let mut model = prob.clone();
     for c in &mut model.cols {
@@ -472,11 +494,21 @@ pub(super) fn solve_exact_lp(prob: &Problem, opts: &Options) -> Result<ExactOutc
         if l == Limit::Time && opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) { Limit::Interrupted } else { l }
     };
     let mut ctx = Ctx { opts, start, stats: ExactStats::default() };
-    let first = crate::solve::solve_problem(
-        &model,
-        &Options { warm_start: None, objective_cutoff: None, relax_integrality: true, ..opts.clone() },
-    );
-    ctx.stats.float_solves += 1;
+    let first = match warm {
+        // nothing to solve first: the refinement starts by checking this basis
+        Some(basis) => Err(basis),
+        None => {
+            let first = crate::solve::solve_problem(
+                &model,
+                &Options { warm_start: None, objective_cutoff: None, relax_integrality: true, ..opts.clone() },
+            );
+            ctx.stats.float_solves += 1;
+            if let Ok(Outcome::Optimal(sol)) = &first {
+                ctx.stats.simplex_iterations += sol.stats.iterations;
+            }
+            Ok(first)
+        }
+    };
     #[cfg(test)]
     let mut trace_lines: Option<Vec<String>> = EXACT_REFINE_TLA_TRACE.with(|t| t.borrow().is_some()).then(Vec::new);
     #[cfg(test)]
@@ -503,17 +535,18 @@ pub(super) fn solve_exact_lp(prob: &Problem, opts: &Options) -> Result<ExactOutc
         }
     };
     let mut hint = match first {
-        Ok(Outcome::Optimal(sol)) => {
+        Err(basis) => Hint::Optimal(Some(basis)),
+        Ok(Ok(Outcome::Optimal(sol))) => {
             Hint::Optimal(sol.basis.as_ref().and_then(|b| b.to_internal(model.num_constrs(), model.num_vars())))
         }
-        Ok(Outcome::Infeasible) => Hint::Infeasible,
-        Ok(Outcome::Unbounded) => Hint::Unbounded(None),
-        Ok(Outcome::Stopped { limit, .. }) => {
+        Ok(Ok(Outcome::Infeasible)) => Hint::Infeasible,
+        Ok(Ok(Outcome::Unbounded)) => Hint::Unbounded(None),
+        Ok(Ok(Outcome::Stopped { limit, .. })) => {
             #[cfg(test)]
             flush_trace(trace_lines);
             return Ok(ExactOutcome::Stopped(map_limit(limit)));
         }
-        Err(_) => Hint::Optimal(None),
+        Ok(Err(_)) => Hint::Optimal(None),
     };
     let m = model.num_constrs();
     let sign = if model.sense == Sense::Maximize { -1.0 } else { 1.0 };
