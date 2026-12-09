@@ -1,4 +1,5 @@
-# cargo-deny: licenses and security advisories of dependencies (CI job "deny").
+# cargo-deny: licenses, bans and sources on every pull request (CI job "deny");
+# security advisories and yanked crates weekly (advisories.yml).
 [graph]
 all-features = true
 

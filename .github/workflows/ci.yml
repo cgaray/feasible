@@ -73,7 +73,7 @@ jobs:
       - run: python3 -I integrations/cvxpy/test_feasible_cvxpy.py
 
   wasm-and-integrations:
-    name: wasm32 + fuzz + good_lp
+    name: wasm32 + fuzz targets build + good_lp
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -95,13 +95,18 @@ jobs:
           cargo check --manifest-path fuzz/Cargo.toml --bins
           cargo test --release --manifest-path integrations/good_lp/Cargo.toml
 
+  # Only the checks that depend on the repository's own files. Advisories and
+  # yanked crates change upstream at any time, so they run on a schedule
+  # (advisories.yml) and cannot fail a pull request that did not cause them.
   deny:
-    name: licenses + advisories
+    name: licenses + bans + sources
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans sources
 
   # The oldest Rust that builds the crate (rust-version in Cargo.toml).
   msrv:
