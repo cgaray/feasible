@@ -2,7 +2,7 @@
 
 use super::super::params::{LpResult, LpStatus, nonbasic_status};
 use super::{
-    CHUZC_PRUNE_BETA, End, Engine, Factor, INF_TRACK_DENSITY, NONE, Stop, TAU_PARTIAL_GAIN, TAU_PROBE, WorkVec,
+    CHUZC_PRUNE_BETA, End, Engine, Factor, INF_TRACK_DENSITY, NONE, Stop, TAU_PARTIAL_GAIN, TAU_PROBE, TOLERANCE_SHARE, WorkVec,
     farkas_proves_infeasible, infeasibility,
 };
 use crate::solution::BasisStatus as St;
@@ -154,6 +154,17 @@ impl<F: Factor> Engine<'_, F> {
                     // With artificial bounds the proof may fail only because
                     // of their size: let the phase-1 driver fall back to the
                     // auxiliary problem (which works on the true bounds).
+                    return Ok(End::Infeasible);
+                }
+                // Not provably infeasible, and no pivot: the row is feasible, if at all,
+                // only at the bounds of its other variables. Take them there.
+                if self.flip_without_pivot() || self.absorb_in_tolerances(p, delta) {
+                    continue;
+                }
+                // More than the tolerances can take up: infeasible after all, by a margin
+                // that is small next to the bounds and large next to the tolerances.
+                if self.verify_infeasible_within_tolerances() {
+                    self.farkas = Some(self.rho.val.clone());
                     return Ok(End::Infeasible);
                 }
                 if self.allow_shift {
@@ -753,6 +764,7 @@ impl<F: Factor> Engine<'_, F> {
     pub fn run(&mut self, cutoff: f64) -> Result<LpStatus, Stop> {
         self.refactor();
         let r = self.run_core(cutoff);
+        self.restore_tolerance_shifts();
         if std::env::var_os("FEASIBLE_ENGINE_DEBUG").is_some() {
             eprintln!("engine: iterations={} {:?}", self.iterations, self.diag);
         }
@@ -823,6 +835,8 @@ impl<F: Factor> Engine<'_, F> {
         self.perturb_scale = 1.0;
         self.dtol.copy_from_slice(&self.base_dtol);
         self.shifts.clear();
+        self.tolerance_shifts.clear();
+        self.absorb_boost = 1.0;
         for &t in &self.taboo_list {
             self.taboo[t] = false;
         }
@@ -920,7 +934,9 @@ impl<F: Factor> Engine<'_, F> {
             self.fresh = false;
             self.recomputes += 1;
         }
-        self.run_core(cutoff)
+        let r = self.run_core(cutoff);
+        self.restore_tolerance_shifts();
+        r
     }
 
     fn run_core(&mut self, cutoff: f64) -> Result<LpStatus, Stop> {
@@ -1199,6 +1215,135 @@ impl<F: Factor> Engine<'_, F> {
         }
     }
 
+    /// Apply the bound flips of a ratio test that found no pivot.
+    ///
+    /// Every candidate of the row was a boxed variable and flipping all of them still
+    /// left the row infeasible, so the ratio test stepped past them and found nothing to
+    /// pivot on. If that were the whole story the program would be infeasible, and the
+    /// certificate would say so. When it does not, the flips together bring the row to
+    /// within rounding of its bound, which is the case of a program that is feasible
+    /// only on a face (an equality that holds an objective at its optimum). The flips
+    /// are then the step to take, even without a pivot to go with them.
+    ///
+    /// A flipped variable's reduced cost has the wrong sign for its new bound, since no
+    /// dual step was taken: its cost is shifted to make it zero, like that of any other
+    /// variable the dual simplex finds on the wrong side, and the primal simplex settles
+    /// it once the shifts are removed.
+    fn flip_without_pivot(&mut self) -> bool {
+        if self.flips.is_empty() {
+            return false;
+        }
+        for t in 0..self.flips.len() {
+            let k = self.flips[t];
+            self.stat[k] = if self.stat[k] == St::AtLower { St::AtUpper } else { St::AtLower };
+            if self.d[k] != 0.0 {
+                self.cost[k] -= self.d[k];
+                self.d[k] = 0.0;
+                self.perturbed = true;
+                self.diag.cost_shifts += 1;
+            }
+        }
+        self.flips.clear();
+        self.diag.pivotless_flips += 1;
+        // a step like any other to the iteration limit and the stall watch
+        self.iterations += 1;
+        self.compute_primal();
+        true
+    }
+
+    /// Bring the basic variable of row `p`, which is outside its bound by `delta` and
+    /// has no pivot, back within its tolerance by moving non-basic variables of the row
+    /// outside their bounds, each by less than its own tolerance.
+    ///
+    /// A violation that the other variables' tolerances can take up between them is
+    /// not an infeasibility: the point that results satisfies every bound to within the
+    /// tolerance the caller asked for, which is all a solution is ever held to. Leaving
+    /// it on one variable instead, a little over that variable's tolerance, is what the
+    /// dual simplex cannot get past. Returns false, changing nothing, when the
+    /// tolerances are not enough.
+    fn absorb_in_tolerances(&mut self, p: usize, delta: f64) -> bool {
+        let leaving = self.head[p];
+        // end well inside the tolerance of the row's own variable
+        let need = delta.abs() - TOLERANCE_SHARE * self.ptol[leaving];
+        // the non-basic variables that help by moving outwards: (gain, variable, step)
+        let mut moves: Vec<(f64, usize, f64)> = Vec::new();
+        for &k in &self.row.idx {
+            let a = self.row.val[k];
+            if a == 0.0 {
+                continue;
+            }
+            // x_p moves by -a dx
+            let dir = delta.signum() * a.signum();
+            let (outward, used) = match self.stat[k] {
+                St::Fixed => (true, (self.lb[k] - self.orig_lb[k]).abs()),
+                St::AtLower => (dir < 0.0, (self.lb[k] - self.orig_lb[k]).abs()),
+                St::AtUpper => (dir > 0.0, (self.ub[k] - self.orig_ub[k]).abs()),
+                St::Free | St::Basic => (false, 0.0),
+            };
+            let room = TOLERANCE_SHARE * self.ptol[k] - used;
+            if outward && room > 0.0 {
+                moves.push((a.abs() * room, k, dir * room));
+            }
+        }
+        let within_reach: f64 = moves.iter().map(|&(gain, ..)| gain).sum();
+        if self.prof_on {
+            eprintln!("absorb it {}: violation {delta:.2e}, {within_reach:.2e} within reach", self.iterations);
+        }
+        if within_reach < need {
+            return false;
+        }
+        // as few variables as will do
+        moves.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut left = need;
+        for (gain, k, step) in moves {
+            if left <= 0.0 {
+                break;
+            }
+            let dx = step * (self.absorb_boost * left / gain).min(1.0);
+            left -= gain;
+            // at least to the next number: against a large bound and a large entry of
+            // the row, the step wanted can be less than the bound can express
+            let moved = |bound: f64| match bound + dx {
+                same if same == bound && dx > 0.0 => bound.next_up(),
+                same if same == bound => bound.next_down(),
+                other => other,
+            };
+            match self.stat[k] {
+                St::AtUpper => self.ub[k] = moved(self.ub[k]),
+                St::Fixed => {
+                    self.lb[k] = moved(self.lb[k]);
+                    self.ub[k] = self.lb[k];
+                }
+                _ => self.lb[k] = moved(self.lb[k]),
+            }
+            self.tolerance_shifts.push(k);
+        }
+        self.diag.absorbed += 1;
+        self.iterations += 1;
+        self.compute_primal();
+        // A step as small as the violation can be lost in the rounding of the value it
+        // is meant to move (a sum of terms far larger than either). The next one, for
+        // what is left, is then taken longer; the tolerances still bound them all.
+        if self.primal_infeasible(leaving).abs() > 0.5 * delta.abs() {
+            self.absorb_boost *= 4.0;
+            if self.prof_on {
+                eprintln!("absorb it {}: still {:.2e} outside", self.iterations, self.primal_infeasible(leaving));
+            }
+        } else {
+            self.absorb_boost = 1.0;
+        }
+        true
+    }
+
+    /// Put back the bounds [`Self::absorb_in_tolerances`] moved. The values stay where
+    /// they are: within tolerance of the bounds, which is what makes them a solution.
+    fn restore_tolerance_shifts(&mut self) {
+        for k in std::mem::take(&mut self.tolerance_shifts) {
+            self.lb[k] = self.orig_lb[k];
+            self.ub[k] = self.orig_ub[k];
+        }
+    }
+
     fn shift_bound(&mut self, k: usize) {
         self.diag.shifts += 1;
         self.inf_ok = false;
@@ -1247,7 +1392,14 @@ impl<F: Factor> Engine<'_, F> {
     /// solution satisfies `sum_k g_k x_k = 0` with `g = y^T [I -A]`, so the
     /// problem is infeasible if that sum cannot be zero within the bounds.
     fn verify_infeasible(&self) -> bool {
-        farkas_proves_infeasible(&self.data, &self.lb, &self.ub, &self.rho.val, self.params.tol_bnd, 0.0)
+        farkas_proves_infeasible(&self.data, &self.lb, &self.ub, &self.rho.val, self.params.tol_bnd, 0.0, None)
+    }
+
+    /// The same check against the bounds widened by every variable's tolerance: true
+    /// when no point is feasible even to within the tolerances.
+    fn verify_infeasible_within_tolerances(&self) -> bool {
+        let (lb, ub, tol) = (&self.lb, &self.ub, self.params.tol_bnd);
+        farkas_proves_infeasible(&self.data, lb, ub, &self.rho.val, tol, 0.0, Some(&self.ptol))
     }
 
     /// Certificate check for unboundedness along the ray where variable `q`
