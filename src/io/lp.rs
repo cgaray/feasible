@@ -15,8 +15,13 @@
 //! | `Binaries` | `Binary`, `Bin` | 0/1 integer variables |
 //! | `End` | — | Terminates the model |
 //!
-//! When writing, ranged rows are emitted with a `~r_<i>` slack column and free
-//! rows are omitted.
+//! When writing, ranged rows are emitted with a `~r_<i>` slack column, and a free row
+//! is written as `>= -inf`, so that the rows keep their indices. The variables keep
+//! theirs too: where a reader, numbering variables as it meets them, would end up with
+//! another order, the objective names every variable, with a coefficient of zero for
+//! those not in it. The slack columns of ranged rows then come after the model's own, so
+//! a model with ranged rows is read back with those extra columns at the end. Variables and constraints without a name are written as `x_<j>` and
+//! `r_<i>`, and have those names when read back.
 //!
 //! # Example
 //!
@@ -1032,9 +1037,13 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
         Sense::Maximize => "Maximize\n",
     });
     let obj_name = nm.obj_name.as_deref().filter(|s| valid_name(s)).unwrap_or("obj");
+    // A reader numbers the variables in the order it meets them. When that is not the
+    // order of the model, the objective names every variable, the absent ones with a
+    // coefficient of zero, so that the model read back has its columns where they were.
+    let name_all = !keeps_column_order(p);
     let obj_terms: Vec<(String, f64)> =
-        (0..n).filter(|&j| p.cols[j].obj != 0.0).map(|j| (cn[j].clone(), p.cols[j].obj)).collect();
-    let mut referenced = vec![false; n];
+        (0..n).filter(|&j| name_all || p.cols[j].obj != 0.0).map(|j| (cn[j].clone(), p.cols[j].obj)).collect();
+    let mut referenced = vec![name_all; n];
     for j in 0..n {
         if p.cols[j].obj != 0.0 || p.cols[j].integer || !p.cols[j].coefs.is_empty() {
             referenced[j] = true;
@@ -1126,7 +1135,9 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
             referenced[0] = true;
         }
         let (op, rhs) = match classify(p.rows[i].lb, p.rows[i].ub) {
-            Bnd::Free => continue,
+            // a free row constrains nothing, and is written all the same: leaving it out
+            // would move every later row up by one
+            Bnd::Free => (">=", f64::NEG_INFINITY),
             Bnd::Lower(v) => (">=", v),
             Bnd::Upper(v) => ("<=", v),
             Bnd::Fixed(v) => ("=", v),
@@ -1252,6 +1263,58 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
     }
     out.push_str("\nEnd\n");
     out
+}
+
+/// Whether a reader that numbers variables as it meets them, reading what
+/// [`write_problem`] writes, gives every variable the index it has in `p`.
+///
+/// It meets the objective's variables first, then each row's, then those the `Bounds`
+/// section names. Anything else in the model (quadratic terms, indicators, SOS sets,
+/// the slack of a ranged row) names variables in between, so such a model is taken not
+/// to keep its order.
+fn keeps_column_order(p: &Problem) -> bool {
+    let n = p.num_vars();
+    if n == 0 {
+        return true;
+    }
+    if p.has_quadratic() || p.has_extensions() {
+        return false;
+    }
+    // a ranged row is written with a slack column of its own, which a reader meets in the
+    // middle of the row: naming the model's variables first puts the slacks after them
+    if p.rows.iter().any(|r| matches!(classify(r.lb, r.ub), Bnd::Double(..))) {
+        return false;
+    }
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new(); p.num_constrs()];
+    for j in 0..n {
+        for &(i, _) in &p.cols[j].coefs {
+            rows[i].push(j);
+        }
+    }
+    let mut met = vec![false; n];
+    let mut next = 0usize;
+    let mut meet = |j: usize| {
+        if met[j] {
+            return true;
+        }
+        met[j] = true;
+        next += 1;
+        j + 1 == next
+    };
+    let objective: Vec<usize> = (0..n).filter(|&j| p.cols[j].obj != 0.0).collect();
+    // an objective or a row with no terms is written as zero times the first variable
+    let first = [0usize];
+    let lines = std::iter::once(&objective).chain(rows.iter());
+    for line in lines {
+        let line: &[usize] = if line.is_empty() { &first } else { line };
+        if !line.iter().all(|&j| meet(j)) {
+            return false;
+        }
+    }
+    // the rest are met in the bounds section, in order, if each has a line there: a
+    // variable that is in no objective and no row always has one, unless it is an integer
+    // with the default bounds, which is first named among the generals
+    (0..n).all(|j| met[j] || !(p.cols[j].integer && matches!(classify(p.cols[j].lb, p.cols[j].ub), Bnd::Lower(0.0))))
 }
 
 fn signed(v: f64) -> String {
@@ -1411,5 +1474,115 @@ End
         let z1 = m.solve(&opts).unwrap().into_optimal().unwrap().objective();
         let z2 = m2.solve(&opts).unwrap().into_optimal().unwrap().objective();
         assert!((z1 - z2).abs() < 1e-6 * (1.0 + z1.abs()), "{z1} vs {z2}");
+    }
+
+    /// Everything a caller holds by index: bounds, costs and entries of each column, and
+    /// the bounds of each row.
+    fn by_index(m: &Model) -> (Vec<(f64, f64, f64, bool, Vec<(usize, u64)>)>, Vec<(f64, f64)>) {
+        let cols = m
+            .vars()
+            .map(|v| {
+                let (l, u) = m.bounds(v);
+                let mut entries: Vec<(usize, u64)> = m.column(v).map(|(c, a)| (c.index(), a.to_bits())).collect();
+                entries.sort_unstable();
+                (l, u, m.obj(v), m.is_integer(v), entries)
+            })
+            .collect();
+        (cols, m.constrs().map(|c| m.constr_bounds(c)).collect())
+    }
+
+    #[test]
+    fn a_round_trip_keeps_every_variable_and_row_where_it_was() {
+        // issue #98: the objective names the second variable first, a row names the third
+        // before the first, and one row is empty and free
+        let mut m = Model::new(Sense::Maximize);
+        let x = m.add_var((0.0, 1.0), 0.0);
+        let _y = m.add_var((0.0, 2.0), 1.0);
+        let z = m.add_var((0.0, 3.0), 0.0);
+        m.add_constr(crate::LinExpr::new(), (f64::NEG_INFINITY, f64::INFINITY));
+        let mut e = crate::LinExpr::new();
+        e.add_term(z, 1.0);
+        e.add_term(x, 1.0);
+        m.add_constr(e, (f64::NEG_INFINITY, 2.5));
+        let written = to_string(&m);
+        let back = parse(&written).unwrap_or_else(|e| panic!("{e}\n{written}"));
+        assert_eq!(by_index(&m), by_index(&back), "{written}");
+    }
+
+    #[test]
+    fn a_model_already_in_reading_order_is_written_without_padding() {
+        let mut m = Model::new(Sense::Minimize);
+        let x = m.add_var((0.0, 4.0), 1.0);
+        let y = m.add_var((0.0, f64::INFINITY), 0.0);
+        let _unused = m.add_var((-1.0, 1.0), 0.0);
+        m.add_constr(x + y, 1.0..);
+        let written = to_string(&m);
+        assert!(!written.contains("0 x_"), "{written}");
+        let back = parse(&written).unwrap();
+        assert_eq!(by_index(&m), by_index(&back), "{written}");
+    }
+
+    #[test]
+    fn round_trips_keep_indices_whatever_the_order_of_first_mention() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |k: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % k
+        };
+        for case in 0..200 {
+            let mut m = Model::new(if next(2) == 0 { Sense::Minimize } else { Sense::Maximize });
+            let n = 1 + next(7) as usize;
+            let vars: Vec<_> = (0..n)
+                .map(|_| {
+                    let bounds = match next(5) {
+                        0 => (0.0, f64::INFINITY),
+                        1 => (f64::NEG_INFINITY, f64::INFINITY),
+                        2 => (-(next(9) as f64), next(9) as f64 + 0.5),
+                        3 => (f64::NEG_INFINITY, next(9) as f64 - 4.0),
+                        _ => (2.0, 2.0),
+                    };
+                    let obj = if next(3) == 0 { next(9) as f64 - 4.0 } else { 0.0 };
+                    if next(6) == 0 { m.add_int_var(bounds, obj) } else { m.add_var(bounds, obj) }
+                })
+                .collect();
+            for _ in 0..next(6) {
+                let mut e = crate::LinExpr::new();
+                for &v in &vars {
+                    if next(3) == 0 {
+                        e.add_term(v, next(7) as f64 - 3.5);
+                    }
+                }
+                let bounds = match next(4) {
+                    0 => (f64::NEG_INFINITY, f64::INFINITY),
+                    1 => (next(5) as f64, f64::INFINITY),
+                    2 => (f64::NEG_INFINITY, next(5) as f64),
+                    _ => (1.0, 1.0),
+                };
+                m.add_constr(e, bounds);
+            }
+            let written = to_string(&m);
+            let back = parse(&written).unwrap_or_else(|e| panic!("case {case}: {e}\n{written}"));
+            assert_eq!(by_index(&m), by_index(&back), "case {case}\n{written}");
+        }
+    }
+
+    #[test]
+    fn the_slack_of_a_ranged_row_comes_after_the_variables_of_the_model() {
+        let mut m = Model::new(Sense::Minimize);
+        let x = m.add_var((0.0, 4.0), 1.0);
+        let y = m.add_var((0.0, f64::INFINITY), 0.0);
+        m.add_constr(x, (1.0, 2.0));
+        m.add_constr(x + y, 1.0..);
+        let written = to_string(&m);
+        let back = parse(&written).unwrap();
+        assert_eq!((back.num_vars(), back.num_constrs()), (3, 2), "{written}");
+        for (v, w) in m.vars().zip(back.vars()) {
+            assert_eq!((m.bounds(v), m.obj(v)), (back.bounds(w), back.obj(w)), "{written}");
+        }
+        assert_eq!(back.var_name(crate::Var::from_index(2)), Some("~r_1"));
+        let (a, b) = (m.solve(&crate::Options::default()).unwrap(), back.solve(&crate::Options::default()).unwrap());
+        assert!((a.into_optimal().unwrap().objective() - b.into_optimal().unwrap().objective()).abs() < 1e-9);
     }
 }
