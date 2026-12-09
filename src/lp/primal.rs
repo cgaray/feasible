@@ -19,6 +19,12 @@ use super::engine::farkas_proves_infeasible;
 use super::params::{LpParams, LpResult, LpStatus, nonbasic_status};
 use crate::solution::{BasisStatus as VarStatus, Error, Method};
 
+/// The most rows this module is used for. Its basis inverse is a dense `m x m` matrix,
+/// rebuilt in `O(m^3)` and updated in `O(m^2)` every iteration: on 762 rows an iteration
+/// costs a hundred times what one of the sparse engine does. It is the second attempt of
+/// [`Method::Primal`], after the engine has failed, and beyond this size not that either.
+pub(super) const DENSE_MAX_ROWS: usize = 1000;
+
 pub(super) fn solve_primal(
     data: &LpData,
     params: &LpParams,

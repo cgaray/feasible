@@ -8,14 +8,20 @@ use crate::problem::{Constr, Var};
 /// Simplex variant used for LPs (and for MIP node relaxations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Method {
-    /// Dual simplex when the start basis is dual feasible, primal otherwise.
+    /// Dual simplex, except from a [warm start](Options::warm_start) basis that is primal
+    /// feasible and only dual infeasible, as the optimal basis of the same model under
+    /// another objective is: the primal simplex walks on from that one.
     #[default]
     Auto,
     /// Primal simplex.
     ///
-    /// It reports a model infeasible only when it can prove it. If its first phase finds
-    /// no feasible point and the proof does not hold, as happens when the violations left
-    /// are rounding noise, the dual simplex solves the model instead.
+    /// A feasible basis comes first, found by the dual simplex on the model with its
+    /// objective set aside, unless the start basis is feasible already. The primal simplex
+    /// then optimizes from it.
+    ///
+    /// It reports a model infeasible only when it can prove it. If no feasible point is
+    /// found and the proof does not hold, as happens when the violations left are rounding
+    /// noise, the dual simplex solves the model instead.
     Primal,
     /// Interior point (barrier) method followed by crossover to an optimal
     /// basis. Falls back to the dual simplex when warm starting.
