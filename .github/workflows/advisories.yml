@@ -1,0 +1,32 @@
+name: Advisories
+
+# Security advisories and yanked crates among the dependencies (cargo-deny).
+# They change upstream at any time, so this runs weekly and when the lockfile
+# changes on main, not on pull requests: see the "deny" job in ci.yml.
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - "deny.toml"
+      - ".github/workflows/advisories.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
