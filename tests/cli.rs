@@ -79,6 +79,19 @@ fn exact_refuses_the_options_it_cannot_honour() {
     assert!(!std::path::Path::new("unused.vipr").exists());
 }
 
+#[cfg(feature = "exact")]
+#[test]
+fn exact_reads_the_numbers_as_written() {
+    // 0.1 + 0.2 - 0.3 is zero as written and 5.6e-17 as stored: read as stored, the
+    // last row holds only at t = 0
+    let lp = b"Maximize\n obj: t\nSubject To\n ca: a - t = 0\n cb: b - t = 0\n cc: c - t = 0\n \
+mix: 0.1 a + 0.2 b - 0.3 c = 0\nBounds\n t <= 1\n a free\n b free\n c free\nEnd\n";
+    let out = run_cli(&["-", "--exact", "--format", "kv"], Some(lp));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.lines().any(|l| l == "objective_exact: 1"), "{text}");
+}
+
 #[test]
 fn completions_subcommand() {
     for (shell, marker) in [("bash", "_feasible"), ("zsh", "#compdef feasible"), ("fish", "complete -c feasible")] {
