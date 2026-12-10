@@ -105,33 +105,37 @@ fn try_small_bigm_reformulation(prob: &Problem) -> Option<Problem> {
     let ub: Vec<f64> = prob.cols.iter().map(|c| c.ub).collect();
     let mut rows_to_add: Vec<(LinExpr, (f64, f64))> = Vec::new();
     for ind in &prob.indicators {
-        let (min_a, max_a) = implied_activity(&ind.terms, &lb, &ub)?;
-        if ind.ub.is_finite() {
-            let m_u = (max_a - ind.ub).max(0.0);
+        let (terms, ilb, iub) = without_own_binary(ind);
+        let (min_a, max_a, pad) = implied_activity(&terms, &lb, &ub)?;
+        // A side the column bounds already imply needs no row. Writing one would give the
+        // binary a coefficient that is nothing but the padding of the activity (`1e-10`
+        // beside coefficients of order one), and the LP scaling then blows the row up.
+        if iub.is_finite() && max_a - pad > iub {
+            let m_u = (max_a - iub).max(0.0);
             if m_u > SAFE_BIG_M {
                 return None;
             }
-            let mut e = terms_to_expr(&ind.terms);
+            let mut e = terms_to_expr(&terms);
             if ind.active_val {
                 e.add_term(Var(ind.bin), m_u);
-                rows_to_add.push((e, (f64::NEG_INFINITY, ind.ub + m_u)));
+                rows_to_add.push((e, (f64::NEG_INFINITY, iub + m_u)));
             } else {
                 e.add_term(Var(ind.bin), -m_u);
-                rows_to_add.push((e, (f64::NEG_INFINITY, ind.ub)));
+                rows_to_add.push((e, (f64::NEG_INFINITY, iub)));
             }
         }
-        if ind.lb.is_finite() {
-            let m_l = (ind.lb - min_a).max(0.0);
+        if ilb.is_finite() && min_a + pad < ilb {
+            let m_l = (ilb - min_a).max(0.0);
             if m_l > SAFE_BIG_M {
                 return None;
             }
-            let mut e = terms_to_expr(&ind.terms);
+            let mut e = terms_to_expr(&terms);
             if ind.active_val {
                 e.add_term(Var(ind.bin), -m_l);
-                rows_to_add.push((e, (ind.lb - m_l, f64::INFINITY)));
+                rows_to_add.push((e, (ilb - m_l, f64::INFINITY)));
             } else {
                 e.add_term(Var(ind.bin), m_l);
-                rows_to_add.push((e, (ind.lb, f64::INFINITY)));
+                rows_to_add.push((e, (ilb, f64::INFINITY)));
             }
         }
     }
@@ -143,7 +147,19 @@ fn try_small_bigm_reformulation(prob: &Problem) -> Option<Problem> {
     Some(out)
 }
 
-fn implied_activity(terms: &[(usize, f64)], lb: &[f64], ub: &[f64]) -> Option<(f64, f64)> {
+/// The row of an indicator without its own binary: where the row applies the binary has
+/// its active value, so its term is a constant and moves into the bounds. Left in, its
+/// coefficient would nearly cancel against the big-M one.
+fn without_own_binary(ind: &crate::problem::Indicator) -> (Vec<(usize, f64)>, f64, f64) {
+    let own: f64 = ind.terms.iter().filter(|&&(j, _)| j == ind.bin).map(|&(_, a)| a).sum();
+    let shift = if ind.active_val { own } else { 0.0 };
+    let terms = ind.terms.iter().copied().filter(|&(j, _)| j != ind.bin).collect();
+    (terms, ind.lb - shift, ind.ub - shift)
+}
+
+/// The range of `terms` over the box, widened by a padding for the rounding of the sums,
+/// and that padding.
+fn implied_activity(terms: &[(usize, f64)], lb: &[f64], ub: &[f64]) -> Option<(f64, f64, f64)> {
     let mut min_a = 0.0f64;
     let mut max_a = 0.0f64;
     let mut mag = 0.0f64;
@@ -157,7 +173,7 @@ fn implied_activity(terms: &[(usize, f64)], lb: &[f64], ub: &[f64]) -> Option<(f
         mag += lo.abs() + hi.abs();
     }
     let pad = 1e-11 * mag;
-    Some((min_a - pad, max_a + pad))
+    Some((min_a - pad, max_a + pad, pad))
 }
 
 fn terms_to_expr(terms: &[(usize, f64)]) -> LinExpr {
@@ -1105,32 +1121,34 @@ fn solve_node_relaxation(
         if node.lb[ind.bin] == node.ub[ind.bin] || node.active_inds.contains(&idx) {
             continue;
         }
-        let Some((min_a, max_a)) = implied_activity(&ind.terms, &node.lb, &node.ub) else {
+        let (terms, ilb, iub) = without_own_binary(ind);
+        let Some((min_a, max_a, pad)) = implied_activity(&terms, &node.lb, &node.ub) else {
             continue;
         };
-        if ind.ub.is_finite() {
-            let m_u = (max_a - ind.ub).max(0.0);
+        // (as in `try_small_bigm_reformulation`: no row for a side the bounds imply)
+        if iub.is_finite() && max_a - pad > iub {
+            let m_u = (max_a - iub).max(0.0);
             if m_u <= SAFE_BIG_M {
-                let mut e = terms_to_expr(&ind.terms);
+                let mut e = terms_to_expr(&terms);
                 if ind.active_val {
                     e.add_term(Var(ind.bin), m_u);
-                    rel.add_constr(e, ..=ind.ub + m_u);
+                    rel.add_constr(e, ..=iub + m_u);
                 } else {
                     e.add_term(Var(ind.bin), -m_u);
-                    rel.add_constr(e, ..=ind.ub);
+                    rel.add_constr(e, ..=iub);
                 }
             }
         }
-        if ind.lb.is_finite() {
-            let m_l = (ind.lb - min_a).max(0.0);
+        if ilb.is_finite() && min_a + pad < ilb {
+            let m_l = (ilb - min_a).max(0.0);
             if m_l <= SAFE_BIG_M {
-                let mut e = terms_to_expr(&ind.terms);
+                let mut e = terms_to_expr(&terms);
                 if ind.active_val {
                     e.add_term(Var(ind.bin), -m_l);
-                    rel.add_constr(e, ind.lb - m_l..);
+                    rel.add_constr(e, ilb - m_l..);
                 } else {
                     e.add_term(Var(ind.bin), m_l);
-                    rel.add_constr(e, ind.lb..);
+                    rel.add_constr(e, ilb..);
                 }
             }
         }

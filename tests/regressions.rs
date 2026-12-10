@@ -653,6 +653,35 @@ fn iis_ignores_objective_cutoff_and_handles_convex_qp() {
 }
 
 #[test]
+fn indicator_implied_by_the_bounds_adds_no_noise_coefficient() {
+    // `-3 x <= 6` holds for every `x` in `[-2, -1.5]`, so its big-M is zero. It was written
+    // as the padding of the activity, `1e-10`, and the node LPs of the pool search failed
+    // on the row ("no acceptable pivot in the dual simplex").
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(-2.0..=-1.5, 2.0);
+    let z = m.add_bin_var(0.0);
+    m.add_indicator(z, true, -3.0 * x, 6.0);
+    for opts in [Options::default().threads(1).pool_limit(3), Options::default().threads(1).presolve(false)] {
+        let sol = m.solve(&opts).unwrap().into_optimal().unwrap();
+        assert!((sol.objective() + 3.0).abs() < 1e-9, "{}", sol.objective());
+    }
+
+    // The binary in its own row: its coefficient and the big-M one nearly cancelled.
+    let mut m = Model::new(Sense::Maximize);
+    let a = m.add_var(-1.0, 4.0);
+    let b = m.add_var(-2.0..=-1.5, 2.0);
+    let c = m.add_var(-0.5..=3.0, -4.0);
+    let z = m.add_bin_var(-2.0);
+    m.add_indicator(z, false, 2.0 * a + b - 2.0 * z, ..=-4.0);
+    m.add_indicator(z, true, -1.0 * a - b - z, 2.0);
+    let _ = c;
+    for opts in [Options::default().threads(1).pool_limit(3), Options::default().threads(1).presolve(false).cuts(false)] {
+        let sol = m.solve(&opts).unwrap().into_optimal().unwrap();
+        assert!((sol.objective() + 6.0).abs() < 1e-7, "{}", sol.objective());
+    }
+}
+
+#[test]
 fn cancellation_big_m_safe_cuts_and_qp_certified_bound() {
     // 1. Catastrophic cancellation in presolve & Savelsbergh coefficient tightening:
     //    `1e12 * x1 - 1e12 * x2 + 2 * y <= 1` with `x1, x2 in [1, 2]`, `y in {0, 1}`.
