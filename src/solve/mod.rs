@@ -361,7 +361,9 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
                         return Ok(Outcome::Infeasible);
                     }
                     Ok(Outcome::Stopped { limit, best }) => {
-                        let best = best.map(restore).filter(|s| beats_cutoff(s.objective));
+                        let best = best
+                            .map(|s| mip_postsolve_polish_if_needed(prob, restore(s), opts, remaining(), start))
+                            .filter(|s| beats_cutoff(s.objective));
                         return Ok(Outcome::Stopped { limit, best });
                     }
                     Ok(other) => return Ok(other),
@@ -684,7 +686,7 @@ fn try_unscaled_lp_cleanup(
 /// un-presolved model when multi-round postsolve magnified primal violations.
 fn mip_postsolve_polish_if_needed(
     prob: &Problem,
-    mut sol: Solution,
+    sol: Solution,
     opts: &Options,
     rem_time: Option<std::time::Duration>,
     start: Instant,
@@ -696,15 +698,6 @@ fn mip_postsolve_polish_if_needed(
     {
         return sol;
     }
-    let mut fixed = prob.clone();
-    for (j, c) in fixed.cols.iter_mut().enumerate() {
-        if c.integer {
-            let iv = sol.x[j].round().clamp(c.lb.ceil(), c.ub.floor());
-            c.lb = iv;
-            c.ub = iv;
-            c.integer = false;
-        }
-    }
     let lp_opts = Options {
         relax_integrality: true,
         presolve: false,
@@ -714,11 +707,35 @@ fn mip_postsolve_polish_if_needed(
         time_limit: rem_time,
         ..opts.clone()
     };
-    if let Ok(Outcome::Optimal(psol)) = solve_problem(&fixed, &lp_opts) {
+    // The integers rounded, and failing that where they are, only brought within their
+    // bounds: under a big-M of 1e6 a binary at 6e-7 is a zero that carries a flux of
+    // 0.6, which no rounded point can, while one at -7e-9 breaks its row by 7e-3.
+    for round in [true, false] {
+        let ints: Vec<f64> = prob
+            .cols
+            .iter()
+            .enumerate()
+            .map(|(j, c)| match (c.integer, round) {
+                (false, _) => sol.x[j],
+                (true, true) => sol.x[j].round().clamp(c.lb.ceil(), c.ub.floor()),
+                (true, false) => sol.x[j].clamp(c.lb, c.ub),
+            })
+            .collect();
+        let mut fixed = prob.clone();
+        for (j, c) in fixed.cols.iter_mut().enumerate() {
+            if c.integer {
+                c.lb = ints[j];
+                c.ub = ints[j];
+                c.integer = false;
+            }
+        }
+        let Ok(Outcome::Optimal(psol)) = solve_problem(&fixed, &lp_opts) else {
+            continue;
+        };
         let mut cand_x = psol.x;
         for (j, c) in prob.cols.iter().enumerate() {
             if c.integer {
-                cand_x[j] = sol.x[j].round();
+                cand_x[j] = ints[j];
             }
         }
         let mut cand = sol.clone();
@@ -729,7 +746,7 @@ fn mip_postsolve_polish_if_needed(
         cand.stats.solve_time = start.elapsed();
         let vc = crate::Violations::of(prob, &cand, false);
         if vc.bound_rel.max(vc.constr_rel) < v.bound_rel.max(v.constr_rel) {
-            sol = cand;
+            return cand;
         }
     }
     sol

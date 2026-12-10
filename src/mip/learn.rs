@@ -7,6 +7,7 @@ use super::Learned;
 use super::Worker;
 use super::pool::{BOUND_MAX, CLAUSE_LEN_FRAC, CONFLICT_ANALYSIS, CUTOFF_ANALYSIS, Ev, is_roundoff};
 use super::propagate::{Clause, Conflict, Fail, MAX_CLAUSES, MAX_CONFLICTS, NONE, PropIndex, Reason, Trail, resolve, row_reason};
+use crate::Outcome;
 use crate::lp::LpResult;
 use crate::lp::certify::Iv;
 use crate::solution::BasisStatus as St;
@@ -1055,19 +1056,22 @@ impl<'a> Worker<'a> {
         self.accept_incumbent(x)
     }
 
-    /// Core incumbent acceptance check (bounds, linear constraints, and better objective).
-    pub(super) fn accept_incumbent(&mut self, x: &[f64]) -> bool {
-        let mut x = x.to_vec();
-        for &j in &self.branch_cols {
-            x[j] = x[j].round();
-        }
+    /// Whether internal column values `x` satisfy every bound and row to 1e-6, measured
+    /// in the model's own units if `unscaled`, and otherwise in the scaled ones the
+    /// node LPs work in. Scaling can shrink a row by 1e-6, and with it a violation, so
+    /// a tolerance on the scaled row can pass one broken by a whole unit.
+    fn satisfies(&self, x: &[f64], unscaled: bool) -> bool {
+        let d = self.data;
+        let outside = |v: f64, l: f64, u: f64| {
+            let tol = 1e-6 * (1.0 + v.abs());
+            v < l - tol || v > u + tol
+        };
         for j in 0..self.n {
-            let (l, u) = (self.data.lb[self.m + j], self.data.ub[self.m + j]);
-            if x[j] < l - 1e-6 * (1.0 + l.abs()) || x[j] > u + 1e-6 * (1.0 + u.abs()) {
+            let s = if unscaled { d.col_scale[j] } else { 1.0 };
+            if outside(x[j] * s, d.lb[self.m + j] * s, d.ub[self.m + j] * s) {
                 return false;
             }
         }
-        let d = self.data;
         let mut act = vec![0.0; self.m];
         for j in 0..self.n {
             if x[j] != 0.0 {
@@ -1076,12 +1080,59 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        for i in 0..self.m {
-            let tol = 1e-6 * (1.0 + act[i].abs());
-            if act[i] < d.lb[i] - tol || act[i] > d.ub[i] + tol {
-                return false;
-            }
+        (0..self.m).all(|i| {
+            let r = if unscaled { d.row_scale[i] } else { 1.0 };
+            !outside(act[i] / r, d.lb[i] / r, d.ub[i] / r)
+        })
+    }
+
+    /// The continuous columns solved for again on the unscaled model with the integer
+    /// columns fixed at their values in `x` (internal column values), if that is
+    /// feasible and the result satisfies the model's rows.
+    fn with_integers_fixed(&self, x: &[f64]) -> Option<Vec<f64>> {
+        let d = self.data;
+        if self.model.num_vars() != self.n || self.int_cols.len() == self.n {
+            return None;
         }
+        let mut fixed = self.model.clone();
+        for &j in &self.int_cols {
+            let v = x[j] * d.col_scale[j];
+            fixed.cols[j].lb = v;
+            fixed.cols[j].ub = v;
+        }
+        let opts = self.opts.for_fixed_int_polish();
+        let Ok(Outcome::Optimal(sol)) = (self.solve_sub)(&fixed, &opts) else {
+            return None;
+        };
+        let y: Vec<f64> = sol.values().iter().zip(&d.col_scale).map(|(v, s)| v / s).collect();
+        self.satisfies(&y, true).then_some(y)
+    }
+
+    /// Core incumbent acceptance check (bounds, linear constraints, and better objective).
+    pub(super) fn accept_incumbent(&mut self, x: &[f64]) -> bool {
+        let mut rounded = x.to_vec();
+        for &j in &self.branch_cols {
+            rounded[j] = rounded[j].round();
+        }
+        // The node LP holds its rows to a tolerance on the scaled rows, which on a row
+        // scaled by 1e-6 is a whole unit of the model's own. A candidate that holds them
+        // there but misses the model's rows is repaired by solving for its continuous
+        // columns again on the unscaled model, with the integers fixed: rounded if that
+        // is feasible, and otherwise where they were, within their tolerance (under a
+        // big-M of 1e6 a binary at 9e-7 is a zero that lets a flux of 0.9 through). One
+        // that misses even the scaled rows is no solution, and costs no LP.
+        let near_integral = self.fractional(x).is_empty();
+        let x = if self.satisfies(&rounded, true) {
+            rounded
+        } else if !self.satisfies(&rounded, false) && !(near_integral && self.satisfies(x, false)) {
+            return false;
+        } else if let Some(r) = self.with_integers_fixed(&rounded) {
+            r
+        } else if near_integral && let Some(r) = self.with_integers_fixed(x) {
+            r
+        } else {
+            return false;
+        };
         let z = self.internal_obj(&x);
         if self.opts.pool_limit > 1 && self.opts.internal.heuristic_depth == 0 {
             let cap = self.opts.pool_limit;
