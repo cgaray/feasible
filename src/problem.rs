@@ -479,6 +479,8 @@ impl Problem {
 
     pub fn set_coef(&mut self, c: Constr, v: Var, value: f64) {
         assert!(value.is_finite(), "coefficient must be finite");
+        assert!(c.0 < self.rows.len(), "constraint does not belong to this model");
+        assert!(v.0 < self.cols.len(), "variable does not belong to this model");
         let coefs = &mut self.cols[v.0].coefs;
         match coefs.binary_search_by_key(&c.0, |&(i, _)| i) {
             Ok(p) if value == 0.0 => {
