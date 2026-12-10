@@ -452,12 +452,12 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                         c.lb_set = true;
                         c.ub_set = true;
                     }
+                    // The lower bound alone, as HiGHS and GLPK read it and as CPLEX and
+                    // Gurobi document it; the first MPS readers also set the upper bound
+                    // to zero.
                     "MI" => {
                         c.lb = f64::NEG_INFINITY;
                         c.lb_set = true;
-                        if !c.ub_set {
-                            c.ub = 0.0;
-                        }
                     }
                     "PL" => {
                         c.ub = f64::INFINITY;
@@ -633,7 +633,8 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
     }
     let mut special_row_terms: HashMap<usize, Vec<(usize, f64)>> = HashMap::new();
     for mut c in cols {
-        if c.int && !c.ub_set && c.lb <= 1.0 {
+        // (an integer column with no upper bound is binary, unless `MI` opened it below)
+        if c.int && !c.ub_set && c.lb <= 1.0 && c.lb != f64::NEG_INFINITY {
             c.ub = 1.0;
         }
         if c.lb > c.ub {
@@ -1148,7 +1149,7 @@ ENDATA
         assert_eq!(p.constr_bounds(Constr(2)), (7.0, 7.0));
         assert_eq!(p.bounds(Var(0)), (0.0, 4.0));
         assert_eq!(p.bounds(Var(1)), (-1.0, 1.0));
-        assert_eq!(p.bounds(Var(2)), (-inf, 0.0));
+        assert_eq!(p.bounds(Var(2)), (-inf, inf));
         assert!(p.is_integer(Var(1)));
         assert!(!p.is_integer(Var(2)));
         assert_eq!(p.column(Var(1)).collect::<Vec<_>>(), vec![(Constr(0), 1.0), (Constr(2), -1.0)]);
@@ -1204,7 +1205,7 @@ ENDATA
         let p = parse(doc, MpsFormat::Free).unwrap();
         assert_eq!(p.sense(), Sense::Maximize);
         assert_eq!(p.bounds(p.var_by_name("X_FR").unwrap()), (-inf, inf));
-        assert_eq!(p.bounds(p.var_by_name("X_MI").unwrap()), (-inf, 0.0));
+        assert_eq!(p.bounds(p.var_by_name("X_MI").unwrap()), (-inf, inf));
         assert_eq!(p.bounds(p.var_by_name("X_MIUP").unwrap()), (-inf, 5.0));
         assert_eq!(p.bounds(p.var_by_name("I_BIN").unwrap()), (0.0, 1.0));
         assert!(p.is_integer(p.var_by_name("I_BIN").unwrap()));
@@ -1219,7 +1220,7 @@ ENDATA
             let q = parse(&s, fmt).unwrap_or_else(|e| panic!("{e}\n{s}"));
             assert_eq!(q.sense(), Sense::Maximize);
             assert_eq!(q.bounds(Var(0)), (-inf, inf));
-            assert_eq!(q.bounds(Var(1)), (-inf, 0.0));
+            assert_eq!(q.bounds(Var(1)), (-inf, inf));
             assert_eq!(q.bounds(Var(2)), (-inf, 5.0));
             assert_eq!(q.bounds(Var(3)), (0.0, 1.0));
             assert_eq!(q.bounds(Var(4)), (0.0, inf));
