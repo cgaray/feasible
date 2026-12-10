@@ -67,6 +67,19 @@ fn stdin_works_for_info_and_iis() {
 }
 
 #[test]
+fn exact_refuses_the_options_it_cannot_honour() {
+    let lp = b"Maximize\n obj: x\nSubject To\n c1: x <= 4\nEnd\n";
+    for extra in [&["--sensitivity"][..], &["--certificate", "unused.vipr"], &["--start", "unused.sol"]] {
+        let args: Vec<&str> = ["-", "--exact"].iter().chain(extra).copied().collect();
+        let out = run_cli(&args, Some(lp));
+        assert_eq!(out.status.code(), Some(2), "{extra:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(&format!("{} cannot be used with --exact", extra[0])), "{extra:?}: {stderr}");
+    }
+    assert!(!std::path::Path::new("unused.vipr").exists());
+}
+
+#[test]
 fn completions_subcommand() {
     for (shell, marker) in [("bash", "_feasible"), ("zsh", "#compdef feasible"), ("fish", "complete -c feasible")] {
         let out = run_cli(&["completions", shell], None);

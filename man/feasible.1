@@ -186,7 +186,11 @@ Solve an LP or MIP exactly in arbitrary\-precision rational arithmetic and
 verify the optimal solution or infeasibility/unboundedness certificate
 (requires a binary built with the
 .B exact
-Cargo feature).
+Cargo feature). It cannot be combined with
+.BR \-\-certificate ,
+.B \-\-sensitivity
+or
+.BR \-\-start .
 .TP
 .BI \-\-certificate\  FILE
 Write a VIPR exact verification certificate of an optimal or infeasible MIP

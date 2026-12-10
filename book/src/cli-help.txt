@@ -33,7 +33,8 @@ SOLVE OPTIONS:
         --no-concurrent     do not race LP methods in parallel
         --no-symmetry       do not detect and exploit MIP symmetry
         --exact             solve an LP or MIP exactly in rational arithmetic
-                            (binaries built with the `exact` feature)
+                            (binaries built with the `exact` feature; not
+                            with --certificate, --sensitivity or --start)
         --certificate FILE  write a VIPR proof of the result (optimal or
                             infeasible) that `feasible verify` checks
                             (binaries built with the `exact` feature)
