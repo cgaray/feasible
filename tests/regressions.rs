@@ -428,6 +428,26 @@ fn pdlp_large_rhs_and_adjacent_ipm_bounds_do_not_panic() {
 }
 
 #[test]
+fn sos2_with_two_members_apart_is_not_called_unbounded() {
+    // The relaxation is unbounded in the free `x2` until the SOS2 set is branched on. With
+    // `x3` fixed at zero the set had two members left that may be non-zero, `x2` and `x1`,
+    // which are not adjacent; that was taken for a set with nothing left to decide and
+    // the model was reported unbounded.
+    let mut m = Model::new(Sense::Minimize);
+    let x0 = m.add_var(0.0..=2.0, -5.0);
+    let x1 = m.add_var(0.5..=3.5, -5.0);
+    let x2 = m.add_var(.., 3.0);
+    let x3 = m.add_var(0.0, 5.0);
+    m.add_constr(4.0 * x2 + 2.0 * x3, ..=4.0);
+    m.add_constr(1.0 * x2, ..=2.0);
+    m.add_constr(-3.0 * x0 - 4.0 * x1, ..=-6.0);
+    m.add_sos2(&[(x2, 1.0), (x3, 2.0), (x1, 3.0)]);
+    m.add_sos1(&[(x3, 1.0), (x1, 2.0), (x0, 3.0)]);
+    let sol = m.solve(&Options::default().threads(1)).unwrap().into_optimal().unwrap();
+    assert!((sol.objective() + 17.5).abs() < 1e-7, "{}", sol.objective());
+}
+
+#[test]
 fn mip_unbounded_or_infeasible_with_implied_int_and_cutoff() {
     // 1. Implied integer on unbounded MIP must not infinitely recurse.
     let mut m = Model::new(Sense::Minimize);
