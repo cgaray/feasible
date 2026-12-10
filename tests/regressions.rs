@@ -188,8 +188,41 @@ ENDATA
 ";
     let m = io::mps::parse(src, io::MpsFormat::Free).unwrap();
     assert_eq!(m.sense(), Sense::Maximize);
-    assert_eq!(m.bounds(m.var_by_name("X1").unwrap()), (f64::NEG_INFINITY, 0.0));
+    // `MI` moves the lower bound and leaves the upper one alone
+    assert_eq!(m.bounds(m.var_by_name("X1").unwrap()), (f64::NEG_INFINITY, f64::INFINITY));
     assert_eq!(m.bounds(m.var_by_name("X2").unwrap()), (f64::NEG_INFINITY, f64::INFINITY));
+
+    // the same on an integer column, which is not made binary; an upper bound given
+    // before or after the `MI` stays
+    let src = "\
+NAME T
+ROWS
+ N OBJ
+ L R1
+COLUMNS
+ MARKER 'MARKER' 'INTORG'
+ X1 OBJ -1 R1 1
+ X2 OBJ -1 R1 1
+ X3 OBJ -1 R1 1
+ X4 OBJ -1 R1 1
+ MARKER 'MARKER' 'INTEND'
+RHS
+ RHS R1 5
+BOUNDS
+ MI BND X1
+ UP BND X2 3
+ MI BND X2
+ MI BND X3
+ UP BND X3 4
+ENDATA
+";
+    let m = io::mps::parse(src, io::MpsFormat::Free).unwrap();
+    let bounds = |name: &str| m.bounds(m.var_by_name(name).unwrap());
+    assert_eq!(bounds("X1"), (f64::NEG_INFINITY, f64::INFINITY));
+    assert_eq!(bounds("X2"), (f64::NEG_INFINITY, 3.0));
+    assert_eq!(bounds("X3"), (f64::NEG_INFINITY, 4.0));
+    assert_eq!(bounds("X4"), (0.0, 1.0));
+    assert!(m.vars().all(|v| m.is_integer(v)));
 }
 
 #[test]
