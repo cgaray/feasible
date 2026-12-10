@@ -70,7 +70,13 @@ jobs:
           everystate -workers auto specs/ExactRefineTrace.tla
       - run: cargo nextest run --release --features exact
       - run: cargo test --doc --release --features exact
-      - run: python3 -I integrations/cvxpy/test_feasible_cvxpy.py
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --quiet cvxpy
+      - run: python -I integrations/cvxpy/test_feasible_cvxpy.py
+        env:
+          FEASIBLE_REQUIRE_CVXPY: "1"
 
   wasm-and-integrations:
     name: wasm32 + fuzz targets build + good_lp

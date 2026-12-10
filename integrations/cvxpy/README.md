@@ -17,7 +17,7 @@ print(prob.status, prob.value, x.value)
 
 Copy `feasible_cvxpy.py` next to your code; it needs only `cvxpy` (optional for direct `MatrixProblem` solves) and the `feasible` binary on `PATH` (or `executable="/path/to/feasible"`).
 
-Run the standalone matrix/LP/QP/SOCP/MIP bridge tests:
+Run the tests (the `solve_cvxpy` ones are skipped when `cvxpy` is not installed; CI installs it):
 
 ```sh
 cargo build --release --bin feasible
