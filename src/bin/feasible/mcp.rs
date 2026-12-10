@@ -513,7 +513,7 @@ fn solve_model(model: &Model, args: &JsonObj) -> Result<Value, String> {
 fn solve_model_exact(model: &Model, opts: &Options) -> Result<Value, String> {
     use feasible::{ExactOutcome, Limit};
     let t0 = Instant::now();
-    let outcome = model.solve_exact(opts).map_err(|e| e.to_string())?;
+    let outcome = crate::solve_exact_as_written(model, opts).map_err(|e| e.to_string())?;
     let elapsed = t0.elapsed().as_secs_f64();
     match outcome {
         ExactOutcome::Optimal(sol) => {

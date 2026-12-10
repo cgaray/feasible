@@ -183,7 +183,12 @@ intervals from the optimal simplex basis.
 .TP
 .B \-\-exact
 Solve an LP or MIP exactly in arbitrary\-precision rational arithmetic and
-verify the optimal solution or infeasibility/unboundedness certificate
+verify the optimal solution or infeasibility/unboundedness certificate.
+The numbers are read as the decimals written in the file (as with
+.BR Options::exact_decimal ),
+not as the nearest binary floating\-point values, which can describe a
+slightly different program; when the decimals cannot be made integral
+within 2^53 the floating\-point values are used
 (requires a binary built with the
 .B exact
 Cargo feature). It cannot be combined with

@@ -53,7 +53,8 @@ SOLVE OPTIONS:
         --no-presolve       do not simplify the model before solving
         --no-concurrent     do not race LP methods in parallel
         --no-symmetry       do not detect and exploit MIP symmetry
-        --exact             solve an LP or MIP exactly in rational arithmetic
+        --exact             solve an LP or MIP exactly in rational arithmetic,
+                            reading its numbers as the decimals in FILE
                             (binaries built with the `exact` feature; not
                             with --certificate, --sensitivity or --start)
         --certificate FILE  write a VIPR proof of the result (optimal or
@@ -1075,6 +1076,19 @@ fn solve_certified(_: &Model, _: &Options, _: &str) -> Result<Outcome, feasible:
     Err(feasible::Error::Unsupported("--certificate needs the `exact` feature (cargo build --release --features exact)".into()))
 }
 
+/// The exact solve of a model read from a file: its numbers as the decimals written
+/// there, which is the model the file describes. Stored as `f64`s they are a slightly
+/// different one, `0.1 + 0.2 - 0.3` no longer zero, and in a metabolic network that
+/// difference alone can make growth exactly impossible. When the decimals cannot be
+/// made integral within 2^53, the `f64`s are solved as they are.
+#[cfg(feature = "exact")]
+pub(crate) fn solve_exact_as_written(model: &feasible::Model, opts: &Options) -> Result<feasible::ExactOutcome, feasible::Error> {
+    match model.solve_exact(&opts.clone().exact_decimal(true)) {
+        Err(feasible::Error::Unsupported(_)) => model.solve_exact(opts),
+        other => other,
+    }
+}
+
 /// `--exact`: exact rational solve (needs the `exact` cargo feature).
 #[cfg(feature = "exact")]
 #[allow(clippy::too_many_arguments)]
@@ -1089,7 +1103,7 @@ fn solve_exact(
 ) -> Result<ExitCode, CliError> {
     use feasible::{ExactOutcome, Limit};
     let t1 = Instant::now();
-    let outcome = model.solve_exact(opts);
+    let outcome = solve_exact_as_written(model, opts);
     let solve_time = t1.elapsed().as_secs_f64();
     if format == Format::Json {
         match &outcome {
