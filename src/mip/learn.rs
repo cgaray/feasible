@@ -1182,7 +1182,7 @@ impl<'a> Worker<'a> {
     /// bound and reduced costs.
     pub(super) fn reduced_cost_fixing(&self) {
         let root = self.sh.root.lock().unwrap();
-        let Some((z_root, _x_root, d_root, stat_root)) = root.as_ref() else { return };
+        let Some((z_root, x_root, d_root, stat_root)) = root.as_ref() else { return };
         let z_inc = self.z_prune();
         let gap = Iv::point(z_inc).sub(Iv::point(*z_root)).hi;
         if !gap.is_finite() || gap < 0.0 {
@@ -1193,16 +1193,23 @@ impl<'a> Worker<'a> {
         let (glb, gub) = &mut *bounds;
         for &j in &self.int_cols {
             let dj = d_root[j];
-            let (orig_l, orig_u) = (self.data.lb[self.m + j], self.data.ub[self.m + j]);
-            if dj > 1e-6 && stat_root[j] == St::AtLower && orig_l.is_finite() {
+            // The reduced cost prices a move away from the bound the column had in the root
+            // LP, which is where the root solution has it. That bound is integral, and it can
+            // be tighter than the one in `data`: root propagation moves it, and so does the
+            // rounding of a fractional bound of the model. Measuring the step from the bound
+            // in `data` would fix the column further than the root LP proves. A value off
+            // the integer by noise is rounded away from the side being cut.
+            let root_l = (x_root[j] - 1e-6).ceil();
+            let root_u = (x_root[j] + 1e-6).floor();
+            if dj > 1e-6 && stat_root[j] == St::AtLower && root_l.is_finite() {
                 let step = Iv::div_nonneg_pos_hi(safe_gap, dj);
-                let nu = ((orig_l + step).next_up() + 1e-9).floor();
+                let nu = ((root_l + step).next_up() + 1e-9).floor();
                 if nu < gub[j] {
                     gub[j] = nu.max(glb[j]);
                 }
-            } else if dj < -1e-6 && stat_root[j] == St::AtUpper && orig_u.is_finite() {
+            } else if dj < -1e-6 && stat_root[j] == St::AtUpper && root_u.is_finite() {
                 let step = Iv::div_nonneg_pos_hi(safe_gap, -dj);
-                let nl = ((orig_u - step).next_down() - 1e-9).ceil();
+                let nl = ((root_u - step).next_down() - 1e-9).ceil();
                 if nl > glb[j] {
                     glb[j] = nl.min(gub[j]);
                 }

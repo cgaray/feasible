@@ -973,3 +973,28 @@ fn warm_start_basis_of_the_wrong_dimensions_is_an_error() {
     m.add_constr(x, ..=0.25);
     assert!(matches!(m.solve(&Options::default().warm_start(fits)), Err(Error::InvalidModel(_))));
 }
+
+#[test]
+fn reduced_cost_fixing_starts_from_the_bound_of_the_root_lp() {
+    // Without presolve the bound of 3.5 on the integer `x3` reaches the search as it is,
+    // and the root LP has `x3` at 2, where propagation put its upper bound. Reduced-cost
+    // fixing measured its step from the 3.5, fixed `x3 >= 2`, and cut off the optimum
+    // at `x3 = 1`: the solve returned 2 as optimal.
+    let mut m = Model::new(Sense::Maximize);
+    let x0 = m.add_bin_var(-5.0);
+    let _x1 = m.add_var(0.0..=2.5, 0.0);
+    let x2 = m.add_bin_var(2.0);
+    let x3 = m.add_int_var(0.5..=3.5, 5.0);
+    let x4 = m.add_var(-1.5..=0.5, 0.0);
+    let x5 = m.add_int_var(-3.0..=0.0, 3.0);
+    m.add_constr(4.0 * x2 + 3.0 * x3 + 2.0 * x4 + 4.0 * x5, ..=0.5);
+    m.add_constr(3.0 * x2 - 3.0 * x5, ..=6.5);
+    m.add_constr(-3.0 * x0 - 4.0 * x5, 0.0..=3.0);
+    m.add_constr(-3.0 * x0, -6.0..);
+    for presolve in [false, true] {
+        let opts = Options::default().threads(1).presolve(presolve).cuts(false);
+        let sol = m.solve(&opts).unwrap().into_optimal().unwrap();
+        assert!((sol.objective() - 5.0).abs() < 1e-9, "presolve {presolve}: {}", sol.objective());
+        assert!((sol[x3] - 1.0).abs() < 1e-9);
+    }
+}
