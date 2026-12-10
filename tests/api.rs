@@ -87,6 +87,18 @@ fn relaxation_ignores_integrality_in_presolve() {
 }
 
 #[test]
+fn sos_set_rejects_a_repeated_member_wherever_it_sits() {
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0..=1.0, 1.0);
+    let y = m.add_var(0.0..=1.0, 1.0);
+    // next to each other in weight order, and with another member between them
+    assert!(m.try_add_sos1(&[(x, 1.0), (x, 2.0), (y, 3.0)]).is_err());
+    assert!(m.try_add_sos1(&[(x, 1.0), (y, 2.0), (x, 3.0)]).is_err());
+    assert!(m.try_add_sos2(&[(x, 3.0), (y, 2.0), (x, 1.0)]).is_err());
+    assert!(m.try_add_sos1(&[(x, 1.0), (y, 2.0)]).is_ok());
+}
+
+#[test]
 fn fallible_builders_and_model_violations_contract() {
     use feasible::Error;
 

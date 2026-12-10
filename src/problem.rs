@@ -646,11 +646,13 @@ impl Problem {
             }
             sorted.push((v.0, w));
         }
+        let mut vars: Vec<usize> = sorted.iter().map(|&(j, _)| j).collect();
+        vars.sort_unstable();
+        if vars.windows(2).any(|w| w[0] == w[1]) {
+            return Err("duplicate variable in SOS set");
+        }
         sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
         for w in sorted.windows(2) {
-            if w[0].0 == w[1].0 {
-                return Err("duplicate variable in SOS set");
-            }
             if (w[1].1 - w[0].1).abs() <= 0.0 {
                 return Err("SOS weights must be distinct");
             }
