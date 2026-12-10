@@ -7,10 +7,8 @@
     prob = cp.Problem(cp.Minimize(cp.sum_squares(x - [1.4, 2.6])), [cp.sum(x) <= 3, x >= 0])
     solve_cvxpy(prob)
 
-`feasible_cvxpy` supports two execution backends automatically:
-1. The native `feasible` Python extension (`pip install feasible`), when installed.
-2. The `feasible` CLI executable (`feasible` on `PATH`, or `executable=...`), exchanging
-   an exact CPLEX LP document and JSON result with `--format json --print-solution`.
+`solve_cvxpy` runs the `feasible` CLI (`feasible` on `PATH`, or `executable=...`): it
+writes the problem as a CPLEX LP file and reads back the JSON status and the solution.
 """
 
 from __future__ import annotations
@@ -189,7 +187,7 @@ def solve_matrix(
     threads: int | None = None,
     method: str | None = None,
 ) -> FeasibleResult:
-    """Solve `MatrixProblem` via the `feasible` CLI (or native `feasible` module if available)."""
+    """Solve `MatrixProblem` with the `feasible` CLI."""
     exe = executable or shutil.which("feasible")
     if exe is None:
         raise RuntimeError("feasible executable not found on PATH; pass executable='/path/to/feasible'")
@@ -242,6 +240,108 @@ def solve_matrix(
                 os.remove(p)
 
 
+def _cvxpy_solver_class() -> Any:
+    """The CVXPY solver interface, defined on first use so that `cvxpy` stays optional."""
+    import cvxpy.settings as s  # type: ignore[import-not-found]
+    import numpy as np  # type: ignore[import-not-found]
+    from cvxpy.constraints import SOC  # type: ignore[import-not-found]
+    from cvxpy.reductions.solution import Solution, failure_solution  # type: ignore[import-not-found]
+    from cvxpy.reductions.solvers.conic_solvers.conic_solver import ConicSolver  # type: ignore[import-not-found]
+
+    class FEASIBLE(ConicSolver):
+        """`feasible` as a CVXPY solver: LP, convex QP, SOCP, and their mixed-integer forms."""
+
+        MIP_CAPABLE = True
+        BOUNDED_VARIABLES = True
+        SUPPORTED_CONSTRAINTS = ConicSolver.SUPPORTED_CONSTRAINTS + [SOC]
+        MI_SUPPORTED_CONSTRAINTS = SUPPORTED_CONSTRAINTS
+        STATUS_MAP = {"optimal": s.OPTIMAL, "infeasible": s.INFEASIBLE, "unbounded": s.UNBOUNDED}
+
+        def __init__(self, executable: str | None = None) -> None:
+            super().__init__()
+            self.executable = executable
+
+        def name(self) -> str:
+            return "FEASIBLE"
+
+        def import_solver(self) -> None:
+            pass
+
+        def cite(self, data: dict) -> str:
+            return ""
+
+        def supports_quad_obj(self) -> bool:
+            return True
+
+        def apply(self, problem: Any) -> tuple[dict, Any]:
+            data, inv_data = super().apply(problem)
+            data[s.BOOL_IDX] = [int(t[0]) for t in problem.x.boolean_idx]
+            data[s.INT_IDX] = [int(t[0]) for t in problem.x.integer_idx]
+            return data, inv_data
+
+        def solve_via_data(self, data: dict, warm_start: bool, verbose: bool, solver_opts: dict, solver_cache: Any = None) -> FeasibleResult:
+            # CVXPY's conic form: minimise 0.5 x'Px + c'x subject to b - A x in K, where
+            # K is zero cones, then non-negative cones, then second-order cones.
+            c = np.asarray(data[s.C], dtype=float)
+            A = data[s.A].tocsr()
+            b = np.asarray(data[s.B], dtype=float)
+            dims = data[ConicSolver.DIMS]
+            n = len(c)
+            m = A.shape[0]
+            n_soc = sum(int(k) for k in dims.soc)
+            first_soc = int(dims.zero) + int(dims.nonneg)
+            # a second-order cone row becomes an equality with a slack column: A x + t = b, t in SOC
+            width = n + n_soc
+            rows: list[list[float]] = []
+            row_lb: list[float] = []
+            row_ub: list[float] = []
+            for i in range(m):
+                row = [0.0] * width
+                for p in range(A.indptr[i], A.indptr[i + 1]):
+                    row[A.indices[p]] = float(A.data[p])
+                if i >= first_soc:
+                    row[n + i - first_soc] = 1.0
+                rows.append(row)
+                row_lb.append(-math.inf if dims.zero <= i < first_soc else float(b[i]))
+                row_ub.append(float(b[i]))
+            var_lb = [-math.inf] * width
+            var_ub = [math.inf] * width
+            for bounds, out in ((data.get(s.LOWER_BOUNDS), var_lb), (data.get(s.UPPER_BOUNDS), var_ub)):
+                if bounds is not None:
+                    out[:n] = [float(v) for v in bounds]
+            soc: list[tuple[list[tuple[int, float]], int]] = []
+            t = n
+            for k in dims.soc:
+                k = int(k)
+                soc.append(([(t + r, 1.0) for r in range(1, k)], t))
+                t += k
+            for j in data.get(s.BOOL_IDX, []):
+                var_lb[j], var_ub[j] = 0.0, 1.0
+            ints = [int(j) for j in data.get(s.BOOL_IDX, [])] + [int(j) for j in data.get(s.INT_IDX, [])]
+            P: list[tuple[int, int, float]] = []
+            if s.P in data:
+                Pu = data[s.P].tocoo()
+                P = [(int(r), int(q), float(v)) for r, q, v in zip(Pu.row, Pu.col, Pu.data) if r <= q and v != 0.0]
+            mp = MatrixProblem(
+                c=list(c) + [0.0] * n_soc, var_lb=var_lb, var_ub=var_ub, A=rows,
+                row_lb=row_lb, row_ub=row_ub, P=P, soc_constrs=soc, integers=ints,
+            )
+            res = solve_matrix(mp, executable=self.executable, **solver_opts)
+            if res.values is not None:
+                res.values = res.values[:n]
+            return res
+
+        def invert(self, solution: FeasibleResult, inverse_data: Any) -> Any:
+            status = self.STATUS_MAP.get(solution.status, s.SOLVER_ERROR)
+            attr = {s.SOLVE_TIME: solution.solve_time}
+            if status in s.SOLUTION_PRESENT and solution.values is not None and solution.objective is not None:
+                x = np.asarray(solution.values, dtype=float)
+                return Solution(status, solution.objective + inverse_data[s.OFFSET], {inverse_data[self.VAR_ID]: x}, {}, attr)
+            return failure_solution(status, attr)
+
+    return FEASIBLE
+
+
 def solve_cvxpy(
     problem: Any,
     *,
@@ -251,135 +351,7 @@ def solve_cvxpy(
     threads: int | None = None,
     method: str | None = None,
 ) -> float | None:
-    """Compile a `cvxpy.Problem` into canonical QP / conic form, solve with `feasible`,
-    and unpack primal/status results back into `problem` and its variables."""
-    import cvxpy as cp  # type: ignore[import-not-found]
-    import numpy as np  # type: ignore[import-not-found]
-
-    data, chain, inverse_data = problem.get_problem_data(cp.OSQP if problem.is_qp() else cp.SCS)
-
-    if "P" in data:
-        # QP canonical form (OSQP style: min 0.5 x^T P x + q^T x s.t. A_eq x = b_eq, F x <= g)
-        P_mat = data["P"].tocoo()
-        q = np.asarray(data["q"], dtype=float)
-        n = len(q)
-        P_triplets = [(int(r), int(c), float(v)) for r, c, v in zip(P_mat.row, P_mat.col, P_mat.data) if r <= c and v != 0.0]
-        rows: list[list[float]] = []
-        rl: list[float] = []
-        ru: list[float] = []
-        if data.get("A") is not None and data["A"].shape[0] > 0:
-            A_dense = data["A"].toarray()
-            b = np.asarray(data["b"], dtype=float)
-            for i in range(A_dense.shape[0]):
-                rows.append(A_dense[i].tolist())
-                rl.append(float(b[i]))
-                ru.append(float(b[i]))
-        if data.get("F") is not None and data["F"].shape[0] > 0:
-            F_dense = data["F"].toarray()
-            g = np.asarray(data["g"], dtype=float)
-            for i in range(F_dense.shape[0]):
-                rows.append(F_dense[i].tolist())
-                rl.append(-math.inf)
-                ru.append(float(g[i]))
-        ints = list(data.get("bool_vars_idx", ())) + list(data.get("int_vars_idx", ()))
-        var_lb = [0.0 if j in data.get("bool_vars_idx", ()) else -math.inf for j in range(n)]
-        var_ub = [1.0 if j in data.get("bool_vars_idx", ()) else math.inf for j in range(n)]
-        mp = MatrixProblem(c=q.tolist(), var_lb=var_lb, var_ub=var_ub, A=rows, row_lb=rl, row_ub=ru, P=P_triplets, integers=ints)
-    else:
-        # Conic canonical form (SCS style: min c^T x s.t. A x + s = b, s in K)
-        c = np.asarray(data["c"], dtype=float)
-        n = len(c)
-        A_csc = data["A"].toarray()
-        b = np.asarray(data["b"], dtype=float)
-        dims = data["dims"]
-        idx = 0
-        rows, rl, ru = [], [], []
-        soc_constrs: list[tuple[list[tuple[int, float]], int]] = []
-        c_list = c.tolist()
-        var_lb = [-math.inf] * n
-        var_ub = [math.inf] * n
-
-        # Zero cone: A x = b
-        z_dim = int(dims.zero)
-        for i in range(idx, idx + z_dim):
-            rows.append(A_csc[i].tolist())
-            rl.append(float(b[i]))
-            ru.append(float(b[i]))
-        idx += z_dim
-
-        # Non-negative orthant: A x <= b
-        l_dim = int(dims.nonneg)
-        for i in range(idx, idx + l_dim):
-            rows.append(A_csc[i].tolist())
-            rl.append(-math.inf)
-            ru.append(float(b[i]))
-        idx += l_dim
-
-        # Second-order cones: s = b - A x in SOC(k) => introduce auxiliary variables `s_0, ..., s_{k-1}`
-        for k_dim in dims.soc:
-            k_dim = int(k_dim)
-            s_vars = []
-            for r in range(k_dim):
-                sv = len(c_list)
-                c_list.append(0.0)
-                var_lb.append(0.0 if r == 0 else -math.inf)
-                var_ub.append(math.inf)
-                s_vars.append(sv)
-            # Pad existing rows with 0s for new auxiliary columns
-            for existing in rows:
-                existing.extend([0.0] * k_dim)
-            for r in range(k_dim):
-                row_i = idx + r
-                new_row = A_csc[row_i].tolist() + [0.0] * (len(c_list) - n - k_dim)
-                full_row = [0.0] * len(c_list)
-                for j in range(n):
-                    full_row[j] = float(A_csc[row_i, j])
-                full_row[s_vars[r]] = 1.0
-                rows.append(full_row)
-                rl.append(float(b[row_i]))
-                ru.append(float(b[row_i]))
-            soc_constrs.append(([(sv, 1.0) for sv in s_vars[1:]], s_vars[0]))
-            idx += k_dim
-
-        ints = list(data.get("bool_vars_idx", ())) + list(data.get("int_vars_idx", ()))
-        for bj in data.get("bool_vars_idx", ()):
-            var_lb[bj] = max(var_lb[bj], 0.0)
-            var_ub[bj] = min(var_ub[bj], 1.0)
-        mp = MatrixProblem(
-            c=c_list,
-            var_lb=var_lb,
-            var_ub=var_ub,
-            A=rows,
-            row_lb=rl,
-            row_ub=ru,
-            soc_constrs=soc_constrs,
-            integers=ints,
-        )
-
-    res = solve_matrix(mp, executable=executable, time_limit=time_limit, mip_gap=mip_gap, threads=threads, method=method)
-    status_map = {
-        "optimal": cp.OPTIMAL,
-        "infeasible": cp.INFEASIBLE,
-        "unbounded": cp.UNBOUNDED,
-    }
-    cvx_status = status_map.get(res.status, cp.OPTIMAL_INACCURATE if res.values is not None else cp.SOLVER_ERROR)
-    sol_dict: dict[str, Any] = {"status": cvx_status}
-    if res.values is not None:
-        x_arr = np.asarray(res.values[: len(mp.c)], dtype=float)
-        if "P" not in data:
-            x_arr = x_arr[: len(data["c"])]
-        sol_dict["primal"] = x_arr
-        sol_dict["value"] = float(res.objective) if res.objective is not None else 0.0
-    solution = cp.Solution(
-        cvx_status,
-        sol_dict.get("value"),
-        {problem.variables()[0].id: sol_dict["primal"]} if "primal" in sol_dict and len(problem.variables()) == 1 else {},
-        {},
-        {},
-    )
-    try:
-        problem.unpack_results(sol_dict, chain, inverse_data)
-    except Exception:
-        problem._status = cvx_status
-        problem._value = sol_dict.get("value")
-    return problem.value
+    """Solve a `cvxpy.Problem` with `feasible`; CVXPY fills in `problem.status`,
+    `problem.value` and the variables' values. Returns `problem.value`."""
+    opts = {k: v for k, v in dict(time_limit=time_limit, mip_gap=mip_gap, threads=threads, method=method).items() if v is not None}
+    return problem.solve(solver=_cvxpy_solver_class()(executable), **opts)

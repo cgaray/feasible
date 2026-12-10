@@ -79,5 +79,70 @@ class TestFeasibleCvxpyBridge(unittest.TestCase):
         self.assertAlmostEqual(r_mip.objective or 0.0, 10.0, places=5)
 
 
+try:
+    import cvxpy as cp
+except ImportError:
+    cp = None
+
+
+@unittest.skipIf(cp is None and not os.environ.get("FEASIBLE_REQUIRE_CVXPY"), "cvxpy is not installed")
+class TestSolveCvxpy(unittest.TestCase):
+    """`solve_cvxpy` end to end: CVXPY compiles each problem, `feasible` solves it,
+    and CVXPY reads the result back into the problem and its variables."""
+
+    def solve(self, problem: "cp.Problem") -> float | None:
+        from feasible_cvxpy import solve_cvxpy
+
+        return solve_cvxpy(problem, executable=find_feasible_bin())
+
+    def test_lp(self) -> None:
+        y = cp.Variable(3)
+        p = cp.Problem(
+            cp.Maximize(10 * y[0] + 6 * y[1] + 4 * y[2]),
+            [cp.sum(y) <= 100, 10 * y[0] + 4 * y[1] + 5 * y[2] <= 600, 2 * y[0] + 2 * y[1] + 6 * y[2] <= 300, y >= 0],
+        )
+        self.assertAlmostEqual(self.solve(p), 2200.0 / 3.0, places=5)
+        self.assertEqual(p.status, cp.OPTIMAL)
+        self.assertAlmostEqual(float(y.value[0]), 100.0 / 3.0, places=5)
+
+    def test_qp_with_constant(self) -> None:
+        z = cp.Variable(2)
+        p = cp.Problem(cp.Minimize(cp.sum_squares(z - [1, 2]) + 3), [z[0] + z[1] == 1])
+        self.assertAlmostEqual(self.solve(p), 5.0, places=5)
+        self.assertAlmostEqual(float(z.value[0]), 0.0, places=5)
+        self.assertAlmostEqual(float(z.value[1]), 1.0, places=5)
+
+    def test_socp(self) -> None:
+        w = cp.Variable(2)
+        p = cp.Problem(cp.Minimize(w[0] + w[1]), [cp.norm(w) <= 2])
+        self.assertAlmostEqual(self.solve(p), -2.0 * math.sqrt(2.0), places=4)
+
+    def test_miqp(self) -> None:
+        x = cp.Variable(2, integer=True)
+        p = cp.Problem(cp.Minimize(cp.sum_squares(x - [1.4, 2.6])), [cp.sum(x) <= 3, x >= 0])
+        self.assertAlmostEqual(self.solve(p), 0.52, places=5)
+        self.assertEqual([round(float(v)) for v in x.value], [1, 2])
+
+    def test_binary_knapsack(self) -> None:
+        b = cp.Variable(3, boolean=True)
+        p = cp.Problem(cp.Maximize(cp.sum(cp.multiply([3, 4, 5], b))), [cp.sum(cp.multiply([2, 3, 4], b)) <= 5])
+        self.assertAlmostEqual(self.solve(p), 7.0, places=6)
+        self.assertEqual([round(float(v)) for v in b.value], [1, 1, 0])
+
+    def test_variable_bounds(self) -> None:
+        v = cp.Variable(2, bounds=[[0, -1], [3, 2]])
+        p = cp.Problem(cp.Maximize(v[0] - v[1]))
+        self.assertAlmostEqual(self.solve(p), 4.0, places=6)
+
+    def test_infeasible_and_unbounded(self) -> None:
+        u = cp.Variable()
+        p = cp.Problem(cp.Minimize(u), [u >= 2, u <= 1])
+        self.solve(p)
+        self.assertEqual(p.status, cp.INFEASIBLE)
+        p = cp.Problem(cp.Minimize(u))
+        self.solve(p)
+        self.assertEqual(p.status, cp.UNBOUNDED)
+
+
 if __name__ == "__main__":
     unittest.main()
