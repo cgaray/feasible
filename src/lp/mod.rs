@@ -83,11 +83,14 @@ pub(crate) fn solve_lp(
     {
         return Ok(res);
     }
-    let mut e = Engine::new(data, params, LuFactor::new(), col_bounds, basis);
     // A basis handed in is often the optimum of this program under another objective:
     // primal feasible still, and no longer dual feasible. The primal simplex walks on from
     // it, where the dual simplex would first have to make it dual feasible.
-    e.set_primal_first(basis.is_some());
+    let mut e = if basis.is_some() {
+        Engine::new_primal_first(data, params, LuFactor::new(), col_bounds, basis)
+    } else {
+        Engine::new(data, params, LuFactor::new(), col_bounds, basis)
+    };
     let status = match e.run(cutoff) {
         Ok(s) => s,
         Err(Stop::IterationLimit) => LpStatus::IterationLimit,
@@ -125,8 +128,7 @@ fn solve_primal_sparse(
 ) -> Option<Result<LpResult, Error>> {
     let m = data.m;
     let (col_lb, col_ub) = col_bounds.unwrap_or((&data.lb[m..], &data.ub[m..]));
-    let mut e = Engine::new(data, params, LuFactor::new(), col_bounds, basis);
-    e.set_primal_first(true);
+    let mut e = Engine::new_primal_first(data, params, LuFactor::new(), col_bounds, basis);
     let stopped = |stop: Stop| match stop {
         Stop::IterationLimit => Some(LpStatus::IterationLimit),
         Stop::TimeLimit => Some(LpStatus::TimeLimit),
