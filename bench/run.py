@@ -3,7 +3,7 @@
 
 Usage (from the repo root; Python 3 stdlib only):
     python3 -I bench/run.py [--solvers ours,glpk,highs,highs-simplex]
-                            [--set lp|lp-large|mip|all] [--filter REGEX]
+                            [--set lp|lp-large|lp-infeasible|mip|all] [--filter REGEX]
                             [--time-limit 60] [--jobs 1]
 
 Instances come from bench/instances.csv (written by bench/fetch.py).
@@ -26,7 +26,9 @@ hard-killed at time_limit + grace.
 Correctness: an "optimal" objective is compared with the known optimum
 (|obj - ref| <= rtol * max(1, |ref|), default rtol 1e-6; i.e. relative 1e-6,
 absolute 1e-6 near zero).  Claiming infeasible/unbounded on an instance with a
-known optimum is also WRONG.
+known optimum is also WRONG.  On an instance known to be infeasible (known_opt
+"infeasible"), the answer infeasible (or infeasible-or-unbounded) is correct,
+and optimal or unbounded is WRONG.
 
 Aggregates: shifted geometric mean (SGM) of wall time, shift 1 s for LP and
 10 s for MIP; unsolved or wrong runs count as time_limit.  "x vs REF" is the
@@ -35,7 +37,8 @@ instances in the set (>1 means slower than REF).
 
 Sets: lp = Netlib LP (group "netlib"); lp-large = Kennington LPs + LP
 relaxations of larger MIPLIB 2017 instances (groups "kennington",
-"miplib-relax"); mip = the MIPLIB subset we tune on; mip-holdout = 30
+"miplib-relax"); lp-infeasible = Netlib's infeasible LPs (group
+"netlib-infeas"); mip = the MIPLIB subset we tune on; mip-holdout = 30
 MIPLIB 2017 benchmark instances never used for tuning (group
 "miplib-holdout", see fetch.py); all = everything.  Each set gets its
 own tables and aggregates.
@@ -65,7 +68,7 @@ INSTANCES_CSV = os.path.join(BENCH, "instances.csv")
 RESULTS = os.path.join(BENCH, "results")
 
 ALL_SOLVERS = ["ours", "glpk", "highs", "highs-simplex"]
-SETS = ["lp", "lp-large", "qp", "qp-large", "mip", "mip-holdout"]
+SETS = ["lp", "lp-large", "lp-infeasible", "qp", "qp-large", "mip", "mip-holdout"]
 
 
 def inst_set(inst):
@@ -74,6 +77,8 @@ def inst_set(inst):
         return "mip-holdout" if inst.get("group") == "miplib-holdout" else "mip"
     if inst["type"] == "qp":
         return "qp-large" if inst.get("group") == "maros-meszaros-large" else "qp"
+    if inst.get("group") == "netlib-infeas":
+        return "lp-infeasible"
     return "lp" if inst.get("group", "netlib") in ("", "netlib") else "lp-large"
 STATUSES = ["optimal", "infeasible", "unbounded", "inf_or_unb", "time_limit",
             "iteration_limit", "error", "killed", "skipped"]
@@ -81,6 +86,12 @@ STATUSES = ["optimal", "infeasible", "unbounded", "inf_or_unb", "time_limit",
 
 # --------------------------------------------------------------------------
 # helpers
+
+def known_of(inst):
+    """The known optimum of an instances.csv row, "infeasible", or None."""
+    k = inst.get("known_opt")
+    return "infeasible" if k == "infeasible" else fnum(k)
+
 
 def fnum(s):
     try:
@@ -300,11 +311,18 @@ def run_highs(inst, path, args, tmp, log_path, simplex=False):
 def check_result(r, known, rtol, obj_rhs=0.0):
     """Returns (check, rel_err).
 
+    known is the known optimum, or the string "infeasible" for an instance known
+    to have no feasible point.
+
     known is in the standard MPS convention (objective constant = -RHS of the
     objective row).  If the instance has such an RHS, an objective that matches
     one of the other conventions in use (RHS ignored, or constant = +RHS as
     glpsol does) is reported as "ok-conv" rather than WRONG.
     """
+    if known == "infeasible":
+        if r["status"] in ("infeasible", "inf_or_unb"):
+            return "ok", None
+        return ("WRONG" if r["status"] in ("optimal", "unbounded") else "-"), None
     if known is None:
         return ("unknown" if r["status"] == "optimal" else "-"), None
     if r["status"] == "optimal":
@@ -506,7 +524,7 @@ def main():
         except Exception as e:  # noqa: BLE001
             r = dict(status="error", objective=None, solver_time=None, parse_time=None,
                      exit_code=None, wall=0.0, note=f"harness error: {e}", cmd=[])
-        known = fnum(i.get("known_opt"))
+        known = known_of(i)
         chk, err = check_result(r, known, args.rtol, fnum(i.get("obj_rhs")) or 0.0)
         r["check"], r["rel_err"], r["known"] = chk, err, known
         row = dict(timestamp=stamp, instance=i["name"], type=i["type"], solver=s,
@@ -545,7 +563,7 @@ def main():
     if args.strict or args.require_solved:
         bad = sorted(f"{n} ({s}: {r['status']}, {r['check']})" for (n, s), r in results.items()
                      if r["check"] == "WRONG" or r["status"] in ("error", "killed")
-                     or (args.require_solved and s == "ours" and r["status"] != "optimal"))
+                     or (args.require_solved and s == "ours" and not solved_ok(r)))
         if bad:
             print("strict: failed: " + ", ".join(bad), file=sys.stderr)
             return 1
@@ -578,7 +596,7 @@ def summarize(args, solvers):
             continue
         r = dict(status=row["status"], objective=fnum(row["objective"]), wall=float(row["wall_time"]),
                  note=row["note"], exit_code=row["exit_code"])
-        known = fnum(i.get("known_opt"))
+        known = known_of(i)
         r["check"], r["rel_err"] = check_result(r, known, args.rtol, fnum(i.get("obj_rhs")) or 0.0)
         r["known"] = known
         row["known_opt"] = i.get("known_opt", "")
@@ -611,13 +629,19 @@ def cell(r, tl):
         return f"**WRONG** {r['wall']:.2f}" if st == "optimal" else f"**WRONG({st})**"
     if st == "optimal":
         return f"{r['wall']:.2f}" + {"unknown": "?", "ok-conv": "c"}.get(chk, "")
+    if solved_ok(r):  # proven infeasible, as known
+        return f"{r['wall']:.2f}"
     short = {"time_limit": "TL", "killed": "KILLED", "iteration_limit": "ITL", "error": "ERR",
              "infeasible": "INF", "unbounded": "UNB", "inf_or_unb": "INF/UNB"}
     return short.get(st, st)
 
 
 def solved_ok(r):
-    return r is not None and r["status"] == "optimal" and r["check"] in ("ok", "ok-conv", "unknown")
+    if r is None:
+        return False
+    if r["status"] in ("infeasible", "inf_or_unb"):
+        return r["check"] == "ok"
+    return r["status"] == "optimal" and r["check"] in ("ok", "ok-conv", "unknown")
 
 
 def print_summary(insts, solvers, results, args, out_csv, notices):
@@ -648,7 +672,7 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
         if not tin:
             continue
         ss = [s for s in solvers
-              if not (s == "highs-simplex" and typ not in ("lp", "lp-large"))
+              if not (s == "highs-simplex" and typ not in ("lp", "lp-large", "lp-infeasible"))
               and not (s == "glpk" and typ in ("qp", "qp-large"))]
         shift = args.mip_shift if typ.startswith("mip") else args.lp_shift
         P(f"## {typ.upper()} ({len(tin)} instances)\n")

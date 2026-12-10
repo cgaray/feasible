@@ -5,6 +5,7 @@ Usage (from the repo root):
     python3 -I bench/fetch.py              # fetch everything (all sets)
     python3 -I bench/fetch.py --lp         # Netlib LP only            (run.py --set lp)
     python3 -I bench/fetch.py --lp-large   # Kennington + MIPLIB LP relaxations (--set lp-large)
+    python3 -I bench/fetch.py --lp-infeasible  # Netlib infeasible LPs  (--set lp-infeasible)
     python3 -I bench/fetch.py --qp         # Maros-Meszaros convex QPs (--set qp)
     python3 -I bench/fetch.py --qp-large   # Large Maros-Meszaros QPs  (--set qp-large)
     python3 -I bench/fetch.py --mip        # MIPLIB subset only        (--set mip)
@@ -21,6 +22,11 @@ Sources
     per-line checksums embedded in the files and produces exactly the text
     `emps -b` would (blanks inside names replaced by '_'), so the output is
     valid as both fixed and free MPS.
+  * Netlib infeasible LPs: https://www.netlib.org/lp/infeas/<name>
+                 (emps files, decoded the same way; the 29 programs J. W. Chinneck
+                 collected, all infeasible, so known_opt is "infeasible").  Named
+                 <name>-infeas, since GREENBEA here is the original infeasible
+                 version of Netlib's GREENBEA.
   * Kennington LPs: https://www.netlib.org/lp/data/kennington/<name>.gz
                  (gzipped emps files, decoded the same way; optima from the
                  readme there, computed by ALPO, 8 significant digits)
@@ -32,9 +38,10 @@ Sources
     reference values below were computed with HiGHS 1.15.1 (IPM+crossover and
     dual simplex agreeing to <= 1e-9 relative); opt_source says so.
 
-instances.csv has a "group" column: netlib | kennington | miplib-relax |
+instances.csv has a "group" column: netlib | netlib-infeas | kennington | miplib-relax |
 miplib | miplib-holdout.
-run.py maps netlib -> --set lp, kennington + miplib-relax -> --set lp-large.
+run.py maps netlib -> --set lp, kennington + miplib-relax -> --set lp-large,
+netlib-infeas -> --set lp-infeasible.
 
 Downloaded files are treated as untrusted data: they only live under
 bench/data/ and are only ever parsed, never executed.
@@ -59,6 +66,7 @@ CHECKSUMS = os.path.join(BENCH, "sha256sums.txt")
 
 NETLIB_BASE = "https://www.netlib.org/lp/data/"
 KENNINGTON_BASE = "https://www.netlib.org/lp/data/kennington/"
+NETLIB_INFEAS_BASE = "https://www.netlib.org/lp/infeas/"
 MIPLIB_BASE = "https://miplib.zib.de/WebData/instances/"
 MIPLIB_SOLU = "https://miplib.zib.de/downloads/miplib2017-v31.solu"
 MAROS_MESZAROS_BASE = "https://raw.githubusercontent.com/ralna/maros-meszaros/master/"
@@ -90,6 +98,12 @@ NETLIB_OVERRIDES = {
 }
 
 # All 16 problems in netlib lp/data/kennington.
+NETLIB_INFEAS_PROBLEMS = """
+bgdbg1 bgetam bgindy bgprtr box1 ceria3d chemcom cplex1 cplex2 ex72a ex73a
+forest6 galenet gosh gran greenbea itest2 itest6 klein1 klein2 klein3 mondou2
+pang pilot4i qual reactor refinery vol1 woodinfe
+""".split()
+
 KENNINGTON_PROBLEMS = """
 cre-a cre-b cre-c cre-d ken-07 ken-11 ken-13 ken-18
 osa-07 osa-14 osa-30 osa-60 pds-02 pds-06 pds-10 pds-20
@@ -761,6 +775,7 @@ def main():
     ap.add_argument("--lp", action="store_true", help="Netlib LP")
     ap.add_argument("--lp-large", action="store_true",
                     help="Kennington LPs + MIPLIB LP relaxations")
+    ap.add_argument("--lp-infeasible", action="store_true", help="Netlib infeasible LPs")
     ap.add_argument("--qp", action="store_true",
                     help="Maros-Meszaros convex QP subset")
     ap.add_argument("--qp-large", action="store_true",
@@ -772,8 +787,10 @@ def main():
     ap.add_argument("--update-checksums", action="store_true",
                     help="write bench/sha256sums.txt from the downloaded files")
     args = ap.parse_args()
-    any_set = args.lp or args.lp_large or args.qp or args.qp_large or args.mip or args.mip_holdout
+    any_set = (args.lp or args.lp_large or args.lp_infeasible or args.qp or args.qp_large
+               or args.mip or args.mip_holdout)
     do_lp = args.lp or not any_set
+    do_infeas = args.lp_infeasible or not any_set
     do_large = args.lp_large or not any_set
     do_qp = args.qp or not any_set
     do_qp_large = args.qp_large or not any_set
@@ -841,6 +858,28 @@ def main():
                                    known_opt=repr(opt) if opt != "" else "",
                                    opt_source=osrc,
                                    obj_rhs=repr(obj_rhs) if obj_rhs else "")
+
+    if do_infeas:
+        nd = os.path.join(DATA, "netlib-infeas")
+        for name in NETLIB_INFEAS_PROBLEMS:
+            src = os.path.join(nd, "emps", name)
+            dst = os.path.join(nd, name + ".mps")
+            if download(NETLIB_INFEAS_BASE + name, src, args.force):
+                log(f"netlib-infeas: downloaded {name}")
+            check(src)
+            if args.force or not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(src):
+                try:
+                    decode_emps_file(src, dst)
+                except EmpsError as e:
+                    log(f"netlib-infeas: FAILED to decode {name}: {e}")
+                    continue
+            r, c, nnz, obj_rhs = mps_stats(dst)
+            instances[name + "-infeas"] = dict(name=name + "-infeas", type="lp", group="netlib-infeas",
+                                               path=os.path.relpath(dst, BENCH),
+                                               rows=r, cols=c, nnz=nnz,
+                                               known_opt="infeasible",
+                                               opt_source="netlib-infeas-readme",
+                                               obj_rhs=repr(obj_rhs) if obj_rhs else "")
 
     if do_mip or do_holdout:
         mp = os.path.join(DATA, "miplib")
@@ -943,13 +982,14 @@ def main():
 
     fields = ["name", "type", "group", "path", "rows", "cols", "nnz", "known_opt",
               "opt_source", "obj_rhs"]
-    order = {n: i for i, n in enumerate(NETLIB_PROBLEMS + KENNINGTON_PROBLEMS
+    order = {n: i for i, n in enumerate(NETLIB_PROBLEMS + [n + "-infeas" for n in NETLIB_INFEAS_PROBLEMS]
+                                         + KENNINGTON_PROBLEMS
                                          + [b + "-relax" for b in MIPLIB_RELAX_REF]
                                          + list(MAROS_MESZAROS_REF)
                                          + list(MAROS_MESZAROS_LARGE_REF)
                                          + MIPLIB_INSTANCES + MIPLIB_HOLDOUT)}
-    gorder = {"netlib": 0, "kennington": 1, "miplib-relax": 2, "maros-meszaros": 3,
-              "maros-meszaros-large": 4, "miplib": 5, "miplib-holdout": 6}
+    gorder = {"netlib": 0, "netlib-infeas": 1, "kennington": 2, "miplib-relax": 3,
+              "maros-meszaros": 4, "maros-meszaros-large": 5, "miplib": 6, "miplib-holdout": 7}
     for n, inst in instances.items():  # rows written by older versions
         if not inst.get("group"):
             inst["group"] = "miplib" if inst["type"] == "mip" else "netlib"
