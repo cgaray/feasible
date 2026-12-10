@@ -17,7 +17,11 @@ fn run_cli(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
     }
     let mut child = cmd.spawn().expect("failed to spawn feasible");
     if let Some(bytes) = stdin_bytes {
-        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        // the CLI may refuse its arguments and exit before reading its input
+        match child.stdin.take().unwrap().write_all(bytes) {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            r => r.unwrap(),
+        }
     }
     child.wait_with_output().unwrap()
 }
