@@ -992,6 +992,8 @@ pub fn to_string(p: &Model) -> String {
 }
 
 pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
+    let with_cone_bounds = p.with_cone_signs_as_bounds();
+    let p = with_cone_bounds.as_ref().unwrap_or(p);
     let m = p.num_constrs();
     let n = p.num_vars();
     let mut used_constrs: HashSet<String> = HashSet::with_capacity(m);

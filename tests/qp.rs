@@ -864,6 +864,29 @@ fn perspective_miqp_agrees_with_bnb_and_scales_to_200_assets() {
 }
 
 #[test]
+fn second_order_cone_survives_a_round_trip_through_a_file() {
+    // The cone `|(x, y)| <= t` says `t >= 0`. Written as `x^2 + y^2 - t^2 <= 0` without
+    // that bound, it was read back as a non-convex row and refused.
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(.., 1.0);
+    let y = m.add_var(.., 1.0);
+    let t = m.add_var(..=2.0, 0.0);
+    m.add_soc_constr(&[(x, 1.0), (y, 1.0)], t);
+    let want = -(8.0f64.sqrt());
+    let solve = |m: &Model| m.solve(&Options::default().threads(1)).unwrap().into_optimal().unwrap().objective();
+    assert!((solve(&m) - want).abs() < 1e-6);
+
+    let from_lp = feasible::io::lp::parse(&feasible::io::lp::to_string(&m)).unwrap();
+    assert!((solve(&from_lp) - want).abs() < 1e-6, "LP: {}", solve(&from_lp));
+    for format in [feasible::io::mps::MpsFormat::Free, feasible::io::mps::MpsFormat::Fixed] {
+        let from_mps = feasible::io::mps::parse(&feasible::io::mps::to_string(&m, format), format).unwrap();
+        assert!((solve(&from_mps) - want).abs() < 1e-6, "MPS {format:?}: {}", solve(&from_mps));
+    }
+    // the model itself keeps the bounds it was given
+    assert_eq!(m.bounds(t), (f64::NEG_INFINITY, 2.0));
+}
+
+#[test]
 fn qp_and_miqp_invariant_counterexamples() {
     // 1. Indicator detection must not mistake `2e-12 x - 10 z <= 1e-12` for `z = 0 => x <= 0`.
     //    True optimum: (x, z) = (0.5, 0), obj = -4.75.

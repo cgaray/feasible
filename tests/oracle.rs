@@ -5,12 +5,14 @@
 //! activation of the indicators and every support the SOS sets allow, with the linear
 //! program that is left solved in exact rational arithmetic. The models are tiny, so the
 //! enumeration is cheap; the option sets include the ones the benchmarks never run
-//! (presolve, cuts and symmetry off, a solution pool, other branching rules).
+//! (presolve, cuts and symmetry off, a solution pool, other branching rules). Each model
+//! is also written as an LP and as an MPS file, read back, and solved again.
 //!
 //! The seeds are fixed, so a failure names a case that fails again on the next run.
 
 #![cfg(feature = "exact")]
 
+use feasible::io::mps::MpsFormat;
 use feasible::{Basis, Branching, ExactOutcome, LinExpr, Method, Model, NodeSelection, Options, Outcome, Sense, Solution, Var};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -407,6 +409,21 @@ fn disagreements(mode: &str, seed0: u64, cases: u64) -> Vec<String> {
             }
             if bad {
                 fails.push(format!("case {case} [{tag}]: got {got:?} want {want:?}{why}\n  {spec:?}"));
+            }
+        }
+        // the model written to a file and read back is the same model
+        let lp = feasible::io::lp::to_string(&model);
+        let mps = feasible::io::mps::to_string(&model, MpsFormat::Free);
+        for (tag, back) in
+            [("via-lp", feasible::io::lp::parse(&lp)), ("via-mps", feasible::io::mps::parse(&mps, MpsFormat::Free))]
+        {
+            let got = match back {
+                Ok(back) => run(&back, &base).0,
+                Err(e) => Res::Other(format!("unreadable: {e}")),
+            };
+            let unbounded_for_infeasible = mode != "lp" && got == Res::Unb && want == Res::Inf;
+            if !agree(&got, &want) && !unbounded_for_infeasible {
+                fails.push(format!("case {case} [{tag}]: got {got:?} want {want:?}\n  {spec:?}"));
             }
         }
     }
