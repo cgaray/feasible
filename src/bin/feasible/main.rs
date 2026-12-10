@@ -54,7 +54,8 @@ SOLVE OPTIONS:
         --no-concurrent     do not race LP methods in parallel
         --no-symmetry       do not detect and exploit MIP symmetry
         --exact             solve an LP or MIP exactly in rational arithmetic
-                            (binaries built with the `exact` feature)
+                            (binaries built with the `exact` feature; not
+                            with --certificate, --sensitivity or --start)
         --certificate FILE  write a VIPR proof of the result (optimal or
                             infeasible) that `feasible verify` checks
                             (binaries built with the `exact` feature)
@@ -231,6 +232,14 @@ fn run() -> Result<ExitCode, CliError> {
         }
     }
     let Some(file) = file else { return Err(CliError::Args("no input file".into())) };
+    if exact {
+        // the exact solve takes none of these; saying so beats dropping them
+        let unused =
+            [("--certificate", certificate.is_some()), ("--sensitivity", sensitivity), ("--start", start_file.is_some())];
+        if let Some((flag, _)) = unused.iter().find(|(_, given)| *given) {
+            return Err(CliError::Args(format!("{flag} cannot be used with --exact")));
+        }
+    }
     let format = format.unwrap_or(if std::io::stdout().is_terminal() { Format::Human } else { Format::Kv });
     let err = Style::stderr();
 
