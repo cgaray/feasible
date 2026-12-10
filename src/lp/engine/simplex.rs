@@ -25,6 +25,11 @@ const SMALL_PIVOT_OVERSHOOT: f64 = 1e3;
 /// Entries at or under this size are rounding noise and never a pivot.
 const SMALL_PIVOT_FLOOR: f64 = 1e-9;
 
+/// Pivots without progress after which the primal simplex gives up: 50 of them
+/// switch it to Bland's rule, and this many more, still without progress, are a
+/// cycle in the rounding that no pivot rule ends.
+const PRIMAL_STALL_LIMIT: usize = 500;
+
 impl<F: Factor> Engine<'_, F> {
     // ----- dual simplex --------------------------------------------------------------
 
@@ -586,8 +591,30 @@ impl<F: Factor> Engine<'_, F> {
         let tol_piv = self.params.tol_piv;
         let mut stalled = 0usize;
         let mut recoveries = 0usize;
+        // The objective, kept up to date pivot by pivot, to judge progress by. A step
+        // of 1e-13 is no step on a model whose values run to 1e3, and a run of them
+        // can circle through bases for ever while each looks like progress; a pivot
+        // counts as progress only when it improves the objective by more than 1e-9
+        // of its size, as in the dual simplex.
+        let mut obj: f64 = (0..self.nt).map(|k| self.cost[k] * self.x[k]).sum();
+        let progress = |obj: &mut f64, gain: f64, stalled: &mut usize| {
+            if gain > 1e-9 * (1.0 + obj.abs()) {
+                *stalled = 0;
+            } else {
+                *stalled += 1;
+            }
+            *obj -= gain;
+        };
         loop {
             self.check_limits()?;
+            if stalled > PRIMAL_STALL_LIMIT {
+                // Bland's rule ends every cycle in exact arithmetic, not in rounding:
+                // two copies of one column can swap for ever on reduced costs that
+                // are noise. Give up; the caller has the dual simplex, which has
+                // cost perturbation against stalls, to fall back on.
+                self.diag.stalls += 1;
+                return Err(Stop::Numerical);
+            }
             let bland = stalled > 50;
             // CHUZC: Dantzig (or Bland's rule when stalling)
             let mut q = NONE;
@@ -635,6 +662,7 @@ impl<F: Factor> Engine<'_, F> {
                 return Ok(End::Optimal);
             }
             let dir = if self.d[q] < 0.0 { 1.0 } else { -1.0 };
+            let d_q = self.d[q].abs();
 
             self.col.clear();
             {
@@ -746,11 +774,7 @@ impl<F: Factor> Engine<'_, F> {
                 self.x[q] += dx;
                 let (col, x, head) = (&self.col, &mut self.x, &self.head);
                 col.for_each(|i, v| x[head[i]] -= v * dx);
-                if range > 1e-12 {
-                    stalled = 0;
-                } else {
-                    stalled += 1;
-                }
+                progress(&mut obj, d_q * range, &mut stalled);
                 self.iterations += 1;
                 self.diag.primal_flips += 1;
                 self.fresh = false;
@@ -793,11 +817,7 @@ impl<F: Factor> Engine<'_, F> {
                 let (col, x, head) = (&self.col, &mut self.x, &self.head);
                 col.for_each(|i, v| x[head[i]] -= v * dq);
             }
-            if step > 1e-12 {
-                stalled = 0;
-            } else {
-                stalled += 1;
-            }
+            progress(&mut obj, d_q * step, &mut stalled);
             self.x[q] += dq;
             self.w[p] = 1.0;
             self.diag.primal_iters += 1;
@@ -1003,11 +1023,12 @@ impl<F: Factor> Engine<'_, F> {
             && (0..self.nt).any(|k| self.dual_infeasible(k))
         {
             self.w.fill(1.0);
-            match self.primal_loop()? {
-                End::Optimal => return self.polish(cutoff),
-                End::Unbounded => return Ok(LpStatus::Unbounded),
-                // it lost feasibility on the way: leave it to the dual simplex
-                End::Infeasible | End::Cutoff => {}
+            match self.primal_loop() {
+                Ok(End::Optimal) => return self.polish(cutoff),
+                Ok(End::Unbounded) => return Ok(LpStatus::Unbounded),
+                // it lost feasibility or stalled on the way: leave it to the dual simplex
+                Ok(End::Infeasible | End::Cutoff) | Err(Stop::Numerical) => {}
+                Err(e) => return Err(e),
             }
         }
         if !self.flip_to_dual_feasible() {
