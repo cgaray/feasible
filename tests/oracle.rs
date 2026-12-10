@@ -489,6 +489,11 @@ fn integer_programs_match_the_oracle() {
 }
 
 #[test]
+fn indicators_and_sos_sets_match_the_oracle() {
+    check("ext", 1, 2500);
+}
+
+#[test]
 fn repeated_solves_of_an_edited_program_match_the_oracle() {
     let fails = repeated_solve_disagreements(1, 1500, 6);
     assert!(fails.is_empty(), "{} repeated solves disagree with the oracle:\n{}", fails.len(), fails.join("\n"));
