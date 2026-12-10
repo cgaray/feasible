@@ -594,163 +594,125 @@ fn solve_continuous_qcp(
         }
     }
 
-    let mut box_r = 1e6f64;
+    let mut box_r = 1e2f64;
     let mut prev_unbounded_z: Option<f64> = None;
+    // The centre the line searches start from: the mean of the feasible points found so
+    // far, which is feasible because the region is convex and moves into its interior as
+    // points on different parts of the boundary come in. A cut taken where the segment
+    // from an interior point to the master's solution leaves the region supports the
+    // region there; searching from the incumbent, which is on the boundary, only ever
+    // reproduces the tangent at the incumbent.
+    let mut centre = Centre { x: x_feas.clone(), count: 1.0 };
 
-    for round in 0..60 {
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            let sol = build_qcp_solution(prob, x_feas, z_lb, total_iters, start);
-            return Ok(Outcome::Stopped { limit: Limit::Time, best: Some(sol) });
-        }
-        if opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
-            let sol = build_qcp_solution(prob, x_feas, z_lb, total_iters, start);
-            return Ok(Outcome::Stopped { limit: Limit::Interrupted, best: Some(sol) });
-        }
-        let rem = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-        let m_opts = Options {
-            time_limit: rem,
-            relax_integrality: true,
-            presolve: false,
-            concurrent: false,
-            threads: 1,
-            verbose: false,
-            progress: None,
-            ..opts.clone()
-        };
-        let out = solve_sub(&master, &m_opts)?;
-        let sol = match out {
-            Outcome::Infeasible => return Ok(Outcome::Infeasible),
-            Outcome::Stopped { limit, .. } => {
-                let s = build_qcp_solution(prob, x_feas, z_lb, total_iters, start);
-                return Ok(Outcome::Stopped { limit, best: Some(s) });
+    // Cutting planes need more rounds as the dimension grows. The count is capped all the
+    // same, because nothing else stops a solve without a time limit; running out of
+    // rounds is reported as a limit, with the incumbent and the bound reached.
+    let max_rounds = (60 + 20 * n).min(600);
+    let converged = 'oa: {
+        for round in 0..max_rounds {
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                let sol = build_qcp_solution(prob, x_feas, z_lb, total_iters, start);
+                return Ok(Outcome::Stopped { limit: Limit::Time, best: Some(sol) });
             }
-            Outcome::Unbounded => {
-                // Solve with a temporary artificial box `[-box_r, box_r]` to distinguish
-                // missing paraboloid OA cuts from true recession unboundedness.
-                let mut boxed = master.clone();
-                for j in 0..n {
-                    boxed.cols[j].lb = lb[j].max(-box_r);
-                    boxed.cols[j].ub = ub[j].min(box_r);
-                }
-                let Outcome::Optimal(bsol) = solve_sub(&boxed, &m_opts)? else {
-                    return Ok(Outcome::Unbounded);
-                };
-                total_iters += bsol.stats().iterations;
-                let bx = bsol.values();
-                if max_qconstr_viol(qconstrs, bx) <= opts.primal_tol {
-                    let bz = eval_min(bx);
-                    if bz < z_best {
-                        z_best = bz;
-                        x_feas = bx.to_vec();
-                    }
-                    if let Some(pz) = prev_unbounded_z
-                        && bz < pz - 1e2
-                    {
-                        return Ok(Outcome::Unbounded);
-                    }
-                    prev_unbounded_z = Some(bz);
-                    box_r *= 10.0;
-                    if box_r > 1e9 {
-                        return Ok(Outcome::Unbounded);
-                    }
-                }
-                for qc in qconstrs {
-                    if qc.eval(bx) - qc.ub > -1e-6
-                        && let Some((c, r)) = outer_approx_cut(qc, bx, &lb, &ub)
-                    {
-                        master.add_constr(terms_to_expr(&c), ..=r);
-                    }
-                }
-                continue;
+            if opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
+                let sol = build_qcp_solution(prob, x_feas, z_lb, total_iters, start);
+                return Ok(Outcome::Stopped { limit: Limit::Interrupted, best: Some(sol) });
             }
-            Outcome::Optimal(s) => s,
-        };
-        total_iters += sol.stats().iterations;
-        let step_lb = sol.certified_bound().map_or_else(|| tf.user_to_min(sol.objective()), |cb| tf.user_to_min(cb));
-        z_lb = z_lb.max(step_lb.min(tf.user_to_min(sol.objective())));
-
-        let x_oa = sol.values();
-        let viol = max_qconstr_viol(qconstrs, x_oa);
-        if viol <= opts.primal_tol {
-            let zo = eval_min(x_oa);
-            if zo <= z_best {
-                z_best = zo;
-                x_feas = x_oa.to_vec();
-            }
-            break;
-        }
-
-        // Secant bisection from `x_feas` (`viol <= tol`) to `x_oa` (`viol > tol`).
-        let mut lo_t = 0.0f64;
-        let mut hi_t = 1.0f64;
-        let mut x_try = vec![0.0; n];
-        for _ in 0..28 {
-            let mid_t = 0.5 * (lo_t + hi_t);
-            for j in 0..n {
-                x_try[j] = (1.0 - mid_t) * x_feas[j] + mid_t * x_oa[j];
-            }
-            if max_qconstr_viol(qconstrs, &x_try) <= 0.25 * opts.primal_tol {
-                lo_t = mid_t;
-            } else {
-                hi_t = mid_t;
-            }
-        }
-        let x_bnd: Vec<f64> = (0..n).map(|j| (1.0 - lo_t) * x_feas[j] + lo_t * x_oa[j]).collect();
-        let zb = eval_min(&x_bnd);
-        if zb < z_best && max_qconstr_viol(qconstrs, &x_bnd) <= opts.primal_tol {
-            z_best = zb;
-            x_feas.clone_from(&x_bnd);
-        }
-
-        // Add OA supporting hyperplanes at both `x_oa` and `x_bnd`.
-        for pt in [x_oa, x_bnd.as_slice()] {
-            for qc in qconstrs {
-                if qc.eval(pt) - qc.ub > -1e-4
-                    && let Some((c, r)) = outer_approx_cut(qc, pt, &lb, &ub)
-                {
-                    master.add_constr(terms_to_expr(&c), ..=r);
-                }
-            }
-        }
-
-        let gap = (z_best - z_lb).max(0.0);
-        if gap <= 1e-8 * (1.0 + z_best.abs()) {
-            break;
-        }
-
-        // Local SQP step using Lagrangian Hessian `sign * Q_0 + sum_k lam_k grad^2 g_k(x_feas)`
-        // for quadratic convergence on curved active sets.
-        if (round % 3 == 1 || gap <= 5e-2 * (1.0 + z_best.abs()))
-            && let Some(x_sqp) =
-                sqp_polish_step(&base, prob, qconstrs, &x_feas, &lb, &ub, opts, deadline, &mut total_iters, solve_sub)
-        {
-            // Project `x_sqp` onto QCP feasibility if slightly outside, else accept directly.
-            let cand = if max_qconstr_viol(qconstrs, &x_sqp) <= opts.primal_tol {
-                x_sqp.clone()
-            } else {
-                let mut lt = 0.0f64;
-                let mut ht = 1.0f64;
-                for _ in 0..28 {
-                    let mt = 0.5 * (lt + ht);
-                    for j in 0..n {
-                        x_try[j] = (1.0 - mt) * x_feas[j] + mt * x_sqp[j];
-                    }
-                    if max_qconstr_viol(qconstrs, &x_try) <= 0.25 * opts.primal_tol {
-                        lt = mt;
-                    } else {
-                        ht = mt;
-                    }
-                }
-                (0..n).map(|j| (1.0 - lt) * x_feas[j] + lt * x_sqp[j]).collect()
+            let rem = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
+            let m_opts = Options {
+                time_limit: rem,
+                relax_integrality: true,
+                presolve: false,
+                concurrent: false,
+                threads: 1,
+                verbose: false,
+                progress: None,
+                ..opts.clone()
             };
-            let zc = eval_min(&cand);
-            if zc < z_best && max_qconstr_viol(qconstrs, &cand) <= opts.primal_tol {
-                z_best = zc;
-                x_feas = cand;
+            let out = solve_sub(&master, &m_opts)?;
+            let sol = match out {
+                Outcome::Infeasible => return Ok(Outcome::Infeasible),
+                Outcome::Stopped { limit, .. } => {
+                    let s = build_qcp_solution(prob, x_feas, z_lb, total_iters, start);
+                    return Ok(Outcome::Stopped { limit, best: Some(s) });
+                }
+                Outcome::Unbounded => {
+                    // Solve with a temporary artificial box `[-box_r, box_r]` to distinguish
+                    // missing paraboloid OA cuts from true recession unboundedness.
+                    let mut boxed = master.clone();
+                    for j in 0..n {
+                        boxed.cols[j].lb = lb[j].max(centre.x[j] - box_r);
+                        boxed.cols[j].ub = ub[j].min(centre.x[j] + box_r).max(boxed.cols[j].lb);
+                    }
+                    let Outcome::Optimal(bsol) = solve_sub(&boxed, &m_opts)? else {
+                        return Ok(Outcome::Unbounded);
+                    };
+                    total_iters += bsol.stats().iterations;
+                    let bx = bsol.values();
+                    if max_qconstr_viol(qconstrs, bx) <= opts.primal_tol {
+                        let bz = eval_min(bx);
+                        if bz < z_best {
+                            z_best = bz;
+                            x_feas = bx.to_vec();
+                        }
+                        // (a small box says nothing about the recession of the region)
+                        if box_r >= 1e6 {
+                            if let Some(pz) = prev_unbounded_z
+                                && bz < pz - 1e2
+                            {
+                                return Ok(Outcome::Unbounded);
+                            }
+                            prev_unbounded_z = Some(bz);
+                        }
+                        box_r *= 10.0;
+                        if box_r > 1e9 {
+                            return Ok(Outcome::Unbounded);
+                        }
+                        centre.add(bx);
+                    } else {
+                        let x_bnd = centre.boundary_towards(qconstrs, bx, opts.primal_tol);
+                        for qc in qconstrs {
+                            if qc.eval(&x_bnd) - qc.ub > -1e-4
+                                && let Some((c, r)) = outer_approx_cut(qc, &x_bnd, &lb, &ub)
+                            {
+                                master.add_constr(terms_to_expr(&c), ..=r);
+                            }
+                        }
+                        centre.add(&x_bnd);
+                    }
+                    continue;
+                }
+                Outcome::Optimal(s) => s,
+            };
+            total_iters += sol.stats().iterations;
+            let step_lb = sol.certified_bound().map_or_else(|| tf.user_to_min(sol.objective()), |cb| tf.user_to_min(cb));
+            z_lb = z_lb.max(step_lb.min(tf.user_to_min(sol.objective())));
+
+            let x_oa = sol.values();
+            let viol = max_qconstr_viol(qconstrs, x_oa);
+            if viol <= opts.primal_tol {
+                let zo = eval_min(x_oa);
+                if zo <= z_best {
+                    z_best = zo;
+                    x_feas = x_oa.to_vec();
+                }
+                break 'oa true;
             }
-            for pt in [&x_sqp, &x_feas] {
+
+            // Bisection from the centre (`viol <= tol`) to `x_oa` (`viol > tol`).
+            let mut x_try = vec![0.0; n];
+            let x_bnd = centre.boundary_towards(qconstrs, x_oa, opts.primal_tol);
+            centre.add(&x_bnd);
+            let zb = eval_min(&x_bnd);
+            if zb < z_best && max_qconstr_viol(qconstrs, &x_bnd) <= opts.primal_tol {
+                z_best = zb;
+                x_feas.clone_from(&x_bnd);
+            }
+
+            // Add OA supporting hyperplanes at both `x_oa` and `x_bnd`.
+            for pt in [x_oa, x_bnd.as_slice()] {
                 for qc in qconstrs {
                     if qc.eval(pt) - qc.ub > -1e-4
                         && let Some((c, r)) = outer_approx_cut(qc, pt, &lb, &ub)
@@ -759,10 +721,91 @@ fn solve_continuous_qcp(
                     }
                 }
             }
+
+            let gap = (z_best - z_lb).max(0.0);
+            if gap <= 1e-8 * (1.0 + z_best.abs()) {
+                break 'oa true;
+            }
+
+            // Local SQP step using Lagrangian Hessian `sign * Q_0 + sum_k lam_k grad^2 g_k(x_feas)`
+            // for quadratic convergence on curved active sets.
+            if (round % 3 == 1 || gap <= 5e-2 * (1.0 + z_best.abs()))
+                && let Some(x_sqp) =
+                    sqp_polish_step(&base, prob, qconstrs, &x_feas, &lb, &ub, opts, deadline, &mut total_iters, solve_sub)
+            {
+                // Project `x_sqp` onto QCP feasibility if slightly outside, else accept directly.
+                let cand = if max_qconstr_viol(qconstrs, &x_sqp) <= opts.primal_tol {
+                    x_sqp.clone()
+                } else {
+                    let mut lt = 0.0f64;
+                    let mut ht = 1.0f64;
+                    for _ in 0..28 {
+                        let mt = 0.5 * (lt + ht);
+                        for j in 0..n {
+                            x_try[j] = (1.0 - mt) * x_feas[j] + mt * x_sqp[j];
+                        }
+                        if max_qconstr_viol(qconstrs, &x_try) <= 0.25 * opts.primal_tol {
+                            lt = mt;
+                        } else {
+                            ht = mt;
+                        }
+                    }
+                    (0..n).map(|j| (1.0 - lt) * x_feas[j] + lt * x_sqp[j]).collect()
+                };
+                let zc = eval_min(&cand);
+                if zc < z_best && max_qconstr_viol(qconstrs, &cand) <= opts.primal_tol {
+                    z_best = zc;
+                    centre.add(&cand);
+                    x_feas = cand;
+                }
+                for pt in [&x_sqp, &x_feas] {
+                    for qc in qconstrs {
+                        if qc.eval(pt) - qc.ub > -1e-4
+                            && let Some((c, r)) = outer_approx_cut(qc, pt, &lb, &ub)
+                        {
+                            master.add_constr(terms_to_expr(&c), ..=r);
+                        }
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    let sol = build_qcp_solution(prob, x_feas, z_lb.min(z_best), total_iters, start);
+    if converged { Ok(Outcome::Optimal(sol)) } else { Ok(Outcome::Stopped { limit: Limit::Iterations, best: Some(sol) }) }
+}
+
+/// The mean of the feasible points an outer approximation has found.
+struct Centre {
+    x: Vec<f64>,
+    count: f64,
+}
+
+impl Centre {
+    /// Take the feasible point `x` into the mean.
+    fn add(&mut self, x: &[f64]) {
+        self.count += 1.0;
+        for (c, &v) in self.x.iter_mut().zip(x) {
+            *c += (v - *c) / self.count;
         }
     }
 
-    Ok(Outcome::Optimal(build_qcp_solution(prob, x_feas, z_lb.min(z_best), total_iters, start)))
+    /// The last point within `tol` of feasible on the segment from the centre to `to`.
+    fn boundary_towards(&self, qconstrs: &[QuadConstr], to: &[f64], tol: f64) -> Vec<f64> {
+        let at = |t: f64| -> Vec<f64> { self.x.iter().zip(to).map(|(&c, &v)| (1.0 - t) * c + t * v).collect() };
+        let (mut lo, mut hi) = (0.0f64, 1.0f64);
+        // (the far end can be 1e6 away: enough halvings to place the point to 1e-9)
+        for _ in 0..52 {
+            let mid = 0.5 * (lo + hi);
+            if max_qconstr_viol(qconstrs, &at(mid)) <= 0.25 * tol {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        at(lo)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
