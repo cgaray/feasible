@@ -17,6 +17,14 @@ use crate::solution::BasisStatus as St;
 /// up to 2.6e-5, at a tolerance of 1e-9.
 const PASS_SHIFT_CAP: f64 = 1e-4;
 
+/// The primal ratio test takes an entry under the pivot tolerance as the pivot only when
+/// the step would otherwise move that entry's variable this many tolerances past its
+/// bound: far enough that the dual simplex would have to undo the step again.
+const SMALL_PIVOT_OVERSHOOT: f64 = 1e3;
+
+/// Entries at or under this size are rounding noise and never a pivot.
+const SMALL_PIVOT_FLOOR: f64 = 1e-9;
+
 impl<F: Factor> Engine<'_, F> {
     // ----- dual simplex --------------------------------------------------------------
 
@@ -532,6 +540,18 @@ impl<F: Factor> Engine<'_, F> {
                 i = j;
                 continue;
             }
+            if best_k == NONE && slope - reduction >= -tol_leaving && reduction.is_finite() {
+                // Nothing in the group is large enough to pivot on, and every one of
+                // them is boxed: flipping them brings the leaving variable to its bound
+                // and no further. That is the step, with or without a pivot after it;
+                // the caller takes the flips alone when no later breakpoint gives one.
+                slope -= reduction;
+                for t in i..j {
+                    self.flips.push(bf[t].2);
+                }
+                i = j;
+                continue;
+            }
             if best_k == NONE {
                 // Only entries under the pivot tolerance bound the step here, and
                 // they cannot be flipped. As in the textbook Harris test, such
@@ -691,6 +711,34 @@ impl<F: Factor> Engine<'_, F> {
                 });
             }
             let range = self.ub[q] - self.lb[q];
+            if p == NONE || range <= step {
+                // An entry too small to pivot on does not block a step of ordinary
+                // length, which moves its variable by less than the tolerances. Over a
+                // long step it does: a range of 1e7 through an entry of 1e-8 is a tenth.
+                // When the step about to be taken would push such a variable clearly
+                // outside its bound, that entry is the pivot after all.
+                let reach = if p == NONE { range } else { step };
+                let (col, head, x, lb, ub, ptol) = (&self.col, &self.head, &self.x, &self.lb, &self.ub, &self.ptol);
+                let mut nearest = f64::INFINITY;
+                col.for_each(|i, a| {
+                    if a.abs() > tol_piv || a.abs() <= SMALL_PIVOT_FLOOR {
+                        return;
+                    }
+                    let k = head[i];
+                    let rate = -dir * a;
+                    let (room, up) = if rate < 0.0 { (x[k] - lb[k], false) } else { (ub[k] - x[k], true) };
+                    if !room.is_finite() || reach * rate.abs() <= room + SMALL_PIVOT_OVERSHOOT * ptol[k] {
+                        return;
+                    }
+                    let dist = (room / rate.abs()).max(0.0);
+                    if dist < nearest {
+                        nearest = dist;
+                        p = i;
+                        step = dist;
+                        to_upper = up;
+                    }
+                });
+            }
             if range.is_finite() && (p == NONE || range <= step) {
                 // bound flip of the entering variable
                 let dx = dir * range;
