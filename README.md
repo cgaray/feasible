@@ -177,9 +177,10 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
 ## Benchmarks
 
 `bench/` contains a reproducible harness (`python3 -I bench/fetch.py`, then
-`python3 -I bench/run.py --set lp|lp-large|qp|qp-large|mip`) for Netlib LPs,
-Kennington/MIPLIB LP relaxations, Maros–Mészáros convex QPs, and MIPLIB 2017
-instances, checked against known optima.
+`python3 -I bench/run.py --set lp|lp-large|lp-infeasible|qp|qp-large|mip`) for
+Netlib LPs, Kennington/MIPLIB LP relaxations, Netlib's infeasible LPs,
+Maros–Mészáros convex QPs, and MIPLIB 2017 instances, checked against known
+optima (or, for the infeasible LPs, against the verdict infeasible).
 
 Status (Apple Silicon `arm64`, wall time incl. process start, default all-core settings, 2026-12-04):
 
@@ -228,7 +229,7 @@ the larger benchmark sets. `#![forbid(unsafe_code)]` is enforced across both
 the library and the CLI.
 
 Benchmarks: `python3 -I bench/fetch.py` downloads the instances, and
-`python3 -I bench/run.py --set lp|lp-large|mip|mip-holdout` runs them (see the
+`python3 -I bench/run.py --set lp|lp-large|lp-infeasible|mip|mip-holdout` runs them (see the
 script headers). `mip-holdout` is a sample of MIPLIB 2017 never used for
 tuning; report results on it alongside the tuning sets.
 
