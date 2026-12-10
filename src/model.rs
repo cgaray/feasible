@@ -140,6 +140,10 @@ impl Model {
     }
 
     /// Set (or, with `0.0`, remove) a single constraint coefficient.
+    ///
+    /// # Panics
+    ///
+    /// If `c` or `v` does not belong to this model, or `value` is not finite.
     pub fn set_coef(&mut self, c: Constr, v: Var, value: f64) {
         self.prob.set_coef(c, v, value);
     }

@@ -74,6 +74,20 @@ fn untriggered_interrupt_changes_nothing() {
 }
 
 #[test]
+#[should_panic(expected = "constraint does not belong to this model")]
+fn set_coef_refuses_a_constraint_of_another_model() {
+    let mut other = Model::new(Sense::Minimize);
+    let y = other.add_var(0.0.., 1.0);
+    other.add_constr(1.0 * y, 1.0..);
+    let stray = other.add_constr(1.0 * y, 2.0..);
+
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0.., 1.0);
+    m.add_constr(1.0 * x, 1.0..);
+    m.set_coef(stray, x, 1.0);
+}
+
+#[test]
 fn relaxation_ignores_integrality_in_presolve() {
     // x integer in [0, 10] with 2x >= 1: presolve on the MIP may round the
     // bound up to x >= 1, but the LP relaxation's optimum is x = 0.5
