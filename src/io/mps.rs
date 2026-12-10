@@ -802,6 +802,8 @@ pub fn to_string(p: &Model, format: MpsFormat) -> String {
 }
 
 pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> String {
+    let with_cone_bounds = p.with_cone_signs_as_bounds();
+    let p = with_cone_bounds.as_ref().unwrap_or(p);
     let fixed = format == MpsFormat::Fixed;
     let rnames = names((0..p.num_constrs()).map(|i| nm.constr_names.get(&i).cloned()), 'R', fixed);
     let cnames = names((0..p.num_vars()).map(|j| nm.var_names.get(&j).cloned()), 'C', fixed);
