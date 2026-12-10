@@ -226,6 +226,52 @@ ENDATA
 }
 
 #[test]
+fn a_big_m_switch_never_leaves_its_row_broken() {
+    // Under a big-M of 1e6 a binary within its tolerance of zero still lets a flux
+    // through. Whatever the answer, every row of it must hold: ROOM on iJR904 was
+    // reported optimal with rows broken by 0.997 once its binaries were rounded.
+    let two = || {
+        let mut m = Model::new(Sense::Minimize);
+        let x = m.add_var(0.5..=1e6, 0.0);
+        let y = m.add_bin_var(1.0);
+        m.add_constr(x - 1e6 * y, ..=0.0);
+        m
+    };
+    // a chain of fluxes, each allowed above a small threshold only by its switch
+    let chain = || {
+        let mut m = Model::new(Sense::Minimize);
+        let v: Vec<feasible::Var> = (0..8).map(|_| m.add_var(0.0..=999_999.0, 0.0)).collect();
+        let y: Vec<feasible::Var> = (0..8).map(|_| m.add_bin_var(1.0)).collect();
+        for j in 0..8 {
+            let w = 1e-3 * (j + 1) as f64;
+            m.add_constr(v[j] - (999_999.0 - w) * y[j], ..=w);
+            if j > 0 {
+                m.add_constr(v[j] - v[j - 1], (0.0, 0.0));
+            }
+        }
+        m.add_constr(v[7], 0.9..);
+        m
+    };
+    for (name, m, want) in [("two", two(), 1.0), ("chain", chain(), 8.0)] {
+        for presolve in [true, false] {
+            for int_tol in [1e-6, 1e-9] {
+                let opts = Options::default().threads(1).presolve(presolve).tolerances(1e-7, 1e-7, int_tol);
+                let sol = m.solve(&opts).unwrap().into_optimal().unwrap();
+                let v = m.violations(&sol, false);
+                let at = format!("{name}, presolve {presolve}, integrality {int_tol}");
+                assert!(v.constr <= 1e-6 && v.bound <= 1e-6, "{at}: {v:?}");
+                assert!(v.integrality.unwrap() <= int_tol, "{at}: {v:?}");
+                if int_tol < 1e-6 {
+                    // no binary can be a zero that carries flux: every switch the flux
+                    // needs is on
+                    assert!((sol.objective() - want).abs() < 1e-6, "{at}: {}", sol.objective());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn mip_prune_tol_with_large_obj_offset() {
     // User optimum is -1.0 while internal obj_offset is -1000.0 (internal z_inc = 1000.0).
     // With mip_gap = 1e-3, a suboptimal 0.0 incumbent must NOT prune the -1.0 optimum.

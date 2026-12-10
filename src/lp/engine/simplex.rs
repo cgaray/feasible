@@ -1578,6 +1578,43 @@ impl<F: Factor> Engine<'_, F> {
         self.dot_col(rho, k)
     }
 
+    /// Hold to the caller's bound tolerance, measured in the unscaled model, every
+    /// variable the last solve left outside a bound by more than that. A variable that
+    /// scaling shrank keeps the scaled tolerance, which in its own units is looser by
+    /// the shrinking: 1e-7 on a row scaled by 1e-6 is 0.1 of the row. Its tolerance is
+    /// tightened to the unscaled one, never below what a double can resolve, until
+    /// [`Self::release`] gives back the tolerances returned: empty when there was no
+    /// such variable, and otherwise a re-solve brings them within it.
+    pub fn hold_unscaled(&mut self) -> Vec<(usize, f64)> {
+        let tol = self.params.tol_bnd;
+        let mut held = Vec::new();
+        for k in 0..self.nt {
+            let to_unscaled = if k < self.m { 1.0 / self.data.row_scale[k] } else { self.data.col_scale[k - self.m] };
+            let (l, u) = (self.orig_lb[k], self.orig_ub[k]);
+            let out = infeasibility(self.x[k], l, u, 0.0);
+            if out == 0.0 {
+                continue;
+            }
+            let bound = if out < 0.0 { l } else { u };
+            let allowed = tol * (1.0 + (bound * to_unscaled).abs());
+            if out.abs() * to_unscaled > allowed {
+                let t = (allowed / to_unscaled).max(1e-12 * (1.0 + bound.abs()));
+                if t < self.ptol[k] {
+                    held.push((k, self.ptol[k]));
+                    self.ptol[k] = t;
+                }
+            }
+        }
+        held
+    }
+
+    /// Give back the tolerances [`Self::hold_unscaled`] tightened.
+    pub fn release(&mut self, held: &[(usize, f64)]) {
+        for &(k, t) in held {
+            self.ptol[k] = t;
+        }
+    }
+
     /// Dual steepest-edge weights of the basic variables, by variable
     /// (1 for non-basic ones).
     pub fn weights_by_var(&self) -> Vec<f64> {
@@ -1643,6 +1680,11 @@ impl<F: Factor> Engine<'_, F> {
     }
 
     /// Result of the last solve (iterations counted since its start).
+    /// The current values of all variables, rows first.
+    pub fn values(&self) -> &[f64] {
+        &self.x
+    }
+
     pub fn result(&self, status: LpStatus) -> LpResult {
         let mut x = self.x.clone();
         let mut d = self.d.clone();

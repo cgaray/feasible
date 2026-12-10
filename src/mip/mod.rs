@@ -1445,33 +1445,48 @@ fn make_solution_with_pool(c: &Ctx, x_int: &[f64], raw_pool: &[(f64, Vec<f64>)],
 /// exactly, and the continuous columns are recomputed by the LP over the
 /// original model with the integers fixed (so equations hold to machine
 /// precision instead of to the feasibility tolerance). Keeps `x` if that
-/// LP does not solve to optimality.
-fn polish(c: &Ctx, mut x: Vec<f64>) -> Vec<f64> {
+/// LP does not solve to optimality, and keeps it unrounded as well when rounding
+/// breaks a row (an integer within its tolerance of zero under a big-M).
+fn polish(c: &Ctx, x: Vec<f64>) -> Vec<f64> {
     let orig = c.orig;
     if orig.num_vars() != x.len() {
         return x;
     }
+    let mut rounded = x.clone();
     let mut continuous = false;
     for v in orig.vars() {
         if orig.is_integer(v) {
-            x[v.index()] = x[v.index()].round();
+            rounded[v.index()] = x[v.index()].round();
         } else {
             continuous = true;
         }
     }
-    if !continuous || c.opts.internal.heuristic_depth > 0 || !c.opts.internal.master.allows_linear_dual_reductions() {
-        return x;
+    if !continuous {
+        return rounded;
+    }
+    let holds = |p: &[f64]| {
+        let act = orig.eval_activities(p);
+        orig.constrs().all(|r| {
+            let (l, u) = orig.constr_bounds(r);
+            let a = act[r.index()];
+            let tol = 1e-6 * (1.0 + a.abs());
+            a >= l - tol && a <= u + tol
+        })
+    };
+    let fallback = |rounded: Vec<f64>| if holds(&rounded) { rounded } else { x.clone() };
+    if c.opts.internal.heuristic_depth > 0 || !c.opts.internal.master.allows_linear_dual_reductions() {
+        return fallback(rounded);
     }
     let mut fixed = orig.clone();
     for v in orig.vars() {
         if orig.is_integer(v) {
-            fixed.set_bounds(v, x[v.index()]);
+            fixed.set_bounds(v, rounded[v.index()]);
         }
     }
     let opts = c.opts.for_fixed_int_polish();
     match (c.solve_sub)(&fixed, &opts) {
         Ok(Outcome::Optimal(sol)) => sol.values().to_vec(),
-        _ => x,
+        _ => fallback(rounded),
     }
 }
 
@@ -1575,7 +1590,34 @@ impl<'a> Worker<'a> {
     ) -> Result<LpResult, Error> {
         let left = self.params.iteration_limit.saturating_sub(self.sh.iterations.load(AO::Relaxed));
         let limit = iter_limit.map_or(left, |l| l.min(left));
-        let r = match self.eng.resolve(lb, ub, basis, cutoff, limit) {
+        let first = self.eng.iterations();
+        // iterations of the solves before the last, which its result does not count
+        let mut earlier = 0;
+        let mut solved = self.eng.resolve(lb, ub, basis, cutoff, limit);
+        // A row that scaling shrank is held to its tolerance on the scaled row, which
+        // in the model's own units can be a whole unit: a point the incumbent check
+        // then rejects. A node whose solution is integral, and so a candidate, is
+        // solved again, from where it is, with those rows held to the tolerance in
+        // their own units. Only those: elsewhere the looser rows cost nothing but a
+        // slightly different search. That asks the simplex for more digits than it
+        // may manage, so the re-solve is short and the tolerances are given back
+        // after it; if it fails, the node gets the ordinary solve.
+        if matches!(solved, Ok(LpStatus::Optimal)) && self.fractional(&self.eng.values()[self.cur.m..]).is_empty() {
+            let held = self.eng.hold_unscaled();
+            if !held.is_empty() {
+                earlier = self.eng.iterations() - first;
+                let cap = limit.saturating_sub(earlier).min(1000 + self.cur.m as u64);
+                let again = self.eng.resolve(lb, ub, None, cutoff, cap);
+                self.eng.release(&held);
+                if matches!(again, Ok(LpStatus::Optimal)) {
+                    solved = again;
+                } else {
+                    earlier = self.eng.iterations() - first;
+                    solved = self.eng.resolve(lb, ub, None, cutoff, limit.saturating_sub(earlier));
+                }
+            }
+        }
+        let r = match solved {
             Ok(status) => self.eng.result(status),
             Err(Stop::IterationLimit) => self.eng.result(LpStatus::IterationLimit),
             Err(Stop::TimeLimit) => self.eng.result(LpStatus::TimeLimit),
@@ -1589,6 +1631,7 @@ impl<'a> Worker<'a> {
                 }
             }
         };
+        let r = LpResult { iterations: r.iterations + earlier, ..r };
         self.sh.iterations.fetch_add(r.iterations, AO::Relaxed);
         Ok(r)
     }
