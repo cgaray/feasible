@@ -1318,21 +1318,21 @@ fn pick_unbounded_branch(prob: &Problem, node: &BnbNode) -> Option<DiscreteBranc
             .filter(|&(_, &(j, _))| !(node.lb[j] == 0.0 && node.ub[j] == 0.0))
             .map(|(idx, _)| idx)
             .collect();
-        let max_free = match s.kind {
-            SosKind::Sos1 => 1,
-            SosKind::Sos2 => 2,
+        let (Some(&first), Some(&last)) = (free.first(), free.last()) else { continue };
+        // The set still leaves a choice open while its members that may be non-zero are
+        // more than one (SOS1), or do not all lie in one adjacent pair (SOS2): two members
+        // that may be non-zero with a member fixed at zero between them are such a case.
+        let open = match s.kind {
+            SosKind::Sos1 => last > first,
+            SosKind::Sos2 => last > first + 1,
         };
-        if free.len() > max_free {
-            let first = free[0];
-            let last = *free.last().unwrap();
-            if s.kind == SosKind::Sos1 || last > first + 1 {
-                let mid = (first + last) / 2;
-                let sp = match s.kind {
-                    SosKind::Sos1 => mid.clamp(first, last - 1),
-                    SosKind::Sos2 => mid.clamp(first + 1, last - 1),
-                };
-                return Some(DiscreteBranch::Sos { sos_idx, kind: s.kind, split: sp });
-            }
+        if open {
+            let mid = (first + last) / 2;
+            let sp = match s.kind {
+                SosKind::Sos1 => mid.clamp(first, last - 1),
+                SosKind::Sos2 => mid.clamp(first + 1, last - 1),
+            };
+            return Some(DiscreteBranch::Sos { sos_idx, kind: s.kind, split: sp });
         }
     }
     for (j, col) in prob.cols.iter().enumerate() {
