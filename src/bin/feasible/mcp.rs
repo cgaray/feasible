@@ -19,6 +19,32 @@ const MAX_LINE_BYTES: u64 = 64 * 1024 * 1024;
 
 type JsonObj = Map<String, Value>;
 
+/// What [`read_line_capped`] found.
+#[derive(Debug, PartialEq)]
+enum Line {
+    /// The input has ended.
+    Eof,
+    /// A line of at most the limit, in the buffer.
+    Message,
+    /// A line longer than the limit, read past and dropped.
+    TooLong,
+}
+
+/// Read the next line into `buf`, or read past it if it is longer than `max` bytes.
+fn read_line_capped(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: u64) -> io::Result<Line> {
+    buf.clear();
+    let n = reader.by_ref().take(max + 1).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(Line::Eof);
+    }
+    if n as u64 > max && !buf.ends_with(b"\n") {
+        // the rest of this line and no more: what follows its newline is the next message
+        reader.skip_until(b'\n')?;
+        return Ok(Line::TooLong);
+    }
+    Ok(Line::Message)
+}
+
 /// Run the MCP server on stdin/stdout until EOF.
 pub fn serve_stdio() -> io::Result<()> {
     let stdin = io::stdin();
@@ -27,24 +53,16 @@ pub fn serve_stdio() -> io::Result<()> {
     let mut out = stdout.lock();
     let mut buf: Vec<u8> = Vec::new();
     loop {
-        buf.clear();
-        let n = (&mut reader).take(MAX_LINE_BYTES + 1).read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        if n as u64 > MAX_LINE_BYTES && !buf.ends_with(b"\n") {
-            let mut chunk = [0u8; 8192];
-            loop {
-                let r = reader.read(&mut chunk)?;
-                if r == 0 || chunk[..r].contains(&b'\n') {
-                    break;
-                }
+        match read_line_capped(&mut reader, &mut buf, MAX_LINE_BYTES)? {
+            Line::Eof => break,
+            Line::Message => {}
+            Line::TooLong => {
+                let resp = rpc_error(&Value::Null, -32600, "Invalid Request: message exceeds 64 MiB limit");
+                out.write_all(resp.as_bytes())?;
+                out.write_all(b"\n")?;
+                out.flush()?;
+                continue;
             }
-            let resp = rpc_error(&Value::Null, -32600, "Invalid Request: message exceeds 64 MiB limit");
-            out.write_all(resp.as_bytes())?;
-            out.write_all(b"\n")?;
-            out.flush()?;
-            continue;
         }
         let Ok(text) = std::str::from_utf8(&buf) else {
             let resp = rpc_error(&Value::Null, -32700, "Parse error: invalid UTF-8");
@@ -106,9 +124,10 @@ pub fn handle_message(line: &str) -> Option<String> {
         "initialize" => {
             const SUPPORTED: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
             let client_ver = params.and_then(Value::as_object).and_then(|p| p.get("protocolVersion")).and_then(Value::as_str);
+            // the client's version if it is one of ours, and our latest if it is not
             let proto_ver = match client_ver {
                 Some(v) if SUPPORTED.contains(&v) => v,
-                _ => "2024-11-05",
+                _ => SUPPORTED[SUPPORTED.len() - 1],
             };
             let result = json!({
                 "protocolVersion": proto_ver,
@@ -716,6 +735,38 @@ mod tests {
         let v: Value = serde_json::from_str(src).unwrap();
         let reparsed: Value = serde_json::from_str(&v.to_string()).unwrap();
         assert_eq!(v, reparsed);
+    }
+
+    #[test]
+    fn an_oversized_line_takes_nothing_of_the_next_one() {
+        // the three lines arrive in one chunk, as they do from a pipe
+        let mut input = io::Cursor::new(b"0123456789abcdef\nnext\nlast".to_vec());
+        let mut buf = Vec::new();
+        assert_eq!(read_line_capped(&mut input, &mut buf, 8).unwrap(), Line::TooLong);
+        assert_eq!(read_line_capped(&mut input, &mut buf, 8).unwrap(), Line::Message);
+        assert_eq!(buf, b"next\n");
+        assert_eq!(read_line_capped(&mut input, &mut buf, 8).unwrap(), Line::Message);
+        assert_eq!(buf, b"last");
+        assert_eq!(read_line_capped(&mut input, &mut buf, 8).unwrap(), Line::Eof);
+
+        // at the limit exactly, and one byte over with the newline next
+        let mut input = io::Cursor::new(b"12345678\n123456789\nok\n".to_vec());
+        assert_eq!(read_line_capped(&mut input, &mut buf, 8).unwrap(), Line::Message);
+        assert_eq!(buf, b"12345678\n");
+        assert_eq!(read_line_capped(&mut input, &mut buf, 8).unwrap(), Line::TooLong);
+        assert_eq!(read_line_capped(&mut input, &mut buf, 8).unwrap(), Line::Message);
+        assert_eq!(buf, b"ok\n");
+    }
+
+    #[test]
+    fn initialize_answers_an_unknown_version_with_the_latest() {
+        let version = |asked: &str| {
+            let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": asked } });
+            let resp: Value = serde_json::from_str(&handle_message(&req.to_string()).unwrap()).unwrap();
+            resp["result"]["protocolVersion"].as_str().unwrap().to_string()
+        };
+        assert_eq!(version("2025-03-26"), "2025-03-26");
+        assert_eq!(version("2099-01-01"), "2025-06-18");
     }
 
     #[test]
