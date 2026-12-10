@@ -982,7 +982,8 @@ fn valid_name(s: &str) -> bool {
         "inf", "infinity", "free", "st", "s.t.", "st.", "bounds", "bound", "end", "subject", "such", "minimize", "maximize",
         "min", "max", "minimum", "maximum", "general", "generals", "gen", "binary", "binaries", "bin", "integer", "integers",
     ];
-    !reserved.contains(&lower.as_str())
+    // (and the sections of the extensions, which open wherever they start a line)
+    !reserved.contains(&lower.as_str()) && !matches!(lower.as_str(), "sos" | "indicator" | "indicators")
 }
 
 /// Serialize a problem in CPLEX LP format.

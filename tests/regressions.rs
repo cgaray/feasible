@@ -606,6 +606,27 @@ fn mip_distinct_large_costs_best_bound_and_primal_tol() {
 }
 
 #[test]
+fn lp_writer_renames_variables_called_like_a_section() {
+    // `sos`, `indicator` and `indicators` open a section when they start a line, as a
+    // variable does in the list of integers; written under those names the list was cut
+    // short or the file was refused.
+    for name in ["sos", "SOS", "indicator", "indicators"] {
+        let mut m = Model::new(Sense::Maximize);
+        let a = m.add_int_var(0.0..=3.5, 1.0);
+        let b = m.add_int_var(0.0..=2.5, 1.0);
+        m.set_var_name(a, name);
+        m.set_var_name(b, "b");
+        m.add_constr(a + b, ..=4.5);
+        let text = feasible::io::lp::to_string(&m);
+        let back = feasible::io::lp::parse(&text).unwrap_or_else(|e| panic!("{name}: {e}\n{text}"));
+        assert_eq!(back.num_vars(), 2, "{name}:\n{text}");
+        assert!(back.vars().all(|v| back.is_integer(v)), "{name}:\n{text}");
+        let sol = back.solve(&Options::default()).unwrap().into_optimal().unwrap();
+        assert!((sol.objective() - 4.0).abs() < 1e-9, "{name}: {}", sol.objective());
+    }
+}
+
+#[test]
 fn lp_and_mps_parser_and_writer_edge_cases() {
     // 1. Order-independent negative bounds, `Subject To:` with colon, `min:` row label,
     //    scalar-multiplied `[ ... ] / 2e-1` quadratic block, and unused [0, +inf) column.
