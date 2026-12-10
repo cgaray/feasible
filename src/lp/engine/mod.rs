@@ -662,7 +662,21 @@ impl<'a, F: Factor> Engine<'a, F> {
     /// last basis is still primal feasible, and such a solve starts with the primal
     /// simplex.
     pub fn new_resolving(data: impl Into<DataRef<'a>>, params: &LpParams, factor: F) -> Self {
-        let mut eng = Self::new(data, params, factor, None, None);
+        Self::new_primal_first(data, params, factor, None, None)
+    }
+
+    /// As [`Self::new`], for a start basis that is likely primal feasible and only dual
+    /// infeasible, such as the optimum of this program under another objective: a solve
+    /// from such a basis starts with the primal simplex, which walks on from it where the
+    /// dual simplex would first have to make it dual feasible.
+    pub(crate) fn new_primal_first(
+        data: impl Into<DataRef<'a>>,
+        params: &LpParams,
+        factor: F,
+        col_bounds: Option<(&[f64], &[f64])>,
+        basis: Option<&[St]>,
+    ) -> Self {
+        let mut eng = Self::new(data, params, factor, col_bounds, basis);
         eng.primal_first = true;
         eng
     }
@@ -789,12 +803,6 @@ impl<'a, F: Factor> Engine<'a, F> {
     }
 
     /// Set the time by which the solves that follow must stop (`None` for no limit).
-    /// Start a solve with the primal simplex when the basis it starts from is primal
-    /// feasible and only dual infeasible (see [`Self::new_resolving`]).
-    pub(crate) fn set_primal_first(&mut self, on: bool) {
-        self.primal_first = on;
-    }
-
     pub(crate) fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.params.deadline = deadline;
     }
