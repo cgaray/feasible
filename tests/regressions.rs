@@ -556,6 +556,25 @@ fn primal_simplex_small_uniform_coefs_and_farkas_tiny_entry() {
 }
 
 #[test]
+fn tiny_coefficient_does_not_stop_the_solution_pool() {
+    // Issue #111. Scaling turns the 1.05e-10 into the only entry of a row that can
+    // restore feasibility, at 2e-8, under a variable whose scaled range is 3e7. Too
+    // small to pivot on, and yet a step across the range moves the row by 0.75.
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(-2.0..=-1.5, 2.0);
+    let z = m.add_bin_var(0.0);
+    m.add_constr(-3.0 * x + 1.05e-10 * z, ..=6.0 + 1.05e-10);
+    m.add_constr(-3.0 * x - 1.5000000001 * z, 4.4999999999..);
+    for pool in 1..=3 {
+        for presolve in [true, false] {
+            let opts = Options::default().threads(1).pool_limit(pool).presolve(presolve);
+            let sol = m.solve(&opts).unwrap().into_optimal().unwrap();
+            assert!((sol.objective() + 3.0).abs() < 1e-6, "pool {pool}, presolve {presolve}: {}", sol.objective());
+        }
+    }
+}
+
+#[test]
 fn extreme_scale_lp_and_presolve_domain_costs() {
     // 1. Extreme 1e305 coefficients must not overflow to +/-Inf during geometric equilibration.
     let mut big = Model::new(Sense::Minimize);
