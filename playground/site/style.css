@@ -537,6 +537,8 @@ td.num, th.num { text-align: right; }
 }
 
 @media (max-width: 900px) {
+  /* stacked panes: let the page scroll instead of squeezing them into the viewport */
+  html, body { height: auto; }
   .workspace { grid-template-columns: 1fr; }
   .editor-pane { border-right: 0; border-bottom: 1px solid var(--border); }
   .editor-wrap { min-height: 240px; }
