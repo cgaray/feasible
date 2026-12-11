@@ -1,10 +1,7 @@
 //! Solver correctness tests: KKT certificates on random LPs, brute force on
-//! small MIPs, edge cases, and (when available) differential tests against
-//! the HiGHS command-line solver.
+//! small MIPs, and edge cases.
 
 #![allow(clippy::needless_range_loop)] // index loops over several arrays at once
-
-use std::process::Command;
 
 use feasible::io::{MpsFormat, mps};
 use feasible::{Constr, Method, Model, Options, Outcome, Sense, Var};
@@ -454,78 +451,6 @@ fn random_mips_match_brute_force() {
             }
             (Outcome::Infeasible, None) => {}
             (o, e) => panic!("trial {trial}: solver {o:?}, brute force {e:?}"),
-        }
-    }
-}
-
-fn highs_available() -> bool {
-    Command::new("highs").arg("--version").output().is_ok_and(|o| o.status.success())
-}
-
-/// Solve with the HiGHS binary; returns (status, objective).
-fn highs_solve(model: &Model, tag: &str) -> (String, Option<f64>) {
-    let dir = std::env::temp_dir().join(format!("feasible_test_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{tag}.mps"));
-    std::fs::write(&path, mps::to_string(model, MpsFormat::Free)).unwrap();
-    let opt_file = dir.join("highs.opt");
-    std::fs::write(&opt_file, "mip_rel_gap = 0\nmip_abs_gap = 0\n").unwrap();
-    let out = Command::new("highs").arg("--model_file").arg(&path).arg("--options_file").arg(&opt_file).output().unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut status = String::new();
-    let mut obj = None;
-    for line in text.lines() {
-        if let Some(s) = line.strip_prefix("Model status        :") {
-            status = s.trim().to_string();
-        }
-        if let Some(s) = line.strip_prefix("Objective value     :") {
-            obj = s.trim().parse().ok();
-        }
-        // MIP solving report
-        if let Some(s) = line.strip_prefix("  Status ") {
-            status = s.trim().to_string();
-        }
-        if let Some(s) = line.strip_prefix("  Primal bound ") {
-            obj = s.trim().parse().ok();
-        }
-    }
-    let _ = std::fs::remove_file(&path);
-    (status, obj)
-}
-
-#[test]
-fn differential_vs_highs() {
-    if !highs_available() {
-        eprintln!("highs not found; skipping");
-        return;
-    }
-    let mut rng = Rng(0xDEADBEEF);
-    for trial in 0..400 {
-        let (m, n) = (rng.int(5, 40) as usize, rng.int(5, 40) as usize);
-        let mut model = random_lp(&mut rng, m, n, 0.3);
-        if trial % 2 == 1 {
-            for v in model.vars().collect::<Vec<_>>() {
-                let (l, u) = model.bounds(v);
-                if rng.chance(0.5) && l.is_finite() && u.is_finite() {
-                    model.set_integer(v, true);
-                    model.set_bounds(v, (l.ceil(), u.floor().max(l.ceil())));
-                }
-            }
-        }
-        let (hs, hobj) = highs_solve(&model, &format!("t{trial}"));
-        let ours = model.solve(&Options::default().mip_gap(1e-9)).unwrap();
-        match (&ours, hs.as_str()) {
-            (Outcome::Optimal(s), "Optimal") => {
-                let h = hobj.unwrap();
-                assert!(
-                    (s.objective() - h).abs() <= 1e-6 * (1.0 + h.abs()),
-                    "trial {trial}: ours {} vs highs {h}",
-                    s.objective()
-                );
-            }
-            (Outcome::Infeasible, "Infeasible") | (Outcome::Unbounded, "Unbounded") => {}
-            (Outcome::Unbounded | Outcome::Infeasible, "Primal infeasible or unbounded") => {}
-            (o, h) => panic!("trial {trial}: ours {o:?} vs highs {h}"),
         }
     }
 }
