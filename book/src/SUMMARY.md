@@ -15,8 +15,3 @@
 - [Verifiable results](guide/certificates.md)
 - [Command line](cli.md)
 - [Python (PuLP)](python.md)
-
-# Development
-
-- [Techniques and gap analysis](design/techniques.md)
-- [Literature survey](design/literature-survey.md)

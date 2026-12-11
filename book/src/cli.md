@@ -17,7 +17,7 @@ Install it with `cargo install feasible`, or download a prebuilt Linux archive f
 On a terminal, `feasible` shows a summary of the model, a live progress table for MIPs and the result:
 
 ```text
-feasible 0.1.0 · rout.mps.gz
+feasible 0.5.0 · rout.mps.gz
   MIP  291 rows · 556 columns (300 binary, 15 integer) · 2,431 non-zeros
 
        time        nodes       open  its/node       best solution               bound       gap

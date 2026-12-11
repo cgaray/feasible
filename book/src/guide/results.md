@@ -38,7 +38,7 @@ Signs follow the model's sense: for a maximization, a binding `<=` constraint ha
 
 ### Basis status
 
-`sol.basis()` gives each variable and constraint a `BasisStatus`: `Basic` (computed from the others), `AtLower` or `AtUpper` (sitting on a bound), `Free` (a free variable at zero) or `Fixed`. The [simplex chapter](../how-it-works/simplex.md) explains what the basis is.
+`sol.basis()` gives each variable and constraint a `BasisStatus`: `Basic` (computed from the others), `AtLower` or `AtUpper` (sitting on a bound), `Free` (a free variable at zero) or `Fixed`.
 
 ### Certified bounds
 

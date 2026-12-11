@@ -9,6 +9,7 @@ aways = "aways" # "take-aways"
 ba = "ba"
 clen = "clen"   # column length
 Comput = "Comput" # journal abbreviation (Math. Program. Comput.)
+flate = "flate"  # the flate2 crate
 fo = "fo"
 FOM = "FOM"     # first-order method
 lins = "lins"
