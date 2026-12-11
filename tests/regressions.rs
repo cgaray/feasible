@@ -491,8 +491,10 @@ fn set_objective_clears_quadratic_terms() {
 fn qcp_is_optimal_only_when_the_gap_is_closed() {
     // min c'x over the ball |x - a| <= 2 has the optimum c'a - 2|c|. The outer
     // approximation stopped after 60 rounds and called whatever it had optimal: from five
-    // variables on the objective was off by several percent.
-    for n in [2usize, 5, 8, 20] {
+    // variables on the objective was off by several percent. Cutting planes then needed
+    // seconds at 20 variables and never got close at 80 (#108); the conic interior-point
+    // method takes a few dozen iterations at any size.
+    for n in [2usize, 5, 8, 20, 80, 1000, 20_000] {
         let c: Vec<f64> = (0..n).map(|j| ((7 * j + 3) % 11) as f64 / 5.0 - 1.0).collect();
         let a: Vec<f64> = (0..n).map(|j| ((5 * j + 1) % 13) as f64 / 2.0 - 3.0).collect();
         let mut m = Model::new(Sense::Minimize);
@@ -505,14 +507,10 @@ fn qcp_is_optimal_only_when_the_gap_is_closed() {
         m.add_quad_constr(&q, lin, 4.0 - a.iter().map(|v| v * v).sum::<f64>());
         let want = c.iter().zip(&a).map(|(c, a)| c * a).sum::<f64>() - 2.0 * c.iter().map(|v| v * v).sum::<f64>().sqrt();
         let tol = 1e-6 * (1.0 + want.abs());
-        match m.solve(&Options::default().threads(1)).unwrap() {
-            Outcome::Optimal(s) => assert!((s.objective() - want).abs() <= tol, "n={n}: {} for {want}", s.objective()),
-            Outcome::Stopped { limit: feasible::Limit::Iterations, best: Some(s) } => {
-                assert!(n > 8, "n={n} should converge");
-                assert!(s.objective() >= want - tol && s.stats().best_bound <= want + tol, "n={n}");
-            }
-            other => panic!("n={n}: {other:?}"),
-        }
+        let s = m.solve(&Options::default().threads(1)).unwrap().into_optimal().unwrap();
+        assert!((s.objective() - want).abs() <= tol, "n={n}: {} for {want}", s.objective());
+        assert!(s.stats().best_bound <= want + tol, "n={n}: bound {}", s.stats().best_bound);
+        assert!(m.violations(&s, false).max_primal() <= 1e-6, "n={n}");
     }
 }
 

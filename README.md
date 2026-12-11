@@ -138,7 +138,10 @@ feasible mcp                               # Model Context Protocol (MCP) stdio 
   unregularized iterative refinement, and automatic non-convexity detection.
 - Convex quadratically constrained & second-order cone programming (QCP / SOCP
   / MIQCP via `Model::add_quad_constr`, `Model::add_soc_constr`, CPLEX LP
-  quadratic rows, and MPS `QCMATRIX`/`QSECTION`/`CSECTION`), plus native binary
+  quadratic rows, and MPS `QCMATRIX`/`QSECTION`/`CSECTION`): homogeneous
+  self-dual interior-point method with Nesterov–Todd scaling (Goulart & Chen
+  2024), each quadratic constraint written as a second-order cone with its
+  square completed, cone scalings kept sparse by a rank-two expansion; plus native binary
   indicator implications (`Model::add_indicator`) and `SOS1`/`SOS2` sets
   (`Model::add_sos1`, `Model::add_sos2`).
 - Convex mixed-integer quadratic programming (MIQP): single-tree Outer
