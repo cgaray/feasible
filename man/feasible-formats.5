@@ -49,8 +49,8 @@ Linear, convex quadratic, rotated/Lorentz cone, and indicator constraints
 .BR s.t. ,
 .BR st ).
 Each constraint has an optional label
-.RI ( name: )
-and supports
+.RI ( name: ),
+which no other constraint may share, and supports
 .BR <= ,
 .BR >= ,
 .BR = ,
@@ -93,6 +93,8 @@ Optional section of binary indicator implications
 .B SOS
 Optional section of Special Ordered Sets
 .IB "name: S1|S2 :: x1 : w1  x2 : w2 ..." .
+Each member must appear earlier in the file (objective, constraints, bounds
+or an integer section); a new name is an error.
 .TP
 .B End
 Terminates the model.
