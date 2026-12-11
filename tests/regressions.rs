@@ -1195,3 +1195,63 @@ fn reduced_cost_fixing_starts_from_the_bound_of_the_root_lp() {
         assert!((sol[x3] - 1.0).abs() < 1e-9);
     }
 }
+
+/// Issue #138: flux variability over a closed metabolic network, each LP warm-started
+/// from the one before, split into chunks the way a 18-thread run splits it. One warm
+/// start cycled for ever in the primal simplex: steps of 1e-13 each counted as progress,
+/// and under Bland's rule two copies of one column swapped on reduced costs that were
+/// rounding noise. Needs a BiGG model: `FEASIBLE_BIGG_JSON=iML1515.json cargo test
+/// --release --test regressions -- --ignored closed_network`.
+#[test]
+#[ignore]
+fn closed_network_fva_warm_starts_all_finish() {
+    use std::time::{Duration, Instant};
+    let Ok(path) = std::env::var("FEASIBLE_BIGG_JSON") else {
+        eprintln!("FEASIBLE_BIGG_JSON is not set");
+        return;
+    };
+    let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mets: Vec<&str> = j["metabolites"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    let index: std::collections::HashMap<&str, usize> = mets.iter().enumerate().map(|(i, &m)| (m, i)).collect();
+    let mut m = Model::new(Sense::Maximize);
+    let mut rows = vec![feasible::LinExpr::new(); mets.len()];
+    let mut vars = vec![];
+    for r in j["reactions"].as_array().unwrap() {
+        let st = r["metabolites"].as_object().unwrap();
+        let (lb, ub) = (r["lower_bound"].as_f64().unwrap(), r["upper_bound"].as_f64().unwrap());
+        // closed: exchanges shut, every other reaction allowed through zero
+        let bounds = if st.len() == 1 { (0.0, 0.0) } else { (lb.min(0.0), ub.max(0.0)) };
+        let v = m.add_var(bounds, 0.0);
+        for (met, a) in st {
+            rows[index[met.as_str()]].add_term(v, a.as_f64().unwrap());
+        }
+        vars.push(v);
+    }
+    for e in rows {
+        m.add_constr(e, (0.0, 0.0));
+    }
+    let mut opts = Options::default();
+    opts.threads = 1;
+    opts.concurrent = false;
+    let first = m.solve(&opts).unwrap().into_optimal().unwrap();
+    let tasks: Vec<(usize, Sense)> =
+        [Sense::Minimize, Sense::Maximize].into_iter().flat_map(|s| (0..vars.len()).map(move |k| (k, s))).collect();
+    let t = Instant::now();
+    for chunk in tasks.chunks(tasks.len().div_ceil(18 * 4)) {
+        let mut lp = m.clone();
+        let mut basis = first.basis().cloned();
+        for &(k, sense) in chunk {
+            lp.set_objective(feasible::LinExpr::from(vars[k]));
+            lp.set_sense(sense);
+            let mut o = opts.clone();
+            o.warm_start = basis.clone();
+            o.time_limit = Some(Duration::from_secs(10));
+            match lp.solve(&o).unwrap() {
+                Outcome::Optimal(s) => basis = s.basis().cloned(),
+                Outcome::Unbounded => {}
+                other => panic!("column {k} {sense:?}: {other:?}"),
+            }
+        }
+    }
+    eprintln!("{} solves in {:.1?}", tasks.len(), t.elapsed());
+}
