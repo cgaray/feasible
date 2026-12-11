@@ -184,9 +184,27 @@ const els = {
   artifactContent: document.getElementById('artifact-content'),
   jsonContent: document.getElementById('json-content'),
   jsonCopyBtn: document.getElementById('json-copy-btn'),
+  outputPane: document.querySelector('.output-pane'),
+  staleNote: document.getElementById('stale-note'),
 };
 
 let worker = null;
+// the model text the result on screen belongs to (null before the first one)
+let shownFor = null;
+
+// Replace the model text, as typing would.
+function setModel(text) {
+  els.editor.value = text;
+  updateStale();
+}
+
+// Mark the result as out of date while the editor holds other text than it was
+// computed from.
+function updateStale() {
+  const stale = shownFor !== null && els.editor.value !== shownFor;
+  els.outputPane.classList.toggle('stale', stale);
+  els.staleNote.hidden = !stale;
+}
 let ready = false;
 let busy = false;
 let reqId = 0;
@@ -230,10 +248,14 @@ function spawnWorker() {
       return;
     }
     if (msg.type === 'result') {
-      const resolve = pending.get(msg.id);
-      if (resolve) {
+      const entry = pending.get(msg.id);
+      if (entry) {
         pending.delete(msg.id);
-        resolve(msg);
+        if (entry.model !== undefined) {
+          shownFor = entry.model;
+          updateStale();
+        }
+        entry.resolve(msg);
       }
     }
   };
@@ -246,7 +268,8 @@ function spawnWorker() {
 function sendWorker(type, payload) {
   return new Promise((resolve) => {
     const id = ++reqId;
-    pending.set(id, resolve);
+    // a request on the model records which text its result will belong to
+    pending.set(id, { resolve, model: payload && typeof payload.model === 'string' ? payload.model : undefined });
     worker.postMessage({ id, type, payload });
   });
 }
@@ -298,7 +321,7 @@ function initPresets() {
 function loadPreset(id) {
   const p = PRESETS.find((x) => x.id === id) || PRESETS[0];
   els.presetSelect.value = p.id;
-  els.editor.value = p.model;
+  setModel(p.model);
   els.formatSelect.value = 'auto';
 }
 
@@ -311,7 +334,7 @@ function loadFromHash() {
     const b64 = hash.slice(3).replace(/-/g, '+').replace(/_/g, '/');
     const bin = atob(b64);
     const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
-    els.editor.value = new TextDecoder().decode(bytes);
+    setModel(new TextDecoder().decode(bytes));
     els.formatSelect.value = 'auto';
     return true;
   } catch (_) {
@@ -355,9 +378,9 @@ async function handleFile(file) {
       setStatus('err', 'Decompress Error', '', result.error);
       return;
     }
-    els.editor.value = result.text;
+    setModel(result.text);
   } else {
-    els.editor.value = new TextDecoder().decode(bytes);
+    setModel(new TextDecoder().decode(bytes));
   }
   const lower = file.name.toLowerCase();
   if (lower.endsWith('.lp') || lower.endsWith('.lp.gz')) {
@@ -391,6 +414,8 @@ els.dropZone.addEventListener('drop', (e) => {
 });
 
 // Editor ergonomics
+els.editor.addEventListener('input', updateStale);
+
 els.editor.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
     e.preventDefault();
@@ -399,7 +424,7 @@ els.editor.addEventListener('keydown', (e) => {
     e.preventDefault();
     const s = els.editor.selectionStart;
     const end = els.editor.selectionEnd;
-    els.editor.value = els.editor.value.slice(0, s) + '  ' + els.editor.value.slice(end);
+    setModel(els.editor.value.slice(0, s) + '  ' + els.editor.value.slice(end));
     els.editor.selectionStart = els.editor.selectionEnd = s + 2;
   }
 });
@@ -585,7 +610,7 @@ function renderIis(res) {
       <span>${escapeHtml(m.expr)}</span>
     </li>
   `).join('');
-  const note = res.has_integers ? '<p class="muted" style="padding:0 12px 12px">(with integrality constraints)</p>' : '';
+  const note = res.has_integers ? '<p class="muted padded">(with integrality constraints)</p>' : '';
   els.iisContent.className = 'scroll-area';
   els.iisContent.innerHTML = `<ul class="iis-list">${items}</ul>${note}`;
 }
@@ -624,7 +649,7 @@ els.artifactCopyBtn.addEventListener('click', async () => {
 
 els.artifactLoadBtn.addEventListener('click', () => {
   if (!lastArtifact) return;
-  els.editor.value = lastArtifact.text;
+  setModel(lastArtifact.text);
   els.formatSelect.value = lastArtifact.loadableFormat || 'auto';
   flashButton(els.artifactLoadBtn, 'Loaded!');
 });
