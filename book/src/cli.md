@@ -25,7 +25,7 @@ Prebuilt archives are also on the GitHub releases page, each with a `SHA256SUMS`
 On a terminal, `feasible` shows a summary of the model, a live progress table for MIPs and the result:
 
 ```text
-feasible 0.5.1 · rout.mps.gz
+feasible 0.5.2 · rout.mps.gz
   MIP  291 rows · 556 columns (300 binary, 15 integer) · 2,431 non-zeros
 
        time        nodes       open  its/node       best solution               bound       gap

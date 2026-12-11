@@ -1,6 +1,6 @@
 [package]
 name = "feasible"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 # let-chains (1.88); checked by the msrv job in .github/workflows/ci.yml
 rust-version = "1.88"
