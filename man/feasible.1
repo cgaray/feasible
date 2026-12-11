@@ -67,7 +67,11 @@ model as a minimal conflicting subset of constraints and variable bounds.
 .BI convert\  IN\  OUT\  [ \-\-fixed\-mps ]
 Convert a model between MPS and CPLEX LP formats, choosing the output format
 from the extension of
-.IR OUT .
+.IR OUT :
+.B .lp
+or
+.BR .mps .
+Any other extension is an error; output is not compressed.
 Pass
 .B \-\-fixed\-mps
 when reading a fixed\-column MPS file.
@@ -104,6 +108,8 @@ or
 Stop after
 .I SECS
 seconds and report the best feasible solution found so far.
+A limit of 0 stops at the first check; a model solved before then is reported
+solved.
 .TP
 .BI \-j ", " \-\-threads\  N
 Number of threads to use.
@@ -167,6 +173,10 @@ Solve LPs with the interior\-point (barrier) method followed by crossover.
 .B \-\-pdlp
 Solve LPs with the restarted Halpern PDLP first\-order method followed by
 simplex crossover.
+Give at most one of
+.B \-\-barrier
+and
+.BR \-\-pdlp .
 .TP
 .B \-\-no\-presolve
 Disable presolve model reductions.

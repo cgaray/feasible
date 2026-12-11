@@ -26,7 +26,8 @@ USAGE:
     feasible info FILE                  print the model's size and structure
     feasible iis FILE                   explain an infeasible model: a minimal set
                                         of constraints and bounds that conflict
-    feasible convert IN OUT             convert between MPS and LP files
+    feasible convert IN OUT             convert between MPS and LP files (OUT ends
+                                        in .lp or .mps)
     feasible verify CERT.vipr           verify a VIPR 1.0 certificate in exact arithmetic
     feasible mcp                        run an MCP (Model Context Protocol) server over stdio
     feasible completions SHELL          print shell completions (bash, zsh, fish)
@@ -36,7 +37,8 @@ FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed
 auto-detected; gzip supported).
 
 SOLVE OPTIONS:
-    -t, --time-limit SECS   stop after SECS seconds and report the best solution
+    -t, --time-limit SECS   stop after SECS seconds (0: at the first check) and
+                            report the best solution
     -j, --threads N         threads to use (default: all cores; 1 = fully serial)
         --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)
         --node-limit N      stop the MIP search after N nodes
@@ -148,6 +150,8 @@ fn run() -> Result<ExitCode, CliError> {
     let mut start_file: Option<String> = None;
     let mut certificate: Option<String> = None;
     let mut format = None;
+    // the method flag given, if any: two different ones contradict each other
+    let mut method_flag: Option<&str> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -181,12 +185,12 @@ fn run() -> Result<ExitCode, CliError> {
                 opts.pool_limit = k;
             }
             "--relax" => opts.relax_integrality = true,
-            "--barrier" => {
-                opts.method = Method::Barrier;
-                opts.concurrent = false;
-            }
-            "--pdlp" => {
-                opts.method = Method::Pdlp;
+            "--barrier" | "--pdlp" => {
+                if let Some(prev) = method_flag.filter(|&p| p != a.as_str()) {
+                    return Err(CliError::Args(format!("{prev} and {a} choose different methods: give one")));
+                }
+                method_flag = Some(a.as_str());
+                opts.method = if a == "--barrier" { Method::Barrier } else { Method::Pdlp };
                 opts.concurrent = false;
             }
             "--no-presolve" => opts.presolve = false,
@@ -1002,12 +1006,20 @@ fn convert(args: &[String]) -> Result<ExitCode, CliError> {
         [i, o, f] | [f, i, o] if f == "--fixed-mps" => (i, o, true),
         _ => return Err(CliError::Args("usage: feasible convert IN OUT  (format from the extensions: .mps, .lp)".into())),
     };
-    let model = read_model(input, fixed).map_err(CliError::Runtime)?;
-    let res = if feasible::io::is_lp_path(Path::new(output)) {
-        model.write_lp(output)
-    } else {
-        model.write_mps(output, MpsFormat::Free)
+    // the output format comes from the extension; no other is guessed, and output is
+    // never compressed
+    let ext = Path::new(output).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let lp = match ext.as_deref() {
+        Some("lp") => true,
+        Some("mps") => false,
+        _ => {
+            return Err(CliError::Args(format!(
+                "{output}: unknown output format (use a .lp or .mps extension; output is not compressed)"
+            )));
+        }
     };
+    let model = read_model(input, fixed).map_err(CliError::Runtime)?;
+    let res = if lp { model.write_lp(output) } else { model.write_mps(output, MpsFormat::Free) };
     res.map_err(|e| CliError::Runtime(format!("{output}: {e}")))?;
     let s = Style::stdout();
     println!("{} {} → {output}  {}", s.green("✓"), display_file(input), s.dim(&ModelSummary::of(&model).line(&Style(false))));
