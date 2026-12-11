@@ -3,9 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::time::Duration;
 
-use crate::lp::certify::Iv;
 use crate::problem::{Indicator, LinExpr, Problem, QuadConstr, Sense, Sos, SosKind, Var};
 use crate::solution::{Error, Limit, ObjTransform, Options, Outcome, Solution, Stats, Violations};
 use crate::time::Instant;
@@ -184,357 +182,106 @@ fn terms_to_expr(terms: &[(usize, f64)]) -> LinExpr {
     e
 }
 
-/// Outward-rounded supporting hyperplane `(coefs, rhs)` (`sum c_j x_j <= rhs`)
-/// of `qc` at `x_bar`, valid for every `qc`-feasible point in `[lb, ub]`.
-fn outer_approx_cut(qc: &QuadConstr, x_bar: &[f64], lb: &[f64], ub: &[f64]) -> Option<(Vec<(usize, f64)>, f64)> {
-    if let Some((t, beta)) = qc.soc_rhs {
-        let mut sq = 0.0f64;
-        for &(j, _, qjj) in &qc.q {
-            let u = (0.5 * qjj).sqrt() * x_bar[j];
-            sq += u * u;
-        }
-        let norm = sq.sqrt();
-        if norm <= 1e-14 || !norm.is_finite() {
-            return None;
-        }
-        let mut coefs = Vec::with_capacity(qc.q.len() + 1);
-        let mut sum_hi = 0.0f64;
-        for &(j, _, qjj) in &qc.q {
-            let alpha_sq = 0.5 * qjj;
-            if alpha_sq <= 0.0 {
-                continue;
-            }
-            let c_j = (alpha_sq * x_bar[j]) / norm;
-            if c_j == 0.0 {
-                continue;
-            }
-            if !c_j.is_finite() {
-                return None;
-            }
-            let num_hi = (c_j * c_j).next_up();
-            let den_lo = alpha_sq.next_down().max(f64::MIN_POSITIVE);
-            sum_hi = (sum_hi + (num_hi / den_lo).next_up()).next_up();
-            coefs.push((j, c_j));
-        }
-        if coefs.is_empty() {
-            return None;
-        }
-        let scale_hi = sum_hi.sqrt().next_up().max(1.0);
-        let rhs_coef = -(beta * scale_hi).next_up();
-        if !rhs_coef.is_finite() {
-            return None;
-        }
-        if let Some(pos) = coefs.iter().position(|&(j, _)| j == t) {
-            coefs[pos].1 += rhs_coef;
-        } else {
-            coefs.push((t, rhs_coef));
-        }
-        return Some((coefs, 0.0));
+/// A factor `F` with `F'F = Q` for the PSD matrix `Q` given by its upper triangle, as
+/// sparse rows: the diagonal directly, any other by pivoted Cholesky over the variables
+/// `Q` touches.
+fn psd_factor(q: &[(usize, usize, f64)]) -> Vec<Vec<(usize, f64)>> {
+    if q.iter().all(|&(i, j, _)| i == j) {
+        return q.iter().filter(|e| e.2 > 0.0).map(|&(i, _, v)| vec![(i, v.sqrt())]).collect();
     }
-
-    // PSD quadratic constraint: `(Q x_bar + lin)^T x <= ub + 0.5 * x_bar^T Q x_bar`.
-    // Snap `x_bar` to `f32` precision when any active column has infinite bounds so
-    // `x_snap[i] * x_snap[j]` is exact in 53-bit `f64` and `Q x_snap` is tight.
-    let any_inf =
-        qc.q.iter().any(|&(i, j, _)| !lb[i].is_finite() || !ub[i].is_finite() || !lb[j].is_finite() || !ub[j].is_finite());
-    let xb: Vec<f64> = if any_inf {
-        x_bar.iter().map(|&v| (v.clamp(-1e8, 1e8) as f32) as f64).collect()
-    } else {
-        x_bar.iter().map(|&v| v.clamp(-1e9, 1e9)).collect()
-    };
-
-    let n = xb.len();
-    let mut g_iv = vec![Iv::point(0.0); n];
-    for &(j, a) in &qc.lin {
-        g_iv[j] = g_iv[j].add(Iv::point(a));
-    }
-    let mut quad_iv = Iv::point(0.0);
-    for &(i, j, q) in &qc.q {
-        let q_iv = Iv::point(q);
-        g_iv[i] = g_iv[i].add(q_iv.mul_point(xb[j]));
-        if i != j {
-            g_iv[j] = g_iv[j].add(q_iv.mul_point(xb[i]));
-            quad_iv = quad_iv.add(q_iv.mul_point(xb[i]).mul_point(xb[j]));
-        } else {
-            quad_iv = quad_iv.add(Iv::point(0.5).mul_point(q).mul_point(xb[i]).mul_point(xb[i]));
+    let mut vars: Vec<usize> = q.iter().flat_map(|&(i, j, _)| [i, j]).collect();
+    vars.sort_unstable();
+    vars.dedup();
+    let k = vars.len();
+    let pos = |v: usize| vars.binary_search(&v).unwrap();
+    let mut s = vec![0.0; k * k];
+    for &(i, j, v) in q {
+        let (a, b) = (pos(i), pos(j));
+        s[a * k + b] += v;
+        if a != b {
+            s[b * k + a] += v;
         }
     }
-    let mut rhs_iv = Iv::point(qc.ub).add(quad_iv);
-    let mut coefs = Vec::new();
-    for j in 0..n {
-        let gj = g_iv[j];
-        if gj.lo == 0.0 && gj.hi == 0.0 {
-            continue;
-        }
-        let mid = gj.midpoint();
-        if gj.lo < gj.hi {
-            let err = Iv::new((gj.lo - mid).next_down(), (gj.hi - mid).next_up());
-            let bnd = err.mul_range(lb[j], ub[j]);
-            if bnd.hi.is_finite() {
-                rhs_iv = rhs_iv.add(Iv::point(bnd.hi));
-            } else {
-                // Conservative relative dilation when `lb[j]` or `ub[j]` is infinite.
-                rhs_iv = rhs_iv.add(Iv::point(1e-11 * (1.0 + rhs_iv.hi.abs() + mid.abs())));
-            }
-        }
-        if mid != 0.0 {
-            coefs.push((j, mid));
-        }
-    }
-    if coefs.is_empty() || !rhs_iv.hi.is_finite() {
-        return None;
-    }
-    Some((coefs, rhs_iv.hi))
-}
-
-/// Seed initial axis-bounding outer-approximation cuts so curved directions of
-/// `qconstrs` are bounded from Round 0 even when variables are free (`-inf..+inf`).
-fn seed_initial_oa_cuts(master: &mut Problem, qconstrs: &[QuadConstr], lb: &[f64], ub: &[f64]) {
-    let n = lb.len();
-    let x0: Vec<f64> = (0..n)
-        .map(|j| {
-            let l = if lb[j].is_finite() { lb[j] } else { -1e6 };
-            let u = if ub[j].is_finite() { ub[j] } else { 1e6 };
-            0.0f64.clamp(l, u)
-        })
-        .collect();
-
-    for qc in qconstrs {
-        if let Some((t, beta)) = qc.soc_rhs {
-            for &(j, _, qjj) in &qc.q {
-                let alpha = (0.5 * qjj).sqrt().next_down().max(0.0);
-                if alpha > 0.0 {
-                    // `|alpha * x_j| <= beta * x_t`
-                    let mut e1 = LinExpr::new();
-                    e1.add_term(Var(j), alpha);
-                    e1.add_term(Var(t), -beta.next_up());
-                    master.add_constr(e1, ..=0.0);
-
-                    let mut e2 = LinExpr::new();
-                    e2.add_term(Var(j), -alpha);
-                    e2.add_term(Var(t), -beta.next_up());
-                    master.add_constr(e2, ..=0.0);
-                }
-            }
-            if let Some((c, r)) = outer_approx_cut(qc, &x0, lb, ub) {
-                master.add_constr(terms_to_expr(&c), ..=r);
-            }
-        } else {
-            if let Some((c, r)) = outer_approx_cut(qc, &x0, lb, ub) {
-                master.add_constr(terms_to_expr(&c), ..=r);
-            }
-            // Add +/- axis tangents along diagonal variables of `qc.q` (up to 32 per row).
-            for &(i, j, qii) in qc.q.iter().filter(|&&(i, j, q)| i == j && q > 0.0).take(32) {
-                let _ = j;
-                let step = (1.0 / qii.sqrt()).clamp(0.25, 10.0);
-                for dir in [-step, step] {
-                    let mut xp = x0.clone();
-                    xp[i] = (x0[i] + dir).clamp(lb[i], ub[i]);
-                    if (xp[i] - x0[i]).abs() > 1e-9
-                        && let Some((c, r)) = outer_approx_cut(qc, &xp, lb, ub)
-                    {
-                        master.add_constr(terms_to_expr(&c), ..=r);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn max_qconstr_viol(qconstrs: &[QuadConstr], x: &[f64]) -> f64 {
-    let mut v = 0.0f64;
-    for qc in qconstrs {
-        if let Some((t, _)) = qc.soc_rhs {
-            v = v.max((-x[t]).max(0.0));
-        }
-        v = v.max((qc.eval(x) - qc.ub).max(0.0));
-    }
-    v
-}
-
-/// Phase-1 Slater / feasibility solver: finds a point `x` satisfying all linear
-/// constraints, bounds, and `qconstrs`, or proves the QCP is infeasible.
-#[allow(clippy::too_many_arguments)]
-fn find_feasible_qcp_point(
-    base_lin: &Problem,
-    qconstrs: &[QuadConstr],
-    lb: &[f64],
-    ub: &[f64],
-    opts: &Options,
-    deadline: Option<Instant>,
-    iters_acc: &mut u64,
-    solve_sub: SubSolver<'_>,
-) -> Result<Result<Vec<f64>, Outcome>, Error> {
-    let n = base_lin.num_vars();
-    let mut p1 = base_lin.clone();
-    p1.sense = Sense::Minimize;
-    p1.obj_offset = 0.0;
-    p1.quad.clear();
-    for j in 0..n {
-        p1.cols[j].obj = 0.0;
-        p1.cols[j].integer = false;
-        p1.cols[j].lb = lb[j];
-        p1.cols[j].ub = ub[j];
-    }
-    // Slack `s in [-1.0, 1e12]` measuring max nonlinear constraint violation.
-    let s_var = p1.add_var(-1.0..=1e12, 1.0);
-    let mut lb_ext = lb.to_vec();
-    let mut ub_ext = ub.to_vec();
-    lb_ext.push(-1.0);
-    ub_ext.push(1e12);
-
-    // Add initial relaxed tangents `g_k(x0) + grad^T (x - x0) - s <= 0`.
-    let x0: Vec<f64> = (0..n)
-        .map(|j| {
-            let l = if lb[j].is_finite() { lb[j] } else { -1e4 };
-            let u = if ub[j].is_finite() { ub[j] } else { 1e4 };
-            0.0f64.clamp(l, u)
-        })
-        .collect();
-    for qc in qconstrs {
-        if let Some((c, r)) = outer_approx_cut(qc, &x0, lb, ub) {
-            let mut e = terms_to_expr(&c);
-            e.add_term(s_var, -1.0);
-            p1.add_constr(e, ..=r);
-        }
-        for &(i, j, _qii) in qc.q.iter().filter(|&&(i, j, q)| i == j && q > 0.0).take(16) {
-            let _ = j;
-            for dir in [-1.0, 1.0] {
-                let mut xp = x0.clone();
-                xp[i] = (x0[i] + dir).clamp(lb[i], ub[i]);
-                if let Some((c, r)) = outer_approx_cut(qc, &xp, lb, ub) {
-                    let mut e = terms_to_expr(&c);
-                    e.add_term(s_var, -1.0);
-                    p1.add_constr(e, ..=r);
-                }
-            }
-        }
-    }
-
-    let mut x_prev: Option<Vec<f64>> = None;
-    for _round in 0..45 {
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            return Ok(Err(Outcome::Stopped { limit: Limit::Time, best: None }));
-        }
-        if opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
-            return Ok(Err(Outcome::Stopped { limit: Limit::Interrupted, best: None }));
-        }
-        let rem = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-        let sub_opts = Options {
-            time_limit: rem,
-            relax_integrality: true,
-            presolve: false,
-            concurrent: false,
-            threads: 1,
-            verbose: false,
-            progress: None,
-            ..opts.clone()
+    let mut diag: Vec<f64> = (0..k).map(|a| s[a * k + a]).collect();
+    let top = diag.iter().fold(0.0f64, |m, &d| m.max(d));
+    let mut used = vec![false; k];
+    let mut cols: Vec<Vec<f64>> = Vec::new();
+    for _ in 0..k {
+        let Some(p) = (0..k).filter(|&a| !used[a]).max_by(|&a, &b| diag[a].total_cmp(&diag[b])) else {
+            break;
         };
-        match solve_sub(&p1, &sub_opts)? {
-            Outcome::Infeasible => return Ok(Err(Outcome::Infeasible)),
-            Outcome::Stopped { limit, .. } => return Ok(Err(Outcome::Stopped { limit, best: None })),
-            Outcome::Unbounded => {
-                // Bound free variables gently in Phase 1 to locate a feasible point.
-                for j in 0..n {
-                    if !p1.cols[j].lb.is_finite() {
-                        p1.cols[j].lb = -1e6;
-                    }
-                    if !p1.cols[j].ub.is_finite() {
-                        p1.cols[j].ub = 1e6;
-                    }
-                }
-                continue;
-            }
-            Outcome::Optimal(sol) => {
-                *iters_acc += sol.stats().iterations;
-                let s_lb = sol.certified_bound().unwrap_or(sol.objective()).min(sol.objective());
-                if s_lb > opts.primal_tol {
-                    return Ok(Err(Outcome::Infeasible));
-                }
-                let x_cur = sol.values()[..n].to_vec();
-                if max_qconstr_viol(qconstrs, &x_cur) <= opts.primal_tol {
-                    return Ok(Ok(x_cur));
-                }
-                if let Some(xp) = &x_prev {
-                    let mid: Vec<f64> = (0..n).map(|j| 0.5 * (xp[j] + x_cur[j])).collect();
-                    if max_qconstr_viol(qconstrs, &mid) <= opts.primal_tol {
-                        return Ok(Ok(mid));
-                    }
-                    for qc in qconstrs {
-                        if qc.eval(&mid) - qc.ub > -1e-3
-                            && let Some((c, r)) = outer_approx_cut(qc, &mid, lb, ub)
-                        {
-                            let mut e = terms_to_expr(&c);
-                            e.add_term(s_var, -1.0);
-                            p1.add_constr(e, ..=r);
-                        }
-                    }
-                }
-                let mut added = 0usize;
-                for qc in qconstrs {
-                    if qc.eval(&x_cur) - qc.ub > 0.5 * opts.primal_tol
-                        && let Some((c, r)) = outer_approx_cut(qc, &x_cur, lb, ub)
-                    {
-                        let mut e = terms_to_expr(&c);
-                        e.add_term(s_var, -1.0);
-                        p1.add_constr(e, ..=r);
-                        added += 1;
-                    }
-                }
-                x_prev = Some(x_cur);
-                if added == 0 {
-                    break;
-                }
-            }
+        if diag[p] <= 1e-12 * top {
+            break;
         }
+        used[p] = true;
+        let piv = diag[p].sqrt();
+        let mut l = vec![0.0; k];
+        l[p] = piv;
+        for a in (0..k).filter(|&a| !used[a]) {
+            let prev: f64 = cols.iter().map(|c| c[a] * c[p]).sum();
+            l[a] = (s[a * k + p] - prev) / piv;
+            diag[a] -= l[a] * l[a];
+        }
+        cols.push(l);
     }
-
-    // Final SQP feasibility polish from `x_prev` if Kelley Phase 1 was slow on curved tangency.
-    if let Some(mut xc) = x_prev {
-        for _ in 0..8 {
-            if max_qconstr_viol(qconstrs, &xc) <= opts.primal_tol {
-                return Ok(Ok(xc));
-            }
-            let mut sqp = base_lin.clone();
-            sqp.sense = Sense::Minimize;
-            sqp.obj_offset = 0.0;
-            sqp.quad.clear();
-            for j in 0..n {
-                sqp.cols[j].integer = false;
-                sqp.cols[j].lb = lb[j];
-                sqp.cols[j].ub = ub[j];
-                sqp.cols[j].obj = -1e-3 * xc[j];
-                sqp.add_hessian_entry(Var(j), Var(j), 1e-3);
-            }
-            let s_v = sqp.add_var(-1.0..=1e12, 1.0);
-            for qc in qconstrs {
-                if let Some((c, r)) = outer_approx_cut(qc, &xc, lb, ub) {
-                    let mut e = terms_to_expr(&c);
-                    e.add_term(s_v, -1.0);
-                    sqp.add_constr(e, ..=r);
-                }
-            }
-            let rem = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-            let sub_opts = Options { time_limit: rem, threads: 1, verbose: false, ..opts.clone() };
-            let Outcome::Optimal(sol) = solve_sub(&sqp, &sub_opts)? else { break };
-            *iters_acc += sol.stats().iterations;
-            if sol.values()[n] > 1e-4 && sol.certified_bound().is_some_and(|b| b > opts.primal_tol) {
-                return Ok(Err(Outcome::Infeasible));
-            }
-            xc = sol.values()[..n].to_vec();
-        }
-        if max_qconstr_viol(qconstrs, &xc) <= 10.0 * opts.primal_tol {
-            return Ok(Ok(xc));
-        }
-    }
-    Ok(Err(Outcome::Infeasible))
+    cols.into_iter().map(|c| c.iter().enumerate().filter(|e| *e.1 != 0.0).map(|(a, &v)| (vars[a], v)).collect()).collect()
 }
 
-/// Solve a continuous convex QCP / SOCP on `[lb, ub]` with optional active
-/// indicator rows (`active_inds`), returning a primal-feasible solution and an
-/// outward-rounded global polyhedral dual bound.
+/// Write `a` as `F'c + a⊥` with `a⊥` orthogonal to the rows of `F` (least squares).
+fn split_linear(f: &[Vec<(usize, f64)>], a: &[(usize, f64)]) -> (Vec<f64>, Vec<(usize, f64)>) {
+    let r = f.len();
+    let lin: std::collections::HashMap<usize, f64> = a.iter().copied().collect();
+    // F F' c = F a
+    let fa: Vec<f64> = f.iter().map(|row| row.iter().map(|&(j, v)| v * lin.get(&j).copied().unwrap_or(0.0)).sum()).collect();
+    let diagonal = f.iter().all(|row| row.len() == 1) && {
+        let mut js: Vec<usize> = f.iter().map(|row| row[0].0).collect();
+        js.sort_unstable();
+        js.windows(2).all(|w| w[0] != w[1])
+    };
+    let c: Vec<f64> = if diagonal {
+        f.iter().zip(&fa).map(|(row, &v)| v / (row[0].1 * row[0].1)).collect()
+    } else {
+        let mut g = vec![0.0; r * r];
+        let cols: Vec<std::collections::HashMap<usize, f64>> = f.iter().map(|row| row.iter().copied().collect()).collect();
+        for i in 0..r {
+            for k in i..r {
+                let v: f64 = f[i].iter().map(|&(j, x)| x * cols[k].get(&j).copied().unwrap_or(0.0)).sum();
+                g[i * r + k] = v;
+                g[k * r + i] = v;
+            }
+        }
+        // Cholesky of the r × r Gram matrix, positive definite as F has full row rank
+        for j in 0..r {
+            let d = g[j * r + j] - (0..j).map(|k| g[j * r + k] * g[j * r + k]).sum::<f64>();
+            let d = d.max(f64::MIN_POSITIVE).sqrt();
+            g[j * r + j] = d;
+            for i in j + 1..r {
+                g[i * r + j] = (g[i * r + j] - (0..j).map(|k| g[i * r + k] * g[j * r + k]).sum::<f64>()) / d;
+            }
+        }
+        let mut y = fa.clone();
+        for i in 0..r {
+            y[i] = (y[i] - (0..i).map(|k| g[i * r + k] * y[k]).sum::<f64>()) / g[i * r + i];
+        }
+        for i in (0..r).rev() {
+            y[i] = (y[i] - (i + 1..r).map(|k| g[k * r + i] * y[k]).sum::<f64>()) / g[i * r + i];
+        }
+        y
+    };
+    let mut perp = lin;
+    for (row, &ci) in f.iter().zip(&c) {
+        for &(j, v) in row {
+            *perp.entry(j).or_insert(0.0) -= ci * v;
+        }
+    }
+    let scale = a.iter().fold(0.0f64, |m, e| m.max(e.1.abs()));
+    let mut perp: Vec<(usize, f64)> = perp.into_iter().filter(|e| e.1.abs() > 1e-12 * scale).collect();
+    perp.sort_unstable_by_key(|e| e.0);
+    (c, perp)
+}
+
+/// Solve the continuous relaxation, quadratic constraints included, with the conic
+/// interior-point method: each quadratic constraint becomes a second-order cone.
 #[allow(clippy::too_many_arguments)]
 fn solve_continuous_qcp(
     prob: &Problem,
@@ -545,8 +292,9 @@ fn solve_continuous_qcp(
     opts: &Options,
     start: Instant,
     deadline: Option<Instant>,
-    solve_sub: SubSolver<'_>,
+    _solve_sub: SubSolver<'_>,
 ) -> Result<Outcome, Error> {
+    use super::conic::{self, Cone, ConicData, ConicStatus};
     let n = prob.num_vars();
     let mut lb = init_lb.to_vec();
     let ub = init_ub.to_vec();
@@ -555,337 +303,122 @@ fn solve_continuous_qcp(
             lb[t] = lb[t].max(0.0);
         }
     }
-    for j in 0..n {
-        if lb[j] > ub[j] {
-            return Ok(Outcome::Infeasible);
-        }
+    if (0..n).any(|j| lb[j] > ub[j]) {
+        return Ok(Outcome::Infeasible);
     }
 
-    let mut base = prob.clone();
-    base.indicators.clear();
-    base.sos.clear();
-    base.qconstrs.clear();
-    for j in 0..n {
-        base.cols[j].integer = false;
-        base.cols[j].lb = lb[j];
-        base.cols[j].ub = ub[j];
+    // Rows `a'x + s = b`: equalities (s = 0), then inequalities (s ≥ 0), then one block per cone.
+    type Row = (Vec<(usize, f64)>, f64);
+    let (mut zero, mut nonneg): (Vec<Row>, Vec<Row>) = (Vec::new(), Vec::new());
+    let mut range = |a: Vec<(usize, f64)>, l: f64, u: f64| {
+        if l == u {
+            zero.push((a, l));
+            return;
+        }
+        if u.is_finite() {
+            nonneg.push((a.clone(), u));
+        }
+        if l.is_finite() {
+            nonneg.push((a.into_iter().map(|(j, v)| (j, -v)).collect(), -l));
+        }
+    };
+    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); prob.num_constrs()];
+    for (j, c) in prob.cols.iter().enumerate() {
+        for &(i, v) in &c.coefs {
+            if v != 0.0 {
+                rows[i].push((j, v));
+            }
+        }
+    }
+    for (r, a) in prob.rows.iter().zip(rows) {
+        range(a, r.lb, r.ub);
     }
     for &idx in active_inds {
         let ind = &prob.indicators[idx];
-        base.add_constr(terms_to_expr(&ind.terms), (ind.lb, ind.ub));
+        range(ind.terms.clone(), ind.lb, ind.ub);
     }
-
-    let mut total_iters = 0u64;
-    let mut x_feas = match find_feasible_qcp_point(&base, qconstrs, &lb, &ub, opts, deadline, &mut total_iters, solve_sub)? {
-        Ok(xf) => xf,
-        Err(early) => return Ok(early),
-    };
-
-    let tf = ObjTransform::of(prob);
-    let eval_min = |x: &[f64]| tf.user_to_min(prob.eval_objective(x));
-    let mut z_best = eval_min(&x_feas);
-    let mut z_lb = f64::NEG_INFINITY;
-
-    let mut master = base.clone();
-    seed_initial_oa_cuts(&mut master, qconstrs, &lb, &ub);
-    for qc in qconstrs {
-        if let Some((c, r)) = outer_approx_cut(qc, &x_feas, &lb, &ub) {
-            master.add_constr(terms_to_expr(&c), ..=r);
-        }
-    }
-
-    let mut box_r = 1e2f64;
-    let mut prev_unbounded_z: Option<f64> = None;
-    // The centre the line searches start from: the mean of the feasible points found so
-    // far, which is feasible because the region is convex and moves into its interior as
-    // points on different parts of the boundary come in. A cut taken where the segment
-    // from an interior point to the master's solution leaves the region supports the
-    // region there; searching from the incumbent, which is on the boundary, only ever
-    // reproduces the tangent at the incumbent.
-    let mut centre = Centre { x: x_feas.clone(), count: 1.0 };
-
-    // Cutting planes need more rounds as the dimension grows. The count is capped all the
-    // same, because nothing else stops a solve without a time limit; running out of
-    // rounds is reported as a limit, with the incumbent and the bound reached.
-    let max_rounds = (60 + 20 * n).min(600);
-    let converged = 'oa: {
-        for round in 0..max_rounds {
-            if let Some(dl) = deadline
-                && Instant::now() >= dl
-            {
-                let sol = build_qcp_solution(prob, x_feas, z_lb, total_iters, start);
-                return Ok(Outcome::Stopped { limit: Limit::Time, best: Some(sol) });
-            }
-            if opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
-                let sol = build_qcp_solution(prob, x_feas, z_lb, total_iters, start);
-                return Ok(Outcome::Stopped { limit: Limit::Interrupted, best: Some(sol) });
-            }
-            let rem = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-            let m_opts = Options {
-                time_limit: rem,
-                relax_integrality: true,
-                presolve: false,
-                concurrent: false,
-                threads: 1,
-                verbose: false,
-                progress: None,
-                ..opts.clone()
-            };
-            let out = solve_sub(&master, &m_opts)?;
-            let sol = match out {
-                Outcome::Infeasible => return Ok(Outcome::Infeasible),
-                Outcome::Stopped { limit, .. } => {
-                    let s = build_qcp_solution(prob, x_feas, z_lb, total_iters, start);
-                    return Ok(Outcome::Stopped { limit, best: Some(s) });
-                }
-                Outcome::Unbounded => {
-                    // Solve with a temporary artificial box `[-box_r, box_r]` to distinguish
-                    // missing paraboloid OA cuts from true recession unboundedness.
-                    let mut boxed = master.clone();
-                    for j in 0..n {
-                        boxed.cols[j].lb = lb[j].max(centre.x[j] - box_r);
-                        boxed.cols[j].ub = ub[j].min(centre.x[j] + box_r).max(boxed.cols[j].lb);
-                    }
-                    let Outcome::Optimal(bsol) = solve_sub(&boxed, &m_opts)? else {
-                        return Ok(Outcome::Unbounded);
-                    };
-                    total_iters += bsol.stats().iterations;
-                    let bx = bsol.values();
-                    if max_qconstr_viol(qconstrs, bx) <= opts.primal_tol {
-                        let bz = eval_min(bx);
-                        if bz < z_best {
-                            z_best = bz;
-                            x_feas = bx.to_vec();
-                        }
-                        // (a small box says nothing about the recession of the region)
-                        if box_r >= 1e6 {
-                            if let Some(pz) = prev_unbounded_z
-                                && bz < pz - 1e2
-                            {
-                                return Ok(Outcome::Unbounded);
-                            }
-                            prev_unbounded_z = Some(bz);
-                        }
-                        box_r *= 10.0;
-                        if box_r > 1e9 {
-                            return Ok(Outcome::Unbounded);
-                        }
-                        centre.add(bx);
-                    } else {
-                        let x_bnd = centre.boundary_towards(qconstrs, bx, opts.primal_tol);
-                        for qc in qconstrs {
-                            if qc.eval(&x_bnd) - qc.ub > -1e-4
-                                && let Some((c, r)) = outer_approx_cut(qc, &x_bnd, &lb, &ub)
-                            {
-                                master.add_constr(terms_to_expr(&c), ..=r);
-                            }
-                        }
-                        centre.add(&x_bnd);
-                    }
-                    continue;
-                }
-                Outcome::Optimal(s) => s,
-            };
-            total_iters += sol.stats().iterations;
-            let step_lb = sol.certified_bound().map_or_else(|| tf.user_to_min(sol.objective()), |cb| tf.user_to_min(cb));
-            z_lb = z_lb.max(step_lb.min(tf.user_to_min(sol.objective())));
-
-            let x_oa = sol.values();
-            let viol = max_qconstr_viol(qconstrs, x_oa);
-            if viol <= opts.primal_tol {
-                let zo = eval_min(x_oa);
-                if zo <= z_best {
-                    z_best = zo;
-                    x_feas = x_oa.to_vec();
-                }
-                break 'oa true;
-            }
-
-            // Bisection from the centre (`viol <= tol`) to `x_oa` (`viol > tol`).
-            let mut x_try = vec![0.0; n];
-            let x_bnd = centre.boundary_towards(qconstrs, x_oa, opts.primal_tol);
-            centre.add(&x_bnd);
-            let zb = eval_min(&x_bnd);
-            if zb < z_best && max_qconstr_viol(qconstrs, &x_bnd) <= opts.primal_tol {
-                z_best = zb;
-                x_feas.clone_from(&x_bnd);
-            }
-
-            // Add OA supporting hyperplanes at both `x_oa` and `x_bnd`.
-            for pt in [x_oa, x_bnd.as_slice()] {
-                for qc in qconstrs {
-                    if qc.eval(pt) - qc.ub > -1e-4
-                        && let Some((c, r)) = outer_approx_cut(qc, pt, &lb, &ub)
-                    {
-                        master.add_constr(terms_to_expr(&c), ..=r);
-                    }
-                }
-            }
-
-            let gap = (z_best - z_lb).max(0.0);
-            if gap <= 1e-8 * (1.0 + z_best.abs()) {
-                break 'oa true;
-            }
-
-            // Local SQP step using Lagrangian Hessian `sign * Q_0 + sum_k lam_k grad^2 g_k(x_feas)`
-            // for quadratic convergence on curved active sets.
-            if (round % 3 == 1 || gap <= 5e-2 * (1.0 + z_best.abs()))
-                && let Some(x_sqp) =
-                    sqp_polish_step(&base, prob, qconstrs, &x_feas, &lb, &ub, opts, deadline, &mut total_iters, solve_sub)
-            {
-                // Project `x_sqp` onto QCP feasibility if slightly outside, else accept directly.
-                let cand = if max_qconstr_viol(qconstrs, &x_sqp) <= opts.primal_tol {
-                    x_sqp.clone()
-                } else {
-                    let mut lt = 0.0f64;
-                    let mut ht = 1.0f64;
-                    for _ in 0..28 {
-                        let mt = 0.5 * (lt + ht);
-                        for j in 0..n {
-                            x_try[j] = (1.0 - mt) * x_feas[j] + mt * x_sqp[j];
-                        }
-                        if max_qconstr_viol(qconstrs, &x_try) <= 0.25 * opts.primal_tol {
-                            lt = mt;
-                        } else {
-                            ht = mt;
-                        }
-                    }
-                    (0..n).map(|j| (1.0 - lt) * x_feas[j] + lt * x_sqp[j]).collect()
-                };
-                let zc = eval_min(&cand);
-                if zc < z_best && max_qconstr_viol(qconstrs, &cand) <= opts.primal_tol {
-                    z_best = zc;
-                    centre.add(&cand);
-                    x_feas = cand;
-                }
-                for pt in [&x_sqp, &x_feas] {
-                    for qc in qconstrs {
-                        if qc.eval(pt) - qc.ub > -1e-4
-                            && let Some((c, r)) = outer_approx_cut(qc, pt, &lb, &ub)
-                        {
-                            master.add_constr(terms_to_expr(&c), ..=r);
-                        }
-                    }
-                }
-            }
-        }
-        false
-    };
-
-    let sol = build_qcp_solution(prob, x_feas, z_lb.min(z_best), total_iters, start);
-    if converged { Ok(Outcome::Optimal(sol)) } else { Ok(Outcome::Stopped { limit: Limit::Iterations, best: Some(sol) }) }
-}
-
-/// The mean of the feasible points an outer approximation has found.
-struct Centre {
-    x: Vec<f64>,
-    count: f64,
-}
-
-impl Centre {
-    /// Take the feasible point `x` into the mean.
-    fn add(&mut self, x: &[f64]) {
-        self.count += 1.0;
-        for (c, &v) in self.x.iter_mut().zip(x) {
-            *c += (v - *c) / self.count;
-        }
-    }
-
-    /// The last point within `tol` of feasible on the segment from the centre to `to`.
-    fn boundary_towards(&self, qconstrs: &[QuadConstr], to: &[f64], tol: f64) -> Vec<f64> {
-        let at = |t: f64| -> Vec<f64> { self.x.iter().zip(to).map(|(&c, &v)| (1.0 - t) * c + t * v).collect() };
-        let (mut lo, mut hi) = (0.0f64, 1.0f64);
-        // (the far end can be 1e6 away: enough halvings to place the point to 1e-9)
-        for _ in 0..52 {
-            let mid = 0.5 * (lo + hi);
-            if max_qconstr_viol(qconstrs, &at(mid)) <= 0.25 * tol {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        at(lo)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sqp_polish_step(
-    base_lin: &Problem,
-    orig: &Problem,
-    qconstrs: &[QuadConstr],
-    x_cur: &[f64],
-    lb: &[f64],
-    ub: &[f64],
-    opts: &Options,
-    deadline: Option<Instant>,
-    iters_acc: &mut u64,
-    solve_sub: SubSolver<'_>,
-) -> Option<Vec<f64>> {
-    let n = orig.num_vars();
-    let sgn = if orig.sense == Sense::Maximize { -1.0 } else { 1.0 };
-    let mut sqp = base_lin.clone();
-    sqp.sense = Sense::Minimize;
-    sqp.obj_offset = 0.0;
-    sqp.quad.clear();
-
-    // Linearized objective + original Hessian + mild trust-region proximal regularization.
-    let reg = 1e-4;
     for j in 0..n {
-        sqp.cols[j].obj = sgn * orig.cols[j].obj - reg * x_cur[j];
-        sqp.cols[j].lb = lb[j].max(x_cur[j] - 10.0);
-        sqp.cols[j].ub = ub[j].min(x_cur[j] + 10.0);
-        sqp.add_hessian_entry(Var(j), Var(j), reg);
+        range(vec![(j, 1.0)], lb[j], ub[j]);
     }
-    for &(i, j, q) in &orig.quad {
-        sqp.add_hessian_entry(Var(i), Var(j), sgn * q);
-    }
-
-    // Add linearized constraints and curvature of near-active `qconstrs`.
+    let mut socs: Vec<Vec<Row>> = Vec::new();
     for qc in qconstrs {
-        let slack = qc.ub - qc.eval(x_cur);
-        if let Some((c, r)) = outer_approx_cut(qc, x_cur, lb, ub) {
-            sqp.add_constr(terms_to_expr(&c), ..=r);
-        }
-        if slack <= 0.1 {
-            let weight = (0.1 / (slack.abs() + 1e-2)).clamp(0.05, 10.0);
-            if qc.soc_rhs.is_none() {
-                for &(i, j, q) in &qc.q {
-                    let _ = sqp.try_add_hessian_entry(Var(i), Var(j), weight * q);
-                    let qv = weight * q;
-                    sqp.cols[i].obj -= qv * x_cur[j];
-                    if i != j {
-                        sqp.cols[j].obj -= qv * x_cur[i];
-                    }
+        if let Some((t, beta)) = qc.soc_rhs {
+            // ‖(√(q_jj/2) x_j)‖ ≤ β x_t
+            let mut block = vec![(vec![(t, -beta)], 0.0)];
+            block.extend(qc.q.iter().map(|&(j, _, v)| (vec![(j, -(0.5 * v).sqrt())], 0.0)));
+            socs.push(block);
+        } else {
+            // With Q = F'F and a = F'c + a⊥ the constraint is ½‖Fx + c‖² + a⊥'x ≤ u₀ with
+            // u₀ = ub + ½‖c‖². Without a⊥ it is a ball, ‖Fx + c‖ ≤ √(2u₀); with one, the
+            // rotated cone ‖(Fx + c, w − ½)‖ ≤ w + ½ for w = u₀ − a⊥'x. Completing the square
+            // keeps the data at the scale of the ball: expanded, |x − a|² ≤ 4 over 20,000
+            // variables has a right-hand side near −30,000.
+            let f = psd_factor(&qc.q);
+            let (c, perp) = split_linear(&f, &qc.lin);
+            let u0 = qc.ub + 0.5 * c.iter().map(|v| v * v).sum::<f64>();
+            let rows = f.into_iter().zip(&c).map(|(row, &ci)| (row, -ci));
+            if perp.is_empty() {
+                if u0 < 0.0 {
+                    return Ok(Outcome::Infeasible);
                 }
+                let mut block = vec![(Vec::new(), (2.0 * u0).sqrt())];
+                block.extend(rows);
+                socs.push(block);
             } else {
-                // Diagonal curvature proxy for active SOCP cone.
-                let mut sq = 0.0f64;
-                for &(j, _, qjj) in &qc.q {
-                    sq += 0.5 * qjj * x_cur[j] * x_cur[j];
-                }
-                let norm = sq.sqrt().max(1e-4);
-                for &(j, _, qjj) in &qc.q {
-                    let h = weight * (0.5 * qjj) / norm;
-                    let _ = sqp.try_add_hessian_entry(Var(j), Var(j), h);
-                    sqp.cols[j].obj -= h * x_cur[j];
-                }
+                let mut block = vec![(perp.clone(), u0 + 0.5)];
+                block.extend(rows);
+                block.push((perp, u0 - 0.5));
+                socs.push(block);
             }
         }
     }
+    let sgn = if prob.sense == Sense::Maximize { -1.0 } else { 1.0 };
+    let mut data = ConicData {
+        n,
+        p: prob.quad.iter().map(|&(i, j, v)| (i, j, sgn * v)).collect(),
+        q: prob.cols.iter().map(|c| sgn * c.obj).collect(),
+        a: Vec::new(),
+        b: Vec::new(),
+        cones: Vec::new(),
+    };
+    let push = |data: &mut ConicData, rows: &[Row]| {
+        for (a, b) in rows {
+            let i = data.b.len();
+            data.a.extend(a.iter().map(|&(j, v)| (i, j, v)));
+            data.b.push(*b);
+        }
+    };
+    push(&mut data, &zero);
+    data.cones.push(Cone::Zero(zero.len()));
+    push(&mut data, &nonneg);
+    data.cones.push(Cone::Nonneg(nonneg.len()));
+    for block in &socs {
+        push(&mut data, block);
+        data.cones.push(Cone::Soc(block.len()));
+    }
+    data.cones.retain(|c| !matches!(c, Cone::Zero(0) | Cone::Nonneg(0)));
 
-    let rem = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-    let sub_opts = Options {
-        time_limit: rem.map(|r| r.min(Duration::from_millis(500))),
-        threads: 1,
-        verbose: false,
-        progress: None,
-        ..opts.clone()
+    let limits = conic::Limits {
+        time: deadline.map(|d| d.saturating_duration_since(Instant::now())),
+        iterations: opts.iteration_limit,
+        interrupt: opts.interrupt.as_ref(),
     };
-    let Outcome::Optimal(sol) = solve_sub(&sqp, &sub_opts).ok()? else {
-        return None;
-    };
-    *iters_acc += sol.stats().iterations;
-    Some(sol.values().to_vec())
+    let res = conic::solve(&data, &limits, opts.verbose);
+    match res.status {
+        ConicStatus::Optimal => {
+            let x: Vec<f64> = res.x.iter().enumerate().map(|(j, &v)| v.clamp(lb[j], ub[j])).collect();
+            // the dual bound, in the units of the objective as minimized
+            let z_min = ObjTransform::of(prob).user_to_min(prob.eval_objective(&x));
+            let bound = z_min - (res.pobj - res.dobj).max(0.0);
+            Ok(Outcome::Optimal(build_qcp_solution(prob, x, bound, res.iterations, start)))
+        }
+        ConicStatus::PrimalInfeasible => Ok(Outcome::Infeasible),
+        ConicStatus::DualInfeasible => Ok(Outcome::Unbounded),
+        ConicStatus::Stopped(limit) => Ok(Outcome::Stopped { limit, best: None }),
+        ConicStatus::Numerical => {
+            Err(Error::Numerical(format!("conic interior-point method stalled after {} iterations", res.iterations)))
+        }
+    }
 }
 
 fn build_qcp_solution(prob: &Problem, x: Vec<f64>, z_lb_min: f64, iterations: u64, start: Instant) -> Solution {

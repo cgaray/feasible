@@ -12,6 +12,7 @@
 //! method on the regularized symmetric quasi-definite KKT system factored with
 //! sparse `L D L^T`.
 
+pub(crate) mod conic;
 mod ipm;
 mod ldl;
 mod miqp;
