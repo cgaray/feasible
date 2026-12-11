@@ -14,4 +14,4 @@
 - [Exact solving](guide/exact.md)
 - [Verifiable results](guide/certificates.md)
 - [Command line](cli.md)
-- [Python (PuLP)](python.md)
+- [Python](python.md)

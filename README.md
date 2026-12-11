@@ -13,17 +13,15 @@ A fast, pure-Rust linear, quadratic, conic, and mixed-integer programming
 solver (LP, QP, QCP/SOCP, MIP, MIQP, MIQCP). `#![forbid(unsafe_code)]` across
 the library and CLI, no C/FFI, MIT OR Apache-2.0.
 
-- **One binary, nothing to install around it**: no license server, no per-core
-  fees, no native libraries to build; it runs the same in a container, on CI
-  and on a laptop.
+- **One binary**: no native libraries to build; it runs the same in a
+  container, on CI and on a laptop.
 - **Parallel by default**: the branch-and-bound search and the LP methods use
   all cores.
 - **Verifiable**: infeasible models come with a minimal conflicting set of
   constraints (`feasible iis`), LPs and MIPs can be solved in exact rational
   arithmetic (`--exact`), and MIP results emit VIPR 1.0 certificates that an
   independent checker verifies (`--certificate`, `feasible verify`, or
-  `tools/vipr_check.py`; 12 of the 19 solved small-set MIPLIB instances certify
-  within 30 minutes).
+  `tools/vipr_check.py`).
 - **Easy to drive**: a [live browser playground](https://cgaray.github.io/feasible/)
   (pure-Rust WebAssembly), a Rust API with progress callbacks and interrupts,
   [`good_lp`](integrations/good_lp) backend, a command line with a live progress
@@ -194,7 +192,8 @@ Status (Apple Silicon `arm64`, wall time incl. process start, default all-core s
 | MIPLIB 2017 holdout (30, 30 s) | **3 opt + 1 INF** | 0 | **26.337 s** |
 
 `bench/run.py --seeds K` repeats the runs with different random seeds to show
-run-to-run variability.
+run-to-run variability. `mip-holdout` is a sample of MIPLIB 2017 never used for
+tuning; report results on it alongside the tuning sets.
 
 SGM = shifted geometric mean (shift 1 s for LP/QP, 10 s for MIP; unsolved
 instances count as the time limit).
@@ -222,16 +221,10 @@ cargo test --release --features exact
 The hooks run the same commands as CI: `cargo fmt --check` and
 [typos](https://github.com/crate-ci/typos) (if installed) before each commit,
 and `cargo clippy -- -D warnings` before each push. CI
-(`.github/workflows/ci.yml`, Linux only) runs lint, spelling and the tests on
-every push; cargo-deny (licenses, advisories), the MSRV build (Rust 1.88) and
-every Netlib LP against its published optimum run on manual dispatch, as do
-the larger benchmark sets. `#![forbid(unsafe_code)]` is enforced across both
-the library and the CLI.
-
-Benchmarks: `python3 -I bench/fetch.py` downloads the instances, and
-`python3 -I bench/run.py --set lp|lp-large|lp-infeasible|mip|mip-holdout` runs them (see the
-script headers). `mip-holdout` is a sample of MIPLIB 2017 never used for
-tuning; report results on it alongside the tuning sets.
+(`.github/workflows/ci.yml`, Linux) runs lint, spelling, the tests, cargo-deny
+(licenses, bans, sources), the MSRV build (Rust 1.88) and every Netlib LP
+against its published optimum on every push and pull request; advisories are
+checked weekly, and the larger benchmark sets run on manual dispatch.
 
 ## License
 
