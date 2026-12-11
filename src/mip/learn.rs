@@ -1166,6 +1166,7 @@ impl<'a> Worker<'a> {
             }
             self.sh.last_inc_nodes.store(self.sh.nodes.load(AO::Relaxed), AO::Relaxed);
         }
+        self.found += 1;
         if self.opts.verbose {
             eprintln!(
                 "{:>8} nodes {:>9} its: incumbent {:+.10e}  ({:.2}s, worker {})",
