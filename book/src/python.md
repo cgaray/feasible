@@ -1,4 +1,4 @@
-# Python & Modeling Ecosystem
+# Python
 
 ## Native `feasible` Package (PyO3)
 
@@ -8,17 +8,17 @@ Install the native Rust-backed Python package (`pip install feasible`) for direc
 import feasible
 
 m = feasible.Model("minimize")
-x = m.add_var(-10.0, 10.0, obj=-1.0, name="x")
-y = m.add_var(-10.0, 10.0, obj=-2.0, name="y")
+x = m.add_var(lb=-10.0, ub=10.0, obj=-1.0, name="x")
+y = m.add_var(lb=-10.0, ub=10.0, obj=-2.0, name="y")
 z = m.add_bin_var(obj=5.0, name="z")
-m.add_quad_constr([x, y], [x, y], [2.0, 2.0], ub=4.0)  # x^2 + y^2 <= 4
+m.add_quad_constr([(x, x, 1.0), (y, y, 1.0)], ub=4.0)  # x^2 + y^2 <= 4
 m.add_indicator(z, True, x + y >= 2.5)
 res = m.solve()
 ```
 
 ## CVXPY Custom Solver
 
-[`integrations/cvxpy/feasible_cvxpy.py`](https://github.com/cgaray/feasible/tree/main/integrations/cvxpy) registers `FEASIBLE` as a custom CVXPY solver supporting LP, QP, SOCP (`cp.norm`, `cp.SOC`), and mixed-integer variants.
+[`integrations/cvxpy/feasible_cvxpy.py`](https://github.com/cgaray/feasible/tree/main/integrations/cvxpy) provides `FEASIBLE`, a CVXPY solver class for LP, QP, SOCP (`cp.norm`, `cp.SOC`), and mixed-integer variants.
 
 ## PuLP Adapter
 

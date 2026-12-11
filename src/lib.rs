@@ -1,7 +1,7 @@
 //! A fast, pure-Rust linear, quadratic, and mixed-integer programming solver.
 //!
-//! `feasible` is a clean-room implementation (`#![forbid(unsafe_code)]`, no C/FFI)
-//! supporting:
+//! `feasible` is written in safe Rust (`#![forbid(unsafe_code)]`, no C/FFI) and
+//! supports:
 //!
 //! - **Linear programming (LP)**: dual simplex with steepest-edge pricing,
 //!   bound-flipping ratio test, sparse LU with Forrest–Tomlin updates,
