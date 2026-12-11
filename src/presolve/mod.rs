@@ -49,11 +49,13 @@
 //! original model is solved instead, so that such outcomes are always
 //! established (and certified) by the simplex engine.
 
+mod activity;
 pub(crate) mod mip;
 mod postsolve;
 
 use crate::problem::{Names, Problem, Sense};
 use crate::solution::BasisStatus as St;
+use activity::{RowSum, bounds_implied};
 
 const FEAS_TOL: f64 = 1e-9;
 const INT_TOL: f64 = 1e-6;
@@ -197,6 +199,8 @@ struct Work {
     /// Time spent per rule group (debug statistics) and passes run.
     times: [f64; 8],
     passes: usize,
+    /// Rows to compact once the running rule ends (see `with_stale_rows`).
+    stale_rows: Option<Vec<usize>>,
     /// The last aggregator call found (almost) nothing.
     agg_idle: bool,
     agg_cfg: AggCfg,
@@ -236,11 +240,31 @@ impl Work {
 
     fn remove_col(&mut self, j: usize) {
         for &(i, _) in &self.cols[j] {
-            self.rows[i].retain(|&(k, _)| k != j);
+            match &mut self.stale_rows {
+                Some(stale) => stale.push(i),
+                None => self.rows[i].retain(|&(k, _)| k != j),
+            }
             self.row_dirty[i] = true;
         }
         self.cols[j].clear();
         self.col_alive[j] = false;
+    }
+
+    /// Run `f` with the removal of columns from their rows put off to the
+    /// end: each row touched is then compacted once, so removing many
+    /// columns of one long row costs linear time. Until then a row may hold
+    /// removed columns, so `f` must skip entries whose column is not alive.
+    fn with_stale_rows<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.stale_rows = Some(Vec::new());
+        let out = f(self);
+        let mut stale = self.stale_rows.take().unwrap_or_default();
+        stale.sort_unstable();
+        stale.dedup();
+        for i in stale {
+            let alive = &self.col_alive;
+            self.rows[i].retain(|&(k, _)| alive[k]);
+        }
+        out
     }
 
     /// Fix column `j` at `v`: move its contribution into the row bounds.
@@ -1211,11 +1235,81 @@ impl Work {
         }
     }
 
-    /// Whether the bounds of singleton column `j` are implied by its row and
-    /// the bounds of the other variables in that row.
-    fn implied_free(&self, j: usize) -> bool {
+    /// Whether column singleton `j` is implied free: its bounds are implied by
+    /// the bounds of the other variables in its row.
+    ///
+    /// A long row (over 64 entries) uses its activity summed once (`sums`,
+    /// kept exact by `change_summed`), so a row with n singletons costs O(n)
+    /// instead of O(n^2).
+    fn implied_free(&self, j: usize, sums: &mut [Option<RowSum>]) -> bool {
         let (i, a) = self.cols[j][0];
-        self.implied_free_by(j, i, a)
+        if self.rows[i].len() <= 64 {
+            return self.implied_free_by(j, i, a);
+        }
+        let (l, u) = (self.cl[j], self.cu[j]);
+        if !l.is_finite() && !u.is_finite() {
+            return true;
+        }
+        let s = sums[i].get_or_insert_with(|| {
+            let mut s = RowSum::default();
+            for &(k, ak) in &self.rows[i] {
+                if self.col_alive[k] {
+                    s.add(self.row_term(i, k, ak, &[]));
+                }
+            }
+            s
+        });
+        let Some((lo, hi, mag)) = s.without(self.row_term(i, j, a, &[])) else {
+            return self.implied_free_by(j, i, a);
+        };
+        let (il, iu) = self.implied_range(i, a, lo, hi, mag);
+        #[cfg(test)]
+        {
+            // the kept sums must match a fresh scan of the row
+            let (dl, du) = self.implied_by_row(j, i, a);
+            let close = |x: f64, y: f64| x == y || (x - y).abs() <= 1e-9 * (1.0 + mag / a.abs());
+            assert!(close(il, dl) && close(iu, du), "row {i}, column {j}: kept ({il}, {iu}), scanned ({dl}, {du})");
+        }
+        bounds_implied(l, u, il, iu)
+    }
+
+    /// Apply `change`, which removes column `j` (and maybe a row of it), and
+    /// keep `sums` exact: the term of `j` leaves its rows, and the terms that
+    /// used an implied bound from a row turned dirty by the change (see
+    /// `row_term`) are summed again without it.
+    fn change_summed(&mut self, j: usize, sums: &mut [Option<RowSum>], change: impl FnOnce(&mut Self)) {
+        let mut moved = Vec::new();
+        for &(r, _) in &self.cols[j] {
+            if self.row_dirty[r] {
+                continue;
+            }
+            for &(k, _) in &self.rows[r] {
+                if k != j && self.col_alive[k] && (self.imp_l_src[k] == r || self.imp_u_src[k] == r) {
+                    moved.extend(self.cols[k].iter().filter(|&&(i, _)| sums[i].is_some()).map(|&(i, ak)| (i, k, ak)));
+                }
+            }
+        }
+        moved.sort_unstable_by_key(|&(i, k, _)| (i, k));
+        moved.dedup_by_key(|&mut (i, k, _)| (i, k));
+        for &(i, k, ak) in &moved {
+            let t = self.row_term(i, k, ak, &[]);
+            if let Some(s) = &mut sums[i] {
+                s.remove(t);
+            }
+        }
+        for &(i, a) in &self.cols[j] {
+            let t = self.row_term(i, j, a, &[]);
+            if let Some(s) = &mut sums[i] {
+                s.remove(t);
+            }
+        }
+        change(self);
+        for (i, k, ak) in moved {
+            let t = self.row_term(i, k, ak, &[]);
+            if let Some(s) = &mut sums[i] {
+                s.add(t);
+            }
+        }
     }
 
     /// Whether the bounds of column `j` (coefficient `a` in row `i`) are
@@ -1238,9 +1332,7 @@ impl Work {
             best_l = best_l.max(il);
             best_u = best_u.min(iu);
         }
-        let tol = 1e-9;
-        (!l.is_finite() || best_l.is_finite() && best_l >= l - tol * (1.0 + l.abs()))
-            && (!u.is_finite() || best_u.is_finite() && best_u <= u + tol * (1.0 + u.abs()))
+        bounds_implied(l, u, best_l, best_u)
     }
 
     /// Compute depth-1 implied column bounds from explicit bounds `(cl, cu)`.
@@ -1335,20 +1427,10 @@ impl Work {
     fn implied_by_row(&self, j: usize, i: usize, a: f64) -> (f64, f64) {
         let (mut lo, mut hi, mut mag) = (0.0, 0.0, 0.0f64);
         for &(k, ak) in &self.rows[i] {
-            if k == j {
+            if k == j || !self.col_alive[k] {
                 continue;
             }
-            let mut kl = self.cl[k];
-            let sl = self.imp_l_src[k];
-            if sl != usize::MAX && sl != i && !self.row_dirty[sl] && !self.cols[j].iter().any(|&(r, _)| r == sl) {
-                kl = kl.max(self.imp_lb[k]);
-            }
-            let mut ku = self.cu[k];
-            let su = self.imp_u_src[k];
-            if su != usize::MAX && su != i && !self.row_dirty[su] && !self.cols[j].iter().any(|&(r, _)| r == su) {
-                ku = ku.min(self.imp_ub[k]);
-            }
-            let (t_lo, t_hi) = if ak > 0.0 { (ak * kl, ak * ku) } else { (ak * ku, ak * kl) };
+            let (t_lo, t_hi) = self.row_term(i, k, ak, &self.cols[j]);
             lo += t_lo;
             hi += t_hi;
             if t_lo.is_finite() {
@@ -1358,7 +1440,29 @@ impl Work {
                 mag += t_hi.abs();
             }
         }
-        // a x_j in [rl - hi, ru - lo], widened outward for cancellation in `lo`/`hi`
+        self.implied_range(i, a, lo, hi, mag)
+    }
+
+    /// Range `(min, max)` of `ak x_k` in row `i`, from the bounds of `x_k`
+    /// strengthened with its depth-1 implied bounds when their source row is
+    /// neither `i` nor a row of `col` (the column being bounded).
+    fn row_term(&self, i: usize, k: usize, ak: f64, col: &[(usize, f64)]) -> (f64, f64) {
+        let usable = |src: usize| src != usize::MAX && src != i && !self.row_dirty[src] && !col.iter().any(|&(r, _)| r == src);
+        let mut kl = self.cl[k];
+        if usable(self.imp_l_src[k]) {
+            kl = kl.max(self.imp_lb[k]);
+        }
+        let mut ku = self.cu[k];
+        if usable(self.imp_u_src[k]) {
+            ku = ku.min(self.imp_ub[k]);
+        }
+        if ak > 0.0 { (ak * kl, ak * ku) } else { (ak * ku, ak * kl) }
+    }
+
+    /// Bounds on `x_j` (coefficient `a` in row `i`) from the activity range
+    /// `[lo, hi]` of the rest of the row, widened outward by the rounding
+    /// error of summing terms of total size `mag`.
+    fn implied_range(&self, i: usize, a: f64, lo: f64, hi: f64, mag: f64) -> (f64, f64) {
         let err = 64.0 * f64::EPSILON * mag;
         let (rl, ru) = (self.rl[i], self.ru[i]);
         let (al, au) = (rl - hi - err, ru - lo + err);
@@ -1475,6 +1579,7 @@ impl Work {
     fn pass_cols(&mut self) -> Result<bool, Abandon> {
         let mut changed = false;
         self.refresh_implied_bounds();
+        let mut sums = vec![None; self.rows.len()];
         for j in 0..self.cols.len() {
             if !self.col_alive[j] {
                 continue;
@@ -1487,7 +1592,7 @@ impl Work {
                 if self.integer[j] && (l - l.round()).abs() > INT_TOL {
                     return Err(Abandon);
                 }
-                self.fix_col(j, l, St::Fixed);
+                self.change_summed(j, &mut sums, |w| w.fix_col(j, l, St::Fixed));
                 changed = true;
                 continue;
             }
@@ -1508,11 +1613,11 @@ impl Work {
                 if !v.is_finite() || (self.integer[j] && (v - v.round()).abs() > INT_TOL) {
                     return Err(Abandon); // unbounded (or infeasible)
                 }
-                self.fix_col(j, v, st);
+                self.change_summed(j, &mut sums, |w| w.fix_col(j, v, st));
                 changed = true;
                 continue;
             }
-            if self.cols[j].len() == 1 && self.implied_free(j) {
+            if self.cols[j].len() == 1 && self.implied_free(j, &mut sums) {
                 let (i, a) = self.cols[j][0];
                 let (rl, ru) = (self.rl[i], self.ru[i]);
                 let cj = self.c[j];
@@ -1530,20 +1635,25 @@ impl Work {
                         a.abs() >= FEAS_TOL
                             && is_exact_int(b / a)
                             && self.rows[i].iter().all(|&(k, ak)| {
-                                k == j || (self.integer[k] && is_exact_int_scaled(ak / a, self.cl[k].abs().max(self.cu[k].abs())))
+                                k == j
+                                    || !self.col_alive[k]
+                                    || (self.integer[k] && is_exact_int_scaled(ak / a, self.cl[k].abs().max(self.cu[k].abs())))
                             })
                     } else {
                         true
                     };
                     if int_ok {
-                        let rest: Vec<(usize, f64)> = self.rows[i].iter().copied().filter(|&(k, _)| k != j).collect();
+                        let rest: Vec<(usize, f64)> =
+                            self.rows[i].iter().copied().filter(|&(k, _)| k != j && self.col_alive[k]).collect();
                         for &(k, ak) in &rest {
                             self.c[k] -= cj * ak / a;
                         }
                         self.offset += cj * b / a;
                         self.ops.push(Op::FreeColSingleton { i, j, a, b, cj, rest, row_stat });
-                        self.remove_row(i);
-                        self.remove_col(j);
+                        self.change_summed(j, &mut sums, |w| {
+                            w.remove_row(i);
+                            w.remove_col(j);
+                        });
                         changed = true;
                         continue;
                     }
@@ -1559,10 +1669,10 @@ impl Work {
                 .iter()
                 .all(|&(i, a)| if a > 0.0 { self.ru[i] == f64::INFINITY } else { self.rl[i] == f64::NEG_INFINITY });
             if c >= 0.0 && dec_ok && l.is_finite() {
-                self.fix_col(j, l, St::AtLower);
+                self.change_summed(j, &mut sums, |w| w.fix_col(j, l, St::AtLower));
                 changed = true;
             } else if c <= 0.0 && inc_ok && u.is_finite() {
-                self.fix_col(j, u, St::AtUpper);
+                self.change_summed(j, &mut sums, |w| w.fix_col(j, u, St::AtUpper));
                 changed = true;
             }
         }
@@ -1669,7 +1779,7 @@ impl Work {
     fn pass(&mut self) -> Result<bool, Abandon> {
         let t0 = crate::time::Instant::now();
         let mut changed = self.pass_rows()?;
-        changed |= self.pass_cols()?;
+        changed |= self.with_stale_rows(Self::pass_cols)?;
         changed |= self.pass_doubletons()?;
         self.times[0] += t0.elapsed().as_secs_f64();
         let mut t = crate::time::Instant::now();
@@ -1686,12 +1796,12 @@ impl Work {
         }
         lap(self, 3);
         // columns dominated through implied dual bounds
-        changed |= self.dual_bound_domination()?;
+        changed |= self.with_stale_rows(Self::dual_bound_domination)?;
         lap(self, 4);
         // The hashing and two-column dominance rules cost a sweep over the
         // matrix: run them when the cheap rules stall, and now and then.
         if !changed || self.passes.is_multiple_of(8) {
-            changed |= self.duplicate_columns()?;
+            changed |= self.with_stale_rows(Self::duplicate_columns)?;
             changed |= self.dominated_columns()?;
             lap(self, 1);
             changed |= self.parallel_rows()?;
@@ -1707,7 +1817,7 @@ impl Work {
 }
 
 /// Presolve `model`. Returns `None` if nothing was reduced or presolve gave up.
-pub(crate) fn presolve(model: &Problem) -> Option<Presolved> {
+pub(crate) fn presolve(model: &Problem, deadline: Option<crate::time::Instant>) -> Option<Presolved> {
     let m = model.rows.len();
     let n = model.cols.len();
     let sign = if model.sense == Sense::Maximize { -1.0 } else { 1.0 };
@@ -1721,6 +1831,7 @@ pub(crate) fn presolve(model: &Problem) -> Option<Presolved> {
     let mut w = Work {
         off,
         times: [0.0; 8],
+        stale_rows: None,
         passes: 0,
         agg_idle: false,
         agg_cfg: AggCfg::from_env(),
@@ -1764,6 +1875,10 @@ pub(crate) fn presolve(model: &Problem) -> Option<Presolved> {
     let mut dependent_done = w.integer.iter().any(|&b| b);
     let mut sparsify_done = false;
     for _ in 0..200 {
+        // stopping between passes leaves a valid (less reduced) model
+        if deadline.is_some_and(|d| crate::time::Instant::now() >= d) {
+            break;
+        }
         match w.pass() {
             Ok(true) => {}
             Ok(false) => {
@@ -1840,129 +1955,4 @@ pub(crate) fn presolve(model: &Problem) -> Option<Presolved> {
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::{Model, Options, Outcome, Sense};
-
-    #[test]
-    fn a_warm_basis_projects_onto_the_reduced_model() {
-        use crate::solution::{Basis, BasisStatus};
-
-        // `fixed` is at a single value, so presolve removes its column; the two rows over `a`
-        // and `b` are neither singletons nor redundant, so they and their columns survive
-        let mut m = Model::new(Sense::Maximize);
-        let fixed = m.add_var(2.0..=2.0, 1.0);
-        let a = m.add_var(0.0..=5.0, 1.0);
-        let b = m.add_var(0.0..=5.0, 3.0);
-        m.add_constr(fixed + a + b, ..=6.0);
-        m.add_constr(a + 2.0 * b, ..=7.0);
-        let pre = super::presolve(&m.prob).expect("a fixed column is a reduction");
-        assert_eq!(pre.model.num_vars(), 2, "the fixed column should be gone and the rest kept");
-        assert_eq!(pre.model.num_constrs(), 2);
-
-        // the status of every row and column the reduction kept carries over
-        let basis = Basis::new(
-            vec![BasisStatus::Basic, BasisStatus::AtUpper],
-            vec![BasisStatus::Basic, BasisStatus::AtUpper, BasisStatus::Basic],
-        );
-        let (rstat, cstat) = pre.project_basis(&basis.constrs, &basis.vars).expect("the basis fits the model");
-        assert_eq!(rstat, vec![BasisStatus::Basic, BasisStatus::AtUpper]);
-        assert_eq!(cstat, vec![BasisStatus::AtUpper, BasisStatus::Basic]);
-
-        // and what comes back is a basis: as many basic variables as the reduced model has rows
-        let basic = rstat.iter().chain(&cstat).filter(|&&s| s == BasisStatus::Basic).count();
-        assert_eq!(basic, pre.model.num_constrs());
-
-        // a basis of some other model is not projected
-        assert!(pre.project_basis(&[], &[]).is_none());
-    }
-
-    #[test]
-    fn a_projection_with_too_many_basic_variables_is_repaired() {
-        use crate::solution::{Basis, BasisStatus};
-
-        let mut m = Model::new(Sense::Maximize);
-        let fixed = m.add_var(2.0..=2.0, 1.0);
-        let a = m.add_var(0.0..=5.0, 1.0);
-        let b = m.add_var(0.0..=5.0, 3.0);
-        m.add_constr(fixed + a + b, ..=6.0);
-        m.add_constr(a + 2.0 * b, ..=7.0);
-        let pre = super::presolve(&m.prob).expect("a fixed column is a reduction");
-
-        // everything basic at once is not a basis of a model with two rows
-        let basis = Basis::new(vec![BasisStatus::Basic; 2], vec![BasisStatus::Basic; 3]);
-        let (rstat, cstat) = pre.project_basis(&basis.constrs, &basis.vars).expect("the basis fits the model");
-        let basic = rstat.iter().chain(&cstat).filter(|&&s| s == BasisStatus::Basic).count();
-        assert_eq!(basic, pre.model.num_constrs(), "a surplus of basic variables must be repaired");
-
-        // nothing basic at all is not one either, and the row slacks make it up
-        let basis = Basis::new(vec![BasisStatus::AtUpper; 2], vec![BasisStatus::AtLower; 3]);
-        let (rstat, cstat) = pre.project_basis(&basis.constrs, &basis.vars).expect("the basis fits the model");
-        let basic = rstat.iter().chain(&cstat).filter(|&&s| s == BasisStatus::Basic).count();
-        assert_eq!(basic, pre.model.num_constrs(), "a shortfall must be made up from the slacks");
-        assert!(rstat.iter().all(|&s| s == BasisStatus::Basic), "the slacks are what is made basic");
-    }
-
-    #[test]
-    fn lp_presolve_depth_rules() {
-        // 1) Exact-integer FreeColSingleton:
-        //    z in [0, 5] is implied free by x + y - z = 0 (x, y binary),
-        //    and all ratios are exact integers => z is eliminated.
-        let mut m1 = Model::new(Sense::Minimize);
-        let x = m1.add_bin_var(1.0);
-        let y = m1.add_bin_var(2.0);
-        let z = m1.add_int_var(0.0..=5.0, -3.0);
-        m1.add_constr(x + y - z, 0.0);
-        m1.add_constr(x + y, ..=1.0);
-        let pre1 = super::presolve(&m1.prob).expect("expected integer FreeColSingleton");
-        assert!(pre1.model.num_vars() < m1.prob.num_vars());
-        let Outcome::Optimal(sol1) = m1.solve(&Options::default()).unwrap() else {
-            panic!("expected optimal");
-        };
-        assert!((sol1.objective() - (-2.0)).abs() < 1e-6);
-        assert!((sol1.value(z) - 1.0).abs() < 1e-6);
-
-        // 2) Depth-1 implied bounds unlock FreeColSingleton without circularity:
-        //    x1 >= -inf, x2 >= 0, x3 >= 0, x1 - x2 - x3 = 0 => imp_lb[x1] = 0
-        //    x4 >= 0, x5 >= 0, x4 - x1 - x5 = 0 => x4 is implied free (singleton)
-        let mut m2 = Model::new(Sense::Minimize);
-        let x1 = m2.add_var(..=10.0, 0.0);
-        let x2 = m2.add_var(0.0..=5.0, 1.0);
-        let x3 = m2.add_var(0.0..=5.0, 2.0);
-        let x4 = m2.add_var(0.0.., 1.0);
-        let x5 = m2.add_var(0.0..=5.0, 1.0);
-        m2.add_constr(x1 - x2 - x3, 0.0);
-        m2.add_constr(x4 - x1 - x5, 0.0);
-        m2.add_constr(x2 + x3 + x5, 3.0..);
-        let pre2 = super::presolve(&m2.prob).expect("expected implied-bound reduction");
-        assert!(pre2.ops.iter().any(|op| matches!(op, super::Op::FreeColSingleton { j, .. } if *j == x4.index())));
-        let Outcome::Optimal(sol2) = m2.solve(&Options::default()).unwrap() else {
-            panic!("expected optimal");
-        };
-        let Outcome::Optimal(ref2) = m2.solve(&Options { presolve: false, ..Options::default() }).unwrap() else {
-            panic!("expected optimal");
-        };
-        assert!((sol2.objective() - ref2.objective()).abs() < 1e-6);
-
-        // 3) Generalized two-column dominance (non-parallel columns):
-        //    min 1*j + 2*k + 10*s
-        //    s.t. 1*j + 2*k <= 10   (<=: a_j=1 <= a_k=2)
-        //         2*j + 1*k + s >= 6 (>=: a_j=2 >= a_k=1)
-        //    j in [0, inf), k in [0, 5], s in [0, inf) => j dominates k => k = 0.
-        let mut m3 = Model::new(Sense::Minimize);
-        let j = m3.add_var(0.0.., 1.0);
-        let k = m3.add_var(0.0..=5.0, 2.0);
-        let s = m3.add_var(0.0.., 10.0);
-        m3.add_constr(1.0 * j + 2.0 * k, ..=10.0);
-        m3.add_constr(2.0 * j + 1.0 * k + s, 6.0..);
-        let pre3 = super::presolve(&m3.prob).expect("expected two-column dominance");
-        assert!(pre3.ops.iter().any(|op| matches!(op, super::Op::FixCol { j: col, v, .. } if *col == k.index() && *v == 0.0)));
-        let Outcome::Optimal(sol3) = m3.solve(&Options::default()).unwrap() else {
-            panic!("expected optimal");
-        };
-        let Outcome::Optimal(ref3) = m3.solve(&Options { presolve: false, ..Options::default() }).unwrap() else {
-            panic!("expected optimal");
-        };
-        assert!((sol3.objective() - ref3.objective()).abs() < 1e-6);
-        assert!(sol3.duals.is_some() && sol3.basis.is_some());
-    }
-}
+mod tests;
