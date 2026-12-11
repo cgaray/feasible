@@ -442,6 +442,20 @@ impl Shared {
     }
 }
 
+/// Stops the search if its worker panics: the others would otherwise wait
+/// for the node it held forever, and the scope would never end to pass the
+/// panic on.
+struct StopOnPanic<'a>(&'a Shared);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.stopping.store(true, AO::SeqCst);
+            self.0.cv.notify_all();
+        }
+    }
+}
+
 struct Worker<'a> {
     c: &'a Ctx<'a>,
     sh: &'a Shared,
@@ -1182,6 +1196,7 @@ fn branch_and_bound(
         trace: TLA_TRACE.with(|t| t.borrow().is_some()).then(Default::default),
     };
     let run_worker = |id: usize| {
+        let _stop_on_panic = StopOnPanic(&sh);
         let eng = Engine::new_for_mip(ctx.data, ctx.params, LuFactor::new(), None);
         let mut w = Worker {
             c: &ctx,
