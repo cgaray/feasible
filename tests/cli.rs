@@ -144,3 +144,65 @@ fn json_check_print_solution_and_subcommand_help() {
     let pool_arr = pool_json["pool"].as_array().unwrap();
     assert_eq!(pool_arr.len(), 3, "expected all 3 feasible binary solutions (1,0), (0,1), (0,0)");
 }
+
+/// A knapsack the root LP does not settle: it needs a search.
+fn knapsack() -> Vec<u8> {
+    let n = 60;
+    let w: Vec<u64> = (0..n).map(|i| 20 + (i * 37 + 11) % 80).collect();
+    let obj: Vec<String> = (0..n).map(|i| format!("{} x{i}", w[i as usize] + 1 + i % 9)).collect();
+    let cap: Vec<String> = (0..n).map(|i| format!("{} x{i}", w[i as usize])).collect();
+    let bins: Vec<String> = (0..n).map(|i| format!("x{i}")).collect();
+    let half = w.iter().sum::<u64>() / 2 + 1;
+    format!(
+        "Maximize\n obj: {}\nSubject To\n cap: {} <= {half}\nBinaries\n {}\nEnd\n",
+        obj.join(" + "),
+        cap.join(" + "),
+        bins.join(" ")
+    )
+    .into_bytes()
+}
+
+#[test]
+fn a_time_limit_of_zero_stops_at_once() {
+    let lp = knapsack();
+    let out = run_cli(&["-", "-t", "0", "-j", "1", "--format", "json"], Some(&lp));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(json["status"], "time_limit");
+    let out = run_cli(&["-", "-j", "1", "--format", "json"], Some(&lp));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(json["status"], "optimal");
+}
+
+#[test]
+fn two_different_methods_are_refused() {
+    let lp = b"Minimize\n obj: x\nSubject To\n c: x >= 1\nEnd\n";
+    for args in [["--barrier", "--pdlp"], ["--pdlp", "--barrier"]] {
+        let out = run_cli(&["-", args[0], args[1]], Some(lp));
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("different methods"));
+    }
+    // the same one twice is not a contradiction
+    let out = run_cli(&["-", "--pdlp", "--pdlp"], Some(lp));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn convert_writes_only_the_formats_its_extension_names() {
+    let dir = std::env::temp_dir().join(format!("feasible-convert-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.lp");
+    std::fs::write(&input, "Minimize\n obj: x\nSubject To\n c: x >= 1\nEnd\n").unwrap();
+    for bad in ["out.txt", "out", "out.mps.gz"] {
+        let path = dir.join(bad);
+        let out = run_cli(&["convert", input.to_str().unwrap(), path.to_str().unwrap()], None);
+        assert_eq!(out.status.code(), Some(2), "{bad}");
+        assert!(!path.exists(), "{bad} was written");
+    }
+    for good in ["out.MPS", "out.lp"] {
+        let path = dir.join(good);
+        let out = run_cli(&["convert", input.to_str().unwrap(), path.to_str().unwrap()], None);
+        assert!(out.status.success(), "{good}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(path.exists());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
