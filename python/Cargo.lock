@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "feasible"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "ctrlc",
  "faer",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "feasible-py"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "feasible",
  "pyo3",
