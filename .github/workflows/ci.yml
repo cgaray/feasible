@@ -6,8 +6,10 @@ on:
   push:
     branches: [main]
     paths-ignore: ["**.md", "book/**", "python/**"]
+  # Every pull request runs: these checks are required to merge. On one that only
+  # changes docs, the Python package or the book, the jobs are skipped (which counts
+  # as passing) instead of not running at all.
   pull_request:
-    paths-ignore: ["**.md", "book/**", "python/**"]
   workflow_dispatch:
 
 # One run per pull request (or per branch for pushes to main): a new commit
@@ -24,8 +26,33 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo code=true >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$BASE" HEAD | grep -qvE '(\.md$|^book/|^python/)'; then
+            echo code=true >> "$GITHUB_OUTPUT"
+          else
+            echo code=false >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
     name: lint (typos + fmt + clippy + docs)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -47,6 +74,8 @@ jobs:
 
   test:
     name: test (TLA+ + nextest + cvxpy)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -80,6 +109,8 @@ jobs:
 
   wasm-and-integrations:
     name: wasm32 + fuzz targets build + good_lp
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -106,6 +137,8 @@ jobs:
   # (advisories.yml) and cannot fail a pull request that did not cause them.
   deny:
     name: licenses + bans + sources
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -117,6 +150,8 @@ jobs:
   # The oldest Rust that builds the crate (rust-version in Cargo.toml).
   msrv:
     name: MSRV
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -128,6 +163,8 @@ jobs:
   # The default build must stay pure-Rust with only vetted direct dependencies.
   minimal-deps:
     name: default build has minimal pure-Rust dependencies
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -140,6 +177,8 @@ jobs:
   # Every Netlib LP must be solved and match the published optimum.
   netlib:
     name: Netlib LP correctness
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
