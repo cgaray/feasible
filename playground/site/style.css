@@ -254,6 +254,9 @@ body {
   user-select: none;
 }
 
+/* `hidden` must win over the display of a class such as .btn */
+[hidden] { display: none !important; }
+
 .btn {
   display: inline-flex;
   align-items: center;
@@ -400,6 +403,10 @@ kbd {
 }
 
 .muted { color: var(--muted); font-size: 12px; }
+.muted.padded { padding: 0 12px 12px; }
+/* a result computed from other text than the editor now holds */
+.stale-note { margin-top: 6px; font-size: 12px; color: var(--warn-fg); }
+.output-pane.stale .tab-panels, .output-pane.stale .status-top, .output-pane.stale .status-meta { opacity: 0.5; }
 
 .scroll-area {
   flex: 1;

@@ -3,6 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- only the page's own files run; the worker loads the WebAssembly module itself -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; worker-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
   <title>feasible playground — LP, QP, QCP, MIP &amp; MIQP solver in WebAssembly</title>
   <meta name="description" content="Interactive browser playground for feasible, a fast pure-Rust LP, QP, QCP, SOCP, MIP, MIQP, IIS, and exact rational solver compiled to WebAssembly." />
   <link rel="stylesheet" href="style.css" />
@@ -85,6 +87,7 @@
         </div>
         <div id="status-meta" class="status-meta">Choose a preset or edit the model and click Solve.</div>
         <div id="status-extra" class="status-extra" hidden></div>
+        <div id="stale-note" class="stale-note" hidden>The model changed since this result. Run it again to update.</div>
       </div>
 
       <div class="tabs" role="tablist">
