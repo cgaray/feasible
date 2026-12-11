@@ -722,26 +722,37 @@ fn parse_sense(s: &str, ln: usize) -> Result<Sense, Error> {
     }
 }
 
-/// Names used when writing: the stored name if usable, else a generated one.
+/// Names used when writing: the stored name if usable and not taken, else a
+/// generated one (`prefix` and a number) that no other name uses.
 fn names(stored: impl Iterator<Item = Option<String>>, prefix: char, fixed: bool) -> Vec<String> {
     let stored: Vec<Option<String>> = stored.collect();
-    let ok = |s: &str| {
-        !s.is_empty()
-            && !s.contains(char::is_whitespace)
-            && !s.starts_with('$')
-            && !s.eq_ignore_ascii_case("'MARKER'")
-            && (!fixed || s.chars().count() <= 8)
-    };
-    let mut seen = std::collections::HashSet::with_capacity(stored.len());
-    let all_ok = stored.iter().all(|s| s.as_deref().is_some_and(|n| ok(n) && seen.insert(n)));
-    stored
-        .iter()
+    let mut used = std::collections::HashSet::with_capacity(stored.len());
+    let keep: Vec<Option<&str>> =
+        stored.iter().map(|s| s.as_deref().filter(|n| writable_name(n, fixed) && used.insert(n.to_string()))).collect();
+    let mut next = 1usize;
+    keep.iter()
         .enumerate()
         .map(|(i, s)| match s {
-            Some(s) if all_ok => s.clone(),
-            _ => format!("{prefix}{}", i + 1),
+            Some(s) => s.to_string(),
+            None => {
+                let mut cand = format!("{prefix}{}", i + 1);
+                while !used.insert(cand.clone()) {
+                    cand = format!("{prefix}{next}");
+                    next += 1;
+                }
+                cand
+            }
         })
         .collect()
+}
+
+/// Whether `s` can be written as a name in MPS (`fixed`: in fixed MPS).
+pub(super) fn writable_name(s: &str, fixed: bool) -> bool {
+    !s.is_empty()
+        && !s.contains(char::is_whitespace)
+        && !s.starts_with('$')
+        && !s.eq_ignore_ascii_case("'MARKER'")
+        && (!fixed || s.chars().count() <= 8)
 }
 
 fn fixed_num(v: f64) -> String {

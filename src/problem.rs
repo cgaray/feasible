@@ -724,24 +724,26 @@ impl Problem {
     /// This problem as a file can say it. A second-order cone is written as the quadratic
     /// row `sum (a_k x_k)^2 - (b t)^2 <= 0`, which is the cone only for `t >= 0`; in the
     /// model that sign is part of the constraint, in the file it has to be a bound of
-    /// `t`. `None` when no bound needs to change.
-    ///
-    /// A `t` that cannot be non-negative (its upper bound is below zero) is left alone:
-    /// the model is infeasible, and bounds that cross would not be read at all.
+    /// `t`. A `t` that cannot be non-negative (its upper bound is below zero) would get
+    /// bounds that cross, which no reader takes, so it gets the row `t >= 0` instead,
+    /// after the model's own rows: the model is infeasible, and so is the file. `None`
+    /// when nothing needs to change.
     pub(crate) fn with_cone_signs_as_bounds(&self) -> Option<Problem> {
-        let heads: Vec<usize> = self
-            .qconstrs
-            .iter()
-            .filter_map(|qc| qc.soc_rhs)
-            .map(|(t, _)| t)
-            .filter(|&t| self.cols[t].lb < 0.0 && self.cols[t].ub >= 0.0)
-            .collect();
+        let mut heads: Vec<usize> =
+            self.qconstrs.iter().filter_map(|qc| qc.soc_rhs).map(|(t, _)| t).filter(|&t| self.cols[t].lb < 0.0).collect();
         if heads.is_empty() {
             return None;
         }
+        heads.sort_unstable();
+        heads.dedup();
         let mut out = self.clone();
         for t in heads {
-            out.cols[t].lb = 0.0;
+            if out.cols[t].ub >= 0.0 {
+                out.cols[t].lb = 0.0;
+            } else {
+                out.cols[t].coefs.push((out.rows.len(), 1.0));
+                out.rows.push(Row { lb: 0.0, ub: f64::INFINITY });
+            }
         }
         Some(out)
     }
