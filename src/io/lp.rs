@@ -194,6 +194,8 @@ struct Parser {
     p: Problem,
     names: Names,
     cols: HashMap<String, usize>,
+    /// The names given to rows so far: a name names one row.
+    row_names: HashSet<String>,
     col_lb: Vec<Option<f64>>,
     col_ub: Vec<Option<f64>>,
     col_bin: Vec<bool>,
@@ -583,6 +585,11 @@ impl Parser {
         while self.pos < self.toks.len() && self.keyword().is_none() {
             let line = self.line();
             let name = self.label();
+            if let Some(n) = &name
+                && !self.row_names.insert(n.clone())
+            {
+                return parse_err(line, format!("duplicate constraint name '{n}'"));
+            }
             let ind_prefix = self.try_indicator_prefix()?;
             // optional leading "number op" for double-bounded or reversed constraints
             let lead = {
@@ -872,7 +879,10 @@ impl Parser {
                     return parse_err(mline, format!("reserved word '{vname}' cannot be used as a variable name"));
                 }
                 self.pos += 1;
-                let j = self.col(&vname);
+                // a set orders variables the model already has: a new name here is a typo
+                let Some(&j) = self.cols.get(vname.as_str()) else {
+                    return parse_err(mline, format!("SOS member '{vname}' does not appear earlier in the model"));
+                };
                 let w = if matches!(self.peek(), Some(Tok::Colon)) {
                     self.pos += 1;
                     self.number()?
@@ -905,6 +915,7 @@ pub(crate) fn parse_problem(text: &str) -> Result<(Problem, Names), Error> {
         p: Problem::new(Sense::Minimize),
         names: Names::default(),
         cols: HashMap::new(),
+        row_names: Default::default(),
         col_lb: Vec::new(),
         col_ub: Vec::new(),
         col_bin: Vec::new(),
@@ -1418,6 +1429,34 @@ End
         assert!(parse("Subject To\n c: x <= 1\nEnd\n").is_err());
         assert!(parse("Minimize\n obj: x\nSubject To\n c: x 1\nEnd\n").is_err());
         assert!(parse("Minimize\n obj: x\nSubject To\n c: [ x ^ 2 ] = 1\nEnd\n").is_err());
+    }
+
+    #[test]
+    fn a_constraint_name_names_one_row() {
+        let err = parse("Minimize\n obj: x\nSubject To\n c: x >= 1\n c: x >= 2\nEnd\n").unwrap_err();
+        assert!(err.to_string().contains("duplicate constraint name 'c'"), "{err}");
+        // a name on a quadratic or an unnamed row does not clash with one on a linear row
+        let m = parse("Minimize\n obj: x\nSubject To\n c: x >= 1\n d: [ x ^ 2 ] <= 4\n x >= 0.5\nEnd\n").unwrap();
+        assert_eq!(m.num_constrs() + m.num_quad_constrs(), 3);
+        let err = parse("Minimize\n obj: x\nSubject To\n c: x >= 1\n c: [ x ^ 2 ] <= 4\nEnd\n").unwrap_err();
+        assert!(err.to_string().contains("duplicate constraint name"), "{err}");
+    }
+
+    #[test]
+    fn an_sos_set_names_only_variables_the_model_has() {
+        let base = "Minimize\n obj: x + y\nSubject To\n c: x + y >= 1\nBounds\n w <= 3\nSOS\n";
+        let err = parse(&format!("{base} s1: S1:: x:1 zz:2\nEnd\n")).unwrap_err();
+        assert!(err.to_string().contains("SOS member 'zz'"), "{err}");
+        // one that only has a bound is in the model
+        let m = parse(&format!("{base} s1: S1:: x:1 w:2\nEnd\n")).unwrap();
+        assert_eq!(m.num_sos(), 1);
+        // a variable used only by a set is written where the reader finds it
+        let mut m = Model::new(Sense::Minimize);
+        let x = m.add_var(0.0..=1.0, 1.0);
+        let only = m.add_var(0.0.., 0.0);
+        m.add_sos1(&[(x, 1.0), (only, 2.0)]);
+        let back = parse(&m.to_lp_string()).unwrap();
+        assert_eq!((back.num_vars(), back.num_sos()), (2, 1));
     }
 
     #[test]
