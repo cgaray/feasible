@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::{lp_needs_cleanup, lp_params, lp_solution, solve_problem, try_unscaled_lp_cleanup};
+use super::{checked, lp_needs_cleanup, lp_params, lp_solution, solve_problem, try_unscaled_lp_cleanup};
 use crate::lp::{Engine, LpData, LpStatus, LuFactor, Stop};
 use crate::model::{IntoBounds, Model, Var};
 use crate::problem::Problem;
@@ -205,7 +205,7 @@ impl Solver {
             LpStatus::IterationLimit => Outcome::Stopped { limit: Limit::Iterations, best: None },
             LpStatus::TimeLimit | LpStatus::Cutoff => Outcome::Stopped { limit: Limit::Time, best: None },
         };
-        Ok(self.opts.surface_interrupt(out))
+        checked(prob, &self.opts, self.opts.surface_interrupt(out))
     }
 
     /// The kept simplex failed: solve the program from scratch, with presolve and the
@@ -214,7 +214,7 @@ impl Solver {
     fn solve_afresh(&mut self, start: Instant) -> Result<Outcome, Error> {
         let params = lp_params(&self.opts, start);
         self.eng = Engine::new_resolving(Arc::clone(&self.data), &params, LuFactor::new());
-        let out = solve_problem(&self.prob, &self.opts)?;
+        let out = checked(&self.prob, &self.opts, solve_problem(&self.prob, &self.opts)?)?;
         if let Outcome::Optimal(sol) = &out {
             self.start_basis = sol.basis().and_then(|b| b.to_internal(self.data.m, self.data.n));
         }
