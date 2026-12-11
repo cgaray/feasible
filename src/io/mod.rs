@@ -153,3 +153,6 @@ impl Model {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod roundtrip_tests;

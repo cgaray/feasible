@@ -970,7 +970,7 @@ pub(crate) fn parse_problem(text: &str) -> Result<(Problem, Names), Error> {
 }
 
 /// Whether `s` can be written as a name in LP format.
-fn valid_name(s: &str) -> bool {
+pub(super) fn valid_name(s: &str) -> bool {
     let mut it = s.chars();
     let Some(c0) = it.next() else { return false };
     if !is_name_start(c0) || !s.chars().all(is_name_char) || s.len() > 255 {
