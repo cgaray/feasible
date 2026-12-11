@@ -10,7 +10,15 @@ feasible info model.mps.gz
 feasible convert model.mps model.lp
 ```
 
-Install it with `cargo install feasible`, or download a prebuilt Linux archive from the GitHub releases.
+Install it with any of:
+
+```sh
+brew install cgaray/tap/feasible   # macOS and Linux, with man pages and shell completions
+cargo binstall feasible            # prebuilt binary for Linux, macOS or Windows
+cargo install feasible             # build from source
+```
+
+Prebuilt archives are also on the GitHub releases page, each with a `SHA256SUMS` file.
 
 ## Solving
 
@@ -72,6 +80,23 @@ The exit status is 0 whenever the solver finished, whatever the status, 1 on a r
 `feasible verify CERT.vipr` independently checks a VIPR 1.0 proof certificate in exact rational arithmetic (when built with `--features exact`).
 
 `feasible convert IN OUT` rewrites a model in the format given by the output file's extension (`.lp` or `.mps`); the input may be compressed.
+
+## MCP server
+
+`feasible mcp` runs a built-in JSON-RPC 2.0 MCP server over stdio exposing `solve_lp_text`, `solve_file`, `model_info`, `sensitivity_analysis`, `explain_infeasible` (IIS), `convert_model`, and `verify_certificate`:
+
+```json
+{
+  "mcpServers": {
+    "feasible": {
+      "command": "feasible",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Add that entry to your MCP client's configuration to let an AI agent build, solve and inspect models.
 
 ## Options
 

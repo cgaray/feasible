@@ -15,3 +15,8 @@
 - [Verifiable results](guide/certificates.md)
 - [Command line](cli.md)
 - [Python](python.md)
+
+# Reference
+
+- [How it works](methods.md)
+- [Benchmarks and testing](testing.md)

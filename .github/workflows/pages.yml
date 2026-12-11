@@ -1,13 +1,15 @@
-name: Playground & Verification Report (GitHub Pages)
+name: Playground, Book & Verification Report (GitHub Pages)
 
-# Builds the pure-Rust `feasible-wasm` playground AND generates the
-# reproducible Verification & Benchmark Report (`report.html` + `report.json`),
-# deploying both to GitHub Pages at https://cgaray.github.io/feasible/.
+# Builds the pure-Rust `feasible-wasm` playground, the book (under /book/) and
+# the reproducible Verification & Benchmark Report (`report.html` +
+# `report.json`), deploying them to GitHub Pages at https://cgaray.github.io/feasible/.
 on:
   push:
     branches: [main]
     paths:
       - "playground/**"
+      - "book/**"
+      - "examples/**"
       - "scripts/generate_report.py"
       - ".github/workflows/pages.yml"
   workflow_run:
@@ -182,6 +184,11 @@ jobs:
             --viprchk-log report-inputs/viprchk.log \
             "${extra_args[@]}"
           ls -lh playground/dist/
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook
+      - name: Build the book
+        run: mdbook build book --dest-dir "$PWD/playground/dist/book"
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

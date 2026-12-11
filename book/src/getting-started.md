@@ -15,12 +15,17 @@ The default build pulls in a few crates: `faer` for dense linear algebra, `flate
 feasible = { version = "0.5", features = ["exact"] }
 ```
 
-The command-line tool installs with Cargo, or download a prebuilt Linux archive from the GitHub releases (each comes with a `SHA256SUMS` file):
+The command-line tool installs with Homebrew or Cargo:
 
 ```sh
-cargo install feasible
-feasible model.mps --time-limit 60
+brew install cgaray/tap/feasible   # macOS and Linux, with man pages and shell completions
+cargo binstall feasible            # prebuilt binary for Linux, macOS or Windows
+cargo install feasible             # build from source
 ```
+
+Prebuilt archives are also on the GitHub releases page, each with a `SHA256SUMS` file.
+
+See [Command line](cli.md) for how to use it.
 
 `feasible` needs Rust 1.88 or newer.
 
