@@ -1,6 +1,6 @@
 //! Primal heuristics: rounding, diving, feasibility pump, LNS/RINS/DINS/RENS, and Feasibility Jump.
 
-use std::sync::atomic::Ordering as AO;
+use std::sync::atomic::{AtomicU64, Ordering as AO};
 use std::time::Duration;
 
 use crate::time::Instant;
@@ -12,7 +12,151 @@ use crate::lp::{Engine, LpStatus, LuFactor};
 use crate::problem::Problem;
 use crate::solution::{BasisStatus as St, Error, Internal, Options};
 
+/// The primal heuristics, for the `verbose` log and its summary.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Heur {
+    SimpleRounding,
+    ZiRound,
+    DiveFractional,
+    DiveCoefLock,
+    DivePseudocost,
+    Rens,
+    FeasPump,
+    Rins,
+    Dins,
+    LocalBranching,
+    FeasJump,
+}
+
+pub(super) const HEUR_COUNT: usize = 11;
+
+impl Heur {
+    pub(super) const ALL: [Heur; HEUR_COUNT] = [
+        Heur::SimpleRounding,
+        Heur::ZiRound,
+        Heur::DiveFractional,
+        Heur::DiveCoefLock,
+        Heur::DivePseudocost,
+        Heur::Rens,
+        Heur::FeasPump,
+        Heur::Rins,
+        Heur::Dins,
+        Heur::LocalBranching,
+        Heur::FeasJump,
+    ];
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Heur::SimpleRounding => "simple rounding",
+            Heur::ZiRound => "ZI round",
+            Heur::DiveFractional => "fractional dive",
+            Heur::DiveCoefLock => "coef-lock dive",
+            Heur::DivePseudocost => "pseudocost dive",
+            Heur::Rens => "RENS",
+            Heur::FeasPump => "feasibility pump",
+            Heur::Rins => "RINS",
+            Heur::Dins => "DINS",
+            Heur::LocalBranching => "local branching",
+            Heur::FeasJump => "feasibility jump",
+        }
+    }
+
+    /// Cheap heuristics that run at (nearly) every node are logged only
+    /// when they find something; the rest on every call.
+    fn every_call(self) -> bool {
+        !matches!(self, Heur::SimpleRounding | Heur::ZiRound)
+    }
+
+    pub(super) fn dive(mode: DiveMode) -> Heur {
+        match mode {
+            DiveMode::Fractional => Heur::DiveFractional,
+            DiveMode::CoefficientLock => Heur::DiveCoefLock,
+            DiveMode::Pseudocost => Heur::DivePseudocost,
+        }
+    }
+}
+
+/// Per-heuristic totals over all workers: calls, calls that improved the
+/// incumbent, and nanoseconds spent. Only kept with `verbose`.
+#[derive(Default)]
+pub(super) struct HeurStats {
+    calls: [AtomicU64; HEUR_COUNT],
+    hits: [AtomicU64; HEUR_COUNT],
+    nanos: [AtomicU64; HEUR_COUNT],
+}
+
+impl HeurStats {
+    /// One line with the heuristics that ran, e.g.
+    /// `heuristics: RENS 1/1 0.30s, fractional dive 0/3 0.02s` (improving/calls time).
+    pub(super) fn summary(&self) -> String {
+        let parts: Vec<String> = Heur::ALL
+            .iter()
+            .filter_map(|&h| {
+                let k = h as usize;
+                let calls = self.calls[k].load(AO::Relaxed);
+                (calls > 0).then(|| {
+                    format!(
+                        "{} {}/{} {:.2}s",
+                        h.name(),
+                        self.hits[k].load(AO::Relaxed),
+                        calls,
+                        self.nanos[k].load(AO::Relaxed) as f64 * 1e-9
+                    )
+                })
+            })
+            .collect();
+        if parts.is_empty() {
+            "heuristics: none ran".into()
+        } else {
+            format!("heuristics (improving/calls time): {}", parts.join(", "))
+        }
+    }
+}
+
 impl<'a> Worker<'a> {
+    /// Run heuristic `h` (the closure); with `verbose`, time it, count it, and
+    /// log one line saying whether it improved the incumbent. Without
+    /// `verbose` this is a plain call.
+    pub(super) fn heur<T>(&mut self, h: Heur, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.heur_logged(h, h.every_call(), f)
+    }
+
+    /// As `heur`, logging a call that finds nothing only if `log_misses`
+    /// (periodic dives would otherwise outnumber the progress lines).
+    pub(super) fn heur_logged<T>(&mut self, h: Heur, log_misses: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        if !self.opts.verbose {
+            return f(self);
+        }
+        let (found0, had) = (self.found, self.has_incumbent());
+        let t0 = Instant::now();
+        let r = f(self);
+        let dt = t0.elapsed();
+        let found = self.found - found0;
+        let k = h as usize;
+        self.sh.heur.calls[k].fetch_add(1, AO::Relaxed);
+        self.sh.heur.nanos[k].fetch_add(dt.as_nanos() as u64, AO::Relaxed);
+        if found > 0 {
+            self.sh.heur.hits[k].fetch_add(1, AO::Relaxed);
+        }
+        if found > 0 || log_misses {
+            let what = if found == 0 {
+                if self.has_incumbent() { "no improvement".to_string() } else { "no solution".to_string() }
+            } else {
+                format!("{} {:+.10e}", if had { "improved incumbent to" } else { "found incumbent" }, self.to_user(self.z_inc()))
+            };
+            eprintln!(
+                "heuristic {} (worker {}, node {}): {:.3}s, {} ({:.2}s)",
+                h.name(),
+                self.id,
+                self.local_nodes,
+                dt.as_secs_f64(),
+                what,
+                self.start.elapsed().as_secs_f64()
+            );
+        }
+        r
+    }
+
     /// Simple rounding: round each fractional integer in the direction in
     /// which it cannot violate any row (if such a direction exists).
     pub(super) fn simple_rounding(&mut self, x: &[f64], frac: &[usize]) {
@@ -693,9 +837,9 @@ impl<'a> Worker<'a> {
         };
         self.sh.alns_calls[arm].fetch_add(1, AO::Relaxed);
         let improved = match arm {
-            0 => self.rins(x_lp)?,
-            1 => self.dins(x_lp)?,
-            _ => self.local_branching()?,
+            0 => self.heur(Heur::Rins, |w| w.rins(x_lp))?,
+            1 => self.heur(Heur::Dins, |w| w.dins(x_lp))?,
+            _ => self.heur(Heur::LocalBranching, |w| w.local_branching())?,
         };
         if improved {
             self.sh.alns_hits[arm].fetch_add(1, AO::Relaxed);
@@ -766,9 +910,7 @@ impl<'a> Worker<'a> {
                 _ => x,
             };
             let xi: Vec<f64> = (0..self.n).map(|j| xm[j] / self.data.col_scale[j]).collect();
-            if self.try_incumbent(&xi) && self.opts.verbose {
-                eprintln!("feasibility jump found an incumbent");
-            }
+            self.try_incumbent(&xi);
             if let Some(root_obj) = self.sh.root.lock().unwrap().as_ref().map(|r| r.0)
                 && self.round_bound(root_obj) >= self.z_inc() - self.prune_tol()
             {

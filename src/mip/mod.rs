@@ -328,6 +328,8 @@ struct Shared {
     sb_iters: AtomicU64,
     /// Search statistics (see `Ev`), printed with `verbose`.
     ev: [AtomicU64; EV_COUNT],
+    /// Primal heuristic calls, successes and time, printed with `verbose`.
+    heur: heuristics::HeurStats,
     /// Set once the tree search is over (no more nodes).
     finished: AtomicBool,
     /// Bound of the node each worker is processing (`f64` bits; infinite
@@ -471,6 +473,8 @@ struct Worker<'a> {
     /// Nodes between RINS calls (doubled after unsuccessful calls).
     rins_interval: u64,
     local_nodes: u64,
+    /// Incumbents this worker accepted (heuristics see whether they found one).
+    found: u64,
     /// Implication graph of the current node's propagation.
     trail: Trail,
     /// This worker's propagation index of the learned constraints.
@@ -1185,6 +1189,7 @@ fn branch_and_bound(
         last_inc_nodes: AtomicU64::new(0),
         sb_iters: AtomicU64::new(0),
         ev: Default::default(),
+        heur: Default::default(),
         conflicts: RwLock::new(Log::new(init_conflicts)),
         conflicts_end: AtomicU64::new(init_conflicts_end),
         clauses: RwLock::new(Log::new(init_clauses)),
@@ -1209,6 +1214,7 @@ fn branch_and_bound(
             dive_iterations: 0,
             rins_interval: 200,
             local_nodes: 0,
+            found: 0,
             trail: Trail::default(),
             ix: PropIndex::default(),
             sep_round: 0,
@@ -1264,6 +1270,7 @@ fn branch_and_bound(
             sh.conflicts.read().unwrap().len(),
             sh.clauses.read().unwrap().len()
         );
+        eprintln!("{}", sh.heur.summary());
     }
     if let Some(r) = sh.early.lock().unwrap().take() {
         return match r {

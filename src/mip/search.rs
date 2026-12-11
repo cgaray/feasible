@@ -6,6 +6,7 @@ use std::time::Duration;
 use crate::time::Instant;
 
 use super::cuts;
+use super::heuristics::Heur;
 use super::pool::{
     CONFLICT_ANALYSIS, CutRef, DiveMode, Ev, GUB_BRANCHING, HYBRID_W, NODE_CUT_DEBUG, NODE_CUT_MIN_EFFICACY, NODE_RC, Node,
     PASS_FIXINGS, PLUNGE_Q, POOL_BASIS_LIMIT, Path, branch_score,
@@ -859,9 +860,10 @@ impl<'a> Worker<'a> {
         let workers = self.sh.held.len();
         if self.opts.internal.heuristic_depth == 0 && !self.has_incumbent() {
             if self.id == 1 || (workers >= 4 && self.id == 2) {
-                self.run_fj(2.0);
+                self.heur(Heur::FeasJump, |w| w.run_fj(2.0));
             } else if workers == 1 && (self.n >= 30 || self.m >= 30) {
-                self.run_fj(if self.n < 300 { 0.03 } else { 0.15 });
+                let secs = if self.n < 300 { 0.03 } else { 0.15 };
+                self.heur(Heur::FeasJump, |w| w.run_fj(secs));
             }
         }
         let mut lb = vec![0.0; self.n];
@@ -1003,12 +1005,12 @@ impl<'a> Worker<'a> {
         if closed(self) {
             return;
         }
-        self.simple_rounding(x, frac);
+        self.heur(Heur::SimpleRounding, |w| w.simple_rounding(x, frac));
         if closed(self) {
             return;
         }
         if is_root || !self.has_incumbent() || self.local_nodes.is_multiple_of(16) {
-            self.zi_round(x, frac, lb, ub);
+            self.heur(Heur::ZiRound, |w| w.zi_round(x, frac, lb, ub));
             if closed(self) {
                 return;
             }
@@ -1025,23 +1027,23 @@ impl<'a> Worker<'a> {
                     _ => DiveMode::Pseudocost,
                 }
             };
-            let _ = self.dive(lb, ub, stat, x, mode);
+            let _ = self.heur_logged(Heur::dive(mode), is_root, |w| w.dive(lb, ub, stat, x, mode));
             if closed(self) {
                 return;
             }
             if is_root && self.opts.internal.heuristic_depth == 0 {
                 if !self.has_incumbent() {
-                    let _ = self.dive(lb, ub, stat, x, DiveMode::CoefficientLock);
+                    let _ = self.heur(Heur::DiveCoefLock, |w| w.dive(lb, ub, stat, x, DiveMode::CoefficientLock));
                     if closed(self) {
                         return;
                     }
                 }
-                let _ = self.rens(x, lb, ub);
+                let _ = self.heur(Heur::Rens, |w| w.rens(x, lb, ub));
                 if closed(self) {
                     return;
                 }
                 if !self.has_incumbent() {
-                    let _ = self.feasibility_pump(lb, ub, stat, x, 2.0, 80);
+                    let _ = self.heur(Heur::FeasPump, |w| w.feasibility_pump(lb, ub, stat, x, 2.0, 80));
                     if closed(self) {
                         return;
                     }
@@ -1054,7 +1056,7 @@ impl<'a> Worker<'a> {
             && self.opts.internal.heuristic_depth == 0
             && (self.local_nodes == 50 || self.local_nodes == 250)
         {
-            let _ = self.feasibility_pump(lb, ub, stat, x, 0.35, 25);
+            let _ = self.heur(Heur::FeasPump, |w| w.feasibility_pump(lb, ub, stat, x, 0.35, 25));
             if closed(self) {
                 return;
             }
@@ -1064,9 +1066,6 @@ impl<'a> Worker<'a> {
                 self.rins_interval = (self.rins_interval * 2).min(10_000);
             } else {
                 self.rins_interval = 200;
-                if self.opts.verbose {
-                    eprintln!("ALNS improved the incumbent");
-                }
             }
         }
     }
