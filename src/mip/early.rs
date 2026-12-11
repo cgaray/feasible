@@ -69,7 +69,14 @@ impl Early {
     /// Check the trivial points, then run Feasibility Jump until `deadline`
     /// or a stop; after each feasible point, search again with an objective
     /// cutoff.
-    pub(super) fn run(&self, model: &Problem, opts: &Options, deadline: Option<Instant>, start: Instant, solve_sub: SubSolver<'_>) {
+    pub(super) fn run(
+        &self,
+        model: &Problem,
+        opts: &Options,
+        deadline: Option<Instant>,
+        start: Instant,
+        solve_sub: SubSolver<'_>,
+    ) {
         let t0 = Instant::now();
         let limit = opts.time_limit.map_or(40.0, |t| t.as_secs_f64());
         let mut deadline_fj = t0 + std::time::Duration::from_secs_f64((BUDGET_SHARE * limit).max(0.01));
@@ -169,11 +176,7 @@ impl Early {
                     mip_start: None,
                     warm_start: None,
                     threads: 1,
-                    internal: Internal {
-                        lp_threads: None,
-                        interrupt: Some(self.stop.clone()),
-                        ..opts.internal.clone()
-                    },
+                    internal: Internal { lp_threads: None, interrupt: Some(self.stop.clone()), ..opts.internal.clone() },
                     concurrent: false,
                     verbose: false,
                     progress: None,

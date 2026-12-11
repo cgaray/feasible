@@ -597,7 +597,22 @@ fn solve_root_and_tree(
     {
         let wdata = LpData::from_model_scaled(&work);
         let m0 = model.num_constrs();
-        return branch_and_bound(&work, orig, &wdata, opts, params, start, basis, pool, sym, sep, m0, root_iterations, solve_sub, early);
+        return branch_and_bound(
+            &work,
+            orig,
+            &wdata,
+            opts,
+            params,
+            start,
+            basis,
+            pool,
+            sym,
+            sep,
+            m0,
+            root_iterations,
+            solve_sub,
+            early,
+        );
     }
     branch_and_bound(
         model,
