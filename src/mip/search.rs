@@ -511,13 +511,16 @@ impl<'a> Worker<'a> {
         }
         // Adaptive: once there is some history, separate only while a cut
         // pass gains about as much bound as a branching does (pseudocosts),
-        // with an occasional probe to notice when that changes.
+        // with an occasional probe to notice when that changes. Cut passes
+        // that never gain anything count as not worth it even when branching
+        // gains nothing either (a model without an objective): a pass that
+        // proves a node infeasible records a gain, so those still count.
         let (calls, avg_gain) = *self.sh.cut_gain.lock().unwrap();
         if calls >= 10 {
             let Some(est) = self.sh.pc.lock().unwrap().avg_branch_gain() else {
                 return true;
             };
-            if avg_gain < cfg.gain_ratio * est {
+            if avg_gain < cfg.gain_ratio * est || avg_gain <= 0.0 {
                 self.cut_skipped += 1;
                 return self.cut_skipped.is_multiple_of(64);
             }
