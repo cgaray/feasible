@@ -862,6 +862,24 @@ impl<'a> Worker<'a> {
 
     // ----- branching ----------------------------------------------------------------
 
+    /// Take the points the early heuristics found (see `early.rs`); once the
+    /// root is processed and the search has an incumbent, stop them, so their
+    /// thread no longer competes with the workers.
+    pub(super) fn take_early(&mut self) {
+        let Some(early) = self.early else { return };
+        for x in early.take() {
+            let xi: Vec<f64> = (0..self.n).map(|j| x[j] / self.data.col_scale[j]).collect();
+            // (no lazy callback when the early heuristics run: see `Early::enabled`)
+            let ok = self.accept_incumbent_rows(&xi, self.m0);
+            if self.opts.verbose && !ok {
+                eprintln!("early point not taken by worker {} ({:.2}s)", self.id, self.start.elapsed().as_secs_f64());
+            }
+        }
+        if !early.stop.load(AO::Relaxed) && self.has_incumbent() && self.sh.root.lock().unwrap().is_some() {
+            early.stop.store(true, AO::Relaxed);
+        }
+    }
+
     /// Feasibility Jump on a spare worker while the root is processed (or a
     /// brief serial pass when running single-threaded); after each feasible
     /// point, search again with an objective cutoff.

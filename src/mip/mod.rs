@@ -37,6 +37,7 @@
 //! columns are never scaled, so integrality is checked on internal values.
 
 pub(crate) mod cuts;
+mod early;
 mod fj;
 mod heuristics;
 mod learn;
@@ -278,6 +279,9 @@ struct Ctx<'a> {
     /// checked against (`FEASIBLE_DEBUG_SOLUTION=file` with "name value"
     /// lines, as written by `feasible --print-solution`; for debugging).
     debug_x: Option<Vec<f64>>,
+    /// Points from the LP-free heuristics started with the solve (None: not
+    /// started; Feasibility Jump then runs in the tree search).
+    early: Option<&'a self::early::Early>,
 }
 
 /// Mutable state shared by all workers.
@@ -535,8 +539,35 @@ pub(crate) fn solve(
         }
         (m2, d2)
     });
-    let (orig, (model, data)) = (model, fixed.as_ref().map_or((model, data), |(m, d)| (m, d)));
+    let (orig, (searched, data)) = (model, fixed.as_ref().map_or((model, data), |(m, d)| (m, d)));
     let sym = sym.as_ref();
+    if !self::early::Early::enabled(searched, opts) {
+        return solve_root_and_tree(orig, searched, data, sym, opts, params, start, solve_sub, None);
+    }
+    // LP-free heuristics on their own thread, in parallel with the root. They
+    // search the model with the symmetry fixings, whose points the tree
+    // search accepts.
+    let early = self::early::Early::new();
+    std::thread::scope(|s| {
+        s.spawn(|| early.run(searched, opts, params.deadline, start, solve_sub));
+        let r = solve_root_and_tree(orig, searched, data, sym, opts, params, start, solve_sub, Some(&early));
+        early.stop.store(true, AO::Relaxed);
+        r
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_root_and_tree(
+    orig: &Problem,
+    model: &Problem,
+    data: &LpData,
+    sym: Option<&self::symmetry::Symmetry>,
+    opts: &Options,
+    params: &LpParams,
+    start: Instant,
+    solve_sub: SubSolver<'_>,
+    early: Option<&self::early::Early>,
+) -> Result<Outcome, Error> {
     // simplex iterations of the root cut loop (reported with the search's)
     let mut root_iterations = 0;
     // implied integers: integral for cuts and propagation, never branched on.
@@ -566,7 +597,7 @@ pub(crate) fn solve(
     {
         let wdata = LpData::from_model_scaled(&work);
         let m0 = model.num_constrs();
-        return branch_and_bound(&work, orig, &wdata, opts, params, start, basis, pool, sym, sep, m0, root_iterations, solve_sub);
+        return branch_and_bound(&work, orig, &wdata, opts, params, start, basis, pool, sym, sep, m0, root_iterations, solve_sub, early);
     }
     branch_and_bound(
         model,
@@ -582,6 +613,7 @@ pub(crate) fn solve(
         model.num_constrs(),
         root_iterations,
         solve_sub,
+        early,
     )
 }
 
@@ -998,6 +1030,7 @@ fn branch_and_bound(
     m0: usize,
     root_iterations: u64,
     solve_sub: SubSolver<'_>,
+    early: Option<&self::early::Early>,
 ) -> Result<Outcome, Error> {
     let (m, n) = (data.m, data.n);
     let is_int: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
@@ -1068,6 +1101,7 @@ fn branch_and_bound(
         root_iterations,
         cut_cfg,
         debug_x: if opts.internal.heuristic_depth == 0 { load_debug_solution(opts, data) } else { None },
+        early,
     };
     let mut pool = Pool {
         heap: BinaryHeap::new(),
