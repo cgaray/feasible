@@ -1,6 +1,6 @@
 //! Matrix-free Restarted Primal–Dual Hybrid Gradient (PDLP) solver for LPs.
 //!
-//! Clean-room implementation of restarted PDHG (Chambolle & Pock 2011;
+//! Restarted PDHG (Chambolle & Pock 2011;
 //! Applegate, Díaz, Hinder, Lu, Lubin, O'Donoghue & Schudy, "Practical
 //! Large-Scale Linear Programming using Primal-Dual Hybrid Gradient",
 //! NeurIPS 2021):

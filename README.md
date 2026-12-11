@@ -31,9 +31,6 @@ the library and CLI, no C/FFI, MIT OR Apache-2.0.
   [Python bindings](python/README.md), [CVXPY](integrations/cvxpy), and
   [PuLP](integrations/pulp).
 
-It is a clean-room implementation built from the published literature
-(references below), and contains no code from other solvers.
-
 ## Quick start
 
 ```sh

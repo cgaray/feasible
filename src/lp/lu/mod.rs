@@ -1,10 +1,10 @@
 //! Sparse LU factorization of simplex basis matrices with Forrest–Tomlin
 //! updates and hypersparse triangular solves.
 //!
-//! Clean-room implementation of published techniques: Markowitz pivoting
-//! with threshold partial pivoting and a short Suhl & Suhl style search,
-//! singleton pre-passes, the Forrest–Tomlin update, and Gilbert–Peierls
-//! depth-first-search triangular solves for very sparse right-hand sides.
+//! Markowitz pivoting with threshold partial pivoting and a short Suhl &
+//! Suhl style search, singleton pre-passes, the Forrest–Tomlin update, and
+//! Gilbert–Peierls depth-first-search triangular solves for very sparse
+//! right-hand sides.
 //!
 //! # Conventions
 //!
