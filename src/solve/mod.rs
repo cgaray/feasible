@@ -148,7 +148,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
         let start = Instant::now();
         let remaining = || opts.time_limit.map(|t| t.saturating_sub(start.elapsed()));
         if is_lp {
-            let pre = presolve::presolve(prob);
+            let pre = presolve::presolve(prob, opts.time_limit.and_then(|t| start.checked_add(t)));
             let sub = Options { presolve: false, time_limit: remaining(), ..opts.clone() };
             if opts.verbose {
                 match &pre {
@@ -299,7 +299,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
                     break;
                 }
                 let base_ref = cur_owned.as_ref().unwrap_or(prob);
-                if let Some(mut pre) = presolve::presolve(base_ref) {
+                if let Some(mut pre) = presolve::presolve(base_ref, pre_deadline) {
                     if let Some(dx) = cur_debug_x.as_deref() {
                         cur_debug_x = pre.project_debug_solution(dx);
                     }
