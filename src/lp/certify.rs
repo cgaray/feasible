@@ -404,32 +404,145 @@ fn rigorous_box_lpdata(data: &LpData, col_lb: &[f64], col_ub: &[f64]) -> (Vec<f6
 /// (`sign * (0.5 x^T Q x + c^T x + offset)`) over `col_lb..=col_ub` using
 /// first-order convexity around `x_ref` and user-sense row duals `duals`.
 pub(crate) fn safe_qp_dual_bound_min(model: &Problem, x_ref: &[f64], duals: &[f64], col_lb: &[f64], col_ub: &[f64]) -> f64 {
+    safe_convex_dual_bound_min(model, x_ref, duals, &[], &[], col_lb, col_ub)
+}
+
+/// Rigorous outward-rounded lower bound on a convex QCP in minimization sense, from
+/// user-sense row duals `duals` and multipliers `lambdas[k] >= 0` of the quadratic
+/// and cone constraints `model.qconstrs[k]` (empty: all zero), over the box
+/// `col_lb..=col_ub`, which must contain every feasible point. `cone_dirs[k]`, when
+/// given, is the direction `u` for the cone `model.qconstrs[k]` (from the solver's
+/// dual), else it is taken along `alpha x_ref`.
+///
+/// For a feasible `x`, `f(x) >= f(x) + sum_k lambdas[k] g_k(x)` with `g_k(x) <= 0` the
+/// constraints. The right side is convex, so it lies above its tangent at `x_ref`:
+/// a linear function, bounded below over the rows and the box as for an LP. A cone
+/// constraint `||alpha x|| <= beta x_t` is replaced by the weaker linear one
+/// `u'(alpha x) <= beta x_t` with `||u|| <= 1` (Cauchy–Schwarz), `u` pointing along
+/// `alpha x_ref`. Any duals and any nonnegative multipliers give a valid bound; good
+/// ones a tight bound. Every product is rounded outward.
+pub(crate) fn safe_convex_dual_bound_min(
+    model: &Problem,
+    x_ref: &[f64],
+    duals: &[f64],
+    lambdas: &[f64],
+    cone_dirs: &[Vec<f64>],
+    col_lb: &[f64],
+    col_ub: &[f64],
+) -> f64 {
     let s = if model.sense == Sense::Maximize { -1.0 } else { 1.0 };
     let n = model.cols.len();
     let m = model.rows.len();
-    if x_ref.len() != n || duals.len() != m || x_ref.iter().any(|v| !v.is_finite()) {
+    if x_ref.len() != n
+        || duals.len() != m
+        || !(lambdas.is_empty() || lambdas.len() == model.qconstrs.len())
+        || x_ref.iter().any(|v| !v.is_finite())
+        || lambdas.iter().any(|l| !(l.is_finite() && *l >= 0.0))
+    {
         return f64::NEG_INFINITY;
     }
-    // By convexity of `s * Q >= 0`:
-    //   f_min(x) >= (s * offset - 0.5 * x_ref^T (s Q) x_ref) + (s c + (s Q) x_ref)^T x
     let mut grad: Vec<Iv> = (0..n).map(|j| Iv::point(s * model.cols[j].obj)).collect();
+    // sum over the quadratic pieces of w * 0.5 x_ref' Q x_ref
     let mut quad_half = Iv::point(0.0);
-    for &(i, j, q) in &model.quad {
-        let sq = Iv::point(s).mul_point(q);
-        if i == j {
-            let xi = x_ref[i];
-            grad[i] = grad[i].add(sq.mul_point(xi));
-            let term = sq.mul_point(0.5).mul_point(xi).mul_point(xi);
-            quad_half = quad_half.add(term);
-        } else {
-            let (xi, xj) = (x_ref[i], x_ref[j]);
-            grad[i] = grad[i].add(sq.mul_point(xj));
-            grad[j] = grad[j].add(sq.mul_point(xi));
-            let term = sq.mul_point(xi).mul_point(xj);
-            quad_half = quad_half.add(term);
+    // the Hessian H of the Lagrangian, per column: its diagonal and the sum of the
+    // absolute values off it (for the curvature kept below)
+    let mut h_diag = vec![Iv::point(0.0); n];
+    // kappa_j |x_j| terms the cones keep (below)
+    let mut kappa = vec![0.0f64; n];
+    let mut h_off = vec![Iv::point(0.0); n];
+    let mut add_quadratic = |q: &[(usize, usize, f64)], w: f64, grad: &mut [Iv]| {
+        for &(i, j, v) in q {
+            let wq = Iv::point(w).mul_point(v);
+            if i == j {
+                h_diag[i] = h_diag[i].add(wq);
+            } else {
+                let abs = Iv::point(wq.lo.abs().max(wq.hi.abs()));
+                h_off[i] = h_off[i].add(abs);
+                h_off[j] = h_off[j].add(abs);
+            }
+            if i == j {
+                let xi = x_ref[i];
+                grad[i] = grad[i].add(wq.mul_point(xi));
+                quad_half = quad_half.add(wq.mul_point(0.5).mul_point(xi).mul_point(xi));
+            } else {
+                let (xi, xj) = (x_ref[i], x_ref[j]);
+                grad[i] = grad[i].add(wq.mul_point(xj));
+                grad[j] = grad[j].add(wq.mul_point(xi));
+                quad_half = quad_half.add(wq.mul_point(xi).mul_point(xj));
+            }
+        }
+    };
+    add_quadratic(&model.quad, s, &mut grad);
+    let mut total = Iv::point(s * model.obj_offset);
+    for (k, (qc, &lam)) in model.qconstrs.iter().zip(lambdas).enumerate() {
+        if lam == 0.0 {
+            continue;
+        }
+        match qc.soc_rhs {
+            None => {
+                // lam * (0.5 x'Qx + lin'x - ub)
+                add_quadratic(&qc.q, lam, &mut grad);
+                for &(j, a) in &qc.lin {
+                    grad[j] = grad[j].add(Iv::point(lam).mul_point(a));
+                }
+                total = total.sub(Iv::point(lam).mul_point(qc.ub));
+            }
+            Some((t, beta)) => {
+                // a cone is stored as the diagonal `q_kk = 2 alpha_k^2`
+                if qc.q.iter().any(|&(i, j, _)| i != j) {
+                    return f64::NEG_INFINITY;
+                }
+                // lam * (u'(alpha x) - beta x_t), alpha_k = sqrt(q_kk / 2) enclosed
+                let alpha: Vec<Iv> =
+                    qc.q.iter()
+                        .map(|&(_, _, v)| {
+                            let r = (0.5 * v).max(0.0).sqrt();
+                            Iv::new(r.next_down().max(0.0), r.next_up())
+                        })
+                        .collect();
+                let norm = qc.q.iter().zip(&alpha).map(|(&(j, _, _), a)| (a.midpoint() * x_ref[j]).powi(2)).sum::<f64>().sqrt();
+                // For ||w|| <= 1 - eps: ||v|| >= w'v + eps ||v|| >= w'v + (eps / sqrt(K)) sum |v_k|.
+                // The last terms absorb the rounding left in the gradient of a free
+                // column. The multiplier is raised to lam / (1 - eps), so that its w'v
+                // part is the solver's lam u'v.
+                const EPS: f64 = 1e-9;
+                let lam = lam / (1.0 - EPS);
+                let share = EPS / (qc.q.len() as f64).sqrt() * (1.0 - 1e-12);
+                for (&(j, _, _), a) in qc.q.iter().zip(&alpha) {
+                    kappa[j] += (lam * share * a.lo).next_down().max(0.0);
+                }
+                let dir: Option<Vec<f64>> = match cone_dirs.get(k) {
+                    Some(u) if u.len() == qc.q.len() && u.iter().all(|v| v.is_finite()) => Some(u.clone()),
+                    _ if norm > 0.0 => {
+                        Some(qc.q.iter().zip(&alpha).map(|(&(j, _, _), a)| a.midpoint() * x_ref[j] / norm).collect())
+                    }
+                    _ => None,
+                };
+                if let Some(u) = dir {
+                    let mut w: Vec<f64> = u.iter().map(|v| (1.0 - EPS) * v).collect();
+                    // shrink until ||w|| <= 1 - eps holds with the sum rounded up
+                    let cap = (1.0 - EPS) * (1.0 - EPS);
+                    let mut ok = false;
+                    for _ in 0..4 {
+                        let sq = w.iter().fold(Iv::point(0.0), |acc, &v| acc.add(Iv::point(v).mul_point(v)));
+                        if sq.hi <= cap {
+                            ok = true;
+                            break;
+                        }
+                        w.iter_mut().for_each(|v| *v *= 1.0 - 1e-12);
+                    }
+                    if !ok {
+                        return f64::NEG_INFINITY;
+                    }
+                    for ((&(j, _, _), a), &wk) in qc.q.iter().zip(&alpha).zip(&w) {
+                        grad[j] = grad[j].add(a.mul_point(wk).mul_point(lam));
+                    }
+                }
+                grad[t] = grad[t].sub(Iv::point(lam).mul_point(beta));
+            }
         }
     }
-    let mut total = Iv::point(s * model.obj_offset).sub(quad_half);
+    total = total.sub(quad_half);
     let y: Vec<f64> = (0..m)
         .map(|i| {
             let v = s * duals[i];
@@ -443,6 +556,18 @@ pub(crate) fn safe_qp_dual_bound_min(model: &Problem, x_ref: &[f64], duals: &[f6
             total = total.add(Iv::point(v).mul_point(b));
         }
     }
+    // The Lagrangian is its tangent at `x_ref` plus 0.5 (x - x_ref)' H (x - x_ref) >= 0.
+    // Dropping that term leaves a linear function; keeping a diagonal D with H - D
+    // positive semidefinite (Gershgorin: D_j = H_jj - sum_k |H_jk|) keeps a separable
+    // convex one, which is finite over free columns too. Both are bounds; take the better.
+    let curv: Option<Vec<f64>> = (0..n)
+        .map(|j| {
+            // (subtracting an exact 0 would still round below it)
+            let dj = if h_off[j].hi == 0.0 { h_diag[j].lo } else { h_diag[j].sub(h_off[j]).lo };
+            Some(dj).filter(|&d| d >= 0.0)
+        })
+        .collect();
+    let (mut lin, mut curved) = (total, curv.as_ref().map(|_| total));
     for (j, col) in model.cols.iter().enumerate() {
         let mut d = grad[j];
         for &(i, a) in &col.coefs {
@@ -450,13 +575,62 @@ pub(crate) fn safe_qp_dual_bound_min(model: &Problem, x_ref: &[f64], duals: &[f6
                 d = d.sub(Iv::point(y[i]).mul_point(a));
             }
         }
-        let t = min_product(d, col_lb[j], col_ub[j]);
-        if t == f64::NEG_INFINITY {
-            return f64::NEG_INFINITY;
+        lin = lin.add(Iv::point(min_with_abs(d, kappa[j], col_lb[j], col_ub[j])));
+        if let (Some(c), Some(dj)) = (curved.as_mut(), curv.as_ref().map(|v| v[j])) {
+            *c = c.add(Iv::point(min_separable(d, dj, x_ref[j], col_lb[j], col_ub[j])));
         }
-        total = total.add(Iv::point(t));
     }
-    total.lo
+    let best = lin.lo.max(curved.map_or(f64::NEG_INFINITY, |c| c.lo));
+    if best.is_nan() { f64::NEG_INFINITY } else { best }
+}
+
+/// Lower bound of `d x + kappa |x|` over `d in [d.lo, d.hi]` and `x in [l, u]`, for
+/// `kappa >= 0` (rounded down): on each side of 0 it is linear with slope `d +- kappa`.
+fn min_with_abs(d: Iv, kappa: f64, l: f64, u: f64) -> f64 {
+    if kappa == 0.0 {
+        return min_product(d, l, u);
+    }
+    let up = d.add(Iv::point(kappa));
+    let down = d.sub(Iv::point(kappa));
+    if l >= 0.0 {
+        min_product(up, l, u)
+    } else if u <= 0.0 {
+        min_product(down, l, u)
+    } else {
+        min_product(down, l, 0.0).min(min_product(up, 0.0, u))
+    }
+}
+
+/// Lower bound of `d x + 0.5 h (x - c)^2` over `d in [d.lo, d.hi]` and `x in [l, u]`,
+/// for `h >= 0` (rounded down).
+fn min_separable(d: Iv, h: f64, c: f64, l: f64, u: f64) -> f64 {
+    if h == 0.0 {
+        return min_product(d, l, u);
+    }
+    // the function is linear in `d`: its minimum over `d` is at an end
+    [d.lo, d.hi]
+        .into_iter()
+        .map(|dv| {
+            // unconstrained minimizer c - dv / h; when it is surely beyond a bound, the
+            // minimum over [l, u] is at that bound, else at least the unconstrained minimum
+            let q = dv / h;
+            let x_min = Iv::point(c).sub(Iv::new(q.next_down(), q.next_up()));
+            let at = |x: f64| {
+                let dx = Iv::point(x).sub(Iv::point(c));
+                let sq_lo = if dx.lo <= 0.0 && dx.hi >= 0.0 { 0.0 } else { (dx.lo.abs().min(dx.hi.abs())).powi(2).next_down() };
+                Iv::point(dv).mul_point(x).add(Iv::point(0.5 * h).mul_point(sq_lo.max(0.0))).lo
+            };
+            if l.is_finite() && x_min.hi <= l {
+                at(l)
+            } else if u.is_finite() && x_min.lo >= u {
+                at(u)
+            } else {
+                // dv c - dv^2 / (2 h)
+                let sq_hi = (dv * dv).next_up();
+                Iv::point(dv).mul_point(c).sub(Iv::point(Iv::div_nonneg_pos_hi(sq_hi, 2.0 * h))).lo
+            }
+        })
+        .fold(f64::INFINITY, f64::min)
 }
 
 /// Outward-rounded Farkas primal-infeasibility verifier on internal `LpData`

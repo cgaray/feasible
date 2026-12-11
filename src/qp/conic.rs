@@ -62,6 +62,9 @@ pub(crate) enum ConicStatus {
 pub(crate) struct ConicResult {
     pub status: ConicStatus,
     pub x: Vec<f64>,
+    /// Multipliers of the rows `a'x + s = b` (in the cone dual to each row's), at an
+    /// optimal point; empty otherwise.
+    pub z: Vec<f64>,
     /// Primal objective `½x'Px + q'x` at the returned point.
     pub pobj: f64,
     /// Dual objective `−½x'Px − b'z` at the returned point: a lower bound on the optimum
@@ -378,8 +381,14 @@ pub(crate) fn solve(data: &ConicData, limits: &Limits<'_>, verbose: bool) -> Con
     };
     let (n, m) = (data.n, data.b.len());
     debug_assert_eq!(data.cones.iter().map(|c| c.dim()).sum::<usize>(), m);
-    let fail =
-        |status, iterations| ConicResult { status, x: vec![0.0; n], pobj: f64::INFINITY, dobj: f64::NEG_INFINITY, iterations };
+    let fail = |status, iterations| ConicResult {
+        status,
+        x: vec![0.0; n],
+        z: Vec::new(),
+        pobj: f64::INFINITY,
+        dobj: f64::NEG_INFINITY,
+        iterations,
+    };
 
     // ---- scaled data
     let mut sp = data.p.clone();
@@ -749,7 +758,8 @@ pub(crate) fn solve(data: &ConicData, limits: &Limits<'_>, verbose: bool) -> Con
         let finish = |status: ConicStatus| match status {
             ConicStatus::Optimal => {
                 let x_out: Vec<f64> = xu.iter().map(|v| v / tau).collect();
-                ConicResult { status, x: x_out, pobj, dobj, iterations: iter }
+                let z_out: Vec<f64> = zu.iter().map(|v| v / tau).collect();
+                ConicResult { status, x: x_out, z: z_out, pobj, dobj, iterations: iter }
             }
             _ => fail(status, iter),
         };

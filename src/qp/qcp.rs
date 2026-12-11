@@ -310,16 +310,21 @@ fn solve_continuous_qcp(
     // Rows `a'x + s = b`: equalities (s = 0), then inequalities (s ≥ 0), then one block per cone.
     type Row = (Vec<(usize, f64)>, f64);
     let (mut zero, mut nonneg): (Vec<Row>, Vec<Row>) = (Vec::new(), Vec::new());
-    let mut range = |a: Vec<(usize, f64)>, l: f64, u: f64| {
+    // which model row each conic row comes from, and whether it is the row's lower side
+    let (mut zero_of, mut nonneg_of): (Vec<Option<usize>>, Vec<Option<(usize, bool)>>) = (Vec::new(), Vec::new());
+    let mut range = |a: Vec<(usize, f64)>, l: f64, u: f64, row: Option<usize>| {
         if l == u {
             zero.push((a, l));
+            zero_of.push(row);
             return;
         }
         if u.is_finite() {
             nonneg.push((a.clone(), u));
+            nonneg_of.push(row.map(|i| (i, false)));
         }
         if l.is_finite() {
             nonneg.push((a.into_iter().map(|(j, v)| (j, -v)).collect(), -l));
+            nonneg_of.push(row.map(|i| (i, true)));
         }
     };
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); prob.num_constrs()];
@@ -330,16 +335,18 @@ fn solve_continuous_qcp(
             }
         }
     }
-    for (r, a) in prob.rows.iter().zip(rows) {
-        range(a, r.lb, r.ub);
+    for (i, (r, a)) in prob.rows.iter().zip(rows).enumerate() {
+        range(a, r.lb, r.ub, Some(i));
     }
     for &idx in active_inds {
         let ind = &prob.indicators[idx];
-        range(ind.terms.clone(), ind.lb, ind.ub);
+        range(ind.terms.clone(), ind.lb, ind.ub, None);
     }
     for j in 0..n {
-        range(vec![(j, 1.0)], lb[j], ub[j]);
+        range(vec![(j, 1.0)], lb[j], ub[j], None);
     }
+    // for each cone block: how a multiplier of the cone turns into one of the constraint
+    let mut cone_scale: Vec<ConeScale> = Vec::new();
     let mut socs: Vec<Vec<Row>> = Vec::new();
     for qc in qconstrs {
         if let Some((t, beta)) = qc.soc_rhs {
@@ -347,6 +354,7 @@ fn solve_continuous_qcp(
             let mut block = vec![(vec![(t, -beta)], 0.0)];
             block.extend(qc.q.iter().map(|&(j, _, v)| (vec![(j, -(0.5 * v).sqrt())], 0.0)));
             socs.push(block);
+            cone_scale.push(ConeScale::Cone);
         } else {
             // With Q = F'F and a = F'c + a⊥ the constraint is ½‖Fx + c‖² + a⊥'x ≤ u₀ with
             // u₀ = ub + ½‖c‖². Without a⊥ it is a ball, ‖Fx + c‖ ≤ √(2u₀); with one, the
@@ -364,7 +372,9 @@ fn solve_continuous_qcp(
                 let mut block = vec![(Vec::new(), (2.0 * u0).sqrt())];
                 block.extend(rows);
                 socs.push(block);
+                cone_scale.push(ConeScale::Ball((2.0 * u0).sqrt()));
             } else {
+                cone_scale.push(ConeScale::Rotated(perp.clone(), u0 + 0.5));
                 let mut block = vec![(perp.clone(), u0 + 0.5)];
                 block.extend(rows);
                 block.push((perp, u0 - 0.5));
@@ -372,6 +382,7 @@ fn solve_continuous_qcp(
             }
         }
     }
+    let block_len: Vec<usize> = socs.iter().map(Vec::len).collect();
     let sgn = if prob.sense == Sense::Maximize { -1.0 } else { 1.0 };
     let mut data = ConicData {
         n,
@@ -410,7 +421,9 @@ fn solve_continuous_qcp(
             // the dual bound, in the units of the objective as minimized
             let z_min = ObjTransform::of(prob).user_to_min(prob.eval_objective(&x));
             let bound = z_min - (res.pobj - res.dobj).max(0.0);
-            Ok(Outcome::Optimal(build_qcp_solution(prob, x, bound, res.iterations, start)))
+            let mut sol = build_qcp_solution(prob, x, bound, res.iterations, start);
+            sol.certified = proven_bound(prob, qconstrs, &sol.x, &res.z, &zero_of, &nonneg_of, &cone_scale, &block_len, &lb, &ub);
+            Ok(Outcome::Optimal(sol))
         }
         ConicStatus::PrimalInfeasible => Ok(Outcome::Infeasible),
         ConicStatus::DualInfeasible => Ok(Outcome::Unbounded),
@@ -419,6 +432,79 @@ fn solve_continuous_qcp(
             Err(Error::Numerical(format!("conic interior-point method stalled after {} iterations", res.iterations)))
         }
     }
+}
+
+/// How the first multiplier of a cone block becomes the multiplier of its constraint.
+enum ConeScale {
+    /// `||alpha x|| <= beta x_t`, kept as it is.
+    Cone,
+    /// `0.5 ||Fx + c||^2 <= u0` as the ball `||Fx + c|| <= r`: divide by `r`.
+    Ball(f64),
+    /// With `w = u0 - p'x`, the rotated cone `||(Fx + c, w - 1/2)|| <= w + 1/2`:
+    /// divide by `w + 1/2` at the point.
+    Rotated(Vec<(usize, f64)>, f64),
+}
+
+/// A proven bound on the objective of the continuous model (see
+/// [`certify::safe_convex_dual_bound_min`](crate::lp::certify::safe_convex_dual_bound_min)), from
+/// the conic multipliers `z`; `None` when they give none.
+#[allow(clippy::too_many_arguments)]
+fn proven_bound(
+    prob: &Problem,
+    qconstrs: &[QuadConstr],
+    x: &[f64],
+    z: &[f64],
+    zero_of: &[Option<usize>],
+    nonneg_of: &[Option<(usize, bool)>],
+    cone_scale: &[ConeScale],
+    block_len: &[usize],
+    lb: &[f64],
+    ub: &[f64],
+) -> Option<f64> {
+    let sgn = if prob.sense == Sense::Maximize { -1.0 } else { 1.0 };
+    let mut duals = vec![0.0; prob.num_constrs()];
+    // stationarity of the conic program is P x + q + A'z = 0: a row a'x <= u adds +z a,
+    // a row -a'x <= -l adds -z a, an equality a'x = b adds z a
+    for (k, row) in zero_of.iter().enumerate() {
+        if let (Some(i), Some(&zk)) = (row, z.get(k)) {
+            duals[*i] -= zk;
+        }
+    }
+    let base = zero_of.len();
+    for (k, row) in nonneg_of.iter().enumerate() {
+        if let (Some((i, lower)), Some(&zk)) = (row, z.get(base + k)) {
+            duals[*i] += if *lower { zk } else { -zk };
+        }
+    }
+    for d in &mut duals {
+        *d *= sgn;
+    }
+    // the cone blocks follow the rows, one per constraint, in order
+    let mut at = base + nonneg_of.len();
+    let mut lambdas = vec![0.0; prob.qconstrs.len()];
+    let mut cone_dirs = vec![Vec::new(); prob.qconstrs.len()];
+    for (k, (qc, scale)) in qconstrs.iter().zip(cone_scale).enumerate() {
+        let len = block_len[k];
+        let mu = z.get(at).copied().unwrap_or(0.0).max(0.0);
+        if matches!(scale, ConeScale::Cone) && mu > 0.0 {
+            // the block is (beta t, -alpha x): its multiplier (mu, -mu u) gives u
+            if let Some(rest) = z.get(at + 1..at + len) {
+                cone_dirs[k] = rest.iter().map(|v| -v / mu).collect();
+            }
+        }
+        at += len;
+        let lam = match scale {
+            ConeScale::Cone => mu,
+            ConeScale::Ball(r) => mu / r,
+            ConeScale::Rotated(p, u0h) => mu / (u0h - p.iter().map(|&(j, a)| a * x[j]).sum::<f64>()),
+        };
+        // the original constraint, which a cone may only approximate: a multiplier of 0
+        // for one that is not convex as written
+        let same_form = prob.qconstrs[k].soc_rhs.is_some() == qc.soc_rhs.is_some();
+        lambdas[k] = if same_form && lam.is_finite() && lam > 0.0 { lam } else { 0.0 };
+    }
+    let b = crate::lp::certify::safe_convex_dual_bound_min(prob, x, &duals, &lambdas, &cone_dirs, lb, ub);
+    b.is_finite().then_some(sgn * b)
 }
 
 fn build_qcp_solution(prob: &Problem, x: Vec<f64>, z_lb_min: f64, iterations: u64, start: Instant) -> Solution {
@@ -435,7 +521,8 @@ fn build_qcp_solution(prob: &Problem, x: Vec<f64>, z_lb_min: f64, iterations: u6
         duals: None,
         reduced_costs: None,
         basis: None,
-        certified: cert_user,
+        // a proven bound replaces this where one exists; the interior-point gap is not one
+        certified: None,
         stats: Stats { iterations, nodes: 0, solve_time: start.elapsed(), best_bound },
         pool,
     }
@@ -617,7 +704,7 @@ fn solve_discrete_bnb(
         };
         total_iters += sol.stats().iterations;
         let z_raw = tf.user_to_min(sol.objective());
-        let z_node = sol.certified_bound().map_or(z_raw, |cb| tf.user_to_min(cb).min(z_raw)).max(node.bound);
+        let z_node = tf.user_to_min(sol.stats.best_bound).min(z_raw).max(node.bound);
         if z_node >= ObjTransform::prune_cutoff_min(pool_prune_min(best_inc_min, &sol_pool), opts.mip_gap, 1e-9) {
             pruned_bound = pruned_bound.min(z_node);
             continue;
@@ -1118,7 +1205,9 @@ mod tests {
         assert!((sol[x] - 1.0).abs() < 1e-3);
         assert!((sol[y] - 2.0).abs() < 1e-3);
         assert!(m.violations(&sol, false).max_primal() < 1e-6);
-        assert!(sol.certified_bound().unwrap() <= sol.objective() + 1e-7);
+        // proven, and tight: the bound is the optimum up to the solver's accuracy
+        let cb = sol.certified_bound().expect("a proven bound");
+        assert!(cb <= -5.0 && cb > -5.0 - 1e-6, "bound {cb}");
 
         // 2) Second-order cone (SOCP): min t - 3*x - 4*y  s.t.  ||(x, y)||_2 <= t, t <= 2.
         //    For fixed t, min is t - 5*t = -4*t, minimized at t = 2 => (x, y) = (1.2, 1.6), z* = -8.
@@ -1130,6 +1219,8 @@ mod tests {
         let s_sol = s.solve(&Options::default()).unwrap().into_optimal().unwrap();
         assert!((s_sol.objective() - (-8.0)).abs() < 1e-5, "got {}", s_sol.objective());
         assert!(s.violations(&s_sol, false).max_primal() < 1e-6);
+        let cb = s_sol.certified_bound().expect("a proven bound");
+        assert!(cb <= -8.0 && cb > -8.0 - 1e-6, "bound {cb}");
     }
 
     #[test]
@@ -1193,5 +1284,72 @@ mod tests {
         inf_qcp.add_constr(a + b, 2.0..);
         inf_qcp.add_quad_constr(&[(a, a, 1.0), (b, b, 1.0)], 0.0, 1.0);
         assert!(matches!(inf_qcp.solve(&Options::default()).unwrap(), Outcome::Infeasible));
+    }
+
+    /// On random convex QCP and SOCP models the proven bound never exceeds the
+    /// objective found (the optimum up to the solver's accuracy), and it exists for
+    /// most of them.
+    #[test]
+    fn proven_qcp_bounds_hold_on_random_models() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut solved, mut proven, mut worst_gap) = (0, 0, 0.0f64);
+        for case in 0..200 {
+            let mut m = Model::new(if rand() < 0.5 { Sense::Minimize } else { Sense::Maximize });
+            let s = if m.sense() == Sense::Minimize { 1.0 } else { -1.0 };
+            let n = 2 + (rand() * 5.0) as usize;
+            let vars: Vec<_> = (0..n)
+                .map(|_| {
+                    let b =
+                        if rand() < 0.3 { (f64::NEG_INFINITY, f64::INFINITY) } else { (-1.0 - 3.0 * rand(), 1.0 + 3.0 * rand()) };
+                    m.add_var(b, (rand() * 4.0 - 2.0).round())
+                })
+                .collect();
+            if rand() < 0.5 {
+                for &v in &vars {
+                    m.add_quad_term(v, v, s * (rand() * 2.0).round());
+                }
+            }
+            // a ball keeps every model bounded
+            let ball: Vec<_> = vars.iter().map(|&v| (v, v, 1.0 + rand())).collect();
+            m.add_quad_constr(&ball, crate::LinExpr::new(), 10.0 + 10.0 * rand());
+            if rand() < 0.5 {
+                let mut lin = crate::LinExpr::new();
+                lin.add_term(vars[0], rand() * 2.0 - 1.0);
+                let q = [(vars[1], vars[1], 1.0), (vars[0], vars[1], 0.5 * rand()), (vars[0], vars[0], 1.0)];
+                m.add_quad_constr(&q, lin, 2.0 + 3.0 * rand());
+            }
+            if rand() < 0.5 && n >= 3 {
+                let t = m.add_var(..=3.0 + rand(), (rand() * 2.0 - 1.0).round());
+                m.add_soc_constr(&[(vars[0], 1.0), (vars[2], 0.5 + rand())], t);
+            }
+            if rand() < 0.5 {
+                let mut e = crate::LinExpr::new();
+                for &v in &vars {
+                    e.add_term(v, (rand() * 4.0 - 2.0).round());
+                }
+                m.add_constr(e, ..=1.0 + rand());
+            }
+            let Ok(Outcome::Optimal(sol)) = m.solve(&Options::default()) else { continue };
+            solved += 1;
+            if let Some(cb) = sol.certified_bound() {
+                proven += 1;
+                // minimization sense: the bound is below the optimum
+                let gap = s * (sol.objective() - cb);
+                assert!(
+                    gap >= -1e-7 * (1.0 + sol.objective().abs()),
+                    "case {case}: bound {cb} beyond objective {}",
+                    sol.objective()
+                );
+                worst_gap = worst_gap.max(gap / (1.0 + sol.objective().abs()));
+            }
+        }
+        eprintln!("solved {solved}, proven bound for {proven}, worst relative gap {worst_gap:.1e}");
+        assert!(solved >= 150 && proven * 10 >= solved * 9, "solved {solved}, proven {proven}");
     }
 }
