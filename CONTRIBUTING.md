@@ -13,3 +13,4 @@ and `cargo clippy -- -D warnings` before each push. CI
 (licenses, bans, sources), the MSRV build (Rust 1.88) and every Netlib LP
 against its published optimum on every push and pull request; advisories are
 checked weekly, and the larger benchmark sets run on manual dispatch.
+
