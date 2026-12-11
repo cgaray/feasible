@@ -7,7 +7,7 @@
 //!
 //! `K` is a product of zero cones (equalities), nonnegative orthants and second-order cones.
 //! The method is the homogeneous self-dual embedding with a quadratic objective (Goulart and
-//! Chen 2024, the method of Clarabel), Nesterov–Todd scaling and Mehrotra's
+//! Chen 2024), Nesterov–Todd scaling and Mehrotra's
 //! predictor–corrector. Infeasibility and unboundedness come out as certificates.
 //!
 //! The scaling of a second-order cone of dimension `p` is a dense `p × p` block. The KKT
@@ -263,8 +263,9 @@ impl Kkt {
         }
     }
 
-    /// Solve with iterative refinement against the unregularized matrix.
-    fn solve(&mut self, rhs: &[f64], sol: &mut [f64]) {
+    /// Solve with iterative refinement against the unregularized matrix; returns the
+    /// final residual relative to the right-hand side (∞ if the solve broke down).
+    fn solve(&mut self, rhs: &[f64], sol: &mut [f64]) -> f64 {
         self.ldl.solve(rhs, sol);
         let norm = inf_norm(rhs).max(1e-300);
         let mut err = f64::INFINITY;
@@ -288,6 +289,7 @@ impl Kkt {
             self.res = res;
             self.dsol = d;
         }
+        if sol.iter().all(|v| v.is_finite()) { err.min(inf_norm(&self.res)) / norm } else { f64::INFINITY }
     }
 }
 
@@ -433,7 +435,7 @@ pub(crate) fn solve(data: &ConicData, limits: &Limits<'_>, verbose: bool) -> Con
     }
 
     // Load the scaling-dependent values and factor.
-    let factor = |kkt: &mut Kkt, sc: &[Scaling]| {
+    let factor = |kkt: &mut Kkt, sc: &[Scaling], reg: f64| {
         for k in diag0..kkt.vals.len() {
             kkt.vals[k] = 0.0;
         }
@@ -466,7 +468,7 @@ pub(crate) fn solve(data: &ConicData, limits: &Limits<'_>, verbose: bool) -> Con
             kkt.ldl.add_at(kkt.slots[k], kkt.vals[k]);
         }
         for k in 0..dim {
-            kkt.ldl.add_diag(k, sign[k] * STATIC_REG);
+            kkt.ldl.add_diag(k, sign[k] * reg);
         }
         kkt.ldl.factorize(1e-13, 1e-8);
     };
@@ -515,8 +517,12 @@ pub(crate) fn solve(data: &ConicData, limits: &Limits<'_>, verbose: bool) -> Con
                     out.push(Scaling::Nonneg(sk.iter().zip(zk).map(|(s, z)| (s / z).sqrt()).collect()));
                 }
                 Cone::Soc(_) => {
-                    let ss = (sk[0] * sk[0] - dot(&sk[1..], &sk[1..])).max(1e-300).sqrt();
-                    let zs = (zk[0] * zk[0] - dot(&zk[1..], &zk[1..])).max(1e-300).sqrt();
+                    // √(u₀² − ‖u₁‖²) as √((u₀ − ‖u₁‖)(u₀ + ‖u₁‖)), which does not cancel near the boundary
+                    let jnorm = |u: &[f64]| {
+                        let r = dot(&u[1..], &u[1..]).sqrt();
+                        ((u[0] - r).max(0.0) * (u[0] + r)).max(f64::MIN_POSITIVE).sqrt()
+                    };
+                    let (ss, zs) = (jnorm(sk), jnorm(zk));
                     let gamma = ((1.0 + dot(sk, zk) / (ss * zs)) / 2.0).sqrt();
                     let mut w = vec![0.0; d];
                     w[0] = (sk[0] / ss + zk[0] / zs) / (2.0 * gamma);
@@ -658,7 +664,7 @@ pub(crate) fn solve(data: &ConicData, limits: &Limits<'_>, verbose: bool) -> Con
             }
         })
         .collect();
-    factor(&mut kkt, &identity);
+    factor(&mut kkt, &identity, STATIC_REG);
     let mut rhs = vec![0.0; dim];
     let mut sol = vec![0.0; dim];
     rhs[n..n + m].copy_from_slice(&b);
@@ -783,15 +789,31 @@ pub(crate) fn solve(data: &ConicData, limits: &Limits<'_>, verbose: bool) -> Con
         let mu = (dot(&s, &z) + tau * kappa) / (degree as f64 + 1.0);
 
         let sc = scalings(&s, &z, &mut lam);
-        factor(&mut kkt, &sc);
-
         // constant direction: K [x1; z1] = [−q; b]
         rhs.fill(0.0);
         for j in 0..n {
             rhs[j] = -q[j];
         }
         rhs[n..n + m].copy_from_slice(&b);
-        kkt.solve(&rhs, &mut sol);
+        // With P = 0 only the static regularization holds the x block, and rows close to
+        // dependent then cancel at 1/reg: when the factor is that far off, refactor with
+        // more and leave the accuracy to refinement against the true matrix.
+        // Keep the regularization whose solve came out best.
+        let mut best = (f64::INFINITY, STATIC_REG);
+        for reg in [STATIC_REG, 1e-6, 1e-4] {
+            factor(&mut kkt, &sc, reg);
+            let err = kkt.solve(&rhs, &mut sol);
+            if err < best.0 {
+                best = (err, reg);
+            }
+            if err <= 1e-6 {
+                break;
+            }
+        }
+        if best.0 > 1e-6 && best.1 != 1e-4 {
+            factor(&mut kkt, &sc, best.1);
+            kkt.solve(&rhs, &mut sol);
+        }
         x1.copy_from_slice(&sol[..n]);
         z1.copy_from_slice(&sol[n..n + m]);
         // g = q + 2Px/τ

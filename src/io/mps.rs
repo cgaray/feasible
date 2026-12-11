@@ -452,9 +452,8 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                         c.lb_set = true;
                         c.ub_set = true;
                     }
-                    // The lower bound alone, as HiGHS and GLPK read it and as CPLEX and
-                    // Gurobi document it; the first MPS readers also set the upper bound
-                    // to zero.
+                    // The lower bound alone, as the format is now read and documented; the
+                    // first MPS readers also set the upper bound to zero.
                     "MI" => {
                         c.lb = f64::NEG_INFINITY;
                         c.lb_set = true;
