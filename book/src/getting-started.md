@@ -6,13 +6,13 @@ As a library, add it to `Cargo.toml`:
 
 ```toml
 [dependencies]
-feasible = "0.1"
+feasible = "0.5"
 ```
 
-The default build has no dependencies. Exact rational solving is behind a feature:
+The default build pulls in a few crates: `faer` for dense linear algebra, `flate2` for gzipped model files, `serde_json`, and `ctrlc` outside WebAssembly. Exact rational solving, which adds the `num` crates, is behind a feature:
 
 ```toml
-feasible = { version = "0.1", features = ["exact"] }
+feasible = { version = "0.5", features = ["exact"] }
 ```
 
 The command-line tool installs with Cargo, or download a prebuilt Linux archive from the GitHub releases (each comes with a `SHA256SUMS` file):

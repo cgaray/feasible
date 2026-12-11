@@ -21,14 +21,12 @@ where \\(Q \succeq 0\\) is an optional positive semidefinite quadratic objective
 <div class="cards">
 <a href="getting-started.html"><strong>Getting started</strong><span>Install, build a first model, read the answer.</span></a>
 <a href="guide/solving.html"><strong>Solving and options</strong><span>Methods, limits, threads, warm starts.</span></a>
-<a href="how-it-works/simplex.html"><strong>How it works</strong><span>The simplex method and branch-and-bound, step by step.</span></a>
-<a href="performance.html"><strong>Performance</strong><span>Netlib LP and MIPLIB 2017 benchmark results.</span></a>
 </div>
 
 ## What is inside
 
 - **Linear programs:** a dual simplex with steepest-edge pricing, bound flipping and parallel pivot selection, an interior-point (barrier) method, and a first-order method (PDLP), with presolve and crossover. On multi-core machines the simplex and barrier race, and the first to finish wins.
-- **Mixed-integer & conic programs:** parallel branch-and-bound with strong and reliability branching, convex QP/QCP/SOCP relaxations and outer approximation, indicator and SOS1/SOS2 constraints, cutting planes at the root and in the tree, conflict analysis, symmetry handling, solution pools, restarts, and primal heuristics.
+- **Mixed-integer & conic programs:** parallel branch-and-bound with strong and reliability branching, outer approximation for convex MIQP, an interior-point method for quadratic and second-order cone constraints, indicator and SOS1/SOS2 constraints, cutting planes at the root and in the tree, conflict analysis, symmetry handling, solution pools, restarts, and primal heuristics.
 - **Trustworthy answers:** every LP solution carries duals, a basis, sensitivity intervals, and a rigorously rounded dual bound; an optional exact mode returns the exact rational LP or MIP optimum with checkable VIPR certificates (`feasible verify`).
 
 `feasible` is a clean-room implementation: it is built from the published literature and contains no code from other solvers.

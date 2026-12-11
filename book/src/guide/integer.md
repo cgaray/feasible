@@ -34,5 +34,3 @@ If you know a feasible solution, pass it as `Options::mip_start` (one value per 
 - **Use threads.** `Options::threads` (default: all cores) runs the tree search in parallel; it is usually the largest single speedup on hard models.
 - **Accept a gap.** `mip_gap = 1e-4` (0.01%) often finishes much sooner than the default `1e-6` on large models.
 - **Give it a start.** A `mip_start` from a heuristic of your own lets the search prune from the first node.
-
-What branch-and-bound does, step by step: [Branch-and-bound and cutting planes](../how-it-works/branch-and-bound.md).
