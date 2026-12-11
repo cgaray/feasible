@@ -3,7 +3,7 @@
 Floating-point arithmetic rounds. For almost all models that does not matter, but some LPs and MIPs are so ill-conditioned that an ordinary solver reports a wrong optimum, or calls a feasible model infeasible. With the `exact` feature, `Model::solve_exact` returns the **exact rational** LP or MIP optimum, proven.
 
 ```toml
-feasible = { version = "0.4", features = ["exact"] }
+feasible = { version = "0.5", features = ["exact"] }
 ```
 
 ```rust,noplayground

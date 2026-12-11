@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "feasible"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ctrlc",
  "faer",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "feasible-wasm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "feasible",
  "serde_json",
