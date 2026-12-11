@@ -34,7 +34,7 @@ async function init() {
 
   wasm = instance.exports;
   const ver = callExport('dispatch', encoder.encode(JSON.stringify({ action: 'version' })));
-  self.postMessage({ type: 'ready', version: ver.version || '0.5.2' });
+  self.postMessage({ type: 'ready', version: ver.version || '0.5.3' });
 }
 
 function callExport(fnName, inputBytes) {
