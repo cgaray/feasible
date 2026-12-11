@@ -43,9 +43,9 @@ impl Model {
             eprintln!("debug solution loaded ({} columns)", x.len());
             let mut o = opts.clone();
             o.internal.debug_x = Some(x);
-            return solve_problem(&self.prob, &o);
+            return checked(&self.prob, opts, solve_problem(&self.prob, &o)?);
         }
-        solve_problem(&self.prob, opts)
+        checked(&self.prob, opts, solve_problem(&self.prob, opts)?)
     }
 
     /// Compute objective-coefficient and constraint-RHS stability intervals for
@@ -65,6 +65,66 @@ impl Options {
             }
             other => other,
         }
+    }
+}
+
+/// How far `sol` is from holding, as a multiple of what is allowed: below 1 it holds.
+/// Measured on the model as given, after every scaling and presolve step is undone:
+/// bounds and rows (linear, quadratic, cone, indicator, SOS) relative to their size,
+/// integrality, and the reported objective against the one the point gives.
+pub(crate) fn answer_score(prob: &Problem, sol: &Solution, opts: &Options) -> f64 {
+    let v = crate::Violations::of(prob, sol, opts.relax_integrality);
+    let feas = CHECK_FEAS * opts.primal_tol.max(1e-12);
+    let mut score = (v.bound_rel / feas).max(v.constr_rel / feas);
+    if let Some(iv) = v.integrality {
+        score = score.max(iv / (CHECK_INT * opts.int_tol.max(1e-12)));
+    }
+    let obj = prob.eval_objective(sol.values());
+    let obj_err = (obj - sol.objective).abs() / (1.0 + obj.abs());
+    if !(obj_err <= CHECK_OBJ) {
+        score = score.max(obj_err / CHECK_OBJ).max(if obj_err.is_nan() { f64::INFINITY } else { 0.0 });
+    }
+    if score.is_nan() { f64::INFINITY } else { score }
+}
+
+/// Allowed relative violation of a bound or row, as a multiple of `primal_tol`.
+const CHECK_FEAS: f64 = 1e3;
+/// Allowed distance to an integer, as a multiple of `int_tol`.
+const CHECK_INT: f64 = 1e2;
+/// Allowed relative difference between the reported objective and the point's.
+const CHECK_OBJ: f64 = 1e-6;
+
+/// The last check before an answer leaves the library: an optimal point must hold
+/// in the model's own units, or the solve fails with [`Error::Numerical`]; a best
+/// point returned at a limit that does not hold is dropped.
+pub(crate) fn checked(prob: &Problem, opts: &Options, out: Outcome) -> Result<Outcome, Error> {
+    let log = std::env::var_os("FEASIBLE_CHECK_LOG").is_some();
+    match out {
+        Outcome::Optimal(sol) => {
+            let score = answer_score(prob, &sol, opts);
+            if log {
+                eprintln!("check optimal {score:.3e}");
+            }
+            if score <= 1.0 {
+                Ok(Outcome::Optimal(sol))
+            } else {
+                let v = crate::Violations::of(prob, &sol, opts.relax_integrality);
+                Err(Error::Numerical(format!(
+                    "the solution found does not hold in the model's units (bound {:.1e}, row {:.1e}, integrality {:.1e})",
+                    v.bound,
+                    v.constr,
+                    v.integrality.unwrap_or(0.0)
+                )))
+            }
+        }
+        Outcome::Stopped { limit, best: Some(sol) } => {
+            let score = answer_score(prob, &sol, opts);
+            if log {
+                eprintln!("check stopped {score:.3e}");
+            }
+            Ok(Outcome::Stopped { limit, best: (score <= 1.0).then_some(sol) })
+        }
+        other => Ok(other),
     }
 }
 
@@ -932,6 +992,47 @@ fn is_network_tu(model: &Problem) -> bool {
 mod tests {
     use super::*;
     use crate::{LinExpr, Sense};
+
+    /// The last check lets a point that holds through, fails an optimal one that
+    /// does not, and drops a best point at a limit that does not.
+    #[test]
+    fn answers_that_do_not_hold_are_refused() {
+        let mut m = Model::new(Sense::Minimize);
+        let x = m.add_var(0.0..=10.0, 1.0);
+        let y = m.add_var(0.0..=10.0, 1.0);
+        let mut e = LinExpr::new();
+        e.add_term(x, 1.0);
+        e.add_term(y, 1.0);
+        m.add_constr(e, 4.0..);
+        let opts = Options::default();
+        let point = |v: [f64; 2], objective: f64| Solution {
+            objective,
+            x: v.to_vec(),
+            activities: vec![v[0] + v[1]],
+            duals: None,
+            reduced_costs: None,
+            basis: None,
+            stats: Stats::default(),
+            certified: None,
+            pool: Vec::new(),
+        };
+        let good = point([1.0, 3.0], 4.0);
+        assert!(matches!(checked(&m.prob, &opts, Outcome::Optimal(good)), Ok(Outcome::Optimal(_))));
+        // the row x + y >= 4 is violated by 1
+        let short = point([1.0, 2.0], 3.0);
+        assert!(matches!(checked(&m.prob, &opts, Outcome::Optimal(short.clone())), Err(Error::Numerical(_))));
+        let stopped = checked(&m.prob, &opts, Outcome::Stopped { limit: Limit::Time, best: Some(short) });
+        assert!(matches!(stopped, Ok(Outcome::Stopped { best: None, .. })));
+        // a bound is violated
+        let outside = point([-1.0, 5.0], 4.0);
+        assert!(checked(&m.prob, &opts, Outcome::Optimal(outside)).is_err());
+        // the point holds but the objective reported is not its own
+        let wrong_obj = point([1.0, 3.0], 3.5);
+        assert!(checked(&m.prob, &opts, Outcome::Optimal(wrong_obj)).is_err());
+        // within the tolerance it still holds
+        let close = point([1.0, 3.0 - 1e-9], 4.0 - 1e-9);
+        assert!(checked(&m.prob, &opts, Outcome::Optimal(close)).is_ok());
+    }
 
     #[test]
     fn tu_assignment_solves_in_zero_nodes() {
