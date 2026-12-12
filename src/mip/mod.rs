@@ -1071,7 +1071,11 @@ fn branch_and_bound(
     let params = &node_params;
     // Separation at tree nodes (globally valid families, global bounds).
     let cut_cfg = NodeCutCfg::from_env();
-    let node_cuts = opts.cuts && opts.internal.heuristic_depth == 0 && (cut_cfg.depth > 0 || cut_cfg.freq > 0);
+    let node_cuts = opts.cuts
+        && opts.internal.heuristic_depth == 0
+        && (cut_cfg.depth > 0 || cut_cfg.freq > 0)
+        && !params.interrupted()
+        && params.deadline.is_none_or(|dl| Instant::now() < dl);
     let sep = node_cuts.then(|| {
         sep.unwrap_or_else(|| {
             let lbm: Vec<f64> = (0..n).map(|j| glb_root[j] * data.col_scale[j]).collect();
@@ -1545,7 +1549,7 @@ fn polish(c: &Ctx, x: Vec<f64>) -> Vec<f64> {
         })
     };
     let fallback = |rounded: Vec<f64>| if holds(&rounded) { rounded } else { x.clone() };
-    if c.opts.internal.heuristic_depth > 0 || !c.opts.internal.master.allows_linear_dual_reductions() {
+    if c.opts.internal.heuristic_depth > 0 || !c.opts.internal.master.allows_linear_dual_reductions() || c.params.interrupted() {
         return fallback(rounded);
     }
     let mut fixed = orig.clone();
@@ -1554,7 +1558,9 @@ fn polish(c: &Ctx, x: Vec<f64>) -> Vec<f64> {
             fixed.set_bounds(v, rounded[v.index()]);
         }
     }
-    let opts = c.opts.for_fixed_int_polish();
+    let Some(opts) = c.opts.for_fixed_int_polish(c.params.deadline) else {
+        return fallback(rounded);
+    };
     match (c.solve_sub)(&fixed, &opts) {
         Ok(Outcome::Optimal(sol)) => sol.values().to_vec(),
         _ => fallback(rounded),

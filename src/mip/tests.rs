@@ -258,3 +258,14 @@ fn obj_step_detects_gcd_and_implied_granular_singletons() {
     let is_int3 = vec![false, true];
     assert_eq!(super::compute_obj_step(&m3.prob, &is_int3), 0.0);
 }
+
+#[test]
+fn polishing_cannot_restart_the_solve_clock() {
+    let opts = crate::Options::default().time_limit(std::time::Duration::from_secs(60));
+    let now = crate::time::Instant::now();
+    assert!(opts.for_fixed_int_polish(Some(now)).is_none());
+    let left = std::time::Duration::from_secs(5);
+    let polish = opts.for_fixed_int_polish(Some(now + left)).unwrap();
+    assert!(polish.time_limit.unwrap() <= left);
+    assert!(crate::Options::default().for_fixed_int_polish(None).unwrap().time_limit.is_none());
+}

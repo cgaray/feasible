@@ -402,6 +402,53 @@ fn uf_find(p: &mut [usize], mut a: usize) -> usize {
     a
 }
 
+/// Each flow column can have at most one head and one tail. Drop the
+/// largest conflicting row first, breaking ties by column, sign and row.
+/// Removing a row can only resolve conflicts, so one ordered pass suffices.
+fn prune_conflicts(rows: &[Vec<(usize, f64)>], keep: &mut [bool], n: usize) {
+    let slot = |j: usize, a: f64| 2 * j + usize::from(a < 0.0);
+    let mut count = vec![0usize; 2 * n];
+    for (i, row) in rows.iter().enumerate() {
+        if keep[i] {
+            for &(j, a) in row {
+                count[slot(j, a)] += 1;
+            }
+        }
+    }
+    let mut conflicts = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if keep[i] {
+            for &(j, a) in row {
+                let k = slot(j, a);
+                if count[k] > 1 {
+                    conflicts.push((k, i));
+                }
+            }
+        }
+    }
+    conflicts.sort_unstable_by_key(|&(k, i)| (std::cmp::Reverse(rows[i].len()), k, i));
+    for (k, i) in conflicts {
+        if keep[i] && count[k] > 1 {
+            keep[i] = false;
+            for &(j, a) in &rows[i] {
+                count[slot(j, a)] -= 1;
+            }
+        }
+    }
+}
+
+#[test]
+fn removing_one_flow_row_can_resolve_several_conflicts() {
+    // Removing the longer row 1 resolves conflicts in columns 0 and 2.
+    // The negative entry is a tail and does not compete with the heads.
+    let rows =
+        vec![vec![(0, 1.0), (1, 1.0)], vec![(0, 1.0), (2, 1.0), (3, 1.0)], vec![(0, -1.0), (2, 1.0)], vec![(1, 1.0), (3, -1.0)]];
+    let mut keep = [true; 4];
+    prune_conflicts(&rows, &mut keep, 4);
+    // Rows 0 and 3 still share a head. Ties drop the first row.
+    assert_eq!(keep, [false, false, true, true]);
+}
+
 impl MultiNetwork {
     pub fn from_model(model: &crate::problem::Problem, lb: &[f64]) -> Option<MultiNetwork> {
         let m = model.rows.len();
@@ -418,54 +465,21 @@ impl MultiNetwork {
                     && r.iter().all(|&(j, a)| flow_col(j) && a.abs() == 1.0)
             })
             .collect();
-        // remove conflicting rows (a column with two +1 or two -1 entries),
-        // largest first: aggregate rows like sum_k x_ka - t_a = 0
-        let mut pos: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut neg: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (i, r) in rows.iter().enumerate() {
-            if cand[i] {
-                for &(j, a) in r {
-                    if a > 0.0 { pos[j].push(i) } else { neg[j].push(i) }
-                }
-            }
-        }
-        loop {
-            let mut worst: Option<usize> = None;
-            for j in 0..n {
-                for list in [&pos[j], &neg[j]] {
-                    let live: Vec<usize> = list.iter().copied().filter(|&i| cand[i]).collect();
-                    if live.len() > 1 {
-                        for i in live {
-                            if worst.is_none_or(|w| rows[i].len() > rows[w].len()) {
-                                worst = Some(i);
-                            }
-                        }
-                    }
-                }
-            }
-            match worst {
-                Some(i) => cand[i] = false,
-                None => break,
-            }
-        }
-        let mut idx = vec![usize::MAX; m];
-        let mut crow: Vec<usize> = Vec::new();
-        for i in 0..m {
-            if cand[i] {
-                idx[i] = crow.len();
-                crow.push(i);
-            }
-        }
+        prune_conflicts(&rows, &mut cand, n);
+        let crow: Vec<_> = (0..m).filter(|&i| cand[i]).collect();
         let nr = crow.len();
         if nr < 2 {
             return None;
         }
-        let end = |list: &[usize]| list.iter().copied().find(|&i| cand[i]).map_or(OUTSIDE, |i| idx[i]);
-        let mut col_ends: Vec<Option<(usize, usize)>> = vec![None; n];
-        for j in 0..n {
-            let (t, h) = (end(&neg[j]), end(&pos[j]));
-            if t != OUTSIDE || h != OUTSIDE {
-                col_ends[j] = Some((t, h));
+        let mut col_ends = vec![None; n];
+        for (node, &i) in crow.iter().enumerate() {
+            for &(j, a) in &rows[i] {
+                let (tail, head) = col_ends[j].get_or_insert((OUTSIDE, OUTSIDE));
+                if a > 0.0 {
+                    *head = node;
+                } else {
+                    *tail = node;
+                }
             }
         }
         // capacity rows ("<=" form only)

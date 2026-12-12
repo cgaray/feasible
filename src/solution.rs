@@ -370,8 +370,14 @@ impl Options {
     }
 
     /// Derive options for re-solving continuous columns with integers fixed.
-    pub(crate) fn for_fixed_int_polish(&self) -> Self {
-        Options {
+    /// A polish shares the search deadline, even after the last node.
+    pub(crate) fn for_fixed_int_polish(&self, deadline: Option<crate::time::Instant>) -> Option<Self> {
+        let time_limit = deadline.map(|d| d.saturating_duration_since(crate::time::Instant::now()));
+        if time_limit == Some(Duration::ZERO) {
+            return None;
+        }
+        Some(Options {
+            time_limit,
             relax_integrality: true,
             mip_start: None,
             warm_start: None,
@@ -381,7 +387,7 @@ impl Options {
             progress: None,
             internal: Internal { lp_threads: None, ..self.internal.clone() },
             ..self.clone()
-        }
+        })
     }
 
     /// Derive options for one LP racer inside `solve_concurrent`.

@@ -1105,7 +1105,7 @@ impl<'a> Worker<'a> {
             fixed.cols[j].lb = v;
             fixed.cols[j].ub = v;
         }
-        let opts = self.opts.for_fixed_int_polish();
+        let opts = self.opts.for_fixed_int_polish(self.params.deadline)?;
         let Ok(Outcome::Optimal(sol)) = (self.solve_sub)(&fixed, &opts) else {
             return None;
         };
