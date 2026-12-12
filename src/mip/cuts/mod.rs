@@ -129,6 +129,7 @@ pub(super) fn bound_distance(j: usize, x: &[f64], lb: &[f64], ub: &[f64], vlb: &
 /// Structures built once at the root and reused by every separation round.
 pub(crate) struct SepData {
     pub cliques: CliqueTable,
+    pub(super) deadline: Option<crate::time::Instant>,
     /// Deduplicated binary literal conflicts `(p, q)` discovered by probing,
     /// where `2j` is `x_j = 1` and `2j + 1` is `x_j = 0`.
     pub probing_conflicts: Vec<(usize, usize)>,
@@ -166,7 +167,17 @@ impl SepData {
         probing_conflicts.sort_unstable();
         probing_conflicts.dedup();
         let cliques = CliqueTable::with_conflicts(model, lb, ub, conflicts);
-        SepData { cliques, probing_conflicts, base_rows, base_col_rows, implications, flow, multi, round: 0 }
+        SepData {
+            deadline: solve_deadline,
+            cliques,
+            probing_conflicts,
+            base_rows,
+            base_col_rows,
+            implications,
+            flow,
+            multi,
+            round: 0,
+        }
     }
 }
 
@@ -326,7 +337,7 @@ pub(crate) fn separate_global(
     let cap = 100;
     let prof = std::env::var_os("FEASIBLE_SEP_PROF").is_some();
     let mut run = |name: &str, f: &mut dyn FnMut() -> Vec<Cut>| {
-        if family_enabled(name) {
+        if family_enabled(name) && sep.deadline.is_none_or(|d| crate::time::Instant::now() < d) {
             let t = crate::time::Instant::now();
             let c = f();
             if prof {
@@ -349,7 +360,7 @@ pub(crate) fn separate_global(
     run("cover", &mut || knapsack_cover_cuts_rows(work, orig_rows, x, lbm, ubm, cap));
     run("mixedcover", &mut || mixed_cover_cuts_rows(work, orig_rows, x, lbm, ubm, cap));
     run("flowcover", &mut || flow_cover_cuts_rows(work, orig_rows, &sep.implications, x, lbm, ubm, cap.min(20)));
-    run("clique", &mut || sep.cliques.clique_cuts(x, cap));
+    run("clique", &mut || sep.cliques.clique_cuts(x, cap, sep.deadline));
     run("oddhole", &mut || sep.cliques.odd_hole_cuts(x, cap));
     run("implbd", &mut || implied_bound_cuts(&sep.implications, x, lbm, ubm, cap));
     if let Some(net) = &sep.flow {

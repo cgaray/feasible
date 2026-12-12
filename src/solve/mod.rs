@@ -204,8 +204,9 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
     if !is_lp && let Some(start) = opts.mip_start.as_ref() {
         return solve_from_start(prob, start, opts);
     }
+    // Presolve consumes the same budget even when it makes no reductions.
+    let start = Instant::now();
     if opts.presolve && (!valid_warm || opts.presolve_warm_start) && (is_lp || opts.pool_limit <= 1) {
-        let start = Instant::now();
         let remaining = || opts.time_limit.map(|t| t.saturating_sub(start.elapsed()));
         if is_lp {
             let pre = presolve::presolve(prob, opts.time_limit.and_then(|t| start.checked_add(t)));
@@ -445,9 +446,9 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
         // dual simplex vs barrier + crossover on the (already presolved) model
         let mut c_opts = opts.clone();
         c_opts.presolve = false;
+        c_opts.time_limit = opts.time_limit.map(|t| t.saturating_sub(start.elapsed()));
         return solve_concurrent(prob, &c_opts, threads.min(2));
     }
-    let start = Instant::now();
     let data = LpData::from_model_scaled(prob);
     let params = lp_params(opts, start);
     if prob.has_integers() && !opts.relax_integrality {

@@ -1244,21 +1244,18 @@ impl<'a, F: Factor> Engine<'a, F> {
         }
     }
 
+    pub(crate) fn timed_out(&self) -> bool {
+        self.params.deadline.is_some_and(|d| Instant::now() >= d) || self.params.interrupted()
+    }
+
     fn check_limits(&self) -> Result<(), Stop> {
         if self.iterations >= self.iter_cap {
             return Err(Stop::IterationLimit);
         }
         let c = self.limit_checks.get().wrapping_add(1);
         self.limit_checks.set(c);
-        if c.is_multiple_of(32) {
-            if let Some(dl) = self.params.deadline
-                && Instant::now() >= dl
-            {
-                return Err(Stop::TimeLimit);
-            }
-            if self.params.interrupted() {
-                return Err(Stop::TimeLimit);
-            }
+        if c.is_multiple_of(32) && self.timed_out() {
+            return Err(Stop::TimeLimit);
         }
         Ok(())
     }

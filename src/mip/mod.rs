@@ -753,7 +753,7 @@ fn root_cuts(
     let mut weak_run = 0usize;
     let mut x_stab: Option<Vec<f64>> = None;
     let t_root_cuts = Instant::now();
-    let mut root_cut_budget = f64::INFINITY;
+    let mut cut_deadline = params.deadline;
     let internal_cutoff = opts.objective_cutoff.map(|c| base_data.sign * (c - model.obj_offset));
     let max_rounds = if opts.internal.restart_depth > 0 { 15 } else { 60 };
     let use_engine = matches!(params.method, crate::Method::Auto | crate::Method::Barrier | crate::Method::Pdlp);
@@ -761,7 +761,7 @@ fn root_cuts(
         if params.deadline.is_some_and(|dl| Instant::now() >= dl) || params.interrupted() {
             break;
         }
-        if round >= 2 && t_root_cuts.elapsed().as_secs_f64() >= root_cut_budget {
+        if round >= 2 && cut_deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
         let d = if scaled_cuts.is_empty() {
@@ -876,7 +876,9 @@ fn root_cuts(
             if let Some(tl) = opts.time_limit {
                 b = b.min((0.20 * tl.as_secs_f64()).max(0.2));
             }
-            root_cut_budget = b;
+            let end = t_root_cuts + std::time::Duration::from_secs_f64(b);
+            cut_deadline = Some(params.deadline.map_or(end, |d| d.min(end)));
+            sep.deadline = cut_deadline;
         }
         let t_sep = Instant::now();
         let mut new = if let Some(eng) = eng_opt.as_mut() {
@@ -1077,11 +1079,13 @@ fn branch_and_bound(
         && !params.interrupted()
         && params.deadline.is_none_or(|dl| Instant::now() < dl);
     let sep = node_cuts.then(|| {
-        sep.unwrap_or_else(|| {
+        let mut data = sep.unwrap_or_else(|| {
             let lbm: Vec<f64> = (0..n).map(|j| glb_root[j] * data.col_scale[j]).collect();
             let ubm: Vec<f64> = (0..n).map(|j| gub_root[j] * data.col_scale[j]).collect();
             self::cuts::SepData::new(model, &lbm, &ubm, params.deadline)
-        })
+        });
+        data.deadline = params.deadline;
+        data
     });
     let mut down_locks = vec![0u32; n];
     let mut up_locks = vec![0u32; n];

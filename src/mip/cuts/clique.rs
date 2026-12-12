@@ -117,7 +117,7 @@ impl CliqueTable {
 
     /// Violated clique inequalities `sum_{l in K} l <= 1` found greedily from
     /// fractional seeds, extended to maximal cliques with zero-valued literals.
-    pub(crate) fn clique_cuts(&self, x: &[f64], max_cuts: usize) -> Vec<Cut> {
+    pub(crate) fn clique_cuts(&self, x: &[f64], max_cuts: usize, deadline: Option<crate::time::Instant>) -> Vec<Cut> {
         let nl = self.lit_cliques.len();
         let val = |l: usize| if l.is_multiple_of(2) { x[l / 2] } else { 1.0 - x[l / 2] };
         let mut seeds: Vec<usize> =
@@ -145,7 +145,10 @@ impl CliqueTable {
                 }
             }
         };
-        for &seed in seeds.iter().take(2000) {
+        'seeds: for &seed in seeds.iter().take(2000) {
+            if deadline.is_some_and(|d| crate::time::Instant::now() >= d) {
+                break;
+            }
             neighbors(seed, &mut nbr, &mut stamp, &mut cur);
             for &k in &nbr {
                 in_nbr[k] = true;
@@ -159,6 +162,10 @@ impl CliqueTable {
             for &c in cand.iter().chain(&zeros) {
                 if cnt[c] as usize != clique.len() || var_used[c / 2] {
                     continue;
+                }
+                // A single dense seed can take longer than the whole round.
+                if clique.len().is_multiple_of(64) && deadline.is_some_and(|d| crate::time::Instant::now() >= d) {
+                    break 'seeds;
                 }
                 clique.push(c);
                 var_used[c / 2] = true;

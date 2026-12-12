@@ -671,7 +671,7 @@ fn separated_cuts_are_valid() {
                 cuts.push((cut, format!("mir trial {trial}")));
                 counts[1] += 1;
             }
-            for cut in ct.clique_cuts(&x, 50) {
+            for cut in ct.clique_cuts(&x, 50, None) {
                 cuts.push((cut, format!("clique trial {trial}")));
                 counts[2] += 1;
             }
@@ -926,6 +926,8 @@ fn gmi_strengthens_integer_row_slacks() {
         let x_model: Vec<f64> = (0..n).map(|j| res.x[m + j] * data.col_scale[j]).collect();
         let cuts = gmi_from_engine(&mut eng, &data, &data.lb, &data.ub, &is_int, &x_model, 10);
         assert!(!cuts.is_empty(), "{label}: expected GMI cuts");
+        eng.set_deadline(Some(crate::time::Instant::now()));
+        assert!(gmi_from_engine(&mut eng, &data, &data.lb, &data.ub, &is_int, &x_model, 10).is_empty());
         for cut in &cuts {
             assert_valid(prob, cut, label);
             if check_strict {
@@ -995,4 +997,13 @@ fn zerohalf_odd_bound_parity_and_continuous_relaxation() {
     for cut in &cuts2 {
         assert_valid(&m2.prob, cut, "zerohalf continuous relaxation");
     }
+}
+
+#[test]
+fn expired_clique_search_skips_violated_cliques() {
+    let mut ct = CliqueTable::new(3);
+    ct.add(vec![0, 2, 4]);
+    let x = [0.5; 3];
+    assert_eq!(ct.clique_cuts(&x, 50, None).len(), 1);
+    assert!(ct.clique_cuts(&x, 50, Some(crate::time::Instant::now())).is_empty());
 }

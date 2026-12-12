@@ -184,6 +184,9 @@ pub(crate) fn tmir_from_engine(
     let mut g_iv = vec![Iv::point(0.0); nt];
     let mut in_touched = vec![false; nt];
     for &(j, _) in cands.iter().take(2 * max_cuts) {
+        if eng.timed_out() {
+            break;
+        }
         for &k in &touched {
             g_iv[k] = Iv::point(0.0);
             in_touched[k] = false;
@@ -343,6 +346,9 @@ pub(crate) fn gmi_splits_from_engine(
     // large models when only a handful of row slacks appear in tableau rows.
     let mut row_int = vec![0u8; m];
     'rows: for &(j, _) in cands.iter().take(4 * max_cuts) {
+        if eng.timed_out() {
+            break;
+        }
         for &k in &touched {
             g_iv[k] = Iv::point(0.0);
             in_touched[k] = false;

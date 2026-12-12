@@ -37,8 +37,8 @@ FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed
 auto-detected; gzip supported).
 
 SOLVE OPTIONS:
-    -t, --time-limit SECS   stop after SECS seconds (0: at the first check) and
-                            report the best solution
+    -t, --time-limit SECS   target SECS including input and result handling
+                            (soft limit, 0 stops at the first check)
     -j, --threads N         threads to use (default: all cores; 1 = fully serial)
         --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)
         --node-limit N      stop the MIP search after N nodes
@@ -112,6 +112,24 @@ enum Format {
     Human,
     Kv,
     Json,
+}
+
+// Allow for cooperative stopping and use the measured input cost as an
+// estimate for checking and exporting large solutions. Always leave at least
+// half the remaining time to search, even on slow input streams.
+fn search_budget(limit: Duration, input: Duration) -> Duration {
+    let left = limit.saturating_sub(input);
+    let margin = (limit / 20).min(Duration::from_secs(1)) + input;
+    left - margin.min(left / 2)
+}
+
+#[test]
+fn cli_budget_includes_input_and_return_time() {
+    let s = Duration::from_secs;
+    assert_eq!(search_budget(s(0), s(0)), s(0));
+    assert_eq!(search_budget(s(2), s(3)), s(0));
+    assert_eq!(search_budget(s(20), s(2)), s(15));
+    assert_eq!(search_budget(s(20), s(18)), s(1));
 }
 
 fn run() -> Result<ExitCode, CliError> {
@@ -281,6 +299,7 @@ fn run() -> Result<ExitCode, CliError> {
     catch_ctrl_c(&stop);
     opts = opts.interrupt(&stop);
 
+    opts.time_limit = opts.time_limit.map(|limit| search_budget(limit, t0.elapsed()));
     if exact {
         return solve_exact(&model, &opts, parse_time, format, print_solution, check, output.as_deref());
     }
