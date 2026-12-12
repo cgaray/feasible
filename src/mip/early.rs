@@ -23,6 +23,12 @@ use crate::solution::{Internal, Options, Outcome};
 /// limit: of 40 s). Most of it overlaps the root, on an otherwise idle core.
 const BUDGET_SHARE: f64 = 0.25;
 
+// Each improvement earns another quarter of the original early-search
+// budget. The overall deadline never moves, even on a long winning streak.
+fn improvement_deadline(start: Instant, end: Instant, now: Instant) -> Instant {
+    end.min(now + end.saturating_duration_since(start) / 4)
+}
+
 /// Points found by the early heuristics, for the tree search.
 pub(super) struct Early {
     pending: Mutex<Vec<Vec<f64>>>,
@@ -142,7 +148,8 @@ impl Early {
         let effort = (200_000u64.saturating_mul(n.max(1) as u64)).min(20_000_000);
         let abort = || self.stopped();
         let mut round = 0u64;
-        while Instant::now() < deadline_fj && !self.stopped() {
+        let mut until = deadline_fj;
+        while Instant::now() < until && !self.stopped() {
             if let Some(z) = best {
                 // ask for a strictly better objective
                 let delta = 1e-4 * z.abs().max(1.0);
@@ -164,11 +171,8 @@ impl Early {
             let seed = 0x9E37_79B9 ^ (round << 32) ^ 0xEA51;
             // each round gets the same number of moves; once a round runs out of
             // moves with no point, the next one restarts from another seed
-            let Some(x) = super::fj::feasibility_jump(&fj_model, deadline_fj, effort, seed, &abort) else {
+            let Some(x) = super::fj::feasibility_jump(&fj_model, until, effort, seed, &abort) else {
                 log("feasibility jump", t, None);
-                if self.stopped() || Instant::now() >= deadline_fj {
-                    return;
-                }
                 round += 1;
                 continue;
             };
@@ -184,7 +188,7 @@ impl Early {
                         sub.set_bounds(crate::Var(j), x[j]);
                     }
                 }
-                let left = deadline_fj.saturating_duration_since(Instant::now());
+                let left = until.saturating_duration_since(Instant::now());
                 let o = Options {
                     relax_integrality: true,
                     mip_start: None,
@@ -211,6 +215,7 @@ impl Early {
             }
             best = Some(z);
             self.put(x);
+            until = improvement_deadline(t0, deadline_fj, Instant::now());
         }
     }
 }
@@ -236,4 +241,14 @@ fn keeps_improving_past_twenty_rounds() {
     let points = early.take();
     assert_eq!(model.eval_objective(points.last().unwrap()), 31.0);
     assert!(points.len() < 31);
+}
+
+#[test]
+fn progress_renews_only_the_remaining_search_budget() {
+    let start = Instant::now();
+    let at = |s| start + std::time::Duration::from_secs(s);
+    assert_eq!(improvement_deadline(start, at(12), at(1)), at(4));
+    assert_eq!(improvement_deadline(start, at(12), at(3)), at(6));
+    assert_eq!(improvement_deadline(start, at(12), at(11)), at(12));
+    assert_eq!(improvement_deadline(start, at(12), at(13)), at(12));
 }
