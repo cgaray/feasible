@@ -92,6 +92,8 @@ pub(crate) fn feasibility_jump(
         }
         f
     };
+    // A growing increment lets recent conflicts outweigh old ones.
+    let mut bump = 1.0;
     let mut max_w = 1.0f64;
     let mut ends: Vec<(f64, f64)> = Vec::new();
     for mv in 0..max_moves {
@@ -171,30 +173,30 @@ pub(crate) fn feasibility_jump(
                 }
             }
         }
-        match best {
-            Some((j, v, gain)) if gain > 1e-12 => {
-                let d = v - x[j];
-                x[j] = v;
-                for &(i, a) in &model.cols[j].coefs {
-                    act[i] += a * d;
-                    let on = viol(i, act[i]) > tol;
-                    set(i, on, &mut pos, &mut violated);
-                }
+        if best.is_none_or(|(_, _, gain)| gain <= 1e-12) {
+            bump *= 1.005;
+            for &i in &violated {
+                w[i] += bump;
+                max_w = max_w.max(w[i]);
             }
-            _ => {
-                // local minimum: make the violated rows more expensive, with periodic decay
-                for &i in &violated {
-                    w[i] += 1.0;
-                    if w[i] > max_w {
-                        max_w = w[i];
-                    }
+            if max_w > 1e6 {
+                for wi in &mut w {
+                    *wi = (*wi * 1e-6).max(1e-9);
                 }
-                if max_w > 1e6 {
-                    for wi in &mut w {
-                        *wi = (*wi * 0.5).max(1.0);
-                    }
-                    max_w *= 0.5;
-                }
+                max_w *= 1e-6;
+                bump *= 1e-6;
+            }
+            // Occasionally cross a plateau instead of waiting for a positive gain.
+            if best.is_none() || !rand().is_multiple_of(10) {
+                continue;
+            }
+        }
+        if let Some((j, v, _)) = best {
+            let d = v - x[j];
+            x[j] = v;
+            for &(i, a) in &model.cols[j].coefs {
+                act[i] += a * d;
+                set(i, viol(i, act[i]) > tol, &mut pos, &mut violated);
             }
         }
     }
@@ -205,6 +207,23 @@ pub(crate) fn feasibility_jump(
 mod tests {
     use super::*;
     use crate::problem::{Problem, Sense};
+
+    #[test]
+    fn escapes_a_strongly_weighted_equality() {
+        // Moving either binary alone breaks the equality. The only feasible
+        // point is (1, 1), but unit weight increments need 1000 retries.
+        let mut m = Problem::new(Sense::Minimize);
+        let x = m.add_bin_var(0.0);
+        let y = m.add_bin_var(0.0);
+        m.add_constr(1000.0 * x - 1000.0 * y, 0.0);
+        m.add_constr(x + y, 2.0);
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        let point = feasibility_jump(&m, deadline, 512, 7, &|| false);
+        assert_eq!(point, Some(vec![1.0, 1.0]));
+
+        m.add_constr(x + y, ..=1.0);
+        assert!(feasibility_jump(&m, deadline, 4096, 7, &|| false).is_none());
+    }
 
     #[test]
     fn finds_feasible_points_of_small_models() {
