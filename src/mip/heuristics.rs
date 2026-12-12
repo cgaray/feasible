@@ -875,8 +875,8 @@ impl<'a> Worker<'a> {
                 eprintln!("early point not taken by worker {} ({:.2}s)", self.id, self.start.elapsed().as_secs_f64());
             }
         }
-        if !early.stop.load(AO::Relaxed) && self.has_incumbent() && self.sh.root.lock().unwrap().is_some() {
-            early.stop.store(true, AO::Relaxed);
+        if !early.stopped() && self.has_incumbent() && self.sh.root.lock().unwrap().is_some() {
+            early.stop();
         }
     }
 

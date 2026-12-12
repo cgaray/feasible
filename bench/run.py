@@ -27,7 +27,7 @@ Correctness: an "optimal" objective is compared with the known optimum
 (|obj - ref| <= rtol * max(1, |ref|), default rtol 1e-6; i.e. relative 1e-6,
 absolute 1e-6 near zero).  Claiming infeasible/unbounded on an instance with a
 known optimum is also WRONG.  On an instance known to be infeasible (known_opt
-"infeasible"), the answer infeasible (or infeasible-or-unbounded) is correct,
+"infeasible"), only a definite infeasible answer counts as solved,
 and optimal or unbounded is WRONG.
 
 Aggregates: shifted geometric mean (SGM) of wall time, shift 1 s for LP and
@@ -48,7 +48,6 @@ import argparse
 import concurrent.futures as cf
 import csv
 import datetime as dt
-import gzip
 import math
 import os
 import platform
@@ -134,7 +133,7 @@ def run_proc(cmd, timeout, log_path):
 # --------------------------------------------------------------------------
 # solver adapters: each returns dict(status, objective, solver_time, parse_time, note)
 
-def run_ours(inst, path, args, tmp, log_path):
+def run_ours(inst, path, args, log_path):
     cmd = [args.ours_bin, path, "--time-limit", str(args.time_limit)] + shlex.split(args.ours_args)
     if inst.get("seed"):
         cmd += ["--seed", str(0x9E3779B97F4A7C15 ^ int(inst["seed"]))]
@@ -176,8 +175,7 @@ GLPK_MSGS = [  # checked in order; limits first (glpsol may print an LP
     ("RELATIVE MIP GAP TOLERANCE REACHED", "optimal"),
     ("OPTIMAL LP SOLUTION FOUND", "optimal"),
     ("PROBLEM HAS NO INTEGER FEASIBLE SOLUTION", "infeasible"),
-    ("PROBLEM HAS NO PRIMAL FEASIBLE SOLUTION", "infeasible"),
-    ("LP RELAXATION HAS NO PRIMAL FEASIBLE SOLUTION", "infeasible"),
+    ("HAS NO PRIMAL FEASIBLE SOLUTION", "infeasible"),
     ("PROBLEM HAS NO FEASIBLE SOLUTION", "infeasible"),
     ("PROBLEM HAS UNBOUNDED SOLUTION", "unbounded"),
     ("PROBLEM HAS NO DUAL FEASIBLE SOLUTION", "unbounded"),
@@ -186,7 +184,7 @@ GLPK_MSGS = [  # checked in order; limits first (glpsol may print an LP
 
 def run_glpk(inst, path, args, tmp, log_path):
     solf = os.path.join(tmp, f"glpk-{inst['name']}.sol")
-    fmt = "--mps" if args.glpk_fixed_mps else "--freemps"
+    fmt = "--mps" if args.glpk_fixed_mps or inst["group"] == "netlib-infeas" else "--freemps"
     tl = max(1, int(math.ceil(args.time_limit)))
     cmd = [args.glpk_bin, fmt, path, "--tmlim", str(tl), "-w", solf]
     if inst["type"] == "mip" and args.mip_gap is not None:
@@ -229,7 +227,7 @@ def run_glpk(inst, path, args, tmp, log_path):
         pass
     r["objective"] = obj
     if status is None:
-        r["note"] = f"could not determine status (exit {rc})"
+        r["note"] = f"could not determine status (exit {rc}): " + " ".join(out.splitlines()[-2:])
         status = "error"
     elif rc != 0 and status == "optimal":
         r["note"] = f"exit code {rc}"
@@ -315,29 +313,37 @@ def check_result(r, known, rtol, obj_rhs=0.0):
     to have no feasible point.
 
     known is in the standard MPS convention (objective constant = -RHS of the
-    objective row).  If the instance has such an RHS, an objective that matches
-    one of the other conventions in use (RHS ignored, or constant = +RHS as
-    glpsol does) is reported as "ok-conv" rather than WRONG.
+    objective row). Pass obj_rhs only for glpsol, which adds it instead.
     """
     if known == "infeasible":
-        if r["status"] in ("infeasible", "inf_or_unb"):
+        if r["status"] == "infeasible":
             return "ok", None
         return ("WRONG" if r["status"] in ("optimal", "unbounded") else "-"), None
+    if r["status"] == "optimal" and (r["objective"] is None or not math.isfinite(r["objective"])):
+        return "WRONG", None
     if known is None:
         return ("unknown" if r["status"] == "optimal" else "-"), None
     if r["status"] == "optimal":
-        if r["objective"] is None or not math.isfinite(r["objective"]):
-            return "WRONG", None
         err = abs(r["objective"] - known) / max(1.0, abs(known))
         if err > rtol and obj_rhs:
-            for alt in (known + obj_rhs, known + 2 * obj_rhs):
-                e2 = abs(r["objective"] - alt) / max(1.0, abs(alt))
-                if e2 <= rtol:
-                    return "ok-conv", e2
+            alt = known + 2 * obj_rhs
+            e2 = abs(r["objective"] - alt) / max(1.0, abs(alt))
+            if e2 <= rtol:
+                return "ok-conv", e2
         return ("ok" if err <= rtol else "WRONG"), err
     if r["status"] in ("infeasible", "unbounded", "inf_or_unb"):
         return "WRONG", None
     return "-", None
+
+
+def score(inst, solver, result, rtol):
+    known = known_of(inst)
+    # Only glpsol uses the opposite sign for the objective constant.
+    rhs = fnum(inst.get("obj_rhs")) if solver == "glpk" else None
+    check, error = check_result(result, known, rtol, rhs)
+    result.update(known=known, check=check, rel_err=error)
+    return dict(known_opt=inst.get("known_opt", ""), check=check,
+                rel_err="" if error is None else f"{error:.3e}")
 
 
 def sgm(values, shift):
@@ -372,14 +378,14 @@ def main():
                     help="exit 1 on any WRONG result, error or crash (for CI)")
     ap.add_argument("--require-solved", action="store_true",
                     help="like --strict, and also exit 1 if ours does not solve every "
-                         "instance to optimality")
+                         "instance with a checked result")
     ap.add_argument("--filter", default=None, help="regex on instance name (re.search)")
     ap.add_argument("--time-limit", type=float, default=60.0, help="seconds per run (default 60)")
     ap.add_argument("--grace", type=float, default=None,
                     help="extra seconds before a run is hard-killed (default max(5, 0.25*limit))")
     ap.add_argument("--jobs", type=int, default=1, help="parallel runs (default 1 for timing fidelity)")
     ap.add_argument("--seeds", type=int, default=1,
-                    help="run every instance this many times with different random seeds "
+                    help="repeat each instance with different seeds for ours and HiGHS "
                          "(as NAME#k; seed 0 is each solver's default) to measure performance "
                          "variability; the summary covers all runs")
     ap.add_argument("--rtol", type=float, default=1e-6, help="objective tolerance (default 1e-6)")
@@ -390,9 +396,6 @@ def main():
     ap.add_argument("--ours-bin", default=os.path.join(ROOT, "target", "release", "feasible"))
     ap.add_argument("--ours-args", default="",
                     help="extra arguments for our solver, e.g. '--threads 1'")
-    ap.add_argument("--ours-gz", choices=["auto", "native", "decompress"], default="auto",
-                    help="how to give .mps.gz files to our solver (auto: try native once, "
-                         "fall back to decompressing to a temp file)")
     ap.add_argument("--glpk-bin", default=shutil.which("glpsol") or "/opt/homebrew/bin/glpsol")
     ap.add_argument("--glpk-fixed-mps", action="store_true", help="use --mps instead of --freemps")
     ap.add_argument("--glpk-args", default="", help="extra glpsol arguments")
@@ -422,6 +425,14 @@ def main():
     for s in solvers:
         if s not in ALL_SOLVERS:
             ap.error(f"unknown solver {s!r}")
+    if len(set(solvers)) != len(solvers):
+        ap.error("duplicate solver")
+    if not math.isfinite(args.rtol) or args.rtol < 0:
+        ap.error("--rtol must be finite and nonnegative")
+    if args.seeds < 1:
+        ap.error("--seeds must be positive")
+    if args.require_solved and "ours" not in solvers:
+        ap.error("--require-solved needs ours")
     if args.summarize:
         return summarize(args, solvers)
     notices = []
@@ -434,6 +445,8 @@ def main():
             notices.append(f"{s} binary not found; skipping")
             solvers.remove(s)
 
+    if notices and (args.strict or args.require_solved):
+        ap.error("; ".join(notices))
     insts = select_instances(args)
     if args.seeds > 1:
         # performance variability (Danna; cf. Maher, "How to compute"): the
@@ -443,6 +456,8 @@ def main():
     if missing:
         notices.append(f"{len(missing)} instance file(s) missing (run bench/fetch.py): "
                        + ", ".join(missing[:10]) + (" ..." if len(missing) > 10 else ""))
+        if args.strict or args.require_solved:
+            ap.error(notices[-1])
         insts = [i for i in insts if i["name"] not in missing]
     if not insts or not solvers:
         for n in notices:
@@ -458,42 +473,11 @@ def main():
         os.makedirs(log_dir, exist_ok=True)
     tmp = tempfile.mkdtemp(prefix="glpkrs-bench-")
 
-    # our solver and gzip
-    gz_lock = threading.Lock()
-    gz_state = {"mode": args.ours_gz, "cache": {}}
-
-    def decompressed(path):
-        with gz_lock:
-            if path in gz_state["cache"]:
-                return gz_state["cache"][path]
-            dst = os.path.join(tmp, os.path.basename(path)[:-3])
-            with gzip.open(path, "rb") as fi, open(dst, "wb") as fo:
-                shutil.copyfileobj(fi, fo)
-            gz_state["cache"][path] = dst
-            return dst
-
     def run_one(inst, solver):
         path = os.path.join(BENCH, inst["path"])
         lp = os.path.join(log_dir, f"{inst['name']}.{solver}.log") if log_dir else None
         if solver == "ours":
-            if path.endswith(".gz"):
-                mode = gz_state["mode"]
-                if mode == "auto":
-                    r = run_ours(inst, path, args, tmp, lp)
-                    if r["status"] == "error" or r["exit_code"] not in (0, None):
-                        with gz_lock:
-                            gz_state["mode"] = "decompress"
-                        r = run_ours(inst, decompressed(path), args, tmp, lp)
-                        r["note"] = (r["note"] + "; " if r["note"] else "") + "gz decompressed by harness"
-                    else:
-                        with gz_lock:
-                            gz_state["mode"] = "native"
-                    return r
-                if mode == "decompress":
-                    r = run_ours(inst, decompressed(path), args, tmp, lp)
-                    r["note"] = (r["note"] + "; " if r["note"] else "") + "gz decompressed by harness"
-                    return r
-            return run_ours(inst, path, args, tmp, lp)
+            return run_ours(inst, path, args, lp)
         if solver == "glpk":
             return run_glpk(inst, path, args, tmp, lp)
         if solver == "highs":
@@ -505,7 +489,9 @@ def main():
     tasks = [(i, s) for i in insts for s in solvers
              if not (s == "highs-simplex" and i["type"] != "lp")
              and not (s == "glpk" and i["type"] == "qp")]
-    print(f"[run.py] {len(insts)} instances x {len(solvers)} solvers = {len(tasks)} runs, "
+    if not tasks:
+        ap.error("no compatible solver for the selected instances")
+    print(f"[run.py] {len(insts)} instances, {len(tasks)} runs, "
           f"time limit {args.time_limit:g}s, jobs {args.jobs}", file=sys.stderr, flush=True)
 
     fields = ["timestamp", "instance", "type", "solver", "status", "objective", "known_opt",
@@ -524,26 +510,22 @@ def main():
         except Exception as e:  # noqa: BLE001
             r = dict(status="error", objective=None, solver_time=None, parse_time=None,
                      exit_code=None, wall=0.0, note=f"harness error: {e}", cmd=[])
-        known = known_of(i)
-        chk, err = check_result(r, known, args.rtol, fnum(i.get("obj_rhs")) or 0.0)
-        r["check"], r["rel_err"], r["known"] = chk, err, known
         row = dict(timestamp=stamp, instance=i["name"], type=i["type"], solver=s,
                    status=r["status"],
                    objective="" if r["objective"] is None else repr(r["objective"]),
-                   known_opt=i.get("known_opt", ""), check=chk,
-                   rel_err="" if err is None else f"{err:.3e}",
                    wall_time=f"{r['wall']:.4f}",
                    solver_time="" if r["solver_time"] is None else r["solver_time"],
                    parse_time="" if r["parse_time"] is None else r["parse_time"],
                    exit_code="" if r["exit_code"] is None else r["exit_code"],
                    time_limit=args.time_limit, note=r["note"],
                    command=" ".join(shlex.quote(c) for c in r["cmd"]))
+        row.update(score(i, s, r, args.rtol))
         with lock:
             results[(i["name"], s)] = r
             wcsv.writerow(row)
             fcsv.flush()
             done[0] += 1
-            flag = "  <-- WRONG" if chk == "WRONG" else ""
+            flag = "  <-- WRONG" if r["check"] == "WRONG" else ""
             print(f"[{done[0]}/{len(tasks)}] {i['name']:<22} {s:<14} {r['status']:<15} "
                   f"{r['wall']:8.2f}s  obj={row['objective'] or '-'}{flag}",
                   file=sys.stderr, flush=True)
@@ -559,7 +541,14 @@ def main():
         fcsv.close()
         shutil.rmtree(tmp, ignore_errors=True)
 
+    return report(insts, solvers, results, args, out_csv, notices)
+
+
+def report(insts, solvers, results, args, out_csv, notices):
     print_summary(insts, solvers, results, args, out_csv, notices)
+    if args.require_solved and any((i["name"], "ours") not in results for i in insts):
+        print("missing results for ours", file=sys.stderr)
+        return 1
     if args.strict or args.require_solved:
         bad = sorted(f"{n} ({s}: {r['status']}, {r['check']})" for (n, s), r in results.items()
                      if r["check"] == "WRONG" or r["status"] in ("error", "killed")
@@ -589,59 +578,52 @@ def summarize(args, solvers):
         rows = list(rd)
     by_name = {i["name"]: i for i in select_instances(args)}
     results = {}
-    present = []
+    selected = {}
     for row in rows:
-        i = by_name.get(row["instance"])
-        if i is None or row["solver"] not in solvers:
+        name, solver = row["instance"], row["solver"]
+        i = by_name.get(re.sub(r"#\d+$", "", name))
+        if i is None or solver not in solvers:
             continue
+        if (name, solver) in results:
+            print(f"duplicate run: {name} ({solver})", file=sys.stderr)
+            return 1
+        selected[name] = dict(i, name=name)
         r = dict(status=row["status"], objective=fnum(row["objective"]), wall=float(row["wall_time"]),
                  note=row["note"], exit_code=row["exit_code"])
-        known = known_of(i)
-        r["check"], r["rel_err"] = check_result(r, known, args.rtol, fnum(i.get("obj_rhs")) or 0.0)
-        r["known"] = known
-        row["known_opt"] = i.get("known_opt", "")
-        row["check"] = r["check"]
-        row["rel_err"] = "" if r["rel_err"] is None else f"{r['rel_err']:.3e}"
-        results[(row["instance"], row["solver"])] = r
-        if row["solver"] not in present:
-            present.append(row["solver"])
+        row.update(score(i, solver, r, args.rtol))
+        results[name, solver] = r
         if args.time_limit == 60.0 and row.get("time_limit"):
             args.time_limit = float(row["time_limit"])
+    if not results:
+        print("no matching runs", file=sys.stderr)
+        return 1
     with open(path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
-    insts = [i for i in by_name.values() if any((i["name"], s) in results for s in present)]
-    if not args.jobs:
-        args.jobs = 1
-    print_summary(insts, [s for s in solvers if s in present], results, args, path, [])
-    return 0
+    present = {solver for _, solver in results}
+    return report(list(selected.values()), [s for s in solvers if s in present],
+                  results, args, path, [])
 
 
 # --------------------------------------------------------------------------
 # markdown summary
 
-def cell(r, tl):
+def cell(r):
     if r is None:
         return ""
     st, chk = r["status"], r["check"]
     if chk == "WRONG":
         return f"**WRONG** {r['wall']:.2f}" if st == "optimal" else f"**WRONG({st})**"
-    if st == "optimal":
+    if st == "optimal" or solved_ok(r):
         return f"{r['wall']:.2f}" + {"unknown": "?", "ok-conv": "c"}.get(chk, "")
-    if solved_ok(r):  # proven infeasible, as known
-        return f"{r['wall']:.2f}"
     short = {"time_limit": "TL", "killed": "KILLED", "iteration_limit": "ITL", "error": "ERR",
              "infeasible": "INF", "unbounded": "UNB", "inf_or_unb": "INF/UNB"}
     return short.get(st, st)
 
 
 def solved_ok(r):
-    if r is None:
-        return False
-    if r["status"] in ("infeasible", "inf_or_unb"):
-        return r["check"] == "ok"
-    return r["status"] == "optimal" and r["check"] in ("ok", "ok-conv", "unknown")
+    return r is not None and r["check"] in ("ok", "ok-conv")
 
 
 def print_summary(insts, solvers, results, args, out_csv, notices):
@@ -649,20 +631,21 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
     P = print
     P(f"# Benchmark results {dt.datetime.now():%Y-%m-%d %H:%M}\n")
     P(f"- results CSV: `{os.path.relpath(out_csv, ROOT)}`")
-    P(f"- host: {platform.platform()} ({platform.machine()}), jobs={args.jobs}")
-    P(f"- time limit {tl:g}s; wall time in seconds (process start to exit); "
-      f"objective check rtol={args.rtol:g}; MIP gap={args.mip_gap if args.mip_gap is not None else 'solver default'}")
-    for s in solvers:
-        extra = ""
-        if s == "ours":
-            extra = f"; extra args: `{args.ours_args}`" if args.ours_args else "; default options"
-        elif s.startswith("highs"):
-            extra = f"; --threads {args.highs_threads if args.highs_threads is not None else '0 (auto)'}"
-        P(f"- {s}: {solver_version(args, s)}{extra}")
+    P(f"- time limit {tl:g}s; wall time in seconds; objective tolerance {args.rtol:g}")
+    if not args.summarize:
+        P(f"- host: {platform.platform()} ({platform.machine()}), jobs={args.jobs}, "
+          f"MIP gap={args.mip_gap if args.mip_gap is not None else 'solver default'}")
+        for s in solvers:
+            extra = ""
+            if s == "ours":
+                extra = f"; extra args: `{args.ours_args}`" if args.ours_args else "; default options"
+            elif s.startswith("highs"):
+                extra = f"; --threads {args.highs_threads if args.highs_threads is not None else '0 (auto)'}"
+            P(f"- {s}: {solver_version(args, s)}{extra}")
     for n in notices:
         P(f"- NOTE: {n}")
     P("")
-    P("Cells: wall seconds if solved; `?` = no known optimum; "
+    P("Cells: wall seconds; `?` = no known optimum (unverified, excluded from solved); "
       "`c` = matches the known optimum only under a different objective-constant "
       "convention (objective-row RHS); TL = time limit; "
       "ERR = error; **WRONG** = objective/status contradicts the known optimum.\n")
@@ -671,16 +654,14 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
         tin = [i for i in insts if inst_set(i) == typ]
         if not tin:
             continue
-        ss = [s for s in solvers
-              if not (s == "highs-simplex" and typ not in ("lp", "lp-large", "lp-infeasible"))
-              and not (s == "glpk" and typ in ("qp", "qp-large"))]
+        ss = [s for s in solvers if any((i["name"], s) in results for i in tin)]
         shift = args.mip_shift if typ.startswith("mip") else args.lp_shift
         P(f"## {typ.upper()} ({len(tin)} instances)\n")
         P("| instance | rows | cols | nnz | " + " | ".join(ss) + " |")
         P("|---|---:|---:|---:|" + "---:|" * len(ss))
         for i in tin:
             P(f"| {i['name']} | {i['rows']} | {i['cols']} | {i['nnz']} | "
-              + " | ".join(cell(results.get((i['name'], s)), tl) for s in ss) + " |")
+              + " | ".join(cell(results.get((i['name'], s))) for s in ss) + " |")
         P("")
 
         def eff_times(s):
@@ -700,7 +681,7 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
             rs = [results.get((i["name"], s)) for i in tin]
             n_ok = sum(1 for r in rs if solved_ok(r))
             n_wrong = sum(1 for r in rs if r is not None and r["check"] == "WRONG")
-            n_fail = sum(1 for r in rs if r is not None and not solved_ok(r) and r["check"] != "WRONG")
+            n_fail = len(rs) - n_ok - n_wrong
             ts = eff_times(s)
             cols = []
             for ref in refs:

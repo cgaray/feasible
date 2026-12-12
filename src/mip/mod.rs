@@ -551,7 +551,7 @@ pub(crate) fn solve(
     std::thread::scope(|s| {
         s.spawn(|| early.run(searched, opts, params.deadline, start, solve_sub));
         let r = solve_root_and_tree(orig, searched, data, sym, opts, params, start, solve_sub, Some(&early));
-        early.stop.store(true, AO::Relaxed);
+        early.stop();
         r
     })
 }

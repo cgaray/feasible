@@ -190,8 +190,12 @@ jobs:
           python-version: "3.12"
       - uses: actions/cache@v6
         with:
-          path: bench/data/netlib
+          path: |
+            bench/data/netlib
+            bench/data/netlib-infeas
           key: netlib-${{ hashFiles('bench/fetch.py', 'bench/sha256sums.txt') }}
-      - run: python3 -I bench/fetch.py --lp
+      - run: python3 -I bench/test_run.py
+      - run: python3 -I bench/fetch.py --lp --lp-infeasible
       - run: cargo build --release --bin feasible
       - run: python3 -I bench/run.py --solvers ours --set lp --time-limit 120 --jobs 2 --require-solved --no-logs
+      - run: python3 -I bench/run.py --solvers ours --set lp-infeasible --time-limit 120 --jobs 2 --require-solved --no-logs
