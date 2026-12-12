@@ -28,7 +28,7 @@ pub(super) struct Early {
     pending: Mutex<Vec<Vec<f64>>>,
     has_pending: AtomicBool,
     /// Set when the solve ends, or the search no longer needs these heuristics.
-    pub(super) stop: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Early {
@@ -62,7 +62,11 @@ impl Early {
         self.has_pending.store(true, AO::Release);
     }
 
-    fn stopped(&self) -> bool {
+    pub(super) fn stop(&self) {
+        self.stop.store(true, AO::Relaxed);
+    }
+
+    pub(super) fn stopped(&self) -> bool {
         self.stop.load(AO::Relaxed)
     }
 
