@@ -19,10 +19,32 @@ pub(crate) fn feasibility_jump(
     seed: u64,
     abort: &dyn Fn() -> bool,
 ) -> Option<Vec<f64>> {
+    feasibility_jump_or_nearest(model, deadline, max_moves, seed, abort, 0).ok()
+}
+
+/// A point that violates few rows, from a search that found no feasible one.
+pub(crate) struct Nearest {
+    /// Column values (integers integral, within their bounds).
+    pub x: Vec<f64>,
+    /// The rows it violates.
+    pub violated: Vec<usize>,
+}
+
+/// As [`feasibility_jump`]; when no feasible point is found, the point seen
+/// with the fewest violated rows, if it violates at most `keep_below` rows
+/// (0: never kept).
+pub(crate) fn feasibility_jump_or_nearest(
+    model: &Problem,
+    deadline: Instant,
+    max_moves: u64,
+    seed: u64,
+    abort: &dyn Fn() -> bool,
+    keep_below: usize,
+) -> Result<Vec<f64>, Option<Nearest>> {
     let m = model.rows.len();
     let n = model.cols.len();
     if n == 0 {
-        return None;
+        return Err(None);
     }
     let tol = 1e-6;
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
@@ -34,7 +56,7 @@ pub(crate) fn feasibility_jump(
     let lo: Vec<f64> = model.cols.iter().map(|c| if c.integer { (c.lb - 1e-9).ceil() } else { c.lb }).collect();
     let hi: Vec<f64> = model.cols.iter().map(|c| if c.integer { (c.ub + 1e-9).floor() } else { c.ub }).collect();
     if (0..n).any(|j| lo[j] > hi[j]) {
-        return None;
+        return Err(None);
     }
     // start at the bound closest to zero
     let mut x: Vec<f64> = (0..n).map(|j| 0.0f64.clamp(lo[j], hi[j])).collect();
@@ -94,12 +116,17 @@ pub(crate) fn feasibility_jump(
     };
     let mut max_w = 1.0f64;
     let mut ends: Vec<(f64, f64)> = Vec::new();
+    // the point with the fewest violated rows (copied only once there are few)
+    let mut nearest: Option<Nearest> = None;
     for mv in 0..max_moves {
         if violated.is_empty() {
-            return Some(x);
+            return Ok(x);
+        }
+        if violated.len() <= keep_below && nearest.as_ref().is_none_or(|b| violated.len() < b.violated.len()) {
+            nearest = Some(Nearest { x: x.clone(), violated: violated.clone() });
         }
         if mv % 256 == 0 && (Instant::now() >= deadline || abort()) {
-            return None;
+            return Err(nearest);
         }
         // candidates: variables of a random violated row
         let r = violated[(rand() % violated.len() as u64) as usize];
@@ -198,7 +225,7 @@ pub(crate) fn feasibility_jump(
             }
         }
     }
-    violated.is_empty().then_some(x)
+    if violated.is_empty() { Ok(x) } else { Err(nearest) }
 }
 
 #[cfg(test)]
@@ -217,5 +244,19 @@ mod tests {
         let x = feasibility_jump(&m, dl, 100_000, 7, &|| false).expect("feasible point");
         assert_eq!(x[2], 1.0);
         assert_eq!(x[0] + x[1], 1.0);
+    }
+
+    #[test]
+    fn keeps_the_nearest_point_of_an_infeasible_model() {
+        // x + y = 3 cannot hold for binaries; x + y <= 1 can
+        let mut m = Problem::new(Sense::Minimize);
+        let v: Vec<_> = (0..2).map(|_| m.add_bin_var(0.0)).collect();
+        m.add_constr(v[0] + v[1], 3.0);
+        m.add_constr(v[0] + v[1], ..=1.0);
+        let dl = Instant::now() + std::time::Duration::from_secs(1);
+        let near = feasibility_jump_or_nearest(&m, dl, 10_000, 7, &|| false, 4).expect_err("no feasible point");
+        let near = near.expect("a point violating at most 4 rows");
+        assert_eq!(near.violated.len(), 1);
+        assert!(feasibility_jump_or_nearest(&m, dl, 10_000, 7, &|| false, 0).is_err_and(|n| n.is_none()));
     }
 }

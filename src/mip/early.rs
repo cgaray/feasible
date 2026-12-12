@@ -23,6 +23,13 @@ use crate::solution::{Internal, Options, Outcome};
 /// limit: of 40 s). Most of it overlaps the root, on an otherwise idle core.
 const BUDGET_SHARE: f64 = 0.25;
 
+/// Share of the time limit by which the repair sub-MIPs (see
+/// [`Early::repair`]) must end.
+const REPAIR_SHARE: f64 = 0.5;
+
+/// Feasibility Jump points that violate at most this many rows are repaired.
+const REPAIR_MAX_VIOLATED: usize = 32;
+
 /// Points found by the early heuristics, for the tree search.
 pub(super) struct Early {
     pending: Mutex<Vec<Vec<f64>>>,
@@ -132,6 +139,8 @@ impl Early {
         let effort = (200_000u64.saturating_mul(n.max(1) as u64)).min(20_000_000);
         let abort = || self.stopped();
         let mut round = 0u64;
+        // while no point is known: the one with the fewest violated rows
+        let mut nearest: Option<super::fj::Nearest> = None;
         while round < 20 && Instant::now() < deadline_fj && !self.stopped() {
             if let Some(z) = best {
                 // ask for a strictly better objective
@@ -150,13 +159,22 @@ impl Early {
             let seed = 0x9E37_79B9 ^ (round << 32) ^ 0xEA51;
             // each round gets the same number of moves; once a round runs out of
             // moves with no point, the next one restarts from another seed
-            let Some(x) = super::fj::feasibility_jump(&fj_model, deadline_fj, effort, seed, &abort) else {
-                log("feasibility jump", t, None);
-                if self.stopped() || Instant::now() >= deadline_fj {
-                    return;
+            let keep = if best.is_none() { REPAIR_MAX_VIOLATED } else { 0 };
+            let x = match super::fj::feasibility_jump_or_nearest(&fj_model, deadline_fj, effort, seed, &abort, keep) {
+                Ok(x) => x,
+                Err(near) => {
+                    log("feasibility jump", t, None);
+                    if let Some(p) = near
+                        && nearest.as_ref().is_none_or(|q| p.violated.len() < q.violated.len())
+                    {
+                        nearest = Some(p);
+                    }
+                    round += 1;
+                    if self.stopped() || Instant::now() >= deadline_fj {
+                        break;
+                    }
+                    continue;
                 }
-                round += 1;
-                continue;
             };
             round += 1;
             if x.iter().any(|v| !v.is_finite()) {
@@ -197,6 +215,129 @@ impl Early {
             }
             best = Some(z);
             self.put(x);
+        }
+        // no point found: repair the one that came nearest
+        if best.is_none()
+            && let Some(near) = nearest
+            && !self.stopped()
+        {
+            let mut deadline_repair = t0 + std::time::Duration::from_secs_f64(REPAIR_SHARE * limit);
+            if let Some(d) = deadline {
+                deadline_repair = deadline_repair.min(d);
+            }
+            let t = Instant::now();
+            let x = self.repair(model, &near, opts, deadline_repair, solve_sub);
+            if opts.verbose {
+                eprintln!("heuristic repair (early): {} violated rows", near.violated.len());
+            }
+            log("repair", t, x.as_ref().map(|x| model.eval_objective(x)));
+            if let Some(x) = x {
+                self.put(x);
+            }
+        }
+    }
+
+    /// Repair a point that violates a few rows: keep the integer columns far
+    /// from the violated rows at their values, and solve the model over the
+    /// rest (a sub-MIP); the neighbourhood, grown breadth-first from the
+    /// violated rows over the rows and integer columns, is widened until a
+    /// sub-MIP has a solution or the time is spent.
+    fn repair(
+        &self,
+        model: &Problem,
+        near: &super::fj::Nearest,
+        opts: &Options,
+        deadline: Instant,
+        solve_sub: SubSolver<'_>,
+    ) -> Option<Vec<f64>> {
+        let (m, n) = (model.rows.len(), model.cols.len());
+        let open = |j: usize| model.cols[j].integer && model.cols[j].lb < model.cols[j].ub;
+        let n_int = (0..n).filter(|&j| open(j)).count();
+        let mut row_cols: Vec<Vec<usize>> = vec![Vec::new(); m];
+        for (j, c) in model.cols.iter().enumerate() {
+            if open(j) {
+                for &(i, _) in &c.coefs {
+                    row_cols[i].push(j);
+                }
+            }
+        }
+        let mut free = vec![false; n];
+        let mut n_free = 0usize;
+        let mut seen = vec![false; m];
+        let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        for &i in &near.violated {
+            seen[i] = true;
+            queue.push_back(i);
+        }
+        let mut target = (n_int / 50).max(20);
+        loop {
+            // widen the neighbourhood to `target` free integer columns
+            while n_free < target
+                && let Some(i) = queue.pop_front()
+            {
+                for &j in &row_cols[i] {
+                    if !free[j] {
+                        free[j] = true;
+                        n_free += 1;
+                        for &(r, _) in &model.cols[j].coefs {
+                            if !seen[r] {
+                                seen[r] = true;
+                                queue.push_back(r);
+                            }
+                        }
+                    }
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline || self.stopped() {
+                return None;
+            }
+            let mut sub = model.clone();
+            for j in 0..n {
+                if open(j) && !free[j] {
+                    sub.set_bounds(crate::Var(j), near.x[j]);
+                }
+            }
+            let last = n_free >= n_int || queue.is_empty();
+            let left = deadline.saturating_duration_since(now);
+            let o = Options {
+                time_limit: Some(if last { left } else { left / 2 }),
+                node_limit: None,
+                iteration_limit: None,
+                mip_start: None,
+                warm_start: None,
+                threads: 1,
+                cuts: false,
+                internal: Internal {
+                    heuristic_depth: opts.internal.heuristic_depth + 1,
+                    lp_threads: None,
+                    interrupt: Some(self.stop.clone()),
+                    ..opts.internal.clone()
+                },
+                concurrent: false,
+                verbose: false,
+                progress: None,
+                ..opts.clone()
+            };
+            let out = solve_sub(&sub, &o);
+            if opts.verbose {
+                let res = match &out {
+                    Ok(Outcome::Infeasible) => "infeasible",
+                    Ok(o) if o.solution().is_some() => "solution",
+                    Ok(_) => "no solution",
+                    Err(_) => "error",
+                };
+                eprintln!("repair: {n_free} of {n_int} integer columns free, {res} ({:.2}s)", now.elapsed().as_secs_f64());
+            }
+            if let Ok(out) = out
+                && let Some(sol) = out.solution()
+            {
+                return Some(sol.values().to_vec());
+            }
+            if last {
+                return None;
+            }
+            target = n_free.saturating_mul(3).max(target);
         }
     }
 }
