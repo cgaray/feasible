@@ -890,8 +890,15 @@ impl<'a> Worker<'a> {
         if let Some(d) = self.params.deadline {
             deadline = deadline.min(d);
         }
-        let mut model = self.orig.clone();
-        let obj: crate::LinExpr = (0..self.n).map(|j| crate::Var(j) * self.orig.cols[j].obj).sum();
+        // The searched model without its root cuts: the symmetry handling cuts
+        // off all copies of a point but one, and Feasibility Jump, which does
+        // not know the symmetry, would have to find that one (or, on the
+        // original model, could break the symmetry's root fixings). A point
+        // of this model has the objective of the copy kept, so it is accepted
+        // on these rows alone.
+        let base = self.base_model();
+        let mut model = base.clone();
+        let obj: crate::LinExpr = (0..self.n).map(|j| crate::Var(j) * base.cols[j].obj).sum();
         let mut cut_row: Option<crate::Constr> = None;
         for round in 0..20u64 {
             if Instant::now() >= deadline {
@@ -905,9 +912,9 @@ impl<'a> Worker<'a> {
                 return;
             }
             // complete the point: fix the integers, solve the LP over the rest
-            let mut sub = self.orig.clone();
+            let mut sub = base.clone();
             for j in 0..self.n {
-                if self.is_int[j] {
+                if base.cols[j].integer {
                     sub.set_bounds(crate::Var(j), x[j]);
                 }
             }
@@ -928,7 +935,7 @@ impl<'a> Worker<'a> {
                 _ => x,
             };
             let xi: Vec<f64> = (0..self.n).map(|j| xm[j] / self.data.col_scale[j]).collect();
-            self.try_incumbent(&xi);
+            self.try_incumbent_rows(&xi, self.m0);
             if let Some(root_obj) = self.sh.root.lock().unwrap().as_ref().map(|r| r.0)
                 && self.round_bound(root_obj) >= self.z_inc() - self.prune_tol()
             {
@@ -940,8 +947,8 @@ impl<'a> Worker<'a> {
                 return;
             }
             let delta = 1e-4 * z.abs().max(1.0);
-            let off = self.orig.obj_offset;
-            let b = match self.orig.sense {
+            let off = base.obj_offset;
+            let b = match base.sense {
                 crate::Sense::Minimize => (f64::NEG_INFINITY, z - delta - off),
                 crate::Sense::Maximize => (z + delta - off, f64::INFINITY),
             };
