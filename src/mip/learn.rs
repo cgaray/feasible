@@ -1061,6 +1061,11 @@ impl<'a> Worker<'a> {
     /// node LPs work in. Scaling can shrink a row by 1e-6, and with it a violation, so
     /// a tolerance on the scaled row can pass one broken by a whole unit.
     fn satisfies(&self, x: &[f64], unscaled: bool) -> bool {
+        self.satisfies_rows(x, unscaled, self.m)
+    }
+
+    /// As `satisfies`, checking only the first `rows` rows.
+    fn satisfies_rows(&self, x: &[f64], unscaled: bool, rows: usize) -> bool {
         let d = self.data;
         let outside = |v: f64, l: f64, u: f64| {
             let tol = 1e-6 * (1.0 + v.abs());
@@ -1080,7 +1085,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        (0..self.m).all(|i| {
+        (0..rows).all(|i| {
             let r = if unscaled { d.row_scale[i] } else { 1.0 };
             !outside(act[i] / r, d.lb[i] / r, d.ub[i] / r)
         })
@@ -1110,6 +1115,15 @@ impl<'a> Worker<'a> {
 
     /// Core incumbent acceptance check (bounds, linear constraints, and better objective).
     pub(super) fn accept_incumbent(&mut self, x: &[f64]) -> bool {
+        self.accept_incumbent_rows(x, self.m)
+    }
+
+    /// As `accept_incumbent`, checking only the first `rows` rows: with
+    /// `self.m0`, a point of the model without its root cuts. Symmetry
+    /// handling cuts off every copy of a point but one, and a heuristic that
+    /// does not know the symmetry can find another copy: it has the same
+    /// objective as the one kept, so its value still bounds the search.
+    pub(super) fn accept_incumbent_rows(&mut self, x: &[f64], rows: usize) -> bool {
         let mut rounded = x.to_vec();
         for &j in &self.branch_cols {
             rounded[j] = rounded[j].round();
@@ -1122,9 +1136,9 @@ impl<'a> Worker<'a> {
         // big-M of 1e6 a binary at 9e-7 is a zero that lets a flux of 0.9 through). One
         // that misses even the scaled rows is no solution, and costs no LP.
         let near_integral = self.fractional(x).is_empty();
-        let x = if self.satisfies(&rounded, true) {
+        let x = if self.satisfies_rows(&rounded, true, rows) {
             rounded
-        } else if !self.satisfies(&rounded, false) && !(near_integral && self.satisfies(x, false)) {
+        } else if !self.satisfies_rows(&rounded, false, rows) && !(near_integral && self.satisfies_rows(x, false, rows)) {
             return false;
         } else if let Some(r) = self.with_integers_fixed(&rounded) {
             r

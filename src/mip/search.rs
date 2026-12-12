@@ -858,7 +858,8 @@ impl<'a> Worker<'a> {
 
     pub(super) fn run(&mut self) {
         let workers = self.sh.held.len();
-        if self.opts.internal.heuristic_depth == 0 && !self.has_incumbent() {
+        self.take_early();
+        if self.opts.internal.heuristic_depth == 0 && self.early.is_none() && !self.has_incumbent() {
             if self.id == 1 || (workers >= 4 && self.id == 2) {
                 self.heur(Heur::FeasJump, |w| w.run_fj(2.0));
             } else if workers == 1 && (self.n >= 30 || self.m >= 30) {
@@ -871,6 +872,7 @@ impl<'a> Worker<'a> {
         let mut next: Option<Node> = None;
         let mut plunge_len = 0usize;
         loop {
+            self.take_early();
             if self.sh.stopping.load(AO::Relaxed) {
                 if let Some(nd) = next.take() {
                     self.release_inner(Some(nd), true);
