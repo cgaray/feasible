@@ -58,7 +58,13 @@ impl Early {
     }
 
     fn put(&self, x: Vec<f64>) {
-        self.pending.lock().unwrap().push(x);
+        // Points arrive in strictly improving order. Bound the backlog while
+        // the root is busy, keeping earlier points in case validation fails.
+        let mut pending = self.pending.lock().unwrap();
+        if pending.len() == 20 {
+            pending.pop();
+        }
+        pending.push(x);
         self.has_pending.store(true, AO::Release);
     }
 
@@ -121,7 +127,7 @@ impl Early {
                 .collect();
             if x.iter().all(|v| v.is_finite()) && feasible(model, &x) {
                 let z = model.eval_objective(&x);
-                if better(z, best) {
+                if z.is_finite() && better(z, best) {
                     best = Some(z);
                     found_trivial = Some(z);
                     self.put(x);
@@ -136,7 +142,7 @@ impl Early {
         let effort = (200_000u64.saturating_mul(n.max(1) as u64)).min(20_000_000);
         let abort = || self.stopped();
         let mut round = 0u64;
-        while round < 20 && Instant::now() < deadline_fj && !self.stopped() {
+        while Instant::now() < deadline_fj && !self.stopped() {
             if let Some(z) = best {
                 // ask for a strictly better objective
                 let delta = 1e-4 * z.abs().max(1.0);
@@ -145,6 +151,10 @@ impl Early {
                     crate::Sense::Minimize => (f64::NEG_INFINITY, z - delta - off),
                     crate::Sense::Maximize => (z + delta - off, f64::INFINITY),
                 };
+                // An unbounded search can run out of representable targets.
+                if b.0 == f64::INFINITY || b.1 == f64::NEG_INFINITY {
+                    return;
+                }
                 match cut_row {
                     Some(c) => fj_model.set_constr_bounds(c, b),
                     None => cut_row = Some(fj_model.add_constr(obj.clone(), b)),
@@ -174,7 +184,7 @@ impl Early {
                         sub.set_bounds(crate::Var(j), x[j]);
                     }
                 }
-                let left = deadline_fj.saturating_duration_since(Instant::now()).max(std::time::Duration::from_millis(100));
+                let left = deadline_fj.saturating_duration_since(Instant::now());
                 let o = Options {
                     relax_integrality: true,
                     mip_start: None,
@@ -196,7 +206,7 @@ impl Early {
             };
             let z = model.eval_objective(&x);
             log("feasibility jump", t, Some(z));
-            if !better(z, best) {
+            if !z.is_finite() || !better(z, best) {
                 return;
             }
             best = Some(z);
@@ -210,4 +220,20 @@ impl Early {
 fn feasible(model: &Problem, x: &[f64]) -> bool {
     let act = model.eval_activities(x);
     model.rows.iter().zip(&act).all(|(r, &a)| a >= r.lb - 1e-6 * (1.0 + r.lb.abs()) && a <= r.ub + 1e-6 * (1.0 + r.ub.abs()))
+}
+
+#[test]
+fn keeps_improving_past_twenty_rounds() {
+    // Neither trivial endpoint is optimal. Each new cutoff requires one
+    // more binary at one, so the old round limit stopped at twenty.
+    let mut model = Problem::new(crate::Sense::Maximize);
+    let sum: crate::LinExpr = (0..32).map(|_| model.add_bin_var(1.0) * 1.0).sum();
+    model.add_constr(sum, ..=31.0);
+    let early = Early::new();
+    let start = Instant::now();
+    let opts = Options::default().time_limit(std::time::Duration::from_millis(400));
+    early.run(&model, &opts, None, start, &|_, _| unreachable!());
+    let points = early.take();
+    assert_eq!(model.eval_objective(points.last().unwrap()), 31.0);
+    assert!(points.len() < 31);
 }
