@@ -6,6 +6,11 @@ Usage (from the repo root; Python 3 stdlib only):
                             [--set lp|lp-large|lp-infeasible|mip|all] [--filter REGEX]
                             [--time-limit 60] [--jobs 1]
 
+Compare MIP answers at short time limits (run each budget separately):
+    for t in 1 5 15 60; do
+        python3 -I bench/run.py --set mip-holdout --solvers ours,highs --ours-args='--threads 2' --highs-threads 2 --time-limit "$t"
+    done
+
 Instances come from bench/instances.csv (written by bench/fetch.py).
 Results go to bench/results/<timestamp>.csv (+ solver logs in
 bench/results/<timestamp>-logs/), and a markdown summary is printed to stdout.
@@ -39,7 +44,7 @@ Sets: lp = Netlib LP (group "netlib"); lp-large = Kennington LPs + LP
 relaxations of larger MIPLIB 2017 instances (groups "kennington",
 "miplib-relax"); lp-infeasible = Netlib's infeasible LPs (group
 "netlib-infeas"); mip = the MIPLIB subset we tune on; mip-holdout = 30
-MIPLIB 2017 benchmark instances never used for tuning (group
+MIPLIB 2017 benchmark instances now used for regression testing (group
 "miplib-holdout", see fetch.py); all = everything.  Each set gets its
 own tables and aggregates.
 """
@@ -217,7 +222,7 @@ def run_glpk(inst, path, args, tmp, log_path):
                         if status is None and p[4] == "f" and p[5] == "f":
                             status = "optimal"
                     elif p[1] == "mip" and len(p) >= 6:  # s mip m n sst obj
-                        obj = fnum(p[5])
+                        obj = fnum(p[5]) if p[4] in ("f", "o") else None
                         if p[4] == "o" and status is None:
                             status = "optimal"
                         elif p[4] == "n" and status is None:
@@ -319,18 +324,24 @@ def check_result(r, known, rtol, obj_rhs=0.0):
         if r["status"] == "infeasible":
             return "ok", None
         return ("WRONG" if r["status"] in ("optimal", "unbounded") else "-"), None
-    if r["status"] == "optimal" and (r["objective"] is None or not math.isfinite(r["objective"])):
+    has_objective = r["objective"] is not None and math.isfinite(r["objective"])
+    if r["status"] == "optimal" and not has_objective:
         return "WRONG", None
     if known is None:
         return ("unknown" if r["status"] == "optimal" else "-"), None
-    if r["status"] == "optimal":
+    if r["status"] in ("optimal", "time_limit", "iteration_limit"):
+        if not has_objective:
+            return "-", None
         err = abs(r["objective"] - known) / max(1.0, abs(known))
+        check = "ok"
         if err > rtol and obj_rhs:
             alt = known + 2 * obj_rhs
             e2 = abs(r["objective"] - alt) / max(1.0, abs(alt))
             if e2 <= rtol:
-                return "ok-conv", e2
-        return ("ok" if err <= rtol else "WRONG"), err
+                check, err = "ok-conv", e2
+        if r["status"] != "optimal":
+            return "-", err  # a reported candidate, never proof of optimality
+        return (check if err <= rtol else "WRONG"), err
     if r["status"] in ("infeasible", "unbounded", "inf_or_unb"):
         return "WRONG", None
     return "-", None
@@ -657,6 +668,19 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
         ss = [s for s in solvers if any((i["name"], s) in results for i in tin)]
         shift = args.mip_shift if typ.startswith("mip") else args.lp_shift
         P(f"## {typ.upper()} ({len(tin)} instances)\n")
+        if typ.startswith("mip"):
+            eligible = [i["name"] for i in tin if isinstance(known_of(i), float)]
+            if eligible:
+                P("Candidates reported on models with known optima, including timeouts. "
+                  "Error is relative to the optimum, absolute below magnitude 1.\n")
+                P("| solver | candidate | within 1% |")
+                P("|---|---:|---:|")
+                for s in ss:
+                    errors = [r["rel_err"] for name in eligible if (r := results.get((name, s)))
+                              and r["check"] != "WRONG" and r["rel_err"] is not None]
+                    P(f"| {s} | {len(errors)}/{len(eligible)} "
+                      f"| {sum(e <= 0.01 for e in errors)}/{len(eligible)} |")
+                P("")
         P("| instance | rows | cols | nnz | " + " | ".join(ss) + " |")
         P("|---|---:|---:|---:|" + "---:|" * len(ss))
         for i in tin:

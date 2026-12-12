@@ -139,7 +139,7 @@ pg neos-911970 neos17 enlight_hard rout aflow30a n5-3 beasleyC3 binkar10_1
 air05
 """.split()
 
-# Held-out MIP set: never used for tuning or for screening by any solver.
+# Originally held out. These models now inform solver development.
 # Selection rule, fixed before any results were seen (2026-11-04): from the
 # 240 instances of the MIPLIB 2017 benchmark set (benchmark-v2.test), drop
 # MIPLIB_INSTANCES and the MIPLIB_RELAX_REF sources, shuffle the remaining

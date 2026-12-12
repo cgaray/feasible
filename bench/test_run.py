@@ -15,8 +15,8 @@ class BenchmarkTest(unittest.TestCase):
             with path.open("w", newline="") as stream:
                 writer = csv.writer(stream)
                 writer.writerow("instance solver status objective wall_time exit_code note known_opt check rel_err".split())
-                for name, value in runs:
-                    writer.writerow([name, "ours", "optimal", value, 1, 0, "", "", "ok", ""])
+                for name, value, *status in runs:
+                    writer.writerow([name, "ours", status[0] if status else "optimal", value, 1, 0, "", "", "ok", ""])
             return subprocess.run(
                 [sys.executable, "-I", str(Path(__file__).with_name("run.py")),
                  "--summarize", str(path), "--require-solved"],
@@ -43,6 +43,18 @@ class BenchmarkTest(unittest.TestCase):
         result = self.replay(("afiro", 0), ("afiro", -464.753142857))
         self.assertEqual(result.returncode, 1)
         self.assertIn("duplicate", result.stderr)
+
+    def test_timeout_with_a_candidate_is_not_a_proof(self):
+        result = self.replay(
+            ("markshare_4_0#0", 1, "time_limit"),
+            ("markshare_4_0#1", 3, "time_limit"),
+            ("markshare_4_0#2", "", "time_limit"),
+            ("markshare_4_0#3", "nan", "time_limit"),
+            ("neos859080", "", "infeasible"),
+        )
+        self.assertIn("| ours | 2/4 | 1/4 |", result.stdout)
+        self.assertIn("| ours | 1 | 4 | 0 |", result.stdout)
+        self.assertEqual(result.returncode, 1)
 
     def test_empty_selection_fails(self):
         self.assertNotEqual(self.replay().returncode, 0)
