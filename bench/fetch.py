@@ -755,6 +755,8 @@ def parse_solu(path):
             p = line.split()
             if len(p) >= 3 and p[0] == "=opt=":
                 opt[p[1]] = p[2]
+            elif len(p) >= 2 and p[0] == "=inf=":
+                opt[p[1]] = "infeasible"
     return opt
 
 
