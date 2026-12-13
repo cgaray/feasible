@@ -824,7 +824,9 @@ impl Solution {
     /// bound when minimizing, upper bound when maximizing), computed from
     /// the duals with outward-rounded arithmetic, so it holds regardless of
     /// floating-point error in the solver (Neumaier & Shcherbina 2004).
-    /// Together with [`Solution::objective`] it brackets the true optimum.
+    /// The reported objective gives the opposite bound only if the point
+    /// is mathematically feasible. Passing floating tolerances alone does
+    /// not establish this, especially for ill-conditioned models.
     /// `None` for MIP solutions, and when no finite proven bound could be
     /// derived (e.g. a column without finite implied bounds whose computed
     /// reduced cost has the wrong sign by round-off).
@@ -875,8 +877,16 @@ impl Violations {
     }
 
     pub(crate) fn of(prob: &crate::problem::Problem, sol: &Solution, relax_integrality: bool) -> Self {
+        Self::with_activities(prob, sol, relax_integrality, &prob.activity_sums(sol.values()))
+    }
+
+    pub(crate) fn with_activities(
+        prob: &crate::problem::Problem,
+        sol: &Solution,
+        relax_integrality: bool,
+        sums: &[crate::accum::Sum],
+    ) -> Self {
         let x = sol.values();
-        let sums = prob.activity_sums(x);
         let act: Vec<_> = sums.iter().map(crate::accum::Sum::value).collect();
         let (mut bv, mut bvr, mut rv, mut rvr) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut iv = 0.0f64;
@@ -892,19 +902,7 @@ impl Violations {
         }
         for (i, row) in prob.rows.iter().enumerate() {
             let a = act[i];
-            // Compare before rounding. Even a dot product that rounds to
-            // the bound can be just outside the feasible interval.
-            let e = if !a.is_finite() {
-                f64::INFINITY
-            } else if row.lb == row.ub {
-                sums[i].difference(row.lb).abs()
-            } else if a <= row.lb {
-                sums[i].difference(row.lb).max(0.)
-            } else if a >= row.ub {
-                (-sums[i].difference(row.ub)).max(0.)
-            } else {
-                0.
-            };
+            let e = row.correction(&sums[i]).abs();
             rv = rv.max(e);
             rvr = rvr.max(e / (1.0 + a.abs()));
         }

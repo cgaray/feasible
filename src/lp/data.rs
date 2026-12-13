@@ -152,9 +152,15 @@ impl LpData {
             hi / lo
         };
         let initial = spread(&r, &s, self);
-        if initial < 10.0 {
+        // Uniformly huge entries can still make the row duals too small
+        // to survive a triangular solve even when the spread is one.
+        let huge = self.vals.iter().any(|a| a.abs() > 1. / super::basis::PIVOT_TOL);
+        if initial < 10.0 && !huge {
             return; // already well scaled
         }
+        // Keep every coefficient, but avoid letting entries below the basis
+        // pivot threshold drive geometric means. For an all-tiny row or
+        // column, use its maximum magnitude alone.
         let mut rmin = vec![f64::INFINITY; m];
         let mut rmax = vec![0.0f64; m];
         for _pass in 0..6 {
@@ -165,13 +171,15 @@ impl LpData {
                 for p in self.col_start[j]..self.col_start[j + 1] {
                     let i = self.row_idx[p];
                     let a = (self.vals[p] * s[j]).abs();
-                    rmin[i] = rmin[i].min(a);
+                    if self.vals[p].abs() > super::basis::PIVOT_TOL {
+                        rmin[i] = rmin[i].min(a);
+                    }
                     rmax[i] = rmax[i].max(a);
                 }
             }
             for i in 0..m {
                 if rmax[i] > 0.0 {
-                    r[i] = 1.0 / (rmin[i].sqrt() * rmax[i].sqrt());
+                    r[i] = 1.0 / (rmin[i].min(rmax[i]).sqrt() * rmax[i].sqrt());
                 }
             }
             // columns
@@ -182,11 +190,13 @@ impl LpData {
                 let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
                 for p in self.col_start[j]..self.col_start[j + 1] {
                     let a = (self.vals[p] * r[self.row_idx[p]]).abs();
-                    lo = lo.min(a);
+                    if self.vals[p].abs() > super::basis::PIVOT_TOL {
+                        lo = lo.min(a);
+                    }
                     hi = hi.max(a);
                 }
                 if hi > 0.0 {
-                    s[j] = 1.0 / (lo.sqrt() * hi.sqrt());
+                    s[j] = 1.0 / (lo.min(hi).sqrt() * hi.sqrt());
                 }
             }
         }
@@ -220,26 +230,28 @@ impl LpData {
         for (j, v) in s.iter_mut().enumerate() {
             *v = if keep_col[j] { 1.0 } else { pow2(*v) };
         }
-        if spread(&r, &s, self) >= initial {
+        let scaled = spread(&r, &s, self);
+        if scaled > initial || (scaled == initial && !huge) || scaled.is_nan() {
             return;
         }
-        // Abort scaling if any finite entry, bound, or cost would overflow to ±inf.
-        let finite_ok = |old: f64, new: f64| !old.is_finite() || new.is_finite();
+        // A power-of-two scale must be reversible even for subnormals.
+        // Check exactly the factor used below, including the combined scale.
+        let reversible = |x: f64, f: f64| f.is_finite() && f > 0. && (!x.is_finite() || (x * f).is_finite() && (x * f) / f == x);
         for j in 0..n {
-            if !finite_ok(self.lb[m + j], self.lb[m + j] / s[j])
-                || !finite_ok(self.ub[m + j], self.ub[m + j] / s[j])
-                || !finite_ok(self.c[m + j], self.c[m + j] * s[j])
+            if !reversible(self.lb[m + j], 1. / s[j])
+                || !reversible(self.ub[m + j], 1. / s[j])
+                || !reversible(self.c[m + j], s[j])
             {
                 return;
             }
             for p in self.col_start[j]..self.col_start[j + 1] {
-                if !(self.vals[p] * r[self.row_idx[p]] * s[j]).is_finite() {
+                if !reversible(self.vals[p], r[self.row_idx[p]] * s[j]) {
                     return;
                 }
             }
         }
         for i in 0..m {
-            if !finite_ok(self.lb[i], self.lb[i] * r[i]) || !finite_ok(self.ub[i], self.ub[i] * r[i]) {
+            if !reversible(self.lb[i], r[i]) || !reversible(self.ub[i], r[i]) {
                 return;
             }
         }
@@ -430,4 +442,30 @@ mod kani_proofs {
         check(r0, j0, 1.0);
         check(r1, j1, 2.0);
     }
+}
+
+#[test]
+fn scaling_preserves_subnormal_sides() {
+    let mut p = Problem::new(Sense::Minimize);
+    let x = p.add_var(.., 1.);
+    let y = p.add_var(.., 1.);
+    let tiny = f64::from_bits(1);
+    p.add_constr(1024. * x, ..=tiny);
+    p.add_constr(y, ..=1.);
+    let d = LpData::from_model_scaled(&p);
+    assert_eq!(d.ub[0] / d.row_scale[0], tiny);
+}
+
+#[test]
+fn scaling_keeps_tiny_entries_without_magnifying_an_entire_column() {
+    let mut p = Problem::new(Sense::Minimize);
+    let x = p.add_var(.., 1.);
+    let y = p.add_var(.., 1.);
+    let tiny = f64::EPSILON;
+    p.add_constr(x + tiny * y, ..=1.);
+    p.add_constr(1024. * x + y, ..=1.);
+    let d = LpData::from_model_scaled(&p);
+    assert_eq!(d.vals.len(), 4);
+    assert_eq!(d.vals[d.col_start[1]] / (d.row_scale[0] * d.col_scale[1]), tiny);
+    assert!(d.col_scale[1] <= 1024.);
 }

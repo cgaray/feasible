@@ -372,3 +372,129 @@ fn integer_variable_bounds_are_not_tolerances() {
         }
     }
 }
+
+#[test]
+fn elimination_preserves_unit_difference_between_large_terms() {
+    for k in [40, 44, 50, 52] {
+        let a = 2f64.powi(k);
+        for scale in [1., a] {
+            let mut m = Model::new(Sense::Maximize);
+            let x = m.add_var(0.0..=2., 1.);
+            let y = m.add_var(0.0..=2., 0.);
+            m.add_constr(scale * x - scale * y, 0.);
+            m.add_constr(a * x - (a - 1.) * y, ..=1.);
+            #[cfg(feature = "exact")]
+            {
+                let feasible::ExactOutcome::Optimal(s) = m.solve_exact(&Options::default()).unwrap() else { panic!() };
+                assert_eq!(s.objective().to_string(), "1");
+            }
+            // Substitution leaves x <= 1 exactly.
+            let s = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+            assert_eq!((s[x], s[y]), (1., 1.), "{k} {scale}");
+        }
+    }
+}
+
+#[test]
+fn a_small_residual_must_not_hide_a_unit_objective_error() {
+    for k in [40, 44, 50, 52] {
+        let a = 2f64.powi(k);
+        for scale in [1., a] {
+            for equality in [true, false] {
+                let mut m = Model::new(Sense::Maximize);
+                let x = m.add_var(0.0..=2., 1.);
+                let y = m.add_var(0.0..=2., 0.);
+                if equality {
+                    m.add_constr(scale * x - scale * y, 0.);
+                } else {
+                    m.add_constr(scale * y - scale * x, ..=0.);
+                }
+                m.add_constr(a * x - (a - 1.) * y, ..=1.);
+                // y <= x implies x <= 1 and x = y = 1 attains it.
+                let opts = Options::default().presolve(false);
+                match m.solve(&opts) {
+                    Ok(feasible::Outcome::Optimal(s)) => assert_eq!(s.objective(), 1., "{k} {scale} {equality}"),
+                    Err(feasible::Error::Numerical(_)) => (),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_constant_objective_offset_cannot_hide_a_bad_dual() {
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0..=2., 1.);
+    let y = m.add_var(0.0..=2., 0.);
+    let a = 2f64.powi(50);
+    m.add_constr(a * x - a * y, 0.);
+    m.add_constr(a * x - (a - 1.) * y, ..=1.);
+    m.set_obj_offset(1e12);
+    match m.solve(&Options::default().presolve(false)) {
+        Ok(feasible::Outcome::Optimal(s)) => assert_eq!(s[x], 1.),
+        Err(feasible::Error::Numerical(_)) => (),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_uniformly_huge_matrix_still_needs_a_valid_dual() {
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0..=10., 1.);
+    m.add_constr(1e305 * x, 1e305..);
+    let s = m.solve(&Options::default().presolve(false)).unwrap().into_optimal().unwrap();
+    assert_eq!(s[x], 1.);
+    assert!((s.certified_bound().unwrap() - 1.).abs() < 1e-12);
+}
+
+#[test]
+fn shrinking_a_row_cannot_turn_zero_into_an_optimum() {
+    for a in [1., 1e-10, 1e-16, f64::MIN_POSITIVE, f64::from_bits(1)] {
+        let mut m = Model::new(Sense::Minimize);
+        let x = m.add_var(0.0..=10., 1.);
+        m.add_constr(a * x, a..);
+        match m.solve(&Options::default().presolve(false)) {
+            Ok(feasible::Outcome::Optimal(s)) => assert_eq!(s[x], 1., "{a}"),
+            Err(feasible::Error::Numerical(_)) if a < 1. => (),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[cfg(feature = "exact")]
+#[test]
+fn rejected_float_optima_recover_from_their_basis() {
+    for (a, scale) in [(2f64.powi(44), 1.), (2f64.powi(50), 2f64.powi(50))] {
+        for sense in [Sense::Maximize, Sense::Minimize] {
+            let mut m = Model::new(sense);
+            let sign = if sense == Sense::Maximize { 1. } else { -1. };
+            let x = m.add_var(0.0..=2., sign);
+            let y = m.add_var(0.0..=2., 0.);
+            m.add_constr(scale * x - scale * y, 0.);
+            m.add_constr(a * x - (a - 1.) * y, ..=1.);
+            let opts = Options::default().presolve(false);
+            let s = m.solve(&opts).unwrap().into_optimal().unwrap();
+            assert_eq!((s[x], s[y], s.objective()), (1., 1., sign));
+            assert_eq!(s.certified_bound(), Some(sign));
+            assert!(s.basis().is_some());
+            assert_eq!(s.pool(), &[(sign, vec![1., 1.])]);
+        }
+    }
+}
+
+#[cfg(feature = "exact")]
+#[test]
+fn recovered_fractional_bounds_round_outward() {
+    let unit = 2f64.powi(-50);
+    for (sense, den) in [(Sense::Minimize, 10.), (Sense::Maximize, 3.)] {
+        let mut m = Model::new(sense);
+        let x = m.add_var(0.0..=1., 1.);
+        m.add_constr((den * unit) * x, unit);
+        let opts = Options::default().presolve(false);
+        let s = m.solve(&opts).unwrap().into_optimal().unwrap();
+        let nearest: f64 = 1. / den;
+        assert_eq!(s[x], nearest);
+        assert_eq!(s.certified_bound(), Some(if sense == Sense::Minimize { nearest.next_down() } else { nearest.next_up() }));
+    }
+}

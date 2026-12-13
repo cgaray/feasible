@@ -53,6 +53,7 @@ mod activity;
 pub(crate) mod mip;
 mod postsolve;
 
+use crate::accum::{exact_product, exact_sub_product};
 use crate::problem::{Names, Problem, Sense};
 use crate::solution::BasisStatus as St;
 use activity::{RowSum, bounds_implied};
@@ -565,7 +566,7 @@ impl Work {
                         added -= 1;
                         // same drop rule as `add_coef`
                         let d = -f * v;
-                        if (ark + d).abs() <= 1e-12 * (1.0 + d.abs()) {
+                        if ark + d == 0. {
                             added -= 1;
                         }
                     }
@@ -726,7 +727,7 @@ impl Work {
                         let aj = val[i];
                         let (rl, ru) = (self.rl[i], self.ru[i]);
                         let pass = if rl.is_finite() && ru.is_finite() {
-                            aj != 0.0 && (aj - ak).abs() <= 1e-12 * aj.abs().max(ak.abs())
+                            aj == ak
                         } else if rl == -inf && ru.is_finite() {
                             if up { aj <= ak } else { ak <= aj }
                         } else if ru == inf && rl.is_finite() {
@@ -808,19 +809,12 @@ impl Work {
                 if !lambda.is_finite() || lambda == 0.0 {
                     continue;
                 }
-                let ok = self.cols[j]
-                    .iter()
-                    .zip(&self.cols[k])
-                    .all(|(a, b)| a.0 == b.0 && (b.1 - lambda * a.1).abs() <= 1e-12 * b.1.abs().max(1e-300));
+                let ok = self.cols[j].iter().zip(&self.cols[k]).all(|(a, b)| a.0 == b.0 && exact_product(lambda, a.1, b.1));
                 if !ok {
                     continue;
                 }
-                let delta = self.c[k] - lambda * self.c[j];
-                let c_scale = self.c[k].abs().max((lambda * self.c[j]).abs());
-                let dom_scale = self.cl[k].abs().max(self.cu[k].abs()).max(self.cl[j].abs()).max(self.cu[j].abs());
-                let same_cost = delta.abs() <= 1e-12 * c_scale
-                    && ((!dom_scale.is_finite() && delta == 0.0) || (dom_scale.is_finite() && delta.abs() * dom_scale <= 1e-12));
-                if !same_cost {
+                if !exact_product(lambda, self.c[j], self.c[k]) {
+                    let delta = (-lambda).mul_add(self.c[j], self.c[k]);
                     if self.off & 8 != 0 {
                         continue;
                     }
@@ -866,7 +860,7 @@ impl Work {
                     }
                     continue;
                 }
-                if self.integer[j] != self.integer[k] || (self.integer[j] && (lambda.abs() - 1.0).abs() > 1e-12) {
+                if self.integer[j] != self.integer[k] || (self.integer[j] && lambda.abs() != 1.) {
                     continue;
                 }
                 let bj = (self.cl[j], self.cu[j]);
@@ -989,7 +983,7 @@ impl Work {
                         overlap += 1;
                         // same drop rule as `add_coef`
                         let d = -s * v;
-                        if (arj + d).abs() <= 1e-12 * (1.0 + d.abs()) {
+                        if arj + d == 0. {
                             cancel += 1;
                         }
                     }
@@ -1043,24 +1037,20 @@ impl Work {
                     continue;
                 }
                 let lambda = self.rows[k][0].1 / self.rows[i][0].1;
-                let ok = self.rows[i]
-                    .iter()
-                    .zip(&self.rows[k])
-                    .all(|(a, b)| a.0 == b.0 && (b.1 - lambda * a.1).abs() <= 1e-11 * b.1.abs().max(1e-300));
+                let ok = self.rows[i].iter().zip(&self.rows[k]).all(|(a, b)| a.0 == b.0 && exact_product(lambda, a.1, b.1));
                 if !ok {
                     continue;
                 }
                 let bi = (self.rl[i], self.ru[i]);
                 let bk = (self.rl[k], self.ru[k]);
-                let (ml, mu) = if lambda > 0.0 { (bk.0 / lambda, bk.1 / lambda) } else { (bk.1 / lambda, bk.0 / lambda) };
-                let (mut l, mut u) = (bi.0.max(ml), bi.1.min(mu));
-                let tol = FEAS_TOL * (1.0 + l.abs().min(u.abs()));
-                if l > u + tol {
-                    return Err(Abandon);
+                let (lo, hi) = if lambda > 0. { bk } else { (bk.1, bk.0) };
+                let (ml, mu) = (lo / lambda, hi / lambda);
+                if (lo.is_finite() && !exact_product(ml, lambda, lo)) || (hi.is_finite() && !exact_product(mu, lambda, hi)) {
+                    continue;
                 }
+                let (l, u) = (bi.0.max(ml), bi.1.min(mu));
                 if l > u {
-                    // equal within tolerance: keep row i's value if it is one side
-                    if bi.0 == l || bi.1 == u { (l, u) = if bi.0 == l { (l, l) } else { (u, u) } } else { u = l }
+                    return Err(Abandon);
                 }
                 self.rl[i] = l;
                 self.ru[i] = u;
@@ -1096,7 +1086,6 @@ impl Work {
         let mut piv: Vec<(usize, Vec<(usize, f64)>, f64)> = Vec::new();
         let mut piv_of = vec![usize::MAX; n];
         let mut work = vec![0.0f64; n];
-        let mut max_contrib = vec![0.0f64; n];
         let mut mark = vec![false; n];
         let mut touched: Vec<usize> = Vec::new();
         let mut heap = std::collections::BinaryHeap::new();
@@ -1108,11 +1097,9 @@ impl Work {
                 break;
             }
             let mut rhs = self.rl[i];
-            let mut rhs_scale = rhs.abs();
             touched.clear();
             for &(j, a) in &self.rows[i] {
                 work[j] = a;
-                max_contrib[j] = a.abs();
                 mark[j] = true;
                 touched.push(j);
                 if piv_of[j] != usize::MAX {
@@ -1131,7 +1118,7 @@ impl Work {
                 }
                 let pv = prow.iter().find(|e| e.0 == p).unwrap().1;
                 let f = v / pv;
-                if !f.is_finite() || !(f * prhs).is_finite() {
+                if !exact_product(f, pv, v) {
                     aborted = true;
                     break;
                 }
@@ -1145,28 +1132,29 @@ impl Work {
                         touched.push(q);
                     }
                     let was = work[q];
-                    let delta = f * aq;
-                    work[q] -= delta;
-                    max_contrib[q] = max_contrib[q].max(delta.abs());
-                    if !work[q].is_finite() || !max_contrib[q].is_finite() {
+                    let Some(next) = exact_sub_product(was, f, aq) else {
                         aborted = true;
-                    }
+                        break;
+                    };
+                    work[q] = next;
                     if was == 0.0 && piv_of[q] != usize::MAX {
                         heap.push(std::cmp::Reverse(piv_of[q]));
                     }
                 }
                 work[p] = 0.0;
-                rhs -= f * prhs;
-                rhs_scale = rhs_scale.max((f * prhs).abs());
-                if !rhs.is_finite() || !rhs_scale.is_finite() || aborted {
+                let Some(next) = exact_sub_product(rhs, f, prhs) else {
                     aborted = true;
+                    break;
+                };
+                rhs = next;
+                if aborted {
                     break;
                 }
             }
+            heap.clear();
             if aborted {
                 for &q in &touched {
                     work[q] = 0.0;
-                    max_contrib[q] = 0.0;
                     mark[q] = false;
                 }
                 continue;
@@ -1174,15 +1162,14 @@ impl Work {
             let mut entries: Vec<(usize, f64)> = Vec::new();
             for &q in &touched {
                 let v = work[q];
-                if v.abs() > 1e-9 * max_contrib[q] {
+                if v != 0. {
                     entries.push((q, v));
                 }
                 work[q] = 0.0;
-                max_contrib[q] = 0.0;
                 mark[q] = false;
             }
             if entries.is_empty() {
-                if rhs.is_finite() && rhs_scale.is_finite() && rhs.abs() <= 1e-9 * (1.0 + rhs_scale) {
+                if rhs == 0. {
                     dependent.push(i);
                 }
                 continue;
@@ -1238,20 +1225,13 @@ impl Work {
         Ok(())
     }
 
-    /// Add `v` to the coefficient of column `j` in row `i` (dropping it if
-    /// it becomes negligible).
+    /// Keep small residuals. Even a one-unit difference between large
+    /// coefficients can be the only remaining restriction on a variable.
     fn add_coef(&mut self, i: usize, j: usize, v: f64) {
         self.row_dirty[i] = true;
         let pos = self.rows[i].iter().position(|&(k, _)| k == j);
-        let (new, drop) = match pos {
-            Some(p) => {
-                let old = self.rows[i][p].1;
-                let new = old + v;
-                (new, new.abs() <= 1e-12 * old.abs().max(v.abs()))
-            }
-            None => (v, v == 0.0),
-        };
-        match (pos, drop) {
+        let new = pos.map_or(v, |p| self.rows[i][p].1 + v);
+        match (pos, new == 0.) {
             (Some(p), true) => {
                 self.rows[i].swap_remove(p);
                 self.cols[j].retain(|&(r, _)| r != i);

@@ -18,6 +18,11 @@ pub use solver::Solver;
 impl Model {
     /// Solve the model (LP, QP, MIP, or MIQP).
     ///
+    /// With the `exact` feature, a continuous LP optimum that fails final
+    /// verification can be refined from its basis using rational arithmetic.
+    /// This requires an available basis and no explicit iteration limit.
+    /// The rounded result must pass the floating checks again.
+    ///
     /// Returns `Err` on unrecoverable numerical failure, and for a
     /// [`warm_start`](Options::warm_start) basis that does not have the dimensions of
     /// the model; infeasibility, unboundedness and limits are reported through
@@ -83,12 +88,99 @@ impl Options {
     }
 }
 
-/// How far `sol` is from holding, as a multiple of what is allowed: below 1 it holds.
-/// Measured on the model as given, after every scaling and presolve step is undone:
-/// bounds and rows (linear, quadratic, cone, indicator, SOS) relative to their size,
-/// integrality, and the reported objective against the one the point gives.
-pub(crate) fn answer_score(prob: &Problem, sol: &Solution, opts: &Options) -> f64 {
-    let v = crate::Violations::of(prob, sol, opts.relax_integrality);
+/// Two individually small residuals can hide a large violation after
+/// eliminating a variable. For each column, try the largest required
+/// correction in either direction against every opposing row side.
+/// This is a linear-time screen, not a proof of feasibility.
+fn check_implied_rows(prob: &Problem, sums: &[crate::accum::Sum], tol: f64) -> Result<(), Error> {
+    use crate::accum::Sum;
+    let mut norm = vec![0f64; prob.rows.len()];
+    for col in &prob.cols {
+        for &(i, a) in &col.coefs {
+            norm[i] = norm[i].max(a.abs());
+        }
+    }
+    let mut residuals = Vec::with_capacity(prob.rows.len());
+    for (i, row) in prob.rows.iter().enumerate() {
+        let diff = row.correction(&sums[i]);
+        let side = if diff > 0. { row.lb } else { row.ub };
+        // Apply the same tolerance to the row divided by its largest
+        // coefficient. A change of units cannot erase a restriction.
+        if diff != 0. && diff.abs() > tol * norm[i] + tol * side.abs() {
+            return Err(Error::Numerical(format!("row {i} fails after normalization")));
+        }
+        residuals.push((diff, side));
+    }
+    for (j, col) in prob.cols.iter().enumerate() {
+        if col.coefs.len() < 2 {
+            continue;
+        }
+        let mut corrections = [None, None];
+        for &(i, a) in &col.coefs {
+            let (diff, bound) = residuals[i];
+            if diff == 0. {
+                continue;
+            }
+            let step = diff / a;
+            let slot = &mut corrections[usize::from(step > 0.)];
+            if slot.is_none_or(|(prev, ..): (f64, usize, f64, f64)| step.abs() > prev) {
+                *slot = Some((step.abs(), i, a, bound));
+            }
+        }
+        for (dir, source) in corrections.into_iter().enumerate() {
+            let Some((step, i, a, side)) = source else { continue };
+            for &(k, b) in &col.coefs {
+                if i == k || step * b.abs() <= tol {
+                    continue;
+                }
+                let upper = (b > 0.) == (dir == 1);
+                let row = &prob.rows[k];
+                let bound = if upper { row.ub } else { row.lb };
+                if !bound.is_finite() {
+                    continue;
+                }
+                // Evaluate |a| times the implied row without dividing by a.
+                let scale = -a.signum() * b;
+                let mut rhs = Sum::default();
+                rhs.product(a.abs(), bound);
+                rhs.product(scale, side);
+                let mut act = sums[k].clone();
+                act.scale(a.abs());
+                let mut other = sums[i].clone();
+                other.scale(scale);
+                act.merge(other);
+                // The difference of the scaled row norms is a lower
+                // bound on the norm of the combination. A huge multiplier
+                // alone need not mean the constraints nearly cancel.
+                let mut allowed = Sum::default();
+                allowed.product(a.abs(), norm[k]);
+                allowed.product(-b.abs(), norm[i]);
+                allowed.scale(allowed.value().signum());
+                allowed.add(a.abs());
+                let mut magnitude = rhs.clone();
+                magnitude.scale(rhs.value().signum());
+                allowed.merge(magnitude);
+                allowed.scale(-tol);
+                rhs.scale(-1.);
+                act.merge(rhs);
+                if !upper {
+                    act.scale(-1.);
+                }
+                act.merge(allowed);
+                if act.value() > 0. {
+                    return Err(Error::Numerical(format!(
+                        "rows {i} and {k} imply a violated constraint after eliminating column {j}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_answer(prob: &Problem, sol: &Solution, opts: &Options, optimal: bool) -> Result<(), Error> {
+    let sums = prob.activity_sums(sol.values());
+    let v = crate::Violations::with_activities(prob, sol, opts.relax_integrality, &sums);
     let feas = CHECK_FEAS * opts.primal_tol.max(1e-12);
     let mut score = (v.bound_rel / feas).max(v.constr_rel / feas);
     if let Some(iv) = v.integrality {
@@ -99,7 +191,31 @@ pub(crate) fn answer_score(prob: &Problem, sol: &Solution, opts: &Options) -> f6
     if !(obj_err <= CHECK_OBJ) {
         score = score.max(obj_err / CHECK_OBJ).max(if obj_err.is_nan() { f64::INFINITY } else { 0.0 });
     }
-    if score.is_nan() { f64::INFINITY } else { score }
+    if std::env::var_os("FEASIBLE_CHECK_LOG").is_some() {
+        let kind = if optimal { "optimal" } else { "stopped" };
+        eprintln!("check {kind} {score:.3e}");
+    }
+    if !(score <= 1.) {
+        return Err(Error::Numerical(format!(
+            "the solution found does not hold in the model's units (bound {:.1e}, row {:.1e}, integrality {:.1e})",
+            v.bound,
+            v.constr,
+            v.integrality.unwrap_or(0.)
+        )));
+    }
+    if optimal
+        && !prob.has_quadratic()
+        && !prob.has_extensions()
+        && (opts.relax_integrality || !prob.has_integers())
+        && let Some(d) = v.dual
+        && d > dual_limit(prob, sol, opts)
+    {
+        return Err(Error::Numerical(format!("LP dual violation {d:.3e} after cleanup")));
+    }
+    if v.constr > 0. {
+        check_implied_rows(prob, &sums, feas)?;
+    }
+    Ok(())
 }
 
 /// Allowed relative violation of a bound or row, as a multiple of `primal_tol`.
@@ -113,31 +229,45 @@ const CHECK_OBJ: f64 = 1e-6;
 /// in the model's own units, or the solve fails with [`Error::Numerical`]; a best
 /// point returned at a limit that does not hold is dropped.
 pub(crate) fn checked(prob: &Problem, opts: &Options, out: Outcome) -> Result<Outcome, Error> {
-    let log = std::env::var_os("FEASIBLE_CHECK_LOG").is_some();
     match out {
         Outcome::Optimal(sol) => {
-            let score = answer_score(prob, &sol, opts);
-            if log {
-                eprintln!("check optimal {score:.3e}");
+            #[cfg(feature = "exact")]
+            let start = Instant::now();
+            let Err(error) = check_answer(prob, &sol, opts, true) else {
+                return Ok(Outcome::Optimal(sol));
+            };
+            // The exact refiner caps its individual solves, not aggregate
+            // iterations, so never start it under a caller's iteration cap.
+            #[cfg(feature = "exact")]
+            if sol.basis().is_some()
+                && opts.iteration_limit.is_none()
+                && !prob.has_quadratic()
+                && !prob.has_extensions()
+                && (!prob.has_integers() || opts.relax_integrality)
+            {
+                let mut retry = opts.clone();
+                retry.time_limit = opts.time_limit.map(|t| t.saturating_sub(sol.stats.solve_time + start.elapsed()));
+                if retry.time_limit.is_some_and(|t| t.is_zero()) || opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
+                    return Ok(opts.surface_interrupt(Outcome::Stopped { limit: Limit::Time, best: None }));
+                }
+                let mut out = crate::exact::recover_lp(prob, &retry, &sol)?;
+                if let Outcome::Optimal(ref recovered) = out {
+                    check_answer(prob, recovered, opts, true)?;
+                }
+                let elapsed = sol.stats.solve_time + start.elapsed();
+                if opts.time_limit.is_some_and(|t| elapsed >= t) || opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
+                    return Ok(opts.surface_interrupt(Outcome::Stopped { limit: Limit::Time, best: None }));
+                }
+                if let Outcome::Optimal(ref mut recovered) = out {
+                    recovered.stats.solve_time = elapsed;
+                }
+                return Ok(out);
             }
-            if score <= 1.0 {
-                Ok(Outcome::Optimal(sol))
-            } else {
-                let v = crate::Violations::of(prob, &sol, opts.relax_integrality);
-                Err(Error::Numerical(format!(
-                    "the solution found does not hold in the model's units (bound {:.1e}, row {:.1e}, integrality {:.1e})",
-                    v.bound,
-                    v.constr,
-                    v.integrality.unwrap_or(0.0)
-                )))
-            }
+            Err(error)
         }
         Outcome::Stopped { limit, best: Some(sol) } => {
-            let score = answer_score(prob, &sol, opts);
-            if log {
-                eprintln!("check stopped {score:.3e}");
-            }
-            Ok(Outcome::Stopped { limit, best: (score <= 1.0).then_some(sol) })
+            let best = check_answer(prob, &sol, opts, false).is_ok().then_some(sol);
+            Ok(Outcome::Stopped { limit, best })
         }
         other => Ok(other),
     }
@@ -712,15 +842,21 @@ pub(crate) fn lp_solution(model: &Problem, data: &LpData, res: &LpResult, stats:
 fn lp_viol_score(prob: &Problem, sol: &Solution, opts: &Options) -> f64 {
     let v = crate::Violations::of(prob, sol, true);
     let p = (v.bound_rel / opts.primal_tol.max(1e-12)).max(v.constr_rel / opts.primal_tol.max(1e-12));
-    let d_scale = opts.dual_tol.max(1e-12) * (1.0 + sol.objective.abs());
+    let d_scale = dual_limit(prob, sol, opts) / 100.;
     let d = v.dual.unwrap_or(0.0) / d_scale;
     p.max(d * 0.05)
 }
 
+// Adding a constant to the objective cannot change stationarity.
+fn dual_limit(prob: &Problem, sol: &Solution, opts: &Options) -> f64 {
+    100.0 * opts.dual_tol.max(1e-12) * (1.0 + (sol.objective - prob.obj_offset).abs())
+}
+
 fn lp_needs_cleanup(prob: &Problem, sol: &Solution, opts: &Options) -> bool {
     let v = crate::Violations::of(prob, sol, true);
-    let dual_lim = 100.0 * opts.dual_tol.max(1e-12) * (1.0 + sol.objective.abs());
-    v.bound_rel > 10.0 * opts.primal_tol || v.constr_rel > 10.0 * opts.primal_tol || v.dual.unwrap_or(0.0) > dual_lim
+    v.bound_rel > 10.0 * opts.primal_tol
+        || v.constr_rel > 10.0 * opts.primal_tol
+        || v.dual.unwrap_or(0.0) > dual_limit(prob, sol, opts)
 }
 
 /// Escalation cleanup on unscaled `LpData` warm-started from `basis` with
@@ -1007,6 +1143,31 @@ fn is_network_tu(model: &Problem) -> bool {
 mod tests {
     use super::*;
     use crate::{LinExpr, Sense};
+
+    #[cfg(feature = "exact")]
+    #[test]
+    fn recovery_respects_the_original_limits() {
+        let mut m = Model::new(Sense::Minimize);
+        let x = m.add_var(0.0..=2., 1.);
+        m.add_constr(x, 1.0);
+        let mut bad = m.solve(&Options::default().presolve(false)).unwrap().into_optimal().unwrap();
+        assert!(bad.basis().is_some());
+        bad.x[0] = 0.;
+        bad.stats.solve_time = std::time::Duration::from_secs(1);
+        let verify = |opts: Options| checked(&m.prob, &opts, Outcome::Optimal(bad.clone()));
+        assert!(matches!(
+            verify(Options::default().time_limit(std::time::Duration::from_millis(500))),
+            Ok(Outcome::Stopped { limit: Limit::Time, best: None })
+        ));
+        let interrupt = crate::Interrupt::new();
+        interrupt.trigger();
+        assert!(matches!(
+            verify(Options::default().interrupt(&interrupt)),
+            Ok(Outcome::Stopped { limit: Limit::Interrupted, best: None })
+        ));
+        assert!(matches!(verify(Options::default().iteration_limit(100)), Err(Error::Numerical(_))));
+        assert_eq!(verify(Options::default()).unwrap().into_optimal().unwrap()[x], 1.);
+    }
 
     /// The last check lets a point that holds through, fails an optimal one that
     /// does not, and drops a best point at a limit that does not.

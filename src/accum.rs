@@ -90,6 +90,23 @@ impl From<f64> for Sum {
     }
 }
 
+const MIN_PRODUCT: f64 = f64::from_bits(54u64 << 52);
+
+// A rounded product matching a coefficient is insufficient to prove
+// proportionality. Below the safe FMA range decline the reduction.
+pub(crate) fn exact_product(a: f64, b: f64, c: f64) -> bool {
+    c.is_finite()
+        && a * b == c
+        && (a == 0. || b == 0. || a.abs() == 1. || b.abs() == 1. || (c.abs() >= MIN_PRODUCT && a.mul_add(b, -c) == 0.))
+}
+
+/// Decline the reduction if either operation needs rounding.
+pub(crate) fn exact_sub_product(x: f64, f: f64, a: f64) -> Option<f64> {
+    let p = f * a;
+    let (y, err) = two_sum(x, -p);
+    (exact_product(f, a, p) && y.is_finite() && err == 0.).then_some(y)
+}
+
 // Knuth TwoSum: when the sum is finite, s + e equals a + b exactly.
 #[inline]
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
@@ -176,7 +193,7 @@ impl Sum {
         }
         // A binary64 product has at most 106 significant bits. Below
         // 2^-969 its rounding residual could be smaller than 2^-1074.
-        else if p.is_finite() && p.abs() >= f64::from_bits(54u64 << 52) {
+        else if p.is_finite() && p.abs() >= MIN_PRODUCT {
             self.add(p);
             self.add(a.mul_add(b, -p));
         } else {
@@ -226,4 +243,28 @@ impl Sum {
         }
         self.merge(term);
     }
+}
+
+#[test]
+fn reduction_proofs_agree_with_rationals() {
+    let q = |v| BigRational::from_float(v).unwrap();
+    let tiny = f64::from_bits(1);
+    let values = [0., tiny, f64::MIN_POSITIVE, MIN_PRODUCT, 0.1, 0.5, -1., 1. + f64::EPSILON, 3., 1e16, f64::MAX];
+    for a in values {
+        for b in values {
+            let p = a * b;
+            if exact_product(a, b, p) {
+                assert_eq!(q(a) * q(b), q(p));
+            }
+            for x in values {
+                if let Some(y) = exact_sub_product(x, a, b) {
+                    assert_eq!(q(x) - q(a) * q(b), q(y));
+                }
+            }
+        }
+    }
+    assert_eq!(exact_sub_product(6., 2., 3.), Some(0.));
+    assert_eq!(exact_sub_product(1e16, 1., 1.), None);
+    assert!(!exact_product(tiny, 0.5, 0.));
+    assert!(!exact_product(0.1, 10., 1.));
 }

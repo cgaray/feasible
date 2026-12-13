@@ -468,13 +468,16 @@ thread_local! {
     static EXACT_REFINE_TLA_TRACE: std::cell::RefCell<Option<Vec<Vec<String>>>> = const { std::cell::RefCell::new(None) };
 }
 
+fn warm_basis(prob: &Problem, basis: Option<&Basis>) -> Option<Vec<St>> {
+    let m = prob.num_constrs();
+    basis?.to_internal(m, prob.num_vars()).filter(|b| b.iter().filter(|&&s| s == St::Basic).count() == m)
+}
+
 pub(super) fn solve_exact_lp(prob: &Problem, opts: &Options) -> Result<ExactOutcome, Error> {
     // A warm start basis is checked exactly before anything else: when a change of bounds
     // or of the objective has left it optimal, its exact basic solution is the answer and
     // no simplex runs at all. Otherwise the refinement starts from it.
-    let (m, n) = (prob.num_constrs(), prob.num_vars());
-    let warm =
-        opts.warm_start.as_ref().and_then(|b| b.to_internal(m, n)).filter(|b| b.iter().filter(|&&s| s == St::Basic).count() == m);
+    let warm = warm_basis(prob, opts.warm_start.as_ref());
     if warm.is_some() {
         match solve_exact_lp_from(prob, opts, warm) {
             // a basis the refinement cannot work from must not cost the caller the solve
@@ -483,6 +486,52 @@ pub(super) fn solve_exact_lp(prob: &Problem, opts: &Options) -> Result<ExactOutc
         }
     }
     solve_exact_lp_from(prob, opts, None)
+}
+
+/// Refine a rejected LP basis once, without restarting the floating solve
+/// or applying decimal reinterpretation to binary model data.
+pub(crate) fn recover_lp(prob: &Problem, opts: &Options, previous: &crate::Solution) -> Result<Outcome, Error> {
+    let warm =
+        warm_basis(prob, previous.basis()).ok_or_else(|| Error::Numerical("no usable basis for exact refinement".into()))?;
+    let sol = match solve_exact_lp_from(prob, opts, Some(warm))? {
+        ExactOutcome::Optimal(s) => s,
+        ExactOutcome::Infeasible(_) => return Ok(Outcome::Infeasible),
+        ExactOutcome::Unbounded(_) => return Ok(Outcome::Unbounded),
+        ExactOutcome::Stopped(limit) => return Ok(Outcome::Stopped { limit, best: None }),
+    };
+    let objective = sol.objective_f64();
+    let rounded =
+        BigRational::from_float(objective).ok_or_else(|| Error::Numerical("exact objective outside binary64".into()))?;
+    // A nearest-rounded optimum might be on the wrong side of the proof.
+    let bound = if sol.neg && rounded < sol.objective {
+        objective.next_up()
+    } else if !sol.neg && rounded > sol.objective {
+        objective.next_down()
+    } else {
+        objective
+    };
+    let x = sol.values_f64();
+    let sign = if sol.neg { -1. } else { 1. };
+    let mut duals: Vec<_> = sol.d.iter().map(|v| sign * v.to_f64_div(&sol.dden)).collect();
+    if !bound.is_finite() || x.iter().chain(&duals).any(|v| !v.is_finite()) {
+        return Err(Error::Numerical("exact solution outside binary64".into()));
+    }
+    let reduced_costs = duals.split_off(sol.m);
+    let mut stats = previous.stats().clone();
+    stats.iterations =
+        stats.iterations.saturating_add(sol.stats.simplex_iterations).saturating_add(sol.stats.exact_pivots as u64);
+    stats.best_bound = objective;
+    Ok(Outcome::Optimal(crate::Solution {
+        activities: prob.eval_activities(&x),
+        pool: vec![(objective, x.clone())],
+        x,
+        objective,
+        duals: Some(duals),
+        reduced_costs: Some(reduced_costs),
+        basis: Some(sol.basis),
+        stats,
+        certified: Some(bound),
+    }))
 }
 
 fn solve_exact_lp_from(prob: &Problem, opts: &Options, warm: Option<Vec<St>>) -> Result<ExactOutcome, Error> {

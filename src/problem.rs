@@ -361,6 +361,25 @@ pub(crate) struct Row {
     pub ub: f64,
 }
 
+impl Row {
+    /// Signed change needed to reach the nearest feasible side. Subtract
+    /// before rounding, even when the rounded activity equals a bound.
+    pub(crate) fn correction(&self, sum: &Sum) -> f64 {
+        let a = sum.value();
+        if !a.is_finite() {
+            f64::INFINITY
+        } else if self.lb == self.ub {
+            sum.difference(self.lb)
+        } else if a <= self.lb {
+            sum.difference(self.lb).max(0.)
+        } else if a >= self.ub {
+            sum.difference(self.ub).min(0.)
+        } else {
+            0.
+        }
+    }
+}
+
 /// Optional human-readable names attached to a [`Problem`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Names {
