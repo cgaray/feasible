@@ -24,6 +24,65 @@ use crate::time::Instant;
 
 use crate::problem::{Problem, Sense};
 
+/// Tighten integer-valued sides and scale tiny rows
+/// before absolute feasibility tolerances apply. Multiplying by a power of
+/// two is exact, even for subnormals, provided the result stays finite.
+pub(crate) fn integer_units(model: &Problem) -> Result<Option<Problem>, ()> {
+    let mut round_columns = false;
+    let mut scales = vec![0.0_f64; model.rows.len()];
+    let mut integral = vec![true; model.rows.len()];
+    for col in &model.cols {
+        if col.integer {
+            if col.lb.ceil() > col.ub.floor() {
+                return Err(());
+            }
+            round_columns |= col.lb.ceil() != col.lb || col.ub.floor() != col.ub;
+        }
+        for &(i, a) in &col.coefs {
+            scales[i] = scales[i].max(a.abs());
+            integral[i] &= col.integer && a.fract() == 0.;
+        }
+    }
+    for (i, (r, s)) in model.rows.iter().zip(&mut scales).enumerate() {
+        *s = if integral[i] && (r.lb.ceil() != r.lb || r.ub.floor() != r.ub) {
+            if r.lb.ceil() > r.ub.floor() {
+                return Err(());
+            }
+            1.
+        } else if *s > 0. && *s < 1. {
+            let factor = f64::from_bits((2046 - (s.to_bits() >> 52)) << 52);
+            if [r.lb, r.ub].into_iter().any(|v| v.is_finite() && !(v * factor).is_finite()) { 0. } else { factor }
+        } else {
+            0.
+        };
+    }
+    if !round_columns && scales.iter().all(|&s| s == 0.) {
+        return Ok(None);
+    }
+    let mut out = model.clone();
+    for col in &mut out.cols {
+        if col.integer {
+            col.lb = col.lb.ceil();
+            col.ub = col.ub.floor();
+        }
+        for (i, a) in &mut col.coefs {
+            if scales[*i] > 1.0 {
+                *a *= scales[*i];
+            }
+        }
+    }
+    for (r, s) in out.rows.iter_mut().zip(scales) {
+        if s > 1.0 {
+            r.lb *= s;
+            r.ub *= s;
+        } else if s == 1.0 {
+            r.lb = r.lb.ceil();
+            r.ub = r.ub.floor();
+        }
+    }
+    Ok(Some(out))
+}
+
 #[inline]
 fn safe_div_bound(num: f64, den: f64) -> Option<f64> {
     if den == 0.0 {
@@ -304,6 +363,20 @@ impl Work {
         })
     }
 
+    // Every product and partial sum is then an integer well within 2^53.
+    // Padding these sums creates fractional coefficients which can survive
+    // cancellation and turn a redundant row into a spurious variable fixing.
+    fn exact_activity(&self, i: usize, act: &Act) -> bool {
+        act.max_inf == 0
+            && act.min_inf == 0
+            && act.mag < 1e12
+            && self.rows[i].iter().all(|&(j, a)| a.fract() == 0.0 && self.lb[j].fract() == 0.0 && self.ub[j].fract() == 0.0)
+    }
+
+    fn tightening_error(&self, i: usize, act: &Act, rhs: f64) -> f64 {
+        if rhs.abs() < 1e12 && rhs.fract() == 0.0 && self.exact_activity(i, act) { 0.0 } else { 1e-12 * act.mag }
+    }
+
     fn is_binary(&self, j: usize, lb: &[f64], ub: &[f64]) -> bool {
         self.is_int[j] && lb[j] == 0.0 && ub[j] == 1.0
     }
@@ -494,7 +567,7 @@ impl Work {
             let mut rhs = rhs;
             let act = activity(&self.rows[i], &self.lb, &self.ub);
             // max activity of sign * row, padded by cancellation error `err`
-            let err = 1e-12 * act.mag;
+            let err = self.tightening_error(i, &act, rhs);
             let (mut maxact, inf) = if sign > 0.0 { (act.max, act.max_inf) } else { (-act.min, act.min_inf) };
             if inf > 0 {
                 continue;
@@ -617,10 +690,7 @@ impl Work {
             }
             let act = activity(&self.rows[i], &self.lb, &self.ub);
             let err = 1e-12 * act.mag;
-            let exact_int = act.max_inf == 0
-                && act.min_inf == 0
-                && act.mag < 1e12
-                && self.rows[i].iter().all(|&(j, a)| a.fract() == 0.0 && self.lb[j].fract() == 0.0 && self.ub[j].fract() == 0.0);
+            let exact_int = self.exact_activity(i, &act);
             if u_fin && act.max_inf == 0 && (act.max <= self.ru[i] - err || (exact_int && act.max <= self.ru[i])) {
                 self.ru[i] = f64::INFINITY;
                 dropped += 1;
@@ -946,12 +1016,9 @@ impl Work {
             if total_saving <= 1e-9 {
                 continue;
             }
-            let err = 1e-12 * act.mag;
-            let exact_int = act.mag < 1e12
-                && rhs.fract() == 0.0
-                && self.rows[i].iter().all(|&(j, a)| a.fract() == 0.0 && self.lb[j].fract() == 0.0 && self.ub[j].fract() == 0.0);
+            let err = self.tightening_error(i, &act, rhs);
             let mut tight_maxact = maxact - total_saving;
-            if tight_maxact <= rhs - err || (exact_int && tight_maxact <= rhs) {
+            if tight_maxact <= rhs - err {
                 if sign > 0.0 {
                     self.ru[i] = f64::INFINITY;
                 } else {

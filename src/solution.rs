@@ -876,7 +876,8 @@ impl Violations {
 
     pub(crate) fn of(prob: &crate::problem::Problem, sol: &Solution, relax_integrality: bool) -> Self {
         let x = sol.values();
-        let act = prob.eval_activities(x);
+        let sums = prob.activity_sums(x);
+        let act: Vec<_> = sums.iter().map(crate::accum::Sum::value).collect();
         let (mut bv, mut bvr, mut rv, mut rvr) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut iv = 0.0f64;
         let check_int = prob.has_integers() && !relax_integrality;
@@ -891,7 +892,19 @@ impl Violations {
         }
         for (i, row) in prob.rows.iter().enumerate() {
             let a = act[i];
-            let e = box_viol(a, row.lb, row.ub);
+            // Compare before rounding. Even a dot product that rounds to
+            // the bound can be just outside the feasible interval.
+            let e = if !a.is_finite() {
+                f64::INFINITY
+            } else if row.lb == row.ub {
+                sums[i].difference(row.lb).abs()
+            } else if a <= row.lb {
+                sums[i].difference(row.lb).max(0.)
+            } else if a >= row.ub {
+                (-sums[i].difference(row.ub)).max(0.)
+            } else {
+                0.
+            };
             rv = rv.max(e);
             rvr = rvr.max(e / (1.0 + a.abs()));
         }
@@ -902,7 +915,7 @@ impl Violations {
                 rvr = rvr.max(te / (1.0 + x[t].abs()));
             }
             let val = qc.eval(x);
-            let e = (val - qc.ub).max(0.0);
+            let e = box_viol(val, f64::NEG_INFINITY, qc.ub);
             rv = rv.max(e);
             rvr = rvr.max(e / (1.0 + val.abs().max(qc.ub.abs())));
         }
@@ -911,7 +924,11 @@ impl Violations {
                 let z = x[ind.bin];
                 let active = if ind.active_val { z >= 0.5 } else { z <= 0.5 };
                 if active {
-                    let a: f64 = ind.terms.iter().map(|&(j, c)| c * x[j]).sum();
+                    let mut sum = crate::accum::Sum::default();
+                    for &(j, c) in &ind.terms {
+                        sum.product(c, x[j]);
+                    }
+                    let a = sum.value();
                     let e = box_viol(a, ind.lb, ind.ub);
                     rv = rv.max(e);
                     rvr = rvr.max(e / (1.0 + a.abs()));
@@ -923,6 +940,12 @@ impl Violations {
                 let scale: f64 = s.members.iter().fold(0.0f64, |m, &(j, _)| m.max(x[j].abs()));
                 rvr = rvr.max(e / (1.0 + scale));
             }
+        }
+        if !bv.is_finite() {
+            bvr = f64::INFINITY;
+        }
+        if !rv.is_finite() {
+            rvr = f64::INFINITY;
         }
         let dual = sol.duals().map(|duals| eval_dual_viol(prob, x, &act, duals));
         Violations { bound: bv, bound_rel: bvr, constr: rv, constr_rel: rvr, integrality: check_int.then_some(iv), dual }
@@ -970,11 +993,14 @@ fn sos_viol(s: &crate::problem::Sos, x: &[f64]) -> f64 {
 
 #[inline]
 fn box_viol(v: f64, l: f64, u: f64) -> f64 {
-    (l - v).max(v - u).max(0.0)
+    if v.is_finite() { (l - v).max(v - u).max(0.0) } else { f64::INFINITY }
 }
 
 #[inline]
 fn kkt_side_viol(val: f64, l: f64, u: f64, ds: f64) -> f64 {
+    if !val.is_finite() || !ds.is_finite() {
+        return f64::INFINITY;
+    }
     let dl = ds.max(0.0);
     let du = (-ds).max(0.0);
     let vl = if l.is_finite() { (val - l).max(0.0) * dl } else { dl };
@@ -993,11 +1019,11 @@ fn eval_dual_viol(prob: &crate::problem::Problem, x: &[f64], act: &[f64], duals:
         dv = dv.max(kkt_side_viol(act[i], row.lb, row.ub, sgn * duals[i]));
     }
     for (j, col) in prob.cols.iter().enumerate() {
-        let mut d = grad[j];
+        let mut d = crate::accum::Sum::from(grad[j]);
         for &(i, a) in &col.coefs {
-            d -= a * duals[i];
+            d.product(-a, duals[i]);
         }
-        dv = dv.max(kkt_side_viol(x[j], col.lb, col.ub, sgn * d));
+        dv = dv.max(kkt_side_viol(x[j], col.lb, col.ub, sgn * d.value()));
     }
     dv
 }

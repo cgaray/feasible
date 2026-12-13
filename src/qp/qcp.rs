@@ -1046,7 +1046,7 @@ fn check_discrete_unbounded(
     // continuous unbounded relaxation on this fixed discrete slice proves unboundedness.
     let mut feas = prob.clone();
     feas.obj_offset = 0.0;
-    feas.quad.clear();
+    feas.clear_quadratic();
     for c in &mut feas.cols {
         c.obj = 0.0;
     }

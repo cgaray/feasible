@@ -281,7 +281,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
             // An unbounded continuous QP relaxation does not prove MIQP
             // unboundedness if no integer-feasible point exists.
             let mut feas = prob.clone();
-            feas.quad.clear();
+            feas.clear_quadratic();
             feas.obj_offset = 0.0;
             for c in &mut feas.cols {
                 c.obj = 0.0;
@@ -1072,7 +1072,7 @@ fn try_outer_approximation(
     let mut master = prob.clone();
     master.sense = Sense::Minimize;
     master.obj_offset = sign * prob.obj_offset + fixed_const;
-    master.quad.clear();
+    master.clear_quadratic();
     for j in 0..n {
         master.cols[j].obj = master.cols[j].obj * sign + fixed_lin[j];
         master.cols[j].lb = root_lb[j];

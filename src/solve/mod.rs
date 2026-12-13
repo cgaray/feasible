@@ -45,7 +45,22 @@ impl Model {
             o.internal.debug_x = Some(x);
             return checked(&self.prob, opts, solve_problem(&self.prob, &o)?);
         }
-        checked(&self.prob, opts, solve_problem(&self.prob, opts)?)
+        let prob = &self.prob;
+        let work = if !opts.relax_integrality && prob.has_integers() && !prob.has_extensions() && !prob.has_quadratic() {
+            match mip_presolve::integer_units(prob) {
+                Ok(work) => work,
+                Err(()) => return Ok(Outcome::Infeasible),
+            }
+        } else {
+            None
+        };
+        let mut out = solve_problem(work.as_ref().unwrap_or(prob), opts)?;
+        if work.is_some()
+            && let Outcome::Optimal(sol) | Outcome::Stopped { best: Some(sol), .. } = &mut out
+        {
+            sol.activities = prob.eval_activities(&sol.x);
+        }
+        checked(prob, opts, out)
     }
 
     /// Compute objective-coefficient and constraint-RHS stability intervals for

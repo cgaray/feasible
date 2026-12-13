@@ -5,7 +5,6 @@
 //! format conversion as MCP tools.
 
 use std::io::{self, BufRead, Read, Write};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use feasible::io::{MpsFormat, lp, mps};
@@ -334,14 +333,13 @@ fn dispatch_tool(name: &str, args: Option<&JsonObj>) -> Result<Value, String> {
         "solve_lp_text" => {
             let text = opt_str(args, "model")?.ok_or("missing required string parameter 'model'")?;
             let fmt = opt_str(args, "format")?.unwrap_or("lp");
-            let model = parse_inline(text, fmt)?;
-            solve_model(&model, args)
+            solve_model(text, inline_format(fmt)?, args)
         }
         "solve_file" => {
             let path = opt_str(args, "path")?.ok_or("missing required string parameter 'path'")?;
             let fixed = opt_bool(args, "fixed_mps")?.unwrap_or(false);
-            let model = read_model_file(path, fixed)?;
-            solve_model(&model, args)
+            let (text, fmt) = crate::file_input(path, fixed)?;
+            solve_model(&text, fmt, args)
         }
         "model_info" => {
             let model = load_model_arg(args)?;
@@ -362,24 +360,22 @@ fn dispatch_tool(name: &str, args: Option<&JsonObj>) -> Result<Value, String> {
     }
 }
 
-fn parse_inline(text: &str, fmt: &str) -> Result<Model, String> {
+fn inline_format(fmt: &str) -> Result<Option<MpsFormat>, String> {
     match fmt {
-        "lp" | "LP" => lp::parse(text).map_err(|e| format!("LP parse error: {e}")),
-        "mps" | "MPS" => mps::parse(text, MpsFormat::Free).map_err(|e| format!("MPS parse error: {e}")),
-        "fixed_mps" => mps::parse(text, MpsFormat::Fixed).map_err(|e| format!("MPS parse error: {e}")),
+        "lp" | "LP" => Ok(None),
+        "mps" | "MPS" => Ok(Some(MpsFormat::Free)),
+        "fixed_mps" => Ok(Some(MpsFormat::Fixed)),
         _ => Err(format!("unknown format '{fmt}': expected 'lp', 'mps', or 'fixed_mps'")),
     }
 }
 
+fn parse_inline(text: &str, fmt: &str) -> Result<Model, String> {
+    crate::parse_standard(text, inline_format(fmt)?)
+}
+
 fn read_model_file(file: &str, fixed: bool) -> Result<Model, String> {
-    let path = Path::new(file);
-    let text = feasible::io::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
-    let parsed = if feasible::io::is_lp_path(path) {
-        lp::parse(&text)
-    } else {
-        mps::parse(&text, if fixed { MpsFormat::Fixed } else { MpsFormat::Free })
-    };
-    parsed.map_err(|e| format!("{file}: {e}"))
+    let (text, fmt) = crate::file_input(file, fixed)?;
+    crate::parse_standard(&text, fmt).map_err(|e| format!("{file}: {e}"))
 }
 
 fn load_model_arg(args: &JsonObj) -> Result<Model, String> {
@@ -394,7 +390,7 @@ fn load_model_arg(args: &JsonObj) -> Result<Model, String> {
     }
 }
 
-fn solve_model(model: &Model, args: &JsonObj) -> Result<Value, String> {
+fn solve_model(text: &str, fmt: Option<MpsFormat>, args: &JsonObj) -> Result<Value, String> {
     let mut opts = Options::default();
     let tl = opt_f64(args, "time_limit")?.unwrap_or(30.0);
     let dur = Duration::try_from_secs_f64(tl).map_err(|_| format!("invalid time_limit: {tl}"))?;
@@ -440,8 +436,11 @@ fn solve_model(model: &Model, args: &JsonObj) -> Result<Value, String> {
         };
     }
 
-    if opt_bool(args, "exact")?.unwrap_or(false) {
-        return solve_model_exact(model, &opts);
+    let exact = opt_bool(args, "exact")?.unwrap_or(false);
+    let input = crate::Input::parse(text, fmt, exact, opts.relax_integrality)?;
+    let model = input.model();
+    if exact {
+        return solve_model_exact(&input, &opts);
     }
 
     let t0 = Instant::now();
@@ -510,10 +509,11 @@ fn solve_model(model: &Model, args: &JsonObj) -> Result<Value, String> {
 }
 
 #[cfg(feature = "exact")]
-fn solve_model_exact(model: &Model, opts: &Options) -> Result<Value, String> {
+fn solve_model_exact(input: &crate::Input, opts: &Options) -> Result<Value, String> {
     use feasible::{ExactOutcome, Limit};
     let t0 = Instant::now();
-    let outcome = crate::solve_exact_as_written(model, opts).map_err(|e| e.to_string())?;
+    let model = input.model();
+    let outcome = input.decimal().solve_exact(opts).map_err(|e| e.to_string())?;
     let elapsed = t0.elapsed().as_secs_f64();
     match outcome {
         ExactOutcome::Optimal(sol) => {
@@ -550,7 +550,7 @@ fn solve_model_exact(model: &Model, opts: &Options) -> Result<Value, String> {
 }
 
 #[cfg(not(feature = "exact"))]
-fn solve_model_exact(_: &Model, _: &Options) -> Result<Value, String> {
+fn solve_model_exact(_: &crate::Input, _: &Options) -> Result<Value, String> {
     Err("exact solving requires building `feasible` with `--features exact`".into())
 }
 
@@ -786,6 +786,15 @@ mod tests {
         let resp = handle_message(&req.to_string()).unwrap();
         assert!(resp.contains("optimal"), "unexpected response: {resp}");
         assert!(resp.contains("733.333333"), "unexpected objective: {resp}");
+    }
+
+    #[cfg(feature = "exact")]
+    #[test]
+    fn exact_input_survives_mcp() {
+        let text = "Maximize\n obj: x\nSubject To\n c: 0.99999999999999999 >= x\nGenerals\n x\nEnd\n";
+        let args = json!({"exact":true});
+        let result = solve_model(text, None, args.as_object().unwrap()).unwrap();
+        assert_eq!(result["objective_exact"], "0");
     }
 
     #[test]

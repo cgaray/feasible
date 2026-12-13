@@ -249,7 +249,9 @@ fn run() -> Result<ExitCode, CliError> {
     let err = Style::stderr();
 
     let t0 = Instant::now();
-    let model = match read_model(&file, fixed) {
+    let input = match read_text(&file, fixed)
+        .and_then(|(text, fmt)| Input::parse(&text, fmt, exact || certificate.is_some(), opts.relax_integrality))
+    {
         Ok(m) => m,
         Err(e) => {
             match format {
@@ -260,12 +262,13 @@ fn run() -> Result<ExitCode, CliError> {
             return Ok(ExitCode::from(1));
         }
     };
+    let model = input.model();
     let parse_time = t0.elapsed().as_secs_f64();
     if let Some(path) = &start_file {
-        opts.mip_start = Some(read_start(&model, path).map_err(CliError::Runtime)?);
+        opts.mip_start = Some(read_start(model, path).map_err(CliError::Runtime)?);
     }
     let label = display_file(&file);
-    let summary = ModelSummary::of(&model);
+    let summary = ModelSummary::of(model);
     if opts.verbose {
         eprintln!(
             "{}: {} rows, {} columns, {} non-zeros, {} integer",
@@ -282,7 +285,7 @@ fn run() -> Result<ExitCode, CliError> {
     opts = opts.interrupt(&stop);
 
     if exact {
-        return solve_exact(&model, &opts, parse_time, format, print_solution, check, output.as_deref());
+        return solve_exact(&input, &opts, parse_time, format, print_solution, check, output.as_deref());
     }
 
     let human = format == Format::Human;
@@ -302,7 +305,7 @@ fn run() -> Result<ExitCode, CliError> {
 
     let t1 = Instant::now();
     let outcome = match &certificate {
-        Some(path) => solve_certified(&model, &opts, path),
+        Some(path) => solve_certified(&input, &opts, path),
         None => model.solve(&opts),
     };
     let solve_time = t1.elapsed().as_secs_f64();
@@ -354,7 +357,7 @@ fn run() -> Result<ExitCode, CliError> {
             println!("parse_time: {parse_time:.6}");
         }
         Format::Json => print_json(
-            &model,
+            model,
             &outcome,
             status,
             solve_time,
@@ -371,13 +374,13 @@ fn run() -> Result<ExitCode, CliError> {
     }
     if format != Format::Json {
         if let Some(s) = &sens {
-            report_sensitivity(&model, s);
+            report_sensitivity(model, s);
         }
         if check && let Some(sol) = outcome.solution() {
-            report_violations(&model, sol, opts.relax_integrality);
+            report_violations(model, sol, opts.relax_integrality);
         }
         if print_solution && let Some(sol) = outcome.solution() {
-            let vnames = unique_var_names(&model);
+            let vnames = unique_var_names(model);
             for v in model.vars() {
                 let x = sol[v];
                 if x != 0.0 {
@@ -389,7 +392,7 @@ fn run() -> Result<ExitCode, CliError> {
     if let Some(path) = output {
         match outcome.solution() {
             Some(sol) => {
-                write_solution(&path, &model, sol, status).map_err(|e| CliError::Runtime(format!("{path}: {e}")))?;
+                write_solution(&path, model, sol, status).map_err(|e| CliError::Runtime(format!("{path}: {e}")))?;
                 if human {
                     println!("  {}", Style::stdout().dim(&format!("solution written to {path}")));
                 }
@@ -428,7 +431,42 @@ fn looks_like_mps(text: &str) -> bool {
     false
 }
 
+enum Input {
+    Standard(Model),
+    #[cfg(feature = "exact")]
+    Decimal(feasible::io::DecimalModel),
+}
+
+impl Input {
+    fn parse(text: &str, fmt: Option<MpsFormat>, exact: bool, relaxed: bool) -> Result<Self, String> {
+        #[cfg(feature = "exact")]
+        if exact {
+            return feasible::io::DecimalModel::parse(text, fmt, relaxed).map(Self::Decimal).map_err(|e| e.to_string());
+        }
+        let _ = exact;
+        feasible::io::parse_for_solve(text, fmt, relaxed).map(Self::Standard).map_err(|e| e.to_string())
+    }
+    #[cfg(feature = "exact")]
+    fn decimal(&self) -> &feasible::io::DecimalModel {
+        let Self::Decimal(d) = self else { unreachable!("exact operations require checked input") };
+        d
+    }
+
+    fn model(&self) -> &Model {
+        match self {
+            Self::Standard(m) => m,
+            #[cfg(feature = "exact")]
+            Self::Decimal(d) => d.model(),
+        }
+    }
+}
+
 fn read_model(file: &str, fixed: bool) -> Result<Model, String> {
+    let (text, fmt) = read_text(file, fixed)?;
+    parse_standard(&text, fmt).map_err(|e| format!("{file}: {e}"))
+}
+
+fn read_text(file: &str, fixed: bool) -> Result<(String, Option<MpsFormat>), String> {
     if file == "-" {
         let mut bytes = Vec::new();
         std::io::stdin().lock().read_to_end(&mut bytes).map_err(|e| format!("stdin: {e}"))?;
@@ -438,23 +476,25 @@ fn read_model(file: &str, fixed: bool) -> Result<Model, String> {
             bytes
         };
         let text = String::from_utf8(bytes).map_err(|e| format!("stdin: not UTF-8 text: {e}"))?;
-        let parsed = if fixed {
-            mps::parse(&text, MpsFormat::Fixed)
-        } else if looks_like_mps(&text) {
-            mps::parse(&text, MpsFormat::Free)
-        } else {
-            lp::parse(&text)
-        };
-        return parsed.map_err(|e| format!("stdin: {e}"));
+        let fmt = if fixed { Some(MpsFormat::Fixed) } else { looks_like_mps(&text).then_some(MpsFormat::Free) };
+        return Ok((text, fmt));
     }
+    file_input(file, fixed)
+}
+
+fn parse_standard(text: &str, fmt: Option<MpsFormat>) -> Result<Model, String> {
+    match fmt {
+        Some(f) => mps::parse(text, f),
+        None => lp::parse(text),
+    }
+    .map_err(|e| e.to_string())
+}
+
+fn file_input(file: &str, fixed: bool) -> Result<(String, Option<MpsFormat>), String> {
     let path = Path::new(file);
     let text = feasible::io::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
-    let parsed = if feasible::io::is_lp_path(path) {
-        lp::parse(&text)
-    } else {
-        mps::parse(&text, if fixed { MpsFormat::Fixed } else { MpsFormat::Free })
-    };
-    parsed.map_err(|e| format!("{file}: {e}"))
+    let fmt = (!feasible::io::is_lp_path(path)).then_some(if fixed { MpsFormat::Fixed } else { MpsFormat::Free });
+    Ok((text, fmt))
 }
 
 /// A solution file: `name value` lines (`#` comments and other lines are
@@ -1063,9 +1103,10 @@ fn catch_ctrl_c(stop: &Interrupt) {
 
 /// `--certificate`: solve and write a VIPR certificate.
 #[cfg(feature = "exact")]
-fn solve_certified(model: &Model, opts: &Options, path: &str) -> Result<Outcome, feasible::Error> {
+fn solve_certified(input: &Input, opts: &Options, path: &str) -> Result<Outcome, feasible::Error> {
     // written next to the target and renamed when complete: a proof that
     // stops early (limits, Ctrl-C, errors) leaves no file behind
+    let model = input.decimal();
     let partial = format!("{path}.partial");
     let file = std::io::BufWriter::new(std::fs::File::create(&partial)?);
     let (outcome, stats) = match model.write_certificate(opts, file) {
@@ -1084,28 +1125,15 @@ fn solve_certified(model: &Model, opts: &Options, path: &str) -> Result<Outcome,
 }
 
 #[cfg(not(feature = "exact"))]
-fn solve_certified(_: &Model, _: &Options, _: &str) -> Result<Outcome, feasible::Error> {
+fn solve_certified(_: &Input, _: &Options, _: &str) -> Result<Outcome, feasible::Error> {
     Err(feasible::Error::Unsupported("--certificate needs the `exact` feature (cargo build --release --features exact)".into()))
-}
-
-/// The exact solve of a model read from a file: its numbers as the decimals written
-/// there, which is the model the file describes. Stored as `f64`s they are a slightly
-/// different one, `0.1 + 0.2 - 0.3` no longer zero, and in a metabolic network that
-/// difference alone can make growth exactly impossible. When the decimals cannot be
-/// made integral within 2^53, the `f64`s are solved as they are.
-#[cfg(feature = "exact")]
-pub(crate) fn solve_exact_as_written(model: &feasible::Model, opts: &Options) -> Result<feasible::ExactOutcome, feasible::Error> {
-    match model.solve_exact(&opts.clone().exact_decimal(true)) {
-        Err(feasible::Error::Unsupported(_)) => model.solve_exact(opts),
-        other => other,
-    }
 }
 
 /// `--exact`: exact rational solve (needs the `exact` cargo feature).
 #[cfg(feature = "exact")]
 #[allow(clippy::too_many_arguments)]
 fn solve_exact(
-    model: &feasible::Model,
+    input: &Input,
     opts: &Options,
     parse_time: f64,
     format: Format,
@@ -1115,7 +1143,8 @@ fn solve_exact(
 ) -> Result<ExitCode, CliError> {
     use feasible::{ExactOutcome, Limit};
     let t1 = Instant::now();
-    let outcome = solve_exact_as_written(model, opts);
+    let model = input.model();
+    let outcome = input.decimal().solve_exact(opts);
     let solve_time = t1.elapsed().as_secs_f64();
     if format == Format::Json {
         match &outcome {
@@ -1260,15 +1289,7 @@ fn solve_exact(
 
 #[cfg(not(feature = "exact"))]
 #[allow(clippy::too_many_arguments)]
-fn solve_exact(
-    _: &feasible::Model,
-    _: &Options,
-    _: f64,
-    _: Format,
-    _: bool,
-    _: bool,
-    _: Option<&str>,
-) -> Result<ExitCode, CliError> {
+fn solve_exact(_: &Input, _: &Options, _: f64, _: Format, _: bool, _: bool, _: Option<&str>) -> Result<ExitCode, CliError> {
     eprintln!("--exact needs the `exact` feature (cargo run --features exact --bin feasible)");
     Ok(ExitCode::from(2))
 }

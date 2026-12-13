@@ -206,3 +206,81 @@ fn convert_writes_only_the_formats_its_extension_names() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ordinary_integer_rows_keep_the_side_of_decimal_boundaries() {
+    for (op, rhs, expected) in [
+        (">=", "1.00000000000000001", 2),
+        (">=", "9.9999999999999999e-1", 1),
+        (">=", "-0.99999999999999999", 0),
+        (">=", "1e-14", 1),
+        ("<=", "0.99999999999999999", 0),
+    ] {
+        let sense = if op == ">=" { "Minimize" } else { "Maximize" };
+        let text = format!("{sense}\n obj: x\nSubject To\n r: x {op} {rhs}\nBounds\n -2 <= x <= 3\nGenerals\n x\nEnd\n");
+        for args in [vec!["-", "--format", "json"], vec!["-", "--format", "json", "--no-presolve"]] {
+            let out = run_cli(&args, Some(text.as_bytes()));
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["objective"].as_f64(), Some(expected as f64), "{text}{v}");
+        }
+    }
+}
+#[cfg(feature = "exact")]
+#[test]
+fn exact_integer_boundaries_in_both_formats() {
+    use num_rational::BigRational;
+    let path = std::env::temp_dir().join(format!("feasible-boundary-{}.vipr", std::process::id()));
+    let proof = path.to_str().unwrap();
+    for sign in [1i128, -1] {
+        for places in [0, 1, 8, 14, 15, 16, 17, 18, 20] {
+            let unit = 10i128.pow(places);
+            let numerator = sign * unit + i128::from(places > 0);
+            let rhs = format!("{numerator}e-{places}");
+            let fraction = BigRational::new(numerator.into(), unit.into());
+            let expected = (0..=3).map(|x| sign * x).filter(|&v| v * unit >= numerator).min().unwrap();
+            let expr = if sign == 1 { "x" } else { "- x" };
+            for input in [
+                format!("Minimize\n obj: {expr}\nSubject To\n c: {expr} >= {rhs}\nBounds\n 0 <= x <= 3\nGenerals\n x\nEnd\n"),
+                format!(
+                    "NAME TEST\nROWS\n N OBJ\n G C\nCOLUMNS\n X OBJ {sign} C {sign}\nRHS\n B C {rhs}\nBOUNDS\n LI BND X 0\n UI BND X 3\nENDATA\n"
+                ),
+            ] {
+                let out = run_cli(&["-", "--exact"], Some(input.as_bytes()));
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(text.lines().any(|l| l == format!("objective_exact: {expected}")), "{input}{text}");
+                let out = run_cli(&["-", "--certificate", proof], Some(input.as_bytes()));
+                assert!(out.status.success(), "{input}{}", String::from_utf8_lossy(&out.stdout));
+                let cert = std::fs::read_to_string(&path).unwrap();
+                assert!(cert.contains(&format!("r0g G {fraction} ")), "{cert}");
+                assert!(cert.contains(&format!("RTP range {expected} {expected}\n")), "{cert}");
+                assert!(run_cli(&["verify", proof], None).status.success(), "{cert}");
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+}
+
+#[cfg(feature = "exact")]
+#[test]
+fn decimal_input_never_silently_becomes_a_binary_solve() {
+    for (expr, rhs, flags) in [
+        ("x", "1.00000000000000001", &["--relax"][..]),
+        ("1.00000000000000001 x", "1", &[]),
+        ("0.1 x", "1.00000000000000001", &[]),
+        ("1e-500 x + x", "1", &[]),
+    ] {
+        let input = format!("Minimize\n obj: x\nSubject To\n c: {expr} >= {rhs}\nGenerals\n x\nEnd\n");
+        let mut args = vec!["-", "--exact"];
+        args.extend_from_slice(flags);
+        let out = run_cli(&args, Some(input.as_bytes()));
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("precision"));
+    }
+    let input = b"Minimize\n obj: x\nSubject To\n c: 1e-17 x >= 1\nEnd\n";
+    let out = run_cli(&["-", "--exact"], Some(input));
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("2^53"));
+    let out =
+        run_cli(&["-", "--exact"], Some(b"Minimize\n obj: 0.1 x + 0.2 x\nSubject To\n c: 0.1 x + 0.2 x + 0.1 >= 0.4\nEnd\n"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("objective_exact: 3/10"));
+}

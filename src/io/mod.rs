@@ -29,6 +29,10 @@
 //! # Ok::<(), feasible::Error>(())
 //! ```
 
+mod numbers;
+#[cfg(feature = "exact")]
+pub use numbers::DecimalModel;
+pub use numbers::parse_for_solve;
 pub mod lp;
 pub mod mps;
 

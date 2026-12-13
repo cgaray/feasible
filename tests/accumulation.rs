@@ -1,0 +1,374 @@
+//! Compare the public API with the terms supplied by the caller, never a
+//! reference reconstructed from the already-normalized model.
+use feasible::{LinExpr, Model, Options, Sense, Var};
+
+fn expr(x: Var, numbers: &[f64]) -> LinExpr {
+    let mut e = LinExpr::new();
+    for &v in numbers {
+        e.add_term(x, v);
+    }
+    e
+}
+
+#[test]
+fn all_orders() {
+    let mut bad = 0;
+    for terms in
+        [[1e16, 1., -1e16], [1e16, -1e16, 1.], [1., 1e16, -1e16], [1., -1e16, 1e16], [-1e16, 1., 1e16], [-1e16, 1e16, 1.]]
+    {
+        let mut m = Model::new(Sense::Maximize);
+        let x = m.add_var(0.0..=2., 1.);
+        let c = m.add_constr(expr(x, &terms), ..=1.);
+        bad += usize::from(m.coef(c, x) != 1.);
+    }
+    assert_eq!(bad, 0, "wrong permutations out of 6");
+}
+
+#[cfg(feature = "exact")]
+#[test]
+fn exact_optimum_matches_source() {
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0..=2., 1.);
+    m.add_constr(expr(x, &[1e16, 1., -1e16]), ..=1.);
+    let feasible::ExactOutcome::Optimal(s) = m.solve_exact(&Options::default()).unwrap() else { panic!() };
+    assert_eq!(s.objective().to_string(), "1");
+    assert_eq!(m.solve(&Options::default()).unwrap().into_optimal().unwrap()[x], 1.);
+}
+
+#[test]
+fn powers_of_two() {
+    let mut bad = 0;
+    for k in 0..1024 {
+        let a = f64::from_bits((k + 1023) << 52);
+        let mut m = Model::new(Sense::Maximize);
+        let x = m.add_var(0.0..=2., 1.);
+        let c = m.try_add_constr(expr(x, &[a, 1., -a]), ..=1.).unwrap();
+        bad += usize::from(m.coef(c, x) != 1.);
+    }
+    assert_eq!(bad, 0, "wrong sums out of 1024");
+}
+
+#[test]
+fn intermediate_overflow() {
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0..=1., 0.);
+    let c = m.try_add_constr(expr(x, &[1e308, 1e308, -1e308]), ..=1.).unwrap();
+    assert_eq!(m.coef(c, x), 1e308);
+}
+
+#[test]
+fn constants_and_shifted_bounds() {
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(0.0..=2., 0.);
+    m.try_set_objective(x + 1e16 + 1. - 1e16).unwrap();
+    assert_eq!(m.obj_offset(), 1.);
+    let c = m.try_add_constr(x + 1e16 + 1., ..=1e16).unwrap();
+    assert_eq!(m.constr_bounds(c).1, -1.);
+}
+
+#[test]
+fn finite_bound_never_becomes_infinite() {
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(.., 0.);
+    assert!(m.try_add_constr(x - 1e308, ..=1e308).is_err());
+    assert_eq!(m.num_constrs(), 0);
+}
+
+#[test]
+fn activity_and_objective() {
+    let mut m = Model::new(Sense::Minimize);
+    let mut e = LinExpr::new();
+    for a in [1e16, 1., -1e16] {
+        e.add_term(m.add_var(.., a), a);
+    }
+    m.add_constr(e, ..=0.);
+    assert_eq!(m.eval_activities(&[1.; 3]), [1.]);
+    assert_eq!(m.eval_objective(&[1.; 3]), 1.);
+}
+
+#[test]
+fn dot_product_cancels_overflow() {
+    let mut m = Model::new(Sense::Minimize);
+    for a in [1e308, 1., -1e308] {
+        m.add_var(.., a);
+    }
+    assert_eq!(m.eval_objective(&[2., 1., 2.]), 1.);
+}
+
+#[test]
+fn file_objective() {
+    let m = feasible::io::lp::parse("Maximize\n obj: 1e16 x + x - 1e16 x + 1e16 + 1 - 1e16\nBounds\n x <= 2\nEnd\n").unwrap();
+    assert_eq!(m.eval_objective(&[2.]), 3.);
+}
+
+#[test]
+fn hessian_updates() {
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(.., 0.);
+    for v in [1e16, 1., -1e16] {
+        m.try_add_hessian_entry(x, x, v).unwrap();
+    }
+    assert_eq!(m.eval_objective(&[2.]), 2.);
+}
+
+#[test]
+fn fixed_columns_cancel_before_moving_the_row_bound() {
+    for side in [0., 1., 2., 3.] {
+        let mut m = Model::new(Sense::Maximize);
+        let x = m.add_var(-5.0..=5., 1.);
+        let a = m.add_var(1., 0.);
+        let b = m.add_var(1., 0.);
+        let c = m.add_var(1., 0.);
+        m.add_constr(1e16 * a + b - 1e16 * c + x, ..=side);
+        let s = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+        assert_eq!(s[x], side - 1.);
+    }
+}
+
+#[test]
+fn integer_reductions_preserve_the_optimum() {
+    // Enumeration of all bounded points gives these optima. Tightening used
+    // to leave tiny coefficients after cancellation, fixing a binary to zero.
+    for (text, expected) in [
+        (
+            r"Maximize
+ obj: + 1 a - 2 b - 1 c + 3 d
+Subject To
+ r0: + 3 a + 1 b + 2 c - 1 d = 5
+ r1: + 3 a + 3 b - 5 c - 3 d <= 1
+ r2: + 5 a - 3 b - 5 c + 2 d <= 0
+ r3: - 5 a - 5 b + 5 c + 1 d >= -6
+ r4: - 1 a + 1 b - 1 c - 2 d >= -3
+ r5: - 3 a - 5 b - 2 c + 5 d >= -7
+Bounds
+ 0 <= a <= 3
+ -1 <= b <= 2
+ -2 <= c <= 3
+ 0 <= d <= 1
+Generals
+ a b c d
+End
+",
+            1.,
+        ),
+        (
+            r"Maximize
+ obj: + 3 a - 1 b - 3 c - 5 d + 2 e
+Subject To
+ r0: + 2 a - 3 b + 1 c + 3 d + 3 e <= 0
+ r1: + 3 a - 2 b - 1 c + 1 d + 1 e >= 0
+ r2: + 2 a + 1 b - 2 c - 5 d + 2 e <= 4
+Bounds
+ 0 <= a <= 1
+ 0 <= b <= 1
+ 0 <= c <= 1
+ 0 <= d <= 1
+ 0 <= e <= 1
+Generals
+ a b c d e
+End
+",
+            2.,
+        ),
+        (
+            r"Maximize
+ obj: + 3 a + 3 b
+Subject To
+ r0: + 5 a + 2 b <= 8
+ r1: + 0.000002 a - 0.000001 b >= -0.000003
+Bounds
+ -1 <= a <= 1
+ -1 <= b <= 4
+Generals
+ a b
+End
+",
+            9.,
+        ),
+    ] {
+        let model = feasible::io::lp::parse(text).unwrap();
+        for on in [false, true] {
+            let sol = model.solve(&feasible::Options::default().presolve(on)).unwrap().into_optimal().unwrap();
+            assert_eq!(sol.objective(), expected, "presolve={on}: {text}");
+        }
+    }
+}
+
+#[test]
+fn checked_and_panicking_apis_agree() {
+    use feasible::{sum_coefficients, validate_bounds};
+    for v in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+        assert!(sum_coefficients([1., v, -1.]).is_err());
+        let mut m = Model::new(Sense::Maximize);
+        let x = m.add_var(.., 2.);
+        let e = expr(x, &[v, 1.]);
+        assert!(m.try_add_constr(e.clone(), ..=1.).is_err());
+        assert!(m.try_set_objective(e.clone()).is_err());
+        assert_eq!((m.num_constrs(), m.obj(x)), (0, 2.));
+        assert!(std::panic::catch_unwind(move || m.add_constr(e, ..=1.)).is_err());
+    }
+    for bounds in
+        [(f64::NAN, 0.), (0., f64::NAN), (2., 1.), (f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY)]
+    {
+        assert!(validate_bounds(bounds).is_err());
+        assert!(Model::new(Sense::Minimize).try_add_var(bounds, 0.).is_err());
+    }
+    assert_eq!(validate_bounds(..).unwrap(), (f64::NEG_INFINITY, f64::INFINITY));
+    assert_eq!(validate_bounds(0.).unwrap(), (0., 0.));
+    assert!(sum_coefficients([f64::MAX, f64::MAX]).is_err());
+    assert_eq!(sum_coefficients([f64::MAX, f64::MAX, -f64::MAX]).unwrap(), f64::MAX);
+}
+
+#[test]
+fn extremes_and_ties() {
+    let tiny = f64::from_bits(1);
+    let half = f64::EPSILON * 0.5;
+    for (terms, expected) in [
+        (vec![1., half], 1.),
+        (vec![1., half, tiny], 1_f64.next_up()),
+        (vec![1., half, -tiny], 1.),
+        (vec![f64::MAX, tiny, -f64::MAX], tiny),
+        (vec![f64::MAX, f64::MAX, -f64::MAX, -f64::MAX, tiny], tiny),
+        (vec![1e200, 1., -1., -1e200], 0.),
+        (vec![f64::MIN_POSITIVE, -f64::MIN_POSITIVE.next_down()], tiny),
+    ] {
+        assert_eq!(feasible::sum_coefficients(terms.clone()).unwrap(), expected);
+        let mut m = Model::new(Sense::Maximize);
+        let x = m.add_var(.., 0.);
+        let c = m.try_add_constr(expr(x, &terms), ..=1.).unwrap();
+        m.set_objective(expr(x, &terms));
+        assert_eq!(m.coef(c, x), expected);
+        assert_eq!(m.obj(x), expected);
+        assert_eq!(m.num_nonzeros(), usize::from(expected != 0.));
+    }
+    let mut m = Model::new(Sense::Minimize);
+    for _ in 0..3 {
+        m.add_var(.., tiny);
+    }
+    assert_eq!(m.eval_objective(&[0.5, 0.5, 0.5]), 2. * tiny);
+    assert_eq!(m.eval_objective(&[0.5, 0., 0.]), 0.);
+}
+
+#[cfg(feature = "exact")]
+#[test]
+fn differential_sums_and_products() {
+    use feasible::BigRational as Q;
+    use num_traits::{Signed, ToPrimitive};
+    let q = |v| Q::from_float(v).unwrap();
+    // Check the rounding cell independently of num-rational's conversion.
+    let rounded = |r: Q| {
+        let f = r.to_f64().unwrap();
+        if f.is_finite() {
+            let err = (&r - q(f)).abs();
+            for other in [f.next_down(), f.next_up()].into_iter().filter(|x| x.is_finite()) {
+                let d = (&r - q(other)).abs();
+                assert!(err < d || (err == d && f.to_bits() & 1 == 0));
+            }
+        }
+        f
+    };
+    let mut seed = 0xe57ac01u64;
+    let mut sample = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let v = f64::from_bits(seed);
+        if v.is_finite() { v } else { 0. }
+    };
+    for i in 0..1024 {
+        let (a, b, c, d) = (sample(), sample(), sample(), sample());
+        let mut t = [a, b, c, d, -a, -b];
+        if i % 2 == 0 {
+            t[4] = sample();
+            t[5] = sample();
+        }
+        let expected = rounded(t.iter().map(|&x| q(x)).sum());
+        for _ in 0..6 {
+            t.rotate_left(1);
+            let v = feasible::sum_coefficients(t);
+            if expected.is_finite() { assert_eq!(v.unwrap(), expected) } else { assert!(v.is_err()) }
+        }
+        let p = [sample(), sample(), sample(), sample(), sample(), sample()];
+        let actual = rounded(t.iter().zip(p).map(|(&x, y)| q(x) * q(y)).sum());
+        let mut m = Model::new(Sense::Minimize);
+        let mut e = LinExpr::new();
+        for v in t {
+            e.add_term(m.add_var(.., v), v);
+        }
+        m.add_constr(e, ..=1.);
+        assert_eq!(m.eval_objective(&p), actual);
+        assert_eq!(m.eval_activities(&p), [actual]);
+    }
+}
+
+#[test]
+fn equivalent_file_forms() {
+    let m = feasible::io::mps::parse(
+        "NAME TEST\nROWS\n N OBJ\n L C\nCOLUMNS\n X OBJ 1e16\n X OBJ 1\n X OBJ -1e16 C 1\nRHS\n B C 2\nENDATA\n",
+        feasible::io::MpsFormat::Free,
+    )
+    .unwrap();
+    assert_eq!(m.eval_objective(&[2.]), 2.);
+    let m = feasible::io::lp::parse(
+        "Maximize\n obj: x\nSubject To\n c: 1e16 x + x - 1e16 x + 1e16 + 1 <= 1e16\nBounds\n x free\nEnd\n",
+    )
+    .unwrap();
+    assert_eq!(m.eval_activities(&[2.]), [2.]);
+    assert_eq!(m.constr_bounds(m.constrs().next().unwrap()).1, -1.);
+}
+
+#[test]
+fn integer_scaling_keeps_original_units_and_relaxation() {
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_int_var(0.0..=4., 1.);
+    let c = m.add_constr(0.000002 * x, ..=0.000003);
+    let s = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    assert_eq!(s[x], 1.);
+    assert_eq!(s.activity(c), 0.000002);
+    let s = m.solve(&Options::default().relax_integrality(true)).unwrap().into_optimal().unwrap();
+    assert!((s[x] - 1.5).abs() < 1e-9);
+}
+
+#[test]
+fn residual_is_computed_before_activity_rounding() {
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(1., 0.);
+    let y = m.add_var(1., 0.);
+    let c = m.add_constr(x + f64::EPSILON * 0.25 * y, 1.);
+    let s = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    assert_eq!(s.activity(c), 1.);
+    assert_eq!(m.violations(&s, false).constr, f64::EPSILON * 0.25);
+}
+
+#[cfg(feature = "exact")]
+#[test]
+fn proof_contains_the_original_cancelling_row() {
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_int_var(0.0..=2., 1.);
+    m.add_constr(expr(x, &[1e16, 1., -1e16]), ..=1.);
+    let mut proof = Vec::new();
+    m.write_certificate(&Options::default().mip_gap(0.), &mut proof).unwrap();
+    feasible::verify_vipr(&proof[..]).unwrap();
+    let proof = String::from_utf8(proof).unwrap();
+    assert!(proof.contains("r0l L 1 1 0 1"));
+    assert!(proof.contains("RTP range 1 1"));
+}
+
+#[test]
+fn integer_variable_bounds_are_not_tolerances() {
+    for pre in [true, false] {
+        for sign in [1., -1.] {
+            for d in [f64::EPSILON, 1e-8, 1e-5] {
+                let mut m = Model::new(Sense::Minimize);
+                let bounds = if sign == 1. { (1. + d, 3.) } else { (-3., -1. - d) };
+                let x = m.add_int_var(bounds, sign);
+                let opts = Options::default().presolve(pre);
+                let sol = m.solve(&opts).unwrap().into_optimal().unwrap();
+                assert_eq!(sol[x], sign * 2.);
+                m.set_bounds(x, bounds.0.max(-2.9)..=bounds.1.min(2.9));
+                m.add_constr(x, sign * (1. + d));
+                assert!(matches!(m.solve(&opts).unwrap(), feasible::Outcome::Infeasible));
+            }
+        }
+    }
+}

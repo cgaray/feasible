@@ -38,22 +38,7 @@ type Q = BigRational;
 /// the progress so far).
 const CUT_ROUNDS: usize = 40;
 
-/// A model number as the exact rational it was written as: the shortest
-/// decimal that rounds to the `f64` (0.9 is 9/10, not the binary value
-/// nearest to it, so decimal data keeps its exact solutions).
-fn q(v: f64) -> Q {
-    assert!(v.is_finite(), "certificate: non-finite number");
-    if v.fract() == 0.0 && v.abs() < 9e15 {
-        return Q::from_integer((v as i64).into());
-    }
-    let s = format!("{v}");
-    let (neg, s) = s.strip_prefix('-').map_or((false, s.as_str()), |r| (true, r));
-    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
-    let digits: num_bigint::BigInt = format!("{int}{frac}").parse().expect("decimal digits");
-    let den = num_bigint::BigInt::from(10u32).pow(frac.len() as u32);
-    let r = Q::new(digits, den);
-    if neg { -r } else { r }
-}
+use crate::decimal::rational as q;
 
 /// The branchings of a search by the solver restricted to steps a
 /// certificate can follow: no presolve (the columns stay the model's),
@@ -137,6 +122,16 @@ pub struct CertificateStats {
     pub derivations: usize,
 }
 
+type OriginalBounds = std::collections::HashMap<usize, Q>;
+
+impl crate::io::DecimalModel {
+    /// Certify the input with each integer rounding justified in the proof.
+    pub fn write_certificate(&self, opts: &Options, out: impl Write) -> Result<(Outcome, CertificateStats), Error> {
+        self.check_options(opts)?;
+        self.model.certify_input(opts, out, &self.original)
+    }
+}
+
 impl Model {
     /// Solve the model and write a VIPR certificate of the result to `out`:
     /// a proof that an independent checker (such as `tools/vipr_check.py`)
@@ -150,7 +145,16 @@ impl Model {
     /// `opts.time_limit` bounds the solve and the proof together,
     /// `opts.node_limit` the proof's nodes, and `opts.interrupt` stops it;
     /// a proof that stops early returns an error and writes nothing.
-    pub fn write_certificate(&self, opts: &Options, mut out: impl Write) -> Result<(Outcome, CertificateStats), Error> {
+    pub fn write_certificate(&self, opts: &Options, out: impl Write) -> Result<(Outcome, CertificateStats), Error> {
+        self.certify_input(opts, out, &OriginalBounds::new())
+    }
+
+    fn certify_input(
+        &self,
+        opts: &Options,
+        mut out: impl Write,
+        original: &OriginalBounds,
+    ) -> Result<(Outcome, CertificateStats), Error> {
         if self.prob.has_quadratic() || self.prob.has_extensions() {
             return Err(Error::Unsupported("certificates do not support quadratic, indicator, or SOS constraints".into()));
         }
@@ -184,7 +188,7 @@ impl Model {
             let cut_budget = (2 * solve_time).max(std::time::Duration::from_secs(300));
             let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
             let tree = record_tree(prob, opts, &outcome, solve_time, deadline);
-            let mut c = Certifier::new(prob, opts, cut_budget, deadline, tree);
+            let mut c = Certifier::new(prob, opts, cut_budget, deadline, tree, original);
             let mut w = std::io::BufWriter::with_capacity(1 << 20, &mut out);
             match &outcome {
                 Outcome::Optimal(sol) => c.certify_optimal(sol.values(), &mut w)?,
@@ -211,7 +215,7 @@ impl Model {
                         let cut_budget = (2 * solve_time).max(std::time::Duration::from_secs(300));
                         let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
                         let tree = record_tree(prob, opts, &outcome, solve_time, deadline);
-                        let mut c = Certifier::new(prob, opts, cut_budget, deadline, tree);
+                        let mut c = Certifier::new(prob, opts, cut_budget, deadline, tree, original);
                         let mut w = std::io::BufWriter::with_capacity(1 << 20, Chunks(tx));
                         match &outcome {
                             Outcome::Optimal(sol) => c.certify_optimal(sol.values(), &mut w)?,
@@ -306,6 +310,7 @@ impl<'a> Certifier<'a> {
         cut_budget: std::time::Duration,
         deadline: Option<crate::time::Instant>,
         tree: std::collections::HashMap<u64, (usize, f64, u64, u64)>,
+        original: &OriginalBounds,
     ) -> Self {
         let n = model.num_vars();
         let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); model.num_constrs()];
@@ -416,6 +421,25 @@ impl<'a> Certifier<'a> {
                 });
             }
         }
+        // Emit the original inequalities first. Each tightened row used by
+        // search must be a deduction, never an assumption in the proof.
+        for i in 0..model.num_constrs() {
+            let Some(rhs) = original.get(&i) else {
+                continue;
+            };
+            let slot = if model.rows[i].lb.is_finite() { &mut c.row_ge[i] } else { &mut c.row_le[i] };
+            let index = slot.expect("one-sided bound");
+            *slot = Some(c.con.len() + c.der.len());
+            let line = &mut c.con[index];
+            c.der.push(Line {
+                name: format!("tight{i}"),
+                sense: line.sense,
+                rhs: std::mem::replace(&mut line.rhs, rhs.clone()),
+                coefs: line.coefs.clone(),
+                reason: format!("rnd 1 {index} 1"),
+                refs: vec![index],
+            });
+        }
         c.ints = IntRows::new(&c.rows_q, model);
         c
     }
@@ -522,8 +546,8 @@ impl<'a> Certifier<'a> {
         let zi_q = if self.sign > 0.0 { zq.clone() } else { -zq.clone() };
         let zu_q = (&zq + q(self.model.obj_offset)).abs();
         let gap_q = if self.opts.mip_gap == 0.0 { Q::zero() } else { q(self.opts.mip_gap) * &zu_q };
-        // Pure LP with mip_gap == 0: try an exact zero-gap dual proof first.
-        if !self.model.has_integers() && self.opts.mip_gap == 0.0 {
+        // Try to prove the requested zero gap before relaxing the target.
+        if self.opts.mip_gap == 0.0 {
             self.target_q = Some(zi_q.clone());
             let tf = super::to_f64(&zi_q);
             let lbs: Vec<f64> = self.data.lb[self.data.m..].to_vec();

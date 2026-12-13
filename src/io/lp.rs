@@ -51,6 +51,7 @@ use std::fmt::Write as _;
 use super::{Bnd, classify};
 use super::{Error, fmt_num, parse_err};
 use crate::model::Model;
+
 use crate::problem::{LinExpr, Names, Problem, Sense, SosKind, Var};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,7 +105,7 @@ fn is_name_char(c: char) -> bool {
     is_name_start(c) || c.is_ascii_digit() || c == '.'
 }
 
-fn tokenize(text: &str) -> Result<Vec<Token>, Error> {
+fn tokenize(text: &str, numbers: &mut super::numbers::Numbers) -> Result<Vec<Token>, Error> {
     let mut out = Vec::new();
     for (idx, raw) in text.lines().enumerate() {
         let line = idx + 1;
@@ -141,7 +142,10 @@ fn tokenize(text: &str) -> Result<Vec<Token>, Error> {
                 }
                 let s: String = chars[start..i].iter().collect();
                 match s.parse::<f64>() {
-                    Ok(v) if v.is_finite() => Tok::Num(v),
+                    Ok(v) if v.is_finite() => {
+                        numbers.token(out.len(), &s, v)?;
+                        Tok::Num(v)
+                    }
                     _ => return parse_err(line, format!("invalid number '{s}'")),
                 }
             } else if c == '/' && out.last().is_some_and(|t: &Token| t.tok == Tok::RBracket) {
@@ -188,7 +192,8 @@ fn tokenize(text: &str) -> Result<Vec<Token>, Error> {
     Ok(out)
 }
 
-struct Parser {
+struct Parser<'a> {
+    numbers: &'a mut super::numbers::Numbers,
     toks: Vec<Token>,
     pos: usize,
     p: Problem,
@@ -203,7 +208,7 @@ struct Parser {
     pending_indicators: Vec<(usize, usize, bool, LinExpr, (f64, f64))>,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos).map(|t| &t.tok)
     }
@@ -322,9 +327,9 @@ impl Parser {
     }
 
     /// Parse a linear expression; returns its terms and constant part.
-    fn expr(&mut self) -> Result<(Vec<(usize, f64)>, f64), Error> {
+    fn expr(&mut self) -> Result<(Vec<(usize, f64)>, Vec<f64>), Error> {
         let mut terms: Vec<(usize, f64)> = Vec::new();
-        let mut constant = 0.0;
+        let mut constant = Vec::new();
         loop {
             if self.keyword().is_some() && !terms.is_empty() {
                 break;
@@ -367,7 +372,7 @@ impl Parser {
                     self.pos = save;
                     break;
                 }
-                None if saw_num => constant += coef,
+                None if saw_num => constant.push(coef),
                 None if saw_sign => return parse_err(self.line(), "term expected after sign"),
                 None => {
                     self.pos = save;
@@ -504,21 +509,13 @@ impl Parser {
         if let Some(name) = self.label() {
             self.names.obj_name = Some(name);
         }
-        let mut constant = 0.0;
+        let mut objective = LinExpr::new();
+        let mut constants = Vec::new();
         loop {
             let (terms, c_part) = self.expr()?;
-            constant += c_part;
-            if !constant.is_finite() {
-                return parse_err(line, "non-finite objective constant");
-            }
+            constants.extend(c_part);
             for (j, c) in terms {
-                if !c.is_finite() {
-                    return parse_err(line, "non-finite objective coefficient");
-                }
-                self.p.cols[j].obj += c;
-                if !self.p.cols[j].obj.is_finite() {
-                    return parse_err(line, "non-finite objective coefficient");
-                }
+                objective.add_term(Var(j), c);
             }
             // Check for an optional `[ ... ] / 2` quadratic block (possibly preceded by `[+/-] [num [*]]`).
             let save = self.pos;
@@ -548,7 +545,14 @@ impl Parser {
             self.pos = save;
             break;
         }
-        self.p.set_obj_offset(constant);
+        objective.constant = self.numbers.sum(constants)?;
+        self.numbers.group(&mut objective)?;
+        let (terms, constant) =
+            crate::model::check_expr(&self.p, objective).map_err(|e| Error::Parse { line, msg: e.to_string() })?;
+        for (j, c) in terms {
+            self.p.cols[j].obj = c;
+        }
+        self.p.set_obj_offset(constant.value());
         Ok(())
     }
 
@@ -602,6 +606,7 @@ impl Parser {
                     }
                 }
             };
+            let lead_token = self.pos.saturating_sub(2);
             let (mut terms, mut constant) = self.expr()?;
             let mut quad_c_terms: Vec<(usize, usize, f64)> = Vec::new();
             loop {
@@ -627,13 +632,14 @@ impl Parser {
                     quad_c_terms.extend(qt);
                     let (more_t, more_c) = self.expr()?;
                     terms.extend(more_t);
-                    constant += more_c;
+                    constant.extend(more_c);
                     continue;
                 }
                 self.pos = save_q;
                 break;
             }
-            if !constant.is_finite() {
+            let constant = self.numbers.sum(constant)?;
+            if !constant.value().is_finite() {
                 return parse_err(line, "non-finite constraint constant");
             }
             if terms.is_empty() && quad_c_terms.is_empty() {
@@ -642,11 +648,15 @@ impl Parser {
             let tail = match self.peek() {
                 Some(Tok::Cmp(_)) => {
                     let c = self.cmp()?;
-                    Some((c, self.number()? - constant))
+                    let v = self.number()?;
+                    Some((c, self.numbers.shift(v, &constant)?))
                 }
                 _ => None,
             };
-            let lead = lead.map(|(v, c)| (v - constant, c));
+            let lead = match lead {
+                Some((v, c)) => Some((self.numbers.shift(v, &constant)?, c)),
+                None => None,
+            };
             let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
             // `v op expr` is equivalent to `expr op' v` with the operator reversed
             let mut apply = |cmp: Cmp, v: f64, expr_on_left: bool| {
@@ -696,14 +706,7 @@ impl Parser {
             for (j, a) in terms {
                 e.add_term(Var(j), a);
             }
-            let (norm_terms, _) = e.normalized();
-            if norm_terms.iter().any(|&(_, a)| !a.is_finite()) {
-                return parse_err(line, "non-finite constraint coefficient");
-            }
-            let mut e = LinExpr::new();
-            for (j, a) in norm_terms {
-                e.add_term(Var(j), a);
-            }
+            self.numbers.group(&mut e)?;
             if !quad_c_terms.is_empty() {
                 if ind_prefix.is_some() {
                     return parse_err(line, "indicator constraint cannot contain quadratic terms");
@@ -727,7 +730,10 @@ impl Parser {
                 self.pending_indicators.push((line, bcol, active_val, e, (lo, hi)));
                 continue;
             }
-            let c = self.p.add_constr(e, (lo, hi));
+            let c = self.p.try_add_constr(e, (lo, hi)).map_err(|err| Error::Parse { line, msg: err.to_string() })?;
+            if constant.value() == 0. && lo.is_finite() != hi.is_finite() && (lead.is_none() || tail.is_none()) {
+                self.numbers.row(if lead.is_some() { lead_token } else { self.pos - 1 }, c.0);
+            }
             if let Some(n) = name {
                 self.names.constr_names.insert(c.0, n);
             }
@@ -908,8 +914,13 @@ pub fn parse(text: &str) -> Result<Model, Error> {
 }
 
 pub(crate) fn parse_problem(text: &str) -> Result<(Problem, Names), Error> {
-    let toks = tokenize(text)?;
+    parse_with(text, &mut Default::default())
+}
+
+pub(super) fn parse_with(text: &str, numbers: &mut super::numbers::Numbers) -> Result<(Problem, Names), Error> {
+    let toks = tokenize(text, numbers)?;
     let mut ps = Parser {
+        numbers,
         toks,
         pos: 0,
         p: Problem::new(Sense::Minimize),

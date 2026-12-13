@@ -1490,9 +1490,19 @@ impl<'a> Worker<'a> {
         let mut frac = self.fractional(x);
         if frac.is_empty() {
             if !force_branch_unfixed {
-                self.try_incumbent(x);
-                if self.opts.pool_limit <= 1 || self.opts.internal.heuristic_depth > 0 || z >= self.z_prune() - self.prune_tol() {
+                let valid = if self.opts.internal.master.lazy_callback().is_some() {
+                    self.try_incumbent(x);
+                    true
+                } else {
+                    self.check_incumbent(x, self.m).is_ok()
+                };
+                if z >= self.z_prune() - self.prune_tol()
+                    || (valid && (self.opts.pool_limit <= 1 || self.opts.internal.heuristic_depth > 0))
+                {
                     return Ok(None);
+                }
+                if !valid && self.branch_cols.iter().all(|&j| lb[j] >= ub[j]) {
+                    return Err(Error::Numerical("integer leaf failed validation before its bound was closed".into()));
                 }
             }
             if let Some(&j) = self.branch_cols.iter().find(|&&j| lb[j] < ub[j]) {

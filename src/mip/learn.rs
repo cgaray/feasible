@@ -1062,20 +1062,21 @@ impl<'a> Worker<'a> {
         self.accept_incumbent_rows(x, rows)
     }
 
-    /// Whether internal column values `x` satisfy every bound and row to 1e-6, measured
-    /// in the model's own units if `unscaled`, and otherwise in the scaled ones the
-    /// node LPs work in. Scaling can shrink a row by 1e-6, and with it a violation, so
-    /// a tolerance on the scaled row can pass one broken by a whole unit.
-    fn satisfies(&self, x: &[f64], unscaled: bool) -> bool {
-        self.satisfies_rows(x, unscaled, self.m)
+    /// Check the rounded point in original units. A scaled-row screen
+    /// alone can miss a large violation, e.g. on a row scaled by 1e-6.
+    pub(super) fn rounded_feasible(&self, x: &[f64], rows: usize) -> bool {
+        self.satisfies_rows(x, true, rows, self.opts.primal_tol)
     }
 
-    /// As `satisfies`, checking only the first `rows` rows.
-    fn satisfies_rows(&self, x: &[f64], unscaled: bool, rows: usize) -> bool {
+    // Keep the existing feasibility allowance for the LP repair itself.
+    // It does not decide whether an integer can be rounded without repair.
+    const REPAIR_TOL: f64 = 1e-6;
+
+    fn satisfies_rows(&self, x: &[f64], unscaled: bool, rows: usize, tolerance: f64) -> bool {
         let d = self.data;
         let outside = |v: f64, l: f64, u: f64| {
-            let tol = 1e-6 * (1.0 + v.abs());
-            v < l - tol || v > u + tol
+            let tol = tolerance * (1.0 + v.abs());
+            !v.is_finite() || v < l - tol || v > u + tol
         };
         for j in 0..self.n {
             let s = if unscaled { d.col_scale[j] } else { 1.0 };
@@ -1083,17 +1084,17 @@ impl<'a> Worker<'a> {
                 return false;
             }
         }
-        let mut act = vec![0.0; self.m];
+        let mut act = vec![crate::accum::Sum::default(); self.m];
         for j in 0..self.n {
             if x[j] != 0.0 {
                 for p in d.col_start[j]..d.col_start[j + 1] {
-                    act[d.row_idx[p]] += d.vals[p] * x[j];
+                    act[d.row_idx[p]].product(d.vals[p], x[j]);
                 }
             }
         }
         (0..rows).all(|i| {
             let r = if unscaled { d.row_scale[i] } else { 1.0 };
-            !outside(act[i] / r, d.lb[i] / r, d.ub[i] / r)
+            !outside(act[i].value() / r, d.lb[i] / r, d.ub[i] / r)
         })
     }
 
@@ -1116,7 +1117,7 @@ impl<'a> Worker<'a> {
             return None;
         };
         let y: Vec<f64> = sol.values().iter().zip(&d.col_scale).map(|(v, s)| v / s).collect();
-        self.satisfies(&y, true).then_some(y)
+        self.satisfies_rows(&y, true, self.m, Self::REPAIR_TOL).then_some(y)
     }
 
     /// Core incumbent acceptance check (bounds, linear constraints, and better objective).
@@ -1130,6 +1131,12 @@ impl<'a> Worker<'a> {
     /// does not know the symmetry can find another copy: it has the same
     /// objective as the one kept, so its value still bounds the search.
     pub(super) fn accept_incumbent_rows(&mut self, x: &[f64], rows: usize) -> bool {
+        self.check_incumbent(x, rows).unwrap_or(false)
+    }
+
+    /// Ok(false) means a valid point that did not improve the incumbent.
+    /// A rejected point cannot close a search node on its own.
+    pub(super) fn check_incumbent(&mut self, x: &[f64], rows: usize) -> Result<bool, ()> {
         let mut rounded = x.to_vec();
         for &j in &self.branch_cols {
             rounded[j] = rounded[j].round();
@@ -1142,16 +1149,18 @@ impl<'a> Worker<'a> {
         // big-M of 1e6 a binary at 9e-7 is a zero that lets a flux of 0.9 through). One
         // that misses even the scaled rows is no solution, and costs no LP.
         let near_integral = self.fractional(x).is_empty();
-        let x = if self.satisfies_rows(&rounded, true, rows) {
+        let x = if self.rounded_feasible(&rounded, rows) {
             rounded
-        } else if !self.satisfies_rows(&rounded, false, rows) && !(near_integral && self.satisfies_rows(x, false, rows)) {
-            return false;
+        } else if !self.satisfies_rows(&rounded, false, rows, Self::REPAIR_TOL)
+            && !(near_integral && self.satisfies_rows(x, false, rows, Self::REPAIR_TOL))
+        {
+            return Err(());
         } else if let Some(r) = self.with_integers_fixed(&rounded) {
             r
         } else if near_integral && let Some(r) = self.with_integers_fixed(x) {
             r
         } else {
-            return false;
+            return Err(());
         };
         let z = self.internal_obj(&x);
         if self.opts.pool_limit > 1 && self.opts.internal.heuristic_depth == 0 {
@@ -1177,7 +1186,7 @@ impl<'a> Worker<'a> {
         {
             let mut inc = self.sh.incumbent.lock().unwrap();
             if z >= self.z_inc() - 1e-9 * (1.0 + z.abs()) {
-                return false;
+                return Ok(false);
             }
             *inc = Some(x);
             self.sh.z_inc.store(z.to_bits(), AO::SeqCst);
@@ -1200,7 +1209,7 @@ impl<'a> Worker<'a> {
         self.reduced_cost_fixing();
         self.propagate_global();
         self.report(crate::ProgressEvent::Solution);
-        true
+        Ok(true)
     }
 
     /// Lower bound (internal) over the open and the in-process nodes.

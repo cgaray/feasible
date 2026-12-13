@@ -214,7 +214,7 @@ struct Work {
     cu: Vec<f64>,
     c: Vec<f64>,
     integer: Vec<bool>,
-    offset: f64,
+    offset: crate::accum::Sum,
     ops: Vec<Op>,
     /// Depth-1 implied column bounds computed from explicit bounds (used only
     /// for cycle-free `implied_free_by` checks; never modifies explicit bounds).
@@ -267,13 +267,44 @@ impl Work {
         out
     }
 
+    /// Eliminate fixed inputs together. Shifting a row one column at a
+    /// time can erase the original bound before large terms cancel.
+    fn fixed_inputs(&mut self) -> Option<()> {
+        if !self.cl.iter().zip(&self.cu).any(|(l, u)| l == u) {
+            return Some(());
+        }
+        let mut shifts = vec![crate::accum::Sum::default(); self.rows.len()];
+        self.with_stale_rows(|w| {
+            for j in 0..w.cols.len() {
+                let v = w.cl[j];
+                if v != w.cu[j] {
+                    continue;
+                }
+                for &(i, a) in &w.cols[j] {
+                    shifts[i].product(a, v);
+                }
+                w.offset.product(w.c[j], v);
+                w.ops.push(Op::FixCol { j, v, status: St::Fixed });
+                w.remove_col(j);
+            }
+        });
+        for (i, shift) in shifts.iter().enumerate() {
+            self.rl[i] = shift.shift(self.rl[i]);
+            self.ru[i] = shift.shift(self.ru[i]);
+            if self.rl[i].is_nan() || self.ru[i].is_nan() {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     /// Fix column `j` at `v`: move its contribution into the row bounds.
     fn fix_col(&mut self, j: usize, v: f64, status: St) {
         for &(i, a) in &self.cols[j] {
             self.rl[i] -= a * v;
             self.ru[i] -= a * v;
         }
-        self.offset += self.c[j] * v;
+        self.offset.product(self.c[j], v);
         self.ops.push(Op::FixCol { j, v, status });
         self.remove_col(j);
     }
@@ -568,7 +599,7 @@ impl Work {
             for &(k, aik) in &rest {
                 self.c[k] -= cj * aik / a;
             }
-            self.offset += cj * b / a;
+            self.offset.product(cj, b / a);
             // row i no longer bounds the columns it contained
             for &(k, _) in &rest {
                 free[k] = None;
@@ -916,6 +947,9 @@ impl Work {
                 }
             }
             let bq = self.rl[q];
+            // Preserve the integer lattice. A fractional multiple can leave
+            // a near-zero pivot in a later integer substitution.
+            let integral = bq.fract() == 0.0 && self.rows[q].iter().all(|&(j, a)| self.integer[j] && a.fract() == 0.0);
             let mut q_entries: Option<Vec<(usize, f64)>> = None;
             for r in cand {
                 if budget <= 0 {
@@ -938,6 +972,9 @@ impl Work {
                 for &k in &piv {
                     let Some(&(_, ark)) = self.rows[r].iter().find(|e| e.0 == k) else { continue };
                     let s = ark / val[k];
+                    if integral && s.fract() != 0.0 {
+                        continue;
+                    }
                     let sa = s.abs();
                     if !(0.1..=10.0).contains(&sa) || (r_max > 0.0 && (sa * q_max > 1e2 * r_max || sa * q_min < 1e-2 * r_min)) {
                         continue;
@@ -1195,7 +1232,7 @@ impl Work {
                 self.rl[r] -= a * v;
                 self.ru[r] -= a * v;
             }
-            self.offset += self.c[j] * v;
+            self.offset.product(self.c[j], v);
             self.remove_col(j);
         }
         Ok(())
@@ -1648,7 +1685,7 @@ impl Work {
                         for &(k, ak) in &rest {
                             self.c[k] -= cj * ak / a;
                         }
-                        self.offset += cj * b / a;
+                        self.offset.product(cj, b / a);
                         self.ops.push(Op::FreeColSingleton { i, j, a, b, cj, rest, row_stat });
                         self.change_summed(j, &mut sums, |w| {
                             w.remove_row(i);
@@ -1741,7 +1778,13 @@ impl Work {
             let before = (self.cl[j], self.cu[j]);
             let mut after = (before.0.max(il), before.1.min(iu));
             if self.integer[j] {
-                after = ((after.0 - INT_TOL).ceil(), (after.1 + INT_TOL).floor());
+                // If rounding across an integer depends on tolerance, keep the
+                // equation. A small change here is amplified by a/b in postsolve.
+                let relaxed = self.round_int(j, after.0, after.1);
+                if relaxed != (after.0.ceil(), after.1.floor()) {
+                    continue;
+                }
+                after = relaxed;
             }
             if after.0 > after.1 {
                 if !after.0.is_finite()
@@ -1765,7 +1808,7 @@ impl Work {
                 self.add_coef(r, j, add);
             }
             self.c[j] -= self.c[k] * a / b;
-            self.offset += self.c[k] * c / b;
+            self.offset.product(self.c[k], c / b);
             self.cl[j] = after.0;
             self.cu[j] = after.1;
             self.ops.push(Op::Doubleton { i, j, k, a, b, c, before, after, kb: (lk, uk), colj, colk });
@@ -1845,7 +1888,7 @@ pub(crate) fn presolve(model: &Problem, deadline: Option<crate::time::Instant>) 
         cu: model.cols.iter().map(|c| c.ub).collect(),
         c: model.cols.iter().map(|c| sign * c.obj).collect(),
         integer: model.cols.iter().map(|c| c.integer).collect(),
-        offset: 0.0,
+        offset: crate::accum::Sum::from(sign * model.obj_offset),
         ops: Vec::new(),
         imp_lb: vec![f64::NEG_INFINITY; n],
         imp_ub: vec![f64::INFINITY; n],
@@ -1868,6 +1911,7 @@ pub(crate) fn presolve(model: &Problem, deadline: Option<crate::time::Instant>) 
             w.cu[j] = w.cl[j];
         }
     }
+    w.fixed_inputs()?;
     let t0 = crate::time::Instant::now();
     // Dependent equations only for LPs: on MIPs a dropped (dependent) flow
     // conservation row can break network structure needed by cut separators
@@ -1926,7 +1970,7 @@ pub(crate) fn presolve(model: &Problem, deadline: Option<crate::time::Instant>) 
     for (k, &i) in row_map.iter().enumerate() {
         new_row[i] = k;
     }
-    let new_offset = model.obj_offset + sign * w.offset;
+    let new_offset = sign * w.offset.value();
     if !new_offset.is_finite() {
         return None;
     }

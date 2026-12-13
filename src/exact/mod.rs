@@ -413,7 +413,8 @@ impl Model {
     ///
     /// Every coefficient, bound and cost is taken as the exact rational value
     /// of its `f64`, unless [`Options::exact_decimal`] is set, which reads each
-    /// as the decimal it was written as. The two can differ completely: a model
+    /// as its shortest round-trip decimal. For LP or MPS text, use
+    /// [`crate::io::DecimalModel`] to check for lost digits. A model
     /// with decimal coefficients that cancel exactly (`0.1 + 0.2 - 0.3`) does not
     /// cancel in binary. For continuous LPs (or when [`Options::relax_integrality`]
     /// is set), returns the exact optimum (with exact duals and an optimal

@@ -352,3 +352,36 @@ fn feasible(model: &Problem, x: &[f64]) -> bool {
     let act = model.eval_activities(x);
     model.rows.iter().zip(&act).all(|(r, &a)| a >= r.lb - 1e-6 * (1.0 + r.lb.abs()) && a <= r.ub + 1e-6 * (1.0 + r.ub.abs()))
 }
+
+#[cfg(test)]
+#[test]
+fn repair_widens_past_an_infeasible_local_fixing() {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    // At zero only the first row fails. Every binary must change, so the
+    // first neighbourhood cannot work. The last binary lies beyond it.
+    let mut model = Problem::new(crate::Sense::Minimize);
+    let x: Vec<_> = (0..21).map(|_| model.add_bin_var(1.)).collect();
+    model.add_constr(x[0], 1.);
+    for pair in x.windows(2) {
+        model.add_constr(pair[0] - pair[1], 0.);
+    }
+    let near = super::fj::Nearest { x: vec![0.; x.len()], violated: vec![0] };
+    let opts = Options::default().threads(2);
+    let early = Early::new();
+    let calls = AtomicUsize::new(0);
+    let solve = |p: &Problem, o: &Options| {
+        assert!(!Early::enabled(p, o));
+        assert_eq!(o.threads, 1);
+        let attempt = calls.fetch_add(1, AO::Relaxed);
+        assert_eq!(p.cols[20].ub, attempt as f64);
+        crate::solve::solve_problem(p, o)
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let point = early.repair(&model, &near, &opts, deadline, &solve).unwrap();
+    assert_eq!(point, vec![1.; 21]);
+    assert!(feasible(&model, &point));
+    early.stop();
+    assert!(early.repair(&model, &near, &opts, deadline, &solve).is_none());
+    assert_eq!(calls.load(AO::Relaxed), 2);
+}
