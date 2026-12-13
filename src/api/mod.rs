@@ -12,8 +12,8 @@ use crate::presolve::mip as mip_presolve;
 use crate::problem::Problem;
 #[cfg(any(test, feature = "exact"))]
 use crate::solution::Limit;
-use crate::solution::{Error, Options, Outcome, Solution};
-use crate::solve::{dual_limit, solve_problem};
+use crate::solution::{Error, Options, Outcome, Residuals, Solution};
+use crate::solve::{dual_limit, solve_problem, solve_with_residuals};
 #[cfg(feature = "exact")]
 use crate::time::Instant;
 
@@ -61,10 +61,12 @@ impl Model {
         } else {
             None
         };
-        let mut out = solve_problem(work.as_ref().unwrap_or(prob), opts)?;
-        if work.is_some()
-            && let Outcome::Optimal(sol) | Outcome::Stopped { best: Some(sol), .. } = &mut out
-        {
+        let Some(work) = work else {
+            let (out, residuals) = solve_with_residuals(prob, opts)?;
+            return checked_with_residuals(prob, opts, out, residuals);
+        };
+        let mut out = solve_problem(&work, opts)?;
+        if let Outcome::Optimal(sol) | Outcome::Stopped { best: Some(sol), .. } = &mut out {
             sol.activities = prob.eval_activities(&sol.x);
         }
         checked(prob, opts, out)
@@ -167,9 +169,15 @@ fn check_implied_rows(prob: &Problem, sums: &[crate::accum::Sum], tol: f64) -> R
     Ok(())
 }
 
-fn check_answer(prob: &Problem, sol: &Solution, opts: &Options, optimal: bool) -> Result<(), Error> {
-    let sums = prob.activity_sums(sol.values());
-    let (v, dual_sign) = crate::Violations::with_activities(prob, sol, opts.relax_integrality, &sums);
+fn check_answer(
+    prob: &Problem,
+    sol: &Solution,
+    opts: &Options,
+    optimal: bool,
+    residuals: Option<Residuals>,
+) -> Result<(), Error> {
+    let Residuals { sums, violations: v, dual_sign } =
+        residuals.unwrap_or_else(|| Residuals::measure(prob, sol, opts.relax_integrality));
     let feas = CHECK_FEAS * opts.primal_tol.max(1e-12);
     let mut score = (v.bound_rel / feas).max(v.constr_rel / feas);
     if let Some(iv) = v.integrality {
@@ -225,11 +233,15 @@ const CHECK_OBJ: f64 = 1e-6;
 /// in the model's own units, or the solve fails with [`Error::Numerical`]; a best
 /// point returned at a limit that does not hold is dropped.
 fn checked(prob: &Problem, opts: &Options, out: Outcome) -> Result<Outcome, Error> {
+    checked_with_residuals(prob, opts, out, None)
+}
+
+fn checked_with_residuals(prob: &Problem, opts: &Options, out: Outcome, residuals: Option<Residuals>) -> Result<Outcome, Error> {
     match out {
         Outcome::Optimal(sol) => {
             #[cfg(feature = "exact")]
             let start = Instant::now();
-            let Err(error) = check_answer(prob, &sol, opts, true) else {
+            let Err(error) = check_answer(prob, &sol, opts, true, residuals) else {
                 return Ok(Outcome::Optimal(sol));
             };
             // The exact refiner caps its individual solves, not aggregate
@@ -248,7 +260,7 @@ fn checked(prob: &Problem, opts: &Options, out: Outcome) -> Result<Outcome, Erro
                 }
                 let mut out = crate::exact::recover_lp(prob, &retry, &sol)?;
                 if let Outcome::Optimal(ref recovered) = out {
-                    check_answer(prob, recovered, opts, true)?;
+                    check_answer(prob, recovered, opts, true, None)?;
                 }
                 let elapsed = sol.stats.solve_time + start.elapsed();
                 if opts.time_limit.is_some_and(|t| elapsed >= t) || opts.interrupt.as_ref().is_some_and(|i| i.is_triggered()) {
@@ -262,7 +274,7 @@ fn checked(prob: &Problem, opts: &Options, out: Outcome) -> Result<Outcome, Erro
             Err(error)
         }
         Outcome::Stopped { limit, best: Some(sol) } => {
-            let best = check_answer(prob, &sol, opts, false).is_ok().then_some(sol);
+            let best = check_answer(prob, &sol, opts, false, None).is_ok().then_some(sol);
             Ok(Outcome::Stopped { limit, best })
         }
         other => Ok(other),

@@ -190,6 +190,8 @@ impl Sum {
         if !a.is_finite() || !b.is_finite() {
             self.add(f64::NAN);
         } else if a == 0. || b == 0. {
+        } else if a.abs() == 1. || b.abs() == 1. {
+            self.add(p);
         }
         // A binary64 product has at most 106 significant bits. Below
         // 2^-969 its rounding residual could be smaller than 2^-1074.
@@ -201,14 +203,27 @@ impl Sum {
         }
     }
 
+    #[inline]
     pub fn value(&self) -> f64 {
         match self {
             Self::Pair(a, b) => a + b,
-            Self::Wide(v) => v.round_div(&BigInt::one()),
+            // A normal power of two scales a rounded integer exactly
+            // until overflow. Subnormal scales need a single rounding.
+            Self::Wide(v) => {
+                if (-1022..=1023).contains(&v.e)
+                    && let Some(n) = v.m.to_i64()
+                {
+                    return n as f64 * f64::from_bits(((v.e + 1023) as u64) << 52);
+                }
+                v.round_div(&BigInt::one())
+            }
         }
     }
 
     pub fn difference(&self, bound: f64) -> f64 {
+        if bound == 0. {
+            return -self.value();
+        }
         let mut s = self.clone();
         s.add(-bound);
         -s.value()
@@ -267,4 +282,17 @@ fn reduction_proofs_agree_with_rationals() {
     assert_eq!(exact_sub_product(1e16, 1., 1.), None);
     assert!(!exact_product(tiny, 0.5, 0.));
     assert!(!exact_product(0.1, 10., 1.));
+}
+
+#[test]
+fn wide_rounding_matches_rational_at_scale_and_integer_boundaries() {
+    for m in [i64::MIN, -(1 << 53) - 3, -1, 0, 1, (1 << 53) + 1, (1 << 53) + 3, i64::MAX] {
+        for e in [-1100, -1075, -1023, -1022, -100, 0, 900, 961, 1023, 1024] {
+            let v = Dy { m: BigInt::from(m), e };
+            let expected = v.round_div(&BigInt::one());
+            let s = Sum::Wide(Box::new(v));
+            assert_eq!(s.value().to_bits(), expected.to_bits(), "{m} * 2^{e}");
+            assert_eq!(s.difference(0.), -expected);
+        }
+    }
 }

@@ -877,15 +877,21 @@ impl Violations {
     }
 
     pub(crate) fn of(prob: &crate::problem::Problem, sol: &Solution, relax_integrality: bool) -> Self {
-        Self::with_activities(prob, sol, relax_integrality, &prob.activity_sums(sol.values())).0
+        Residuals::measure(prob, sol, relax_integrality).violations
     }
+}
 
-    pub(crate) fn with_activities(
-        prob: &crate::problem::Problem,
-        sol: &Solution,
-        relax_integrality: bool,
-        sums: &[crate::accum::Sum],
-    ) -> (Self, bool) {
+/// Measurements for one point in one model. Keep the unrounded sums
+/// for checking implied rows, even when the returned activities round.
+pub(crate) struct Residuals {
+    pub sums: Vec<crate::accum::Sum>,
+    pub violations: crate::Violations,
+    pub dual_sign: bool,
+}
+
+impl Residuals {
+    pub(crate) fn measure(prob: &crate::problem::Problem, sol: &Solution, relax_integrality: bool) -> Self {
+        let sums = prob.activity_sums(sol.values());
         let x = sol.values();
         let act: Vec<_> = sums.iter().map(crate::accum::Sum::value).collect();
         let (mut bv, mut bvr, mut rv, mut rvr) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -946,10 +952,18 @@ impl Violations {
             rvr = f64::INFINITY;
         }
         let (dual, sign) = sol.duals().map(|duals| eval_dual_viol(prob, x, &act, duals, sol.basis())).unzip();
-        (
-            Violations { bound: bv, bound_rel: bvr, constr: rv, constr_rel: rvr, integrality: check_int.then_some(iv), dual },
-            sign.unwrap_or(false),
-        )
+        Self {
+            sums,
+            violations: Violations {
+                bound: bv,
+                bound_rel: bvr,
+                constr: rv,
+                constr_rel: rvr,
+                integrality: check_int.then_some(iv),
+                dual,
+            },
+            dual_sign: sign.unwrap_or(false),
+        }
     }
 }
 
@@ -1014,7 +1028,7 @@ fn eval_dual_viol(prob: &crate::problem::Problem, x: &[f64], act: &[f64], duals:
         crate::problem::Sense::Minimize => 1.0,
         crate::problem::Sense::Maximize => -1.0,
     };
-    let grad = prob.eval_gradient(x);
+    let grad = prob.has_quadratic().then(|| prob.eval_gradient(x));
     let mut dv = 0.0f64;
     let mut dual_sign = false;
     let mut basic_error = false;
@@ -1024,8 +1038,9 @@ fn eval_dual_viol(prob: &crate::problem::Problem, x: &[f64], act: &[f64], duals:
         dv = dv.max(kkt_side_viol(act[i], row.lb, row.ub, sgn * duals[i]));
     }
     for (j, col) in prob.cols.iter().enumerate() {
-        let mut d = crate::accum::Sum::from(grad[j]);
-        let mut magnitude = grad[j].abs();
+        let cost = grad.as_ref().map_or(col.obj, |g| g[j]);
+        let mut d = crate::accum::Sum::from(cost);
+        let mut magnitude = cost.abs();
         for &(i, a) in &col.coefs {
             d.product(-a, duals[i]);
             magnitude += (a * duals[i]).abs();
@@ -1039,7 +1054,7 @@ fn eval_dual_viol(prob: &crate::problem::Problem, x: &[f64], act: &[f64], duals:
         } else if (price > 0. && !col.lb.is_finite()) || (price < 0. && !col.ub.is_finite()) {
             let noise = f64::EPSILON * (col.coefs.len() + 1) as f64 * magnitude;
             dual_sign = true;
-            significant |= grad[j] != 0. && price.abs() > noise;
+            significant |= cost != 0. && price.abs() > noise;
         }
         dv = dv.max(kkt_side_viol(x[j], col.lb, col.ub, price));
     }
