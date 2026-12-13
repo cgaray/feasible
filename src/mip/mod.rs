@@ -507,6 +507,19 @@ impl Ctx<'_> {
         }
         m
     }
+
+    /// As `searched_model`, without the root cuts (only the first `m0`
+    /// rows): the model for heuristics that do not know the symmetry
+    /// handling, whose cuts would reject the copies of a point they find.
+    /// Its points are accepted with `try_incumbent_rows(x, self.m0)`.
+    fn base_model(&self) -> Problem {
+        let mut m = self.searched_model();
+        m.rows.truncate(self.m0);
+        for c in &mut m.cols {
+            c.coefs.retain(|&(i, _)| i < self.m0);
+        }
+        m
+    }
 }
 
 impl<'a> std::ops::Deref for Worker<'a> {

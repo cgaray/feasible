@@ -1031,6 +1031,12 @@ impl<'a> Worker<'a> {
     /// pushing any violated cuts to the global cut pool and accepting only a
     /// lazy-feasible (or polished) solution.
     pub(super) fn try_incumbent(&mut self, x: &[f64]) -> bool {
+        self.try_incumbent_rows(x, self.m)
+    }
+
+    /// As `try_incumbent`, checking only the first `rows` rows (see
+    /// `accept_incumbent_rows`).
+    pub(super) fn try_incumbent_rows(&mut self, x: &[f64], rows: usize) -> bool {
         if let Some(lazy_cb) = self.opts.internal.master.lazy_callback().cloned() {
             let mut x_model = vec![0.0; self.n];
             for j in 0..self.n {
@@ -1047,13 +1053,13 @@ impl<'a> Worker<'a> {
             }
             if let Some(xp) = res.polished {
                 let xp_int: Vec<f64> = (0..self.n).map(|j| xp[j] / self.data.col_scale[j]).collect();
-                return self.accept_incumbent(&xp_int);
+                return self.accept_incumbent_rows(&xp_int, rows);
             }
             if !res.cuts.is_empty() {
                 return false;
             }
         }
-        self.accept_incumbent(x)
+        self.accept_incumbent_rows(x, rows)
     }
 
     /// Whether internal column values `x` satisfy every bound and row to 1e-6, measured
