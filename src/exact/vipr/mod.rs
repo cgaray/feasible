@@ -38,7 +38,7 @@ type Q = BigRational;
 /// the progress so far).
 const CUT_ROUNDS: usize = 40;
 
-use crate::decimal::rational as q;
+use crate::io::decimal::rational as q;
 
 /// The branchings of a search by the solver restricted to steps a
 /// certificate can follow: no presolve (the columns stay the model's),
@@ -122,44 +122,17 @@ pub struct CertificateStats {
     pub derivations: usize,
 }
 
-type OriginalBounds = std::collections::HashMap<usize, Q>;
-
-impl crate::io::DecimalModel {
-    /// Certify the input with each integer rounding justified in the proof.
-    pub fn write_certificate(&self, opts: &Options, out: impl Write) -> Result<(Outcome, CertificateStats), Error> {
-        self.check_options(opts)?;
-        self.model.certify_input(opts, out, &self.original)
-    }
-}
+pub(crate) type OriginalBounds = std::collections::HashMap<usize, Q>;
 
 impl Model {
-    /// Solve the model and write a VIPR certificate of the result to `out`:
-    /// a proof that an independent checker (such as `tools/vipr_check.py`)
-    /// can verify in exact arithmetic. For an optimal MIP it proves that no
-    /// solution is better than the reported one by more than `opts.mip_gap`
-    /// (relative; exactly optimal when the objective is integral); for an
-    /// infeasible one that no solution exists.
-    ///
-    /// The proof is a separate branch-and-bound (with certified root cuts),
-    /// so it can take much longer than the solve itself on hard models.
-    /// `opts.time_limit` bounds the solve and the proof together,
-    /// `opts.node_limit` the proof's nodes, and `opts.interrupt` stops it;
-    /// a proof that stops early returns an error and writes nothing.
-    pub fn write_certificate(&self, opts: &Options, out: impl Write) -> Result<(Outcome, CertificateStats), Error> {
-        self.certify_input(opts, out, &OriginalBounds::new())
-    }
-
-    fn certify_input(
+    pub(crate) fn certify_outcome(
         &self,
         opts: &Options,
         mut out: impl Write,
         original: &OriginalBounds,
+        started: crate::time::Instant,
+        outcome: Outcome,
     ) -> Result<(Outcome, CertificateStats), Error> {
-        if self.prob.has_quadratic() || self.prob.has_extensions() {
-            return Err(Error::Unsupported("certificates do not support quadratic, indicator, or SOS constraints".into()));
-        }
-        let started = crate::time::Instant::now();
-        let outcome = self.solve(opts)?;
         let solve_time = started.elapsed();
         let relaxed;
         let prob = if opts.relax_integrality && self.prob.has_integers() {

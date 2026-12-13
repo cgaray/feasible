@@ -1087,7 +1087,7 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
     }
     if p.has_quadratic() {
         w.out.push_str("QUADOBJ\n");
-        for &(i, j, q) in &p.quad {
+        for (i, j, q) in p.hessian_entries() {
             let v = w.num(q);
             w.line(&["", &cnames[i], &cnames[j], &v]);
         }

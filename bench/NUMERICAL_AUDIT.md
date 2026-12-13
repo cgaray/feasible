@@ -88,7 +88,7 @@ The first ten construction tests were run red before production edits. Further t
 
 ## Other solver reports used as tests
 
-These are issue reports used to select adversarial cases. They do not establish the status of any current upstream release. See `tests/solver_reports.rs` for the actual adaptations.
+These are issue reports used to select adversarial cases. They do not establish the status of any current upstream release. See `tests/numerical/solver_reports.rs` for the actual adaptations.
 
 | Source | Failure class and check |
 |---|---|

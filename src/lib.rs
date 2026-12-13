@@ -311,12 +311,11 @@
 #![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord, clippy::type_complexity)]
 
 mod accum;
-mod decimal;
+mod api;
 mod error;
 #[cfg(feature = "exact")]
 #[cfg_attr(docsrs, doc(cfg(feature = "exact")))]
 pub mod exact;
-mod iis;
 pub mod io;
 mod lp;
 mod mip;
@@ -324,9 +323,9 @@ mod model;
 mod presolve;
 mod problem;
 mod qp;
-mod simd;
 mod solution;
 mod solve;
+use lp::simd;
 
 /// Platform-portable monotonic time and parallelism helpers.
 ///
@@ -418,6 +417,7 @@ pub(crate) mod time {
 }
 
 pub use accum::sum_coefficients;
+pub use api::{Iis, IisMember, Solver};
 pub use error::Error;
 #[cfg(feature = "exact")]
 #[cfg_attr(docsrs, doc(cfg(feature = "exact")))]
@@ -425,11 +425,10 @@ pub use exact::{
     BigInt, BigRational, CertificateStats, ExactOutcome, ExactSolution, ExactStats, InfeasibilityCertificate,
     UnboundedCertificate, ViprClaim, ViprVerifySummary, verify_vipr,
 };
-pub use iis::{Iis, IisMember};
 pub use lp::sensitivity::Sensitivity;
-pub use model::{Constr, IntoBounds, LinExpr, Model, Sense, SosKind, Var, validate_bounds};
+pub use model::{Constr, IntoBounds, LinExpr, Model, Sense, SosKind, Var};
+pub use problem::validate_bounds;
 pub use solution::{
     Basis, BasisStatus, Branching, Interrupt, Limit, Method, NodeSelection, Options, Outcome, Progress, ProgressCallback,
     ProgressEvent, Solution, Stats, Violations,
 };
-pub use solve::Solver;

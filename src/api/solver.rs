@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
-use super::{checked, lp_needs_cleanup, lp_params, lp_solution, solve_problem, try_unscaled_lp_cleanup};
+use super::checked;
 use crate::lp::{Engine, LpData, LpStatus, LuFactor, Stop};
 use crate::model::{IntoBounds, Model, Var};
 use crate::problem::Problem;
 use crate::solution::{Basis, BasisStatus, Error, Limit, Options, Outcome, Stats};
+use crate::solve::{lp_needs_cleanup, lp_params, lp_solution, solve_problem, try_unscaled_lp_cleanup};
 use crate::time::Instant;
 
 /// A linear program held ready to be solved again and again.

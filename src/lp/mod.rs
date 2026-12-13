@@ -13,6 +13,7 @@ pub(crate) mod params;
 mod pdlp;
 mod primal;
 pub(crate) mod sensitivity;
+pub(crate) mod simd;
 
 pub(crate) use data::LpData;
 pub(crate) use engine::{Engine, Stop};

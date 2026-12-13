@@ -29,13 +29,14 @@
 //! # Ok::<(), feasible::Error>(())
 //! ```
 
+pub(crate) mod decimal;
 mod numbers;
-#[cfg(feature = "exact")]
-pub use numbers::DecimalModel;
-pub use numbers::parse_for_solve;
+
 pub mod lp;
 pub mod mps;
 
+use num_rational::BigRational as Q;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
@@ -160,3 +161,57 @@ impl Model {
 
 #[cfg(test)]
 mod roundtrip_tests;
+
+/// Read LP (`None`) or MPS for an ordinary solve. If a one-sided
+/// decimal bound rounds onto an integer, preserve its side of that integer
+/// before solving. Do not use the tightened model for an LP relaxation.
+pub fn parse_for_solve(text: &str, format: Option<MpsFormat>, relaxed: bool) -> Result<Model, Error> {
+    Ok(parse(text, format, relaxed, false)?.0)
+}
+
+fn parse(text: &str, format: Option<MpsFormat>, relaxed: bool, strict: bool) -> Result<(Model, HashMap<usize, Q>), Error> {
+    let mut numbers = numbers::Numbers::new(strict, relaxed);
+    let (mut p, names) = match format {
+        Some(fmt) => mps::parse_with(text, fmt, &mut numbers)?,
+        None => lp::parse_with(text, &mut numbers)?,
+    };
+    let original = numbers.finish(&mut p)?;
+    Ok((Model::from_parts(p, names), original))
+}
+
+/// A checked decimal input. One-sided bounds on integer-valued rows are
+/// tightened exactly for search. Proofs retain the original rational bounds.
+#[cfg(feature = "exact")]
+pub struct DecimalModel {
+    model: Model,
+    pub(crate) original: HashMap<usize, Q>,
+    relaxed: bool,
+}
+
+#[cfg(feature = "exact")]
+impl AsRef<Model> for DecimalModel {
+    fn as_ref(&self) -> &Model {
+        &self.model
+    }
+}
+#[cfg(feature = "exact")]
+impl DecimalModel {
+    /// Parse LP (None) or MPS, rejecting any unsupported loss of precision.
+    pub fn parse(text: &str, format: Option<MpsFormat>, relaxed: bool) -> Result<Self, Error> {
+        let (model, original) = parse(text, format, relaxed, true)?;
+        Ok(Self { model, original, relaxed })
+    }
+
+    /// Equivalent model used for search, with integer row bounds tightened.
+    /// Use the methods on DecimalModel for exact solves and certificates.
+    pub fn model(&self) -> &Model {
+        self.as_ref()
+    }
+
+    pub(crate) fn check_options(&self, opts: &crate::Options) -> Result<(), Error> {
+        if self.relaxed != opts.relax_integrality {
+            return Err(Error::Unsupported("input and solve must agree on integrality".into()));
+        }
+        Ok(())
+    }
+}

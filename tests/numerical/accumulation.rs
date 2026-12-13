@@ -551,3 +551,48 @@ fn cancellation_in_prices_can_hide_an_improving_ray() {
         }
     }
 }
+
+#[test]
+fn hessian_entries_survive_clone_cancellation_and_failed_updates() {
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_var(.., 0.);
+    let y = m.add_var(.., 0.);
+    m.add_hessian_entry(y, x, 1e16);
+    m.add_hessian_entry(x, y, 1.);
+    m.add_hessian_entry(x, x, f64::MAX);
+    let mut copy = m.clone();
+    assert!(copy.try_add_hessian_entry(x, x, f64::MAX).is_err());
+    copy.add_hessian_entry(y, x, -1e16);
+    assert_eq!(copy.hessian_entries().collect::<Vec<_>>(), [(x, x, f64::MAX), (x, y, 1.)]);
+    copy.add_hessian_entry(x, y, -1.);
+    copy.add_hessian_entry(x, x, -f64::MAX);
+    assert_eq!(copy.hessian_entries().count(), 0);
+    copy.add_hessian_entry(y, x, 3.);
+    assert_eq!(copy.eval_objective(&[2., 4.]), 24.);
+    assert_eq!(m.hessian_entries().collect::<Vec<_>>(), [(x, x, f64::MAX), (x, y, 1e16)]);
+}
+
+#[test]
+fn hessian_prefixes_match_exact_sums() {
+    use num_rational::BigRational;
+    use num_traits::ToPrimitive;
+    let mut model = Model::new(Sense::Minimize);
+    let vars: Vec<_> = (0..17).map(|_| model.add_var(.., 0.)).collect();
+    let mut sums = std::collections::BTreeMap::new();
+    for term in [1e100, 1., f64::from_bits(1), -1e100, -1., -f64::from_bits(1), 3.] {
+        for i in (0..17).rev() {
+            let j = (7 * i + 2) % 17;
+            let key = (i.min(j), i.max(j));
+            model.try_add_hessian_entry(vars[j], vars[i], term).unwrap();
+            *sums.entry(key).or_insert_with(BigRational::default) += BigRational::from_float(term).unwrap();
+            let wanted: Vec<_> = sums
+                .iter()
+                .filter_map(|(&(a, b), q)| {
+                    let v = q.to_f64().unwrap();
+                    (v != 0.).then_some((vars[a], vars[b], v))
+                })
+                .collect();
+            assert_eq!(model.hessian_entries().collect::<Vec<_>>(), wanted);
+        }
+    }
+}

@@ -36,7 +36,7 @@ mod mip;
 mod modp;
 mod refine;
 mod verify;
-mod vipr;
+pub(crate) mod vipr;
 mod vipr_check;
 
 pub use vipr::CertificateStats;
@@ -408,6 +408,15 @@ impl Ctx<'_> {
 }
 
 #[cfg_attr(docsrs, doc(cfg(feature = "exact")))]
+impl crate::io::DecimalModel {
+    /// Solve with decimal coefficients, keeping the integrality used at parse time.
+    pub fn solve_exact(&self, opts: &crate::Options) -> Result<crate::ExactOutcome, Error> {
+        self.check_options(opts)?;
+        self.model().solve_exact(&opts.clone().exact_decimal(true))
+    }
+}
+
+#[cfg_attr(docsrs, doc(cfg(feature = "exact")))]
 impl Model {
     /// Solve an LP or MIP exactly in rational arithmetic.
     ///
@@ -624,7 +633,8 @@ fn solve_exact_lp_from(prob: &Problem, opts: &Options, warm: Option<Vec<St>>) ->
                     }
                     let obj = Ctx::objective(&ex, &pt);
                     let obj = ratio(&obj, &pt.xden);
-                    let objective = if sign < 0.0 { -obj } else { obj } + Dy::from_f64(model.obj_offset).to_ratio();
+                    let objective = if sign < 0.0 { -obj } else { obj }
+                        + BigRational::from_float(model.obj_offset).expect("finite objective offset");
                     ctx.stats.solve_time = start.elapsed();
                     return Ok(ExactOutcome::Optimal(ExactSolution {
                         objective,

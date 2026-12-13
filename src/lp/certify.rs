@@ -452,29 +452,29 @@ pub(crate) fn safe_convex_dual_bound_min(
     // kappa_j |x_j| terms the cones keep (below)
     let mut kappa = vec![0.0f64; n];
     let mut h_off = vec![Iv::point(0.0); n];
-    let mut add_quadratic = |q: &[(usize, usize, f64)], w: f64, grad: &mut [Iv]| {
-        for &(i, j, v) in q {
-            let wq = Iv::point(w).mul_point(v);
-            if i == j {
-                h_diag[i] = h_diag[i].add(wq);
-            } else {
-                let abs = Iv::point(wq.lo.abs().max(wq.hi.abs()));
-                h_off[i] = h_off[i].add(abs);
-                h_off[j] = h_off[j].add(abs);
-            }
-            if i == j {
-                let xi = x_ref[i];
-                grad[i] = grad[i].add(wq.mul_point(xi));
-                quad_half = quad_half.add(wq.mul_point(0.5).mul_point(xi).mul_point(xi));
-            } else {
-                let (xi, xj) = (x_ref[i], x_ref[j]);
-                grad[i] = grad[i].add(wq.mul_point(xj));
-                grad[j] = grad[j].add(wq.mul_point(xi));
-                quad_half = quad_half.add(wq.mul_point(xi).mul_point(xj));
-            }
+    let mut add_quadratic = |(i, j, v): (usize, usize, f64), w: f64, grad: &mut [Iv]| {
+        let wq = Iv::point(w).mul_point(v);
+        if i == j {
+            h_diag[i] = h_diag[i].add(wq);
+        } else {
+            let abs = Iv::point(wq.lo.abs().max(wq.hi.abs()));
+            h_off[i] = h_off[i].add(abs);
+            h_off[j] = h_off[j].add(abs);
+        }
+        if i == j {
+            let xi = x_ref[i];
+            grad[i] = grad[i].add(wq.mul_point(xi));
+            quad_half = quad_half.add(wq.mul_point(0.5).mul_point(xi).mul_point(xi));
+        } else {
+            let (xi, xj) = (x_ref[i], x_ref[j]);
+            grad[i] = grad[i].add(wq.mul_point(xj));
+            grad[j] = grad[j].add(wq.mul_point(xi));
+            quad_half = quad_half.add(wq.mul_point(xi).mul_point(xj));
         }
     };
-    add_quadratic(&model.quad, s, &mut grad);
+    for term in model.hessian_entries() {
+        add_quadratic(term, s, &mut grad);
+    }
     let mut total = Iv::point(s * model.obj_offset);
     for (k, (qc, &lam)) in model.qconstrs.iter().zip(lambdas).enumerate() {
         if lam == 0.0 {
@@ -483,7 +483,9 @@ pub(crate) fn safe_convex_dual_bound_min(
         match qc.soc_rhs {
             None => {
                 // lam * (0.5 x'Qx + lin'x - ub)
-                add_quadratic(&qc.q, lam, &mut grad);
+                for &term in &qc.q {
+                    add_quadratic(term, lam, &mut grad);
+                }
                 for &(j, a) in &qc.lin {
                     grad[j] = grad[j].add(Iv::point(lam).mul_point(a));
                 }

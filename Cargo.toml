@@ -68,3 +68,11 @@ pkg-fmt = "zip"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[[test]]
+name = "accumulation"
+path = "tests/numerical/accumulation.rs"
+
+[[test]]
+name = "solver_reports"
+path = "tests/numerical/solver_reports.rs"

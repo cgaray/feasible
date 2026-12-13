@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use num_bigint::{BigInt, Sign};
 use num_integer::Integer;
 use num_rational::BigRational;
-use num_traits::{One, Zero};
+use num_traits::Zero;
 
 pub(crate) use crate::accum::Dy;
 impl Dy {
@@ -119,10 +119,6 @@ impl Dy {
     /// Exponent of the lowest set bit (`None` for zero).
     pub fn low_exp(&self) -> Option<i64> {
         self.m.trailing_zeros().map(|t| self.e + t as i64)
-    }
-
-    pub fn to_ratio(&self) -> BigRational {
-        ratio(self, &BigInt::one())
     }
 
     pub fn to_f64_div(&self, den: &BigInt) -> f64 {

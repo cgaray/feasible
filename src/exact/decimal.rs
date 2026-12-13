@@ -21,7 +21,7 @@ use super::{ExactOutcome, solve_exact_scaled};
 use crate::problem::Problem;
 use crate::solution::{Error, Options};
 
-use crate::decimal::{Dec, pow10};
+use crate::io::decimal::{Dec, pow10};
 
 /// An integer as an `f64`, if it is one exactly.
 fn exact_f64(v: &BigInt) -> Result<f64, Error> {

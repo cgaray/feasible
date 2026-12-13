@@ -20,7 +20,7 @@ pub(crate) fn solve_extended(prob: &Problem, opts: &Options, solve_sub: SubSolve
     let qconstrs = canonicalize_qconstrs(prob)?;
     if prob.has_quadratic() {
         let sgn = if prob.sense == Sense::Maximize { -1.0 } else { 1.0 };
-        let q_scaled: Vec<(usize, usize, f64)> = prob.quad.iter().map(|&(i, j, q)| (i, j, sgn * q)).collect();
+        let q_scaled: Vec<(usize, usize, f64)> = prob.hessian_entries().map(|(i, j, q)| (i, j, sgn * q)).collect();
         if !super::is_psd_matrix(prob.num_vars(), &q_scaled) {
             return Err(Error::Unsupported("quadratic objective is not convex (Hessian is not positive semidefinite)".into()));
         }
@@ -386,7 +386,7 @@ fn solve_continuous_qcp(
     let sgn = if prob.sense == Sense::Maximize { -1.0 } else { 1.0 };
     let mut data = ConicData {
         n,
-        p: prob.quad.iter().map(|&(i, j, v)| (i, j, sgn * v)).collect(),
+        p: prob.hessian_entries().map(|(i, j, v)| (i, j, sgn * v)).collect(),
         q: prob.cols.iter().map(|c| sgn * c.obj).collect(),
         a: Vec::new(),
         b: Vec::new(),

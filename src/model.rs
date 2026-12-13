@@ -1,7 +1,7 @@
 //! Model building: public [`Model`] handle over [`Problem`] and [`Names`].
 
 pub use crate::problem::{Constr, IntoBounds, LinExpr, Sense, SosKind, Var};
-use crate::problem::{Names, Problem};
+use crate::problem::{Names, Problem, check_finite, invalid_model, validate_bounds};
 
 /// A linear, quadratic, or mixed-integer optimization model.
 ///
@@ -225,7 +225,7 @@ impl Model {
     /// Upper-triangular entries `(u, v, Q[u, v])` (`u <= v`) of the symmetric
     /// Hessian `Q` in `0.5 * x^T Q x`.
     pub fn hessian_entries(&self) -> impl Iterator<Item = (Var, Var, f64)> + '_ {
-        self.prob.hessian_entries()
+        self.prob.hessian_entries().map(|(i, j, q)| (Var(i), Var(j), q))
     }
 
     /// Model name (e.g. from the MPS `NAME` header), if set.
@@ -455,48 +455,12 @@ impl Model {
     }
 }
 
-fn invalid_model(msg: impl Into<String>) -> crate::Error {
-    crate::Error::InvalidModel(msg.into())
-}
-
-fn check_finite(v: f64, msg: &'static str) -> Result<(), crate::Error> {
-    if v.is_finite() { Ok(()) } else { Err(invalid_model(msg)) }
-}
-
 fn check_var(prob: &Problem, v: Var) -> Result<(), crate::Error> {
     if v.0 < prob.num_vars() { Ok(()) } else { Err(invalid_model("variable does not belong to this model")) }
 }
 
 fn check_constr(prob: &Problem, c: Constr) -> Result<(), crate::Error> {
     if c.0 < prob.num_constrs() { Ok(()) } else { Err(invalid_model("constraint does not belong to this model")) }
-}
-
-/// Validate a variable or constraint interval using the model's bound rules.
-/// Infinite endpoints must point outwards. Equal finite endpoints are allowed.
-pub fn validate_bounds(b: impl IntoBounds) -> Result<(f64, f64), crate::Error> {
-    let (l, u) = b.into_bounds();
-    if l.is_nan() || u.is_nan() {
-        return Err(invalid_model("bounds must not be NaN"));
-    }
-    if l == f64::INFINITY || u == f64::NEG_INFINITY {
-        return Err(invalid_model("invalid infinite bound"));
-    }
-    if l > u {
-        return Err(invalid_model(format!("lower bound {l} exceeds upper bound {u}")));
-    }
-    Ok((l, u))
-}
-
-pub(crate) fn check_expr(prob: &Problem, expr: LinExpr) -> Result<(Vec<(usize, f64)>, crate::accum::Sum), crate::Error> {
-    let (terms, constant) = expr.normalized();
-    check_finite(constant.value(), "constant must be finite")?;
-    for &(j, a) in &terms {
-        if j >= prob.num_vars() {
-            return Err(invalid_model("variable does not belong to this model"));
-        }
-        check_finite(a, "coefficient must be finite")?;
-    }
-    Ok((terms, constant))
 }
 
 fn validate_problem(prob: &Problem) -> Result<(), crate::Error> {
@@ -514,7 +478,7 @@ fn validate_problem(prob: &Problem) -> Result<(), crate::Error> {
     for (i, row) in prob.rows.iter().enumerate() {
         let _ = validate_bounds((row.lb, row.ub)).map_err(|e| invalid_model(format!("constraint {i}: {e}")))?;
     }
-    for &(u, v, q) in &prob.quad {
+    for (u, v, q) in prob.hessian_entries() {
         if u >= prob.cols.len() || v >= prob.cols.len() {
             return Err(invalid_model(format!("quadratic entry ({u}, {v}) out of range")));
         }

@@ -456,7 +456,7 @@ impl Input {
         match self {
             Self::Standard(m) => m,
             #[cfg(feature = "exact")]
-            Self::Decimal(d) => d.model(),
+            Self::Decimal(d) => d.as_ref(),
         }
     }
 }

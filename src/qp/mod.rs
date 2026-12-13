@@ -455,7 +455,7 @@ pub(crate) fn solve_qp_bounds(
 
     // Build active upper-triangular `Q` and fold fixed-variable cross-terms into `c`.
     let mut q_act: Vec<(usize, usize, f64)> = Vec::new();
-    for &(i, j, qv) in &prob.quad {
+    for (i, j, qv) in prob.hessian_entries() {
         let sq = sign * qv;
         if sq == 0.0 {
             continue;
@@ -503,7 +503,7 @@ pub(crate) fn solve_qp_bounds(
             fixed_offset += sign * prob.cols[j].obj * fixed_val[j];
         }
     }
-    for &(i, j, qv) in &prob.quad {
+    for (i, j, qv) in prob.hessian_entries() {
         if col_map[i] == NONE && col_map[j] == NONE {
             let coef = if i == j { 0.5 } else { 1.0 };
             fixed_offset += coef * sign * qv * fixed_val[i] * fixed_val[j];
@@ -676,7 +676,7 @@ fn classify_nonoptimal_qp(
         rec.cols[j].coefs.clone_from(&prob.cols[j].coefs);
     }
     let mut q_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-    for &(i, j, qv) in &prob.quad {
+    for (i, j, qv) in prob.hessian_entries() {
         let v = sign * qv;
         if v != 0.0 {
             q_rows[i].push((j, v));

@@ -548,7 +548,7 @@ impl Parser<'_> {
         objective.constant = self.numbers.sum(constants)?;
         self.numbers.group(&mut objective)?;
         let (terms, constant) =
-            crate::model::check_expr(&self.p, objective).map_err(|e| Error::Parse { line, msg: e.to_string() })?;
+            crate::problem::check_expr(&self.p, objective).map_err(|e| Error::Parse { line, msg: e.to_string() })?;
         for (j, c) in terms {
             self.p.cols[j].obj = c;
         }
@@ -1074,7 +1074,7 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
             referenced[j] = true;
         }
     }
-    for &(i, j, _) in &p.quad {
+    for (i, j, _) in p.hessian_entries() {
         referenced[i] = true;
         referenced[j] = true;
     }
@@ -1125,7 +1125,7 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
             let coef_str = if mag == 1.0 { String::new() } else { format!("{} ", fmt_num(mag)) };
             push_piece(&mut out, &mut line, &format!("{sign}{coef_str}{term}"));
         };
-        for &(i, j, q) in &p.quad {
+        for (i, j, q) in p.hessian_entries() {
             // Inside `[ ... ] / 2`: diagonal `q x_i ^ 2` contributes `0.5 * q * x_i^2`,
             // off-diagonal `(2*q) x_i * x_j` contributes `q * x_i * x_j`.
             if i == j {
