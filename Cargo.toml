@@ -45,8 +45,8 @@ faer = { version = "0.22", default-features = false, features = ["std", "rayon"]
 ctrlc = "3"
 
 [features]
-default = []
-# exact rational LP solving (Model::solve_exact)
+default = ["exact"]
+# Rational LP recovery, explicit exact solves and certificates
 exact = ["dep:num-integer"]
 
 [[example]]

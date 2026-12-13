@@ -498,3 +498,56 @@ fn recovered_fractional_bounds_round_outward() {
         assert_eq!(s.certified_bound(), Some(if sense == Sense::Minimize { nearest.next_down() } else { nearest.next_up() }));
     }
 }
+
+#[test]
+fn tiny_prices_can_have_large_or_unbounded_value() {
+    for pre in [false, true] {
+        let opts = Options::default().presolve(pre);
+        for coupled in [false, true] {
+            let mut m = Model::new(Sense::Maximize);
+            let x = m.add_var(0.0.., 1e-12);
+            let y = m.add_var(0.0..=1., 1.);
+            m.add_constr(x + y, ..=1e12);
+            if coupled {
+                let z = m.add_var(0.0.., 0.);
+                m.add_constr(x - z, 0.);
+            }
+            match m.solve(&opts) {
+                Ok(feasible::Outcome::Optimal(s)) => assert_eq!(s.objective(), 1. + (1e12 - 1.) * 1e-12),
+                Err(feasible::Error::Numerical(_)) if !cfg!(feature = "exact") => (),
+                other => panic!("{other:?}"),
+            }
+        }
+        let mut m = Model::new(Sense::Maximize);
+        let x = m.add_var(0.0.., 1e-12);
+        m.add_constr(x, 0.0..);
+        match m.solve(&opts) {
+            Ok(feasible::Outcome::Unbounded) => (),
+            Err(feasible::Error::Numerical(_)) if !cfg!(feature = "exact") => (),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn cancellation_in_prices_can_hide_an_improving_ray() {
+    for delta in [2f64.powi(-40), 2f64.powi(-53)] {
+        for pre in [false, true] {
+            for bounded in [false, true] {
+                let mut m = Model::new(Sense::Maximize);
+                let x = m.add_var(0.0.., 1.);
+                let y = m.add_var(0.0.., delta - 1.);
+                m.add_constr(x - y, 0.);
+                if bounded {
+                    m.add_constr(x, ..=1. / delta);
+                }
+                match m.solve(&Options::default().presolve(pre)) {
+                    Ok(feasible::Outcome::Optimal(s)) if bounded => assert_eq!(s.objective(), 1.),
+                    Ok(feasible::Outcome::Unbounded) if !bounded => (),
+                    Err(feasible::Error::Numerical(_)) if !cfg!(feature = "exact") => (),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+}

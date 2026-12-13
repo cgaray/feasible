@@ -34,11 +34,14 @@
 //! cargo add feasible
 //! ```
 //!
-//! Enable the optional `exact` feature for exact rational LP solving and
-//! VIPR certificates, or install the standalone CLI:
+//! The default `exact` feature lets [`Model::solve`] refine rejected LP
+//! bases with rational arithmetic. Ordinary results are still floating point.
+//! Use `Model::solve_exact` for a rational proof. For a smaller build without
+//! recovery or exact APIs, set `default-features = false` on the dependency.
+//!
+//! To install the standalone CLI:
 //!
 //! ```text
-//! cargo add feasible --features exact
 //! brew install cgaray/tap/feasible   # macOS / Linux (includes man pages & completions)
 //! cargo binstall feasible            # prebuilt binary (Linux, macOS, Windows)
 //! cargo install feasible             # or build from source
@@ -290,7 +293,7 @@
 //!
 //! | Feature | Default | Description |
 //! |---|---|---|
-//! | `exact` | no | Enables the `exact` module, `Model::solve_exact` (exact rational LP solving & certificates), and `Model::write_certificate` (VIPR MIP proofs). |
+//! | `exact` | yes | Enables adaptive LP recovery, the `exact` module, `Model::solve_exact` (exact rational LP solving & certificates), and `Model::write_certificate` (VIPR MIP proofs). |
 //!
 //! # Key Types
 //!

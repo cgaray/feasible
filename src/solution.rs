@@ -877,7 +877,7 @@ impl Violations {
     }
 
     pub(crate) fn of(prob: &crate::problem::Problem, sol: &Solution, relax_integrality: bool) -> Self {
-        Self::with_activities(prob, sol, relax_integrality, &prob.activity_sums(sol.values()))
+        Self::with_activities(prob, sol, relax_integrality, &prob.activity_sums(sol.values())).0
     }
 
     pub(crate) fn with_activities(
@@ -885,7 +885,7 @@ impl Violations {
         sol: &Solution,
         relax_integrality: bool,
         sums: &[crate::accum::Sum],
-    ) -> Self {
+    ) -> (Self, bool) {
         let x = sol.values();
         let act: Vec<_> = sums.iter().map(crate::accum::Sum::value).collect();
         let (mut bv, mut bvr, mut rv, mut rvr) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -945,8 +945,11 @@ impl Violations {
         if !rv.is_finite() {
             rvr = f64::INFINITY;
         }
-        let dual = sol.duals().map(|duals| eval_dual_viol(prob, x, &act, duals));
-        Violations { bound: bv, bound_rel: bvr, constr: rv, constr_rel: rvr, integrality: check_int.then_some(iv), dual }
+        let (dual, sign) = sol.duals().map(|duals| eval_dual_viol(prob, x, &act, duals, sol.basis())).unzip();
+        (
+            Violations { bound: bv, bound_rel: bvr, constr: rv, constr_rel: rvr, integrality: check_int.then_some(iv), dual },
+            sign.unwrap_or(false),
+        )
     }
 }
 
@@ -1006,24 +1009,43 @@ fn kkt_side_viol(val: f64, l: f64, u: f64, ds: f64) -> f64 {
     vl.max(vu)
 }
 
-fn eval_dual_viol(prob: &crate::problem::Problem, x: &[f64], act: &[f64], duals: &[f64]) -> f64 {
+fn eval_dual_viol(prob: &crate::problem::Problem, x: &[f64], act: &[f64], duals: &[f64], basis: Option<&Basis>) -> (f64, bool) {
     let sgn = match prob.sense {
         crate::problem::Sense::Minimize => 1.0,
         crate::problem::Sense::Maximize => -1.0,
     };
     let grad = prob.eval_gradient(x);
     let mut dv = 0.0f64;
+    let mut dual_sign = false;
+    let mut basic_error = false;
+    let mut significant = false;
     for (i, row) in prob.rows.iter().enumerate() {
+        basic_error |= duals[i] != 0. && basis.is_some_and(|b| b.constrs[i] == BasisStatus::Basic);
         dv = dv.max(kkt_side_viol(act[i], row.lb, row.ub, sgn * duals[i]));
     }
     for (j, col) in prob.cols.iter().enumerate() {
         let mut d = crate::accum::Sum::from(grad[j]);
+        let mut magnitude = grad[j].abs();
         for &(i, a) in &col.coefs {
             d.product(-a, duals[i]);
+            magnitude += (a * duals[i]).abs();
         }
-        dv = dv.max(kkt_side_viol(x[j], col.lb, col.ub, sgn * d.value()));
+        let price = sgn * d.value();
+        // A basic column has zero reduced cost in exact arithmetic.
+        // For other columns even a tiny wrong sign can permit unbounded
+        // improvement when there is no finite bound in that direction.
+        if basis.is_some_and(|b| b.vars[j] == BasisStatus::Basic) {
+            basic_error |= price != 0.;
+        } else if (price > 0. && !col.lb.is_finite()) || (price < 0. && !col.ub.is_finite()) {
+            let noise = f64::EPSILON * (col.coefs.len() + 1) as f64 * magnitude;
+            dual_sign = true;
+            significant |= grad[j] != 0. && price.abs() > noise;
+        }
+        dv = dv.max(kkt_side_viol(x[j], col.lb, col.ub, price));
     }
-    dv
+    // If the prices satisfy the basic equations exactly, even a one-bit
+    // difference is meaningful. Otherwise allow for rounding in the duals.
+    (dv, significant || (dual_sign && basis.is_some() && !basic_error))
 }
 
 pub(crate) use crate::error::Error;

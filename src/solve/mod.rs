@@ -180,7 +180,7 @@ fn check_implied_rows(prob: &Problem, sums: &[crate::accum::Sum], tol: f64) -> R
 
 fn check_answer(prob: &Problem, sol: &Solution, opts: &Options, optimal: bool) -> Result<(), Error> {
     let sums = prob.activity_sums(sol.values());
-    let v = crate::Violations::with_activities(prob, sol, opts.relax_integrality, &sums);
+    let (v, dual_sign) = crate::Violations::with_activities(prob, sol, opts.relax_integrality, &sums);
     let feas = CHECK_FEAS * opts.primal_tol.max(1e-12);
     let mut score = (v.bound_rel / feas).max(v.constr_rel / feas);
     if let Some(iv) = v.integrality {
@@ -208,9 +208,16 @@ fn check_answer(prob: &Problem, sol: &Solution, opts: &Options, optimal: bool) -
         && !prob.has_extensions()
         && (opts.relax_integrality || !prob.has_integers())
         && let Some(d) = v.dual
-        && d > dual_limit(prob, sol, opts)
     {
-        return Err(Error::Numerical(format!("LP dual violation {d:.3e} after cleanup")));
+        let limit = dual_limit(prob, sol, opts);
+        if d > limit {
+            return Err(Error::Numerical(format!("LP dual violation {d:.3e} after cleanup")));
+        }
+        if dual_sign && sol.certified_bound().is_none_or(|b| (b - sol.objective).abs() > limit) {
+            return Err(Error::Numerical(
+                "an improving reduced cost has no finite variable bound or tight objective certificate".into(),
+            ));
+        }
     }
     if v.constr > 0. {
         check_implied_rows(prob, &sums, feas)?;
