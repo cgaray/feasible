@@ -48,7 +48,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --release
-      - run: cargo test --release --features exact
+      - run: cargo test --release --no-default-features
 
   publish:
     needs: verify
