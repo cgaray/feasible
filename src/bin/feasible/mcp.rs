@@ -83,42 +83,15 @@ pub fn serve_stdio() -> io::Result<()> {
     Ok(())
 }
 
-/// Parse a JSON document and round-trip it through the serializer (used by the
-/// out-of-crate `parse_mcp` fuzz target without touching files or running solves).
-#[allow(dead_code)]
-pub fn fuzz_json(input: &str) {
-    if let Ok(v) = serde_json::from_str::<Value>(input) {
-        let serialized = v.to_string();
-        let _ = serde_json::from_str::<Value>(&serialized);
-    }
+#[path = "rpc.rs"]
+mod rpc;
+use rpc::rpc_error;
+
+pub fn handle_message(line: &str) -> Option<String> {
+    rpc::handle(line, dispatch)
 }
 
-/// Process one JSON-RPC 2.0 request/notification line and return the response
-/// JSON string (or `None` for notifications).
-pub fn handle_message(line: &str) -> Option<String> {
-    let msg: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => return Some(rpc_error(&Value::Null, -32700, &format!("Parse error: {e}"))),
-    };
-    let Some(obj) = msg.as_object() else {
-        return Some(rpc_error(&Value::Null, -32600, "Invalid Request: expected JSON object"));
-    };
-    let id = match obj.get("id") {
-        None => None,
-        Some(v @ (Value::Null | Value::Number(_) | Value::String(_))) => Some(v.clone()),
-        Some(_) => return Some(rpc_error(&Value::Null, -32600, "Invalid Request: invalid id")),
-    };
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(rpc_error(id.as_ref().unwrap_or(&Value::Null), -32600, "Invalid Request: expected jsonrpc '2.0'"));
-    }
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return Some(rpc_error(id.as_ref().unwrap_or(&Value::Null), -32600, "Invalid Request: missing method"));
-    };
-    let params = obj.get("params");
-
-    // Notifications carry no `id` and expect no reply.
-    let id = id?;
-
+fn dispatch(id: Value, method: &str, params: Option<&Value>) -> Option<String> {
     match method {
         "initialize" => {
             const SUPPORTED: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -157,10 +130,6 @@ pub fn handle_message(line: &str) -> Option<String> {
 
 fn rpc_result(id: &Value, result: Value) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
-}
-
-fn rpc_error(id: &Value, code: i64, message: &str) -> String {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }).to_string()
 }
 
 fn tool_ok(payload: Value) -> Value {
