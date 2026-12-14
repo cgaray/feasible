@@ -301,7 +301,8 @@ impl Numbers {
 fn integer_limit(value: &Q, lower: bool) -> Result<f64, Error> {
     let rounded = if lower { value.ceil() } else { value.floor() };
     let v = rounded.to_f64().filter(|v| v.is_finite()).ok_or_else(precision)?;
-    if v.abs() > (1u64 << 53) as f64 && Q::from_float(v).as_ref() != Some(&rounded) {
+    // The first unrepresentable integer, 2^53 + 1, rounds back to 2^53.
+    if v.abs() >= (1u64 << 53) as f64 && Q::from_float(v).as_ref() != Some(&rounded) {
         return Err(precision());
     }
     Ok(v)
