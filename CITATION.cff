@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use feasible in your research, please cite the software and include the version you used."
+type: software
+title: feasible
+authors:
+  - family-names: Garay
+    given-names: Christopher
+version: "0.5.4"
+date-released: "2026-12-13"
+repository-code: "https://github.com/cgaray/feasible"
+url: "https://cgaray.github.io/feasible/book/"

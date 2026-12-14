@@ -28,3 +28,13 @@ where \\(Q \succeq 0\\) is an optional positive semidefinite quadratic objective
 - **Linear programs:** a dual simplex with steepest-edge pricing, bound flipping and parallel pivot selection, an interior-point (barrier) method, and a first-order method (PDLP), with presolve and crossover. On multi-core machines the simplex and barrier race, and the first to finish wins.
 - **Mixed-integer & conic programs:** parallel branch-and-bound with strong and reliability branching, outer approximation for convex MIQP, an interior-point method for quadratic and second-order cone constraints, indicator and SOS1/SOS2 constraints, cutting planes at the root and in the tree, conflict analysis, symmetry handling, solution pools, restarts, and primal heuristics.
 - **Checkable answers:** every LP solution carries duals, a basis, sensitivity intervals, and a rigorously rounded dual bound; an optional exact mode returns the exact rational LP or MIP optimum with checkable VIPR certificates (`feasible verify`).
+
+## Research use
+
+[RunFROG](https://runfrog.de/) uses feasible for FROG reproducibility reports
+in systems biology. The [project source](https://github.com/matthiaskoenig/fbc_curation)
+shows how it integrates the solver.
+
+When publishing results, cite the version of feasible you ran. See the
+[example citation](https://github.com/cgaray/feasible#research-use) and
+[citation metadata](https://github.com/cgaray/feasible/blob/main/CITATION.cff).
