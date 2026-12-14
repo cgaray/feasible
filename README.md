@@ -64,7 +64,15 @@ feasible model.lp --output model.sol    # write the solution
 - [API reference](https://docs.rs/feasible) on docs.rs.
 - [Contributing](CONTRIBUTING.md): building, testing and the git hooks.
 
-## Research use
+## Use cases
+
+The Rust examples show how to model three decisions.
+
+- [Production planning](examples/recipes.rs) — Decide whether the profit from a production run covers the machine setup cost.
+- [Job scheduling](examples/recipes.rs) — Schedule jobs on one machine in a fixed order to minimize late fees when early completion is forbidden.
+- [Diet optimization](examples/sensitivity.rs) — Find the cheapest mix of foods that meets energy and protein requirements, then see how the cost changes when a requirement increases.
+
+### Research use
 
 [RunFROG](https://runfrog.de/) uses feasible for FROG reproducibility reports
 in systems biology. See the [project source](https://github.com/matthiaskoenig/fbc_curation).

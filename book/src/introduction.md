@@ -29,7 +29,15 @@ where \\(Q \succeq 0\\) is an optional positive semidefinite quadratic objective
 - **Mixed-integer & conic programs:** parallel branch-and-bound with strong and reliability branching, outer approximation for convex MIQP, an interior-point method for quadratic and second-order cone constraints, indicator and SOS1/SOS2 constraints, cutting planes at the root and in the tree, conflict analysis, symmetry handling, solution pools, restarts, and primal heuristics.
 - **Checkable answers:** every LP solution carries duals, a basis, sensitivity intervals, and a rigorously rounded dual bound; an optional exact mode returns the exact rational LP or MIP optimum with checkable VIPR certificates (`feasible verify`).
 
-## Research use
+## Use cases
+
+The Rust examples show how to model three decisions.
+
+- [Production planning](https://github.com/cgaray/feasible/blob/main/examples/recipes.rs) — Decide whether the profit from a production run covers the machine setup cost.
+- [Job scheduling](https://github.com/cgaray/feasible/blob/main/examples/recipes.rs) — Schedule jobs on one machine in a fixed order to minimize late fees when early completion is forbidden.
+- [Diet optimization](https://github.com/cgaray/feasible/blob/main/examples/sensitivity.rs) — Find the cheapest mix of foods that meets energy and protein requirements, then see how the cost changes when a requirement increases.
+
+### Research use
 
 [RunFROG](https://runfrog.de/) uses feasible for FROG reproducibility reports
 in systems biology. The [project source](https://github.com/matthiaskoenig/fbc_curation)
