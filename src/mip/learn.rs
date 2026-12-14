@@ -1075,7 +1075,7 @@ impl<'a> Worker<'a> {
     fn satisfies_rows(&self, x: &[f64], unscaled: bool, rows: usize, tolerance: f64) -> bool {
         let d = self.data;
         let outside = |v: f64, l: f64, u: f64| {
-            let tol = tolerance * (1.0 + v.abs());
+            let tol = if unscaled { tolerance } else { tolerance * (1.0 + v.abs()) };
             !v.is_finite() || v < l - tol || v > u + tol
         };
         for j in 0..self.n {
@@ -1093,8 +1093,15 @@ impl<'a> Worker<'a> {
             }
         }
         (0..rows).all(|i| {
-            let r = if unscaled { d.row_scale[i] } else { 1.0 };
-            !outside(act[i].value() / r, d.lb[i] / r, d.ub[i] / r)
+            if !unscaled {
+                return !outside(act[i].value(), d.lb[i], d.ub[i]);
+            }
+            // Subtract before rounding the activity. A relative allowance at
+            // a large RHS can accept an integer point a whole unit outside.
+            let tol = tolerance * d.row_scale[i];
+            act[i].value().is_finite()
+                && (!d.lb[i].is_finite() || act[i].difference(d.lb[i]) <= tol)
+                && (!d.ub[i].is_finite() || act[i].difference(d.ub[i]) >= -tol)
         })
     }
 
@@ -1170,7 +1177,7 @@ impl<'a> Worker<'a> {
                 self.branch_cols.iter().all(|&j| (x[j] - y[j]).abs() <= 1e-5)
                     && (0..self.n).all(|j| (x[j] - y[j]).abs() <= 1e-4 * (1.0 + y[j].abs()))
             });
-            if !dup && (sp.len() < cap || z < sp[cap - 1].0 - 1e-9 * (1.0 + z.abs())) {
+            if !dup && (sp.len() < cap || z < sp[cap - 1].0) {
                 sp.push((z, x.clone()));
                 sp.sort_by(|a, b| a.0.total_cmp(&b.0));
                 sp.truncate(cap);
@@ -1185,7 +1192,9 @@ impl<'a> Worker<'a> {
         }
         {
             let mut inc = self.sh.incumbent.lock().unwrap();
-            if z >= self.z_inc() - 1e-9 * (1.0 + z.abs()) {
+            // Gap tolerances govern pruning. Once a feasible point is in
+            // hand, keep every representable improvement, even a single ULP.
+            if z >= self.z_inc() {
                 return Ok(false);
             }
             *inc = Some(x);

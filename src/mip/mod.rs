@@ -1725,7 +1725,11 @@ impl<'a> Worker<'a> {
     }
 
     fn internal_obj(&self, x: &[f64]) -> f64 {
-        (0..self.n).map(|j| self.data.c[self.m + j] * x[j]).sum()
+        let mut z = crate::accum::Sum::default();
+        for (&cost, &value) in self.data.c[self.m..].iter().zip(x) {
+            z.product(cost, value);
+        }
+        z.value()
     }
 
     fn fractional(&self, x: &[f64]) -> Vec<usize> {

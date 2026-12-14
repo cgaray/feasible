@@ -376,3 +376,27 @@ fn mip_gap_does_not_promote_the_incumbent_to_a_proven_bound() {
         assert!(sol.stats().best_bound <= 3.6249998 + 1e-12, "{:?}", sol.stats());
     }
 }
+
+#[test]
+fn parallel_search_keeps_one_unit_improvements_at_large_magnitudes() {
+    let end = (1_u64 << 53) as f64;
+    for sense in [Sense::Minimize, Sense::Maximize] {
+        for optimum in [end - 1., 1. - end] {
+            let mut model = Model::new(sense);
+            let x = model.add_int_var(-end..=end, 1.);
+            match sense {
+                Sense::Minimize => model.add_constr(x, optimum..),
+                Sense::Maximize => model.add_constr(x, ..=optimum),
+            };
+            for threads in [4, 1] {
+                for pre in [false, true] {
+                    let opts = Options::default().threads(threads).presolve(pre).mip_gap(0.);
+                    let sol = model.solve(&opts).unwrap().into_optimal().unwrap();
+                    assert_eq!(sol[x], optimum);
+                    assert_eq!(sol.objective(), optimum);
+                    assert_eq!(sol.stats().best_bound, optimum);
+                }
+            }
+        }
+    }
+}
