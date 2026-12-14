@@ -5,9 +5,9 @@ name: Python
 on:
   push:
     branches: [main]
-    paths: ["python/**", "src/**", "Cargo.toml"]
+    paths: ["python/**", "integrations/pyomo/**", ".github/workflows/python.yml", "src/**", "Cargo.toml"]
   pull_request:
-    paths: ["python/**", "src/**", "Cargo.toml"]
+    paths: ["python/**", "integrations/pyomo/**", ".github/workflows/python.yml", "src/**", "Cargo.toml"]
   workflow_dispatch:
 
 concurrency:
@@ -40,3 +40,23 @@ jobs:
           pip install --upgrade pip maturin pytest numpy scipy
           maturin develop --release
           pytest -v
+
+  pyomo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "python -> target"
+          shared-key: "python-${{ runner.os }}"
+      - run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          pip install maturin pytest "pyomo>=6.11,<7"
+          maturin develop --release -m python/Cargo.toml
+          python -m pytest -v integrations/pyomo
