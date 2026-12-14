@@ -23,7 +23,7 @@ the library and CLI, no C/FFI, MIT OR Apache-2.0.
 - **Easy to drive**: a Rust API, a command line, a
   [browser playground](https://cgaray.github.io/feasible/), an MCP server for AI
   agents, [Python](python/README.md), [CVXPY](integrations/cvxpy),
-  [PuLP](integrations/pulp) and [`good_lp`](integrations/good_lp).
+  [PuLP](integrations/pulp), [Pyomo](integrations/pyomo) and [`good_lp`](integrations/good_lp).
 
 ## Quick start
 
