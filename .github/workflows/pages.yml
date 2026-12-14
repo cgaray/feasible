@@ -52,6 +52,7 @@ jobs:
         run: |
           node --check playground/site/worker.js
           node --check playground/site/app.js
+          node --test playground/tests/iis.test.js
           node - <<'JS'
           const fs = require('fs');
           (async () => {
