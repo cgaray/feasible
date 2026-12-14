@@ -77,6 +77,26 @@ enum Cmp {
     Eq,
 }
 
+// Keep each signed number with its token until we know whether it
+// limits an integer. The same comparisons apply to rows and columns.
+type Literal = (f64, usize);
+
+fn limits(
+    lead: Option<(Literal, Cmp)>,
+    tail: Option<(Cmp, Literal)>,
+    line: usize,
+) -> Result<(Option<Literal>, Option<Literal>), Error> {
+    use Cmp::*;
+    match (lead, tail) {
+        (Some((l, Le)), Some((Le, u))) | (Some((u, Ge)), Some((Ge, l))) => Ok((Some(l), Some(u))),
+        (Some((l, Le)), None) | (None, Some((Ge, l))) => Ok((Some(l), None)),
+        (Some((u, Ge)), None) | (None, Some((Le, u))) => Ok((None, Some(u))),
+        (Some((v, Eq)), None) | (None, Some((Eq, v))) => Ok((Some(v), Some(v))),
+        (None, None) => parse_err(line, "comparison operator expected"),
+        _ => parse_err(line, "invalid chained constraint"),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Token {
     tok: Tok,
@@ -327,7 +347,7 @@ impl Parser<'_> {
     }
 
     /// Parse a linear expression; returns its terms and constant part.
-    fn expr(&mut self) -> Result<(Vec<(usize, f64)>, Vec<f64>), Error> {
+    fn expr(&mut self) -> Result<(Vec<(usize, f64)>, Vec<(usize, f64)>), Error> {
         let mut terms: Vec<(usize, f64)> = Vec::new();
         let mut constant = Vec::new();
         loop {
@@ -372,7 +392,7 @@ impl Parser<'_> {
                     self.pos = save;
                     break;
                 }
-                None if saw_num => constant.push(coef),
+                None if saw_num => constant.push((self.pos - 1, coef)),
                 None if saw_sign => return parse_err(self.line(), "term expected after sign"),
                 None => {
                     self.pos = save;
@@ -545,7 +565,7 @@ impl Parser<'_> {
             self.pos = save;
             break;
         }
-        objective.constant = self.numbers.sum(constants)?;
+        objective.constant = self.numbers.sum(constants.into_iter().map(|(_, v)| v))?;
         self.numbers.group(&mut objective)?;
         let (terms, constant) =
             crate::problem::check_expr(&self.p, objective).map_err(|e| Error::Parse { line, msg: e.to_string() })?;
@@ -638,7 +658,8 @@ impl Parser<'_> {
                 self.pos = save_q;
                 break;
             }
-            let constant = self.numbers.sum(constant)?;
+            let offsets = constant;
+            let constant = self.numbers.sum(offsets.iter().map(|&(_, v)| v))?;
             if !constant.value().is_finite() {
                 return parse_err(line, "non-finite constraint constant");
             }
@@ -653,59 +674,16 @@ impl Parser<'_> {
                 }
                 _ => None,
             };
-            // Capture the LP sign before shifting can change the sign of an underflowed zero.
-            let source = match (lead, tail) {
-                (Some((v, _)), None) => Some((lead_token, v)),
-                (None, Some((_, v))) => Some((self.pos - 1, v)),
-                _ => None,
+            let (lower, upper) =
+                limits(lead.map(|(v, cmp)| ((v, lead_token), cmp)), tail.map(|(cmp, v)| (cmp, (v, self.pos - 1))), line)?;
+            let lo = match lower {
+                Some((v, _)) => self.numbers.shift(v, &constant)?,
+                None => f64::NEG_INFINITY,
             };
-            let tail = match tail {
-                Some((c, v)) => Some((c, self.numbers.shift(v, &constant)?)),
-                None => None,
+            let hi = match upper {
+                Some((v, _)) => self.numbers.shift(v, &constant)?,
+                None => f64::INFINITY,
             };
-            let lead = match lead {
-                Some((v, c)) => Some((self.numbers.shift(v, &constant)?, c)),
-                None => None,
-            };
-            let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
-            // `v op expr` is equivalent to `expr op' v` with the operator reversed
-            let mut apply = |cmp: Cmp, v: f64, expr_on_left: bool| {
-                let cmp = match (cmp, expr_on_left) {
-                    (Cmp::Le, false) => Cmp::Ge,
-                    (Cmp::Ge, false) => Cmp::Le,
-                    (c, _) => c,
-                };
-                match cmp {
-                    Cmp::Le => hi = hi.min(v),
-                    Cmp::Ge => lo = lo.max(v),
-                    Cmp::Eq => {
-                        lo = v;
-                        hi = v;
-                    }
-                }
-            };
-            match (lead, tail) {
-                (None, None) => return parse_err(line, "comparison operator expected"),
-                (Some((v1, c1)), Some((c2, v2))) => match (c1, c2) {
-                    (Cmp::Le, Cmp::Le) => {
-                        lo = v1;
-                        hi = v2;
-                    }
-                    (Cmp::Ge, Cmp::Ge) => {
-                        lo = v2;
-                        hi = v1;
-                    }
-                    _ => return parse_err(line, "invalid chained constraint"),
-                },
-                (lead, tail) => {
-                    if let Some((v, c)) = lead {
-                        apply(c, v, false);
-                    }
-                    if let Some((c, v)) = tail {
-                        apply(c, v, true);
-                    }
-                }
-            }
             if matches!(self.peek(), Some(Tok::Cmp(_))) {
                 return parse_err(line, "unexpected extra comparison operator");
             }
@@ -741,11 +719,16 @@ impl Parser<'_> {
                 continue;
             }
             let c = self.p.try_add_constr(e, (lo, hi)).map_err(|err| Error::Parse { line, msg: err.to_string() })?;
-            if constant.value() == 0.
-                && lo.is_finite() != hi.is_finite()
-                && let Some((index, v)) = source
-            {
-                self.numbers.row(index, c.0, v.is_sign_negative());
+            for (is_lower, bound) in [(true, lower), (false, upper)] {
+                if let Some((v, index)) = bound {
+                    self.numbers.lp_row(c.0, is_lower, index, v, &offsets)?;
+                }
+            }
+            for (_, index) in [lower, upper].into_iter().flatten() {
+                self.numbers.consumed(index);
+            }
+            for (index, _) in offsets {
+                self.numbers.consumed(index);
             }
             if let Some(n) = name {
                 self.names.constr_names.insert(c.0, n);
@@ -757,79 +740,53 @@ impl Parser<'_> {
     fn bounds(&mut self) -> Result<(), Error> {
         while self.pos < self.toks.len() && self.keyword().is_none() {
             let line = self.line();
-            let mut lbub: Option<(usize, Option<f64>, Option<f64>)> = None;
-            if let Some(v) = self.try_number() {
-                // v op x [op w]
-                let c1 = self.cmp()?;
-                let Some(Tok::Name(n)) = self.peek().cloned() else {
-                    return parse_err(line, "variable name expected");
-                };
-                if Self::is_reserved_var(&n) {
-                    return parse_err(line, format!("reserved word '{n}' cannot be used as a variable name"));
-                }
+            let lead = if let Some(v) = self.try_number() { Some(((v, self.pos - 1), self.cmp()?)) } else { None };
+            let Some(Tok::Name(n)) = self.peek().cloned() else {
+                return parse_err(line, "variable name expected");
+            };
+            if Self::is_reserved_var(&n) {
+                return parse_err(line, format!("reserved word '{n}' cannot be used as a variable name"));
+            }
+            self.pos += 1;
+            let j = self.col(&n);
+            let (lb, ub) = if lead.is_none() && matches!(self.peek(), Some(Tok::Name(f)) if f.eq_ignore_ascii_case("free")) {
                 self.pos += 1;
-                let j = self.col(&n);
-                let (lb, ub) = if let Some(Tok::Cmp(_)) = self.peek() {
-                    let c2 = self.cmp()?;
-                    let w = self.number()?;
-                    match (c1, c2) {
-                        (Cmp::Le, Cmp::Le) => (Some(v), Some(w)),
-                        (Cmp::Ge, Cmp::Ge) => (Some(w), Some(v)),
-                        _ => return parse_err(line, "invalid bound"),
-                    }
+                (Some((f64::NEG_INFINITY, self.pos - 1)), Some((f64::INFINITY, self.pos - 1)))
+            } else {
+                let tail = if matches!(self.peek(), Some(Tok::Cmp(_))) {
+                    Some((self.cmp()?, (self.number()?, self.pos - 1)))
                 } else {
-                    match c1 {
-                        Cmp::Le => (Some(v), None),
-                        Cmp::Ge => (None, Some(v)),
-                        Cmp::Eq => (Some(v), Some(v)),
-                    }
+                    None
                 };
                 if matches!(self.peek(), Some(Tok::Cmp(_))) {
                     return parse_err(line, "invalid bound");
                 }
-                lbub = Some((j, lb, ub));
-            } else if let Some(Tok::Name(n)) = self.peek().cloned() {
-                if Self::is_reserved_var(&n) {
-                    return parse_err(line, format!("reserved word '{n}' cannot be used as a variable name"));
-                }
-                self.pos += 1;
-                let j = self.col(&n);
-                match self.peek().cloned() {
-                    Some(Tok::Name(f)) if f.eq_ignore_ascii_case("free") => {
-                        self.pos += 1;
-                        lbub = Some((j, Some(f64::NEG_INFINITY), Some(f64::INFINITY)));
-                    }
-                    Some(Tok::Cmp(c)) => {
-                        self.pos += 1;
-                        let v = self.number()?;
-                        if matches!(self.peek(), Some(Tok::Cmp(_))) {
-                            return parse_err(line, "invalid bound");
-                        }
-                        lbub = Some(match c {
-                            Cmp::Le => (j, None, Some(v)),
-                            Cmp::Ge => (j, Some(v), None),
-                            Cmp::Eq => (j, Some(v), Some(v)),
-                        });
-                    }
-                    _ => return parse_err(line, "invalid bound"),
-                }
-            }
-            let Some((j, lb, ub)) = lbub else {
-                return parse_err(line, "invalid bound");
+                limits(lead, tail, line)?
             };
-            if let Some(l) = lb {
+            if let Some((l, index)) = lb {
                 if l.is_nan() || l == f64::INFINITY {
                     return parse_err(line, "inconsistent bounds");
                 }
+                if !self.numbers.strict {
+                    let source = self.numbers.lp_source(index, l);
+                    self.numbers.column(j, true, source);
+                }
                 self.col_lb[j] = Some(l);
             }
-            if let Some(u) = ub {
+            if let Some((u, index)) = ub {
                 if u.is_nan() || u == f64::NEG_INFINITY {
                     return parse_err(line, "inconsistent bounds");
                 }
+                if !self.numbers.strict {
+                    let source = self.numbers.lp_source(index, u);
+                    self.numbers.column(j, false, source);
+                }
                 self.col_ub[j] = Some(u);
             }
-            if let (Some(l), Some(u)) = (lb, ub)
+            for (_, index) in [lb, ub].into_iter().flatten() {
+                self.numbers.consumed(index);
+            }
+            if let (Some((l, _)), Some((u, _))) = (lb, ub)
                 && l > u
             {
                 return parse_err(line, "inconsistent bounds");

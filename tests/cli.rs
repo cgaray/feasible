@@ -293,3 +293,45 @@ fn decimal_input_never_silently_becomes_a_binary_solve() {
         run_cli(&["-", "--exact"], Some(b"Minimize\n obj: 0.1 x + 0.2 x\nSubject To\n c: 0.1 x + 0.2 x + 0.1 >= 0.4\nEnd\n"));
     assert!(String::from_utf8_lossy(&out.stdout).contains("objective_exact: 3/10"));
 }
+
+#[test]
+fn integer_limits_survive_decimal_shifts_and_bound_syntax() {
+    for (row, bounds, expected) in [
+        ("x + 1 >= 1.00000000000000001", "", 1.),
+        ("x + 1e-400 >= 1e-400", "", 0.),
+        ("x + 0.1 + 0.2 >= 0.30000000000000001", "", 1.),
+        ("x >= 0", "Bounds\n 1e-400 <= x <= 3\n", 1.),
+        ("x >= 0", "Bounds\n x >= 1.00000000000000001\n", 2.),
+        ("x >= 0", "Bounds\n x >= 1e-400\n x >= 0\n", 0.),
+        ("x >= 1e-5000", "", 1.),
+        ("x >= 0.1", "", 1.),
+    ] {
+        let input = format!("Minimize\n obj: x\nSubject To\n c: {row}\n{bounds}Generals\n x\nEnd\n");
+        let out = run_cli(&["-", "--format", "json"], Some(input.as_bytes()));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["objective"].as_f64(), Some(expected), "{input}{v}");
+    }
+}
+
+#[test]
+fn decimal_limits_are_preserved_or_rejected_before_solving() {
+    for input in [
+        "Maximize\n obj: x\nSubject To\n c: 1e-400 x <= 0\nBounds\n x <= 2\nEnd\n",
+        "NAME T\nROWS\n N O\n L C\nCOLUMNS\n X O 1 C 1e-400\nRHS\n B C 0\nENDATA\n",
+        "Minimize\n obj: x\nSubject To\n c: x = 1e-400\nGenerals\n x\nEnd\n",
+        "Maximize\n obj: x\nSubject To\n c: x <= 12345678901234567891\nGenerals\n x\nEnd\n",
+    ] {
+        let out = run_cli(&["-", "--format", "json"], Some(input.as_bytes()));
+        assert!(!out.status.success(), "{input}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("precision"));
+    }
+    for input in [
+        "Minimize\n obj: x\nSubject To\n c: 1.00000000000000001 <= x <= 4\nGenerals\n x\nEnd\n",
+        "NAME T\nROWS\n N O\n L C\nCOLUMNS\n X O 1 C 1\nRHS\n B C 2\nRANGES\n R C 0.99999999999999999\nBOUNDS\n LI B X 0\n UI B X 4\nENDATA\n",
+        "NAME T\nROWS\n N O\n L C\nCOLUMNS\n X O 1 C 1\nRHS\n B C 4\nBOUNDS\n LI B X 1.00000000000000001\nENDATA\n",
+    ] {
+        let out = run_cli(&["-", "--format", "json"], Some(input.as_bytes()));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["objective"].as_f64(), Some(2.), "{input}{v}");
+    }
+}

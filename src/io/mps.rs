@@ -387,7 +387,7 @@ pub(super) fn parse_with(
                         numbers.token(i, pair[1], v)?;
                         rows[i].1.rhs = v;
                     } else {
-                        super::numbers::Numbers::check(strict, pair[1], v)?;
+                        numbers.range(i, pair[1], v)?;
                         if rows[i].1.kind == 'N' {
                             return parse_err(ln, "range on free row");
                         }
@@ -430,10 +430,18 @@ pub(super) fn parse_with(
                 let Some(&j) = col_ix.get(cname) else {
                     return parse_err(ln, format!("unknown column '{cname}'"));
                 };
-                let v = if needs_value || !val.is_empty() { num(val, ln)? } else { 0.0 };
+                let v = if needs_value && !strict {
+                    raw_num(val, ln)?
+                } else if needs_value || !val.is_empty() {
+                    num(val, ln)?
+                } else {
+                    0.0
+                };
                 let c = &mut cols[j];
+                let source = if needs_value && !strict { numbers.source(val, v)? } else { None };
                 match typ.as_str() {
                     "UP" | "UI" => {
+                        numbers.column(j, false, source);
                         c.ub = v;
                         c.ub_set = true;
                         if v < 0.0 && c.lb == 0.0 && !c.lb_set {
@@ -444,6 +452,7 @@ pub(super) fn parse_with(
                         }
                     }
                     "LO" | "LI" => {
+                        numbers.column(j, true, source);
                         c.lb = v;
                         c.lb_set = true;
                         if typ == "LI" {
@@ -455,12 +464,16 @@ pub(super) fn parse_with(
                         }
                     }
                     "FX" => {
+                        numbers.column(j, true, source.clone());
+                        numbers.column(j, false, source);
                         c.lb = v;
                         c.ub = v;
                         c.lb_set = true;
                         c.ub_set = true;
                     }
                     "FR" => {
+                        numbers.column(j, true, None);
+                        numbers.column(j, false, None);
                         c.lb = f64::NEG_INFINITY;
                         c.ub = f64::INFINITY;
                         c.lb_set = true;
@@ -469,14 +482,18 @@ pub(super) fn parse_with(
                     // The lower bound alone, as the format is now read and documented; the
                     // first MPS readers also set the upper bound to zero.
                     "MI" => {
+                        numbers.column(j, true, None);
                         c.lb = f64::NEG_INFINITY;
                         c.lb_set = true;
                     }
                     "PL" => {
+                        numbers.column(j, false, None);
                         c.ub = f64::INFINITY;
                         c.ub_set = true;
                     }
                     "BV" => {
+                        numbers.column(j, true, None);
+                        numbers.column(j, false, None);
                         c.int = true;
                         c.lb = 0.0;
                         c.ub = 1.0;
@@ -641,8 +658,8 @@ pub(super) fn parse_with(
         if !qc_rows.contains_key(&ri) && !ind_rows.contains_key(&ri) {
             let c = p.add_constr(LinExpr::new(), (l, u));
             lin_row_map[ri] = c.0;
-            if info.range.is_none() && matches!(info.kind, 'G' | 'L') {
-                numbers.row(ri, c.0, false); // MPS literals already include their sign.
+            if info.kind != 'N' {
+                numbers.mps_row(ri, c.0, info.kind, r, info.range.is_some())?;
             }
             nm.constr_names.insert(c.0, rname.clone());
         }

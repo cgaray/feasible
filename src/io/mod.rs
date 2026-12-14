@@ -162,9 +162,10 @@ impl Model {
 #[cfg(test)]
 mod roundtrip_tests;
 
-/// Read LP (`None`) or MPS for an ordinary solve. If a one-sided
-/// decimal bound rounds onto an integer, preserve its side of that integer
-/// before solving. Do not use the tightened model for an LP relaxation.
+/// Read LP (`None`) or MPS for an ordinary solve. Integer row and variable
+/// limits can be tightened from the source decimals before conversion loses
+/// which side of an integer they occupy. Set `relaxed` when reading for an LP
+/// relaxation. Other coefficients still use floating-point arithmetic.
 pub fn parse_for_solve(text: &str, format: Option<MpsFormat>, relaxed: bool) -> Result<Model, Error> {
     Ok(parse(text, format, relaxed, false)?.0)
 }
