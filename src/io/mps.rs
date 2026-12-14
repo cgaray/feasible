@@ -642,7 +642,7 @@ pub(super) fn parse_with(
             let c = p.add_constr(LinExpr::new(), (l, u));
             lin_row_map[ri] = c.0;
             if info.range.is_none() && matches!(info.kind, 'G' | 'L') {
-                numbers.row(ri, c.0);
+                numbers.row(ri, c.0, false); // MPS literals already include their sign.
             }
             nm.constr_names.insert(c.0, rname.clone());
         }

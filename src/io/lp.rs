@@ -649,9 +649,19 @@ impl Parser<'_> {
                 Some(Tok::Cmp(_)) => {
                     let c = self.cmp()?;
                     let v = self.number()?;
-                    Some((c, self.numbers.shift(v, &constant)?))
+                    Some((c, v))
                 }
                 _ => None,
+            };
+            // Capture the LP sign before shifting can change the sign of an underflowed zero.
+            let source = match (lead, tail) {
+                (Some((v, _)), None) => Some((lead_token, v)),
+                (None, Some((_, v))) => Some((self.pos - 1, v)),
+                _ => None,
+            };
+            let tail = match tail {
+                Some((c, v)) => Some((c, self.numbers.shift(v, &constant)?)),
+                None => None,
             };
             let lead = match lead {
                 Some((v, c)) => Some((self.numbers.shift(v, &constant)?, c)),
@@ -731,8 +741,11 @@ impl Parser<'_> {
                 continue;
             }
             let c = self.p.try_add_constr(e, (lo, hi)).map_err(|err| Error::Parse { line, msg: err.to_string() })?;
-            if constant.value() == 0. && lo.is_finite() != hi.is_finite() && (lead.is_none() || tail.is_none()) {
-                self.numbers.row(if lead.is_some() { lead_token } else { self.pos - 1 }, c.0);
+            if constant.value() == 0.
+                && lo.is_finite() != hi.is_finite()
+                && let Some((index, v)) = source
+            {
+                self.numbers.row(index, c.0, v.is_sign_negative());
             }
             if let Some(n) = name {
                 self.names.constr_names.insert(c.0, n);

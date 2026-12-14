@@ -2,7 +2,7 @@
 use super::decimal::{literal, rational};
 use crate::Error;
 use num_rational::BigRational as Q;
-use num_traits::{Signed, ToPrimitive};
+use num_traits::ToPrimitive;
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -41,9 +41,9 @@ impl Numbers {
         Ok(())
     }
 
-    pub fn row(&mut self, index: usize, row: usize) {
+    pub fn row(&mut self, index: usize, row: usize, negate: bool) {
         if let Some(value) = self.tokens.remove(&index) {
-            self.rows.insert(row, value);
+            self.rows.insert(row, if negate { -value } else { value });
         }
     }
 
@@ -137,8 +137,7 @@ impl Numbers {
             if (!self.strict || bound.fract() == 0.) && source.is_none() {
                 continue;
             }
-            // LP signs are separate tokens. MPS signs are part of the value.
-            let value = source.map_or_else(|| rational(*bound), |v| if bound.is_sign_negative() { -v.abs() } else { v.abs() });
+            let value = source.unwrap_or_else(|| rational(*bound));
             let rounded = if lower { value.ceil() } else { value.floor() };
             *bound = rounded.to_f64().filter(|v| v.abs() <= (1u64 << 53) as f64).ok_or_else(precision)?;
             if self.strict {

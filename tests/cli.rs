@@ -214,11 +214,20 @@ fn ordinary_integer_rows_keep_the_side_of_decimal_boundaries() {
         (">=", "9.9999999999999999e-1", 1),
         (">=", "-0.99999999999999999", 0),
         (">=", "1e-14", 1),
+        (">=", "1e-400", 1),
+        ("<=", "1e-400", 0),
+        (">=", "-1e-400", 0),
+        ("<=", "-1e-400", -1),
         ("<=", "0.99999999999999999", 0),
     ] {
         let sense = if op == ">=" { "Minimize" } else { "Maximize" };
         let text = format!("{sense}\n obj: x\nSubject To\n r: x {op} {rhs}\nBounds\n -2 <= x <= 3\nGenerals\n x\nEnd\n");
-        for args in [vec!["-", "--format", "json"], vec!["-", "--format", "json", "--no-presolve"]] {
+        for args in [
+            vec!["-", "--format", "json"],
+            vec!["-", "--format", "json", "--no-presolve"],
+            #[cfg(feature = "exact")]
+            vec!["-", "--format", "json", "--exact"],
+        ] {
             let out = run_cli(&args, Some(text.as_bytes()));
             let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
             assert_eq!(v["objective"].as_f64(), Some(expected as f64), "{text}{v}");
