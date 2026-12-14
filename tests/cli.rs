@@ -220,17 +220,26 @@ fn ordinary_integer_rows_keep_the_side_of_decimal_boundaries() {
         ("<=", "-1e-400", -1),
         ("<=", "0.99999999999999999", 0),
     ] {
-        let sense = if op == ">=" { "Minimize" } else { "Maximize" };
-        let text = format!("{sense}\n obj: x\nSubject To\n r: x {op} {rhs}\nBounds\n -2 <= x <= 3\nGenerals\n x\nEnd\n");
-        for args in [
-            vec!["-", "--format", "json"],
-            vec!["-", "--format", "json", "--no-presolve"],
-            #[cfg(feature = "exact")]
-            vec!["-", "--format", "json", "--exact"],
+        let (sense, reverse, kind) = if op == ">=" { ("Minimize", "<=", "G") } else { ("Maximize", ">=", "L") };
+        let lp = |row: String| format!("{sense}\n obj: x\nSubject To\n r: {row}\nBounds\n -2 <= x <= 3\nGenerals\n x\nEnd\n");
+        let direction = sense[..3].to_uppercase();
+        for text in [
+            lp(format!("x {op} {rhs}")),
+            lp(format!("{rhs} {reverse} x")),
+            format!(
+                "NAME TEST\nOBJSENSE\n {direction}\nROWS\n N OBJ\n {kind} C\nCOLUMNS\n X OBJ 1 C 1\nRHS\n B C {rhs}\nBOUNDS\n LI BND X -2\n UI BND X 3\nENDATA\n"
+            ),
         ] {
-            let out = run_cli(&args, Some(text.as_bytes()));
-            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(v["objective"].as_f64(), Some(expected as f64), "{text}{v}");
+            for args in [
+                vec!["-", "--format", "json"],
+                vec!["-", "--format", "json", "--no-presolve"],
+                #[cfg(feature = "exact")]
+                vec!["-", "--format", "json", "--exact"],
+            ] {
+                let out = run_cli(&args, Some(text.as_bytes()));
+                let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(v["objective"].as_f64(), Some(expected as f64), "{text}{v}");
+            }
         }
     }
 }
