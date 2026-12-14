@@ -344,3 +344,26 @@ fn decimal_limits_are_preserved_or_rejected_before_solving() {
         assert_eq!(v["objective"].as_f64(), Some(2.), "{input}{v}");
     }
 }
+
+#[test]
+fn integer_limits_must_round_trip_at_the_binary64_boundary() {
+    for sign in [-1_i64, 1] {
+        for delta in -1..=3 {
+            let n = sign * ((1_i64 << 53) + delta);
+            let representable = (n as f64) as i64 == n;
+            for (sense, op) in [("Minimize", ">="), ("Maximize", "<=")] {
+                let input = format!("{sense}\n obj: x\nSubject To\n c: x {op} {n}\nBounds\n x free\nGeneral\n x\nEnd\n");
+                let out = run_cli(&["-", "--format", "json"], Some(input.as_bytes()));
+                let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                if representable {
+                    assert_eq!(result["objective"].as_f64(), Some(n as f64), "{input}{result}");
+                } else {
+                    #[cfg(feature = "exact")]
+                    assert!(feasible::io::DecimalModel::parse(&input, None, false).is_err(), "{input}");
+                    assert!(!out.status.success(), "{input}{result}");
+                    assert!(result["message"].as_str().unwrap().contains("precision"), "{result}");
+                }
+            }
+        }
+    }
+}
