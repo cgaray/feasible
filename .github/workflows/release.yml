@@ -42,7 +42,7 @@ jobs:
             [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "tag ${GITHUB_REF_NAME} != Cargo.toml version $v"; exit 1; }
           fi
       - run: cargo test --release
-      - run: cargo test --release --features exact
+      - run: cargo test --release --no-default-features
 
   archives:
     needs: test

@@ -3,7 +3,7 @@
 ```sh
 git config core.hooksPath .githooks   # once per clone: enable the git hooks
 cargo test --release                  # the full test suite (use release mode)
-cargo test --release --features exact
+cargo test --release --no-default-features
 ```
 
 The hooks run the same commands as CI: `cargo fmt --check` and

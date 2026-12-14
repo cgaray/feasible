@@ -370,6 +370,9 @@ impl<'a> Worker<'a> {
                     continue;
                 };
                 let sb_obj = sb_safe_obj.unwrap_or(r.obj);
+                if is_obj_cutoff {
+                    self.sh.record_pruned_bound(self.round_bound(sb_obj));
+                }
                 let pruned = r.status == LpStatus::Infeasible || is_obj_cutoff;
                 gains[k] = if pruned { f64::INFINITY } else { (sb_obj - z).max(0.0) };
                 lb_gains[k] = if pruned {
@@ -1270,8 +1273,10 @@ impl<'a> Worker<'a> {
                     return Ok(None);
                 }
                 LpStatus::Cutoff => {
-                    let safe_z = self.safe_lp_bound(&r, lb, ub);
-                    if self.round_bound(safe_z) >= self.z_prune() - self.prune_tol() {
+                    let bound = self.round_bound(self.safe_lp_bound(&r, lb, ub));
+                    if bound >= self.z_prune() - self.prune_tol() {
+                        // A gap cutoff proves only this bound, not the incumbent.
+                        self.sh.record_pruned_bound(bound.max(node.bound));
                         self.ev(Ev::PruneLpCutoff);
                         self.record_cutoff(&node);
                         self.learn_cutoff(&r, lb, ub);
@@ -1496,9 +1501,11 @@ impl<'a> Worker<'a> {
                 } else {
                     self.check_incumbent(x, self.m).is_ok()
                 };
-                if z >= self.z_prune() - self.prune_tol()
-                    || (valid && (self.opts.pool_limit <= 1 || self.opts.internal.heuristic_depth > 0))
-                {
+                if z >= self.z_prune() - self.prune_tol() {
+                    self.sh.record_pruned_bound(z);
+                    return Ok(None);
+                }
+                if valid && (self.opts.pool_limit <= 1 || self.opts.internal.heuristic_depth > 0) {
                     return Ok(None);
                 }
                 if !valid && self.branch_cols.iter().all(|&j| lb[j] >= ub[j]) {

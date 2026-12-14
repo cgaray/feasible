@@ -1,7 +1,7 @@
 //! Small LP/MIP regressions adapted from public issue reports. Numbers
 //! identify scipopt/scip (280,305), google/or-tools (57xx) or ERGO-Code/HiGHS.
 //! SCIP 280 uses a linear analogue of the narrow continuous domain.
-use feasible::{Options, io::lp::parse};
+use feasible::{Model, Options, Sense, io::lp::parse};
 
 const CASES: &[(usize, f64, &str)] = &[
     (
@@ -335,4 +335,44 @@ fn dcmulti_preserves_the_reference_objective() {
     let s = m.solve(&Options::default().threads(1)).unwrap().into_optimal().unwrap();
     assert!((s.objective() - 188182.).abs() < 1e-4);
     assert!(m.violations(&s, false).max_primal() < 1e-5);
+}
+
+// Narrow domains reported by DoumarCharles, https://github.com/ERGO-Code/HiGHS/issues/3618
+#[test]
+fn narrow_intervals_cannot_be_fixed_independently() {
+    let mut lp = Model::new(Sense::Minimize);
+    let a = lp.add_var(1.0..=1.00000007, 1.);
+    let b = lp.add_var(1.0..=1.00000005, 1.);
+    lp.add_constr(a + b, 2.00000011..);
+
+    let mut mip = Model::new(Sense::Minimize);
+    let n = mip.add_int_var(0.0..=5., 1.);
+    let a = mip.add_var(1.0..=1.0000008, 0.);
+    let b = mip.add_var(1.0..=1.0000008, 0.);
+    mip.add_constr(a + b + n, 3.0000014..=3.0000016);
+
+    for pre in [false, true] {
+        let opts = Options::default().presolve(pre).threads(1);
+        for (model, expected) in [(&lp, 2.00000011), (&mip, 1.)] {
+            let sol = model.solve(&opts).unwrap().into_optimal().unwrap();
+            assert!((sol.objective() - expected).abs() < 1e-10);
+        }
+    }
+}
+
+// Wide columns reported by DoumarCharles, https://github.com/ERGO-Code/HiGHS/issues/3646
+#[test]
+fn mip_gap_does_not_promote_the_incumbent_to_a_proven_bound() {
+    // (-4,4,1) is feasible. Supply the weaker incumbent found by parallel
+    // heuristics to exercise the same cutoff serially.
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_int_var(-5.0..=60000., 0.25);
+    let y = m.add_int_var(-29998.0..=5., 0.49999995);
+    let z = m.add_var(1.0..=1.000000002, 2.625);
+    m.add_constr(x + 1.9999998 * y + 2. * z, 5.9999992..);
+    for pre in [false, true] {
+        let opts = Options::default().threads(1).presolve(pre).mip_start(vec![0., 2., 1.]);
+        let sol = m.solve(&opts).unwrap().into_optimal().unwrap();
+        assert!(sol.stats().best_bound <= 3.6249998 + 1e-12, "{:?}", sol.stats());
+    }
 }
