@@ -204,6 +204,7 @@ function updateStale() {
   const stale = shownFor !== null && els.editor.value !== shownFor;
   els.outputPane.classList.toggle('stale', stale);
   els.staleNote.hidden = !stale;
+  updateIisLinks();
 }
 let ready = false;
 let busy = false;
@@ -597,12 +598,21 @@ function renderDuals(duals, sensitivity) {
   els.dualsContent.innerHTML = parts.join('');
 }
 
-function renderIis(res) {
+let iisModel = null;
+function updateIisLinks() {
+  for (const button of els.iisContent.querySelectorAll('button')) {
+    button.disabled = els.editor.value !== iisModel;
+  }
+}
+
+function renderIis(res, model) {
+  iisModel = model;
   if (!res.infeasible) {
     els.iisContent.className = 'scroll-area empty-state';
     els.iisContent.innerHTML = '<strong>Model is feasible</strong> — no conflicting subset of constraints exists.';
     return;
   }
+  const lines = iisLines(model, res.detected_format);
   const items = (res.members || []).map((m) => `
     <li class="iis-item">
       <span class="tag">${escapeHtml(m.kind)}</span>
@@ -613,6 +623,23 @@ function renderIis(res) {
   const note = res.has_integers ? '<p class="muted padded">(with integrality constraints)</p>' : '';
   els.iisContent.className = 'scroll-area';
   els.iisContent.innerHTML = `<ul class="iis-list">${items}</ul>${note}`;
+  els.iisContent.querySelectorAll('.iis-item').forEach((item, i) => {
+    const member = res.members[i];
+    const range = lines.get(member.kind + ':' + member.name);
+    if (!range) return;
+    const button = document.createElement('button');
+    button.className = 'btn btn-sm';
+    button.textContent = 'Line ' + range.line;
+    button.addEventListener('click', () => {
+      if (els.editor.value !== model) return;
+      els.editor.focus();
+      els.editor.setSelectionRange(range.start, range.end);
+      const height = parseFloat(getComputedStyle(els.editor).lineHeight);
+      els.editor.scrollTop = (range.line - 1) * height - els.editor.clientHeight / 2;
+    });
+    item.prepend(button);
+  });
+  updateIisLinks();
 }
 
 function showArtifact(title, text, filename, loadableFormat = null, isVipr = false) {
@@ -776,7 +803,7 @@ async function runIis() {
   }
 
   renderInfo(result.info);
-  renderIis(result);
+  renderIis(result, req.model);
   if (!result.infeasible) {
     setStatus('ok', '✓ Feasible', '', `No IIS — model is feasible (${fmtTime(elapsed_ms)})`);
   } else {
