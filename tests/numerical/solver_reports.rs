@@ -5,6 +5,36 @@ use feasible::{Options, io::lp::parse};
 
 const CASES: &[(usize, f64, &str)] = &[
     (
+        3618,
+        2.00000011,
+        r"Minimize
+ obj: x0 + x1
+Subject To
+ c1: x0 + x1 >= 2.00000011
+Bounds
+ 1 <= x0 <= 1.00000007
+ 1 <= x1 <= 1.00000005
+End
+",
+    ),
+    (
+        3618,
+        1.,
+        r"Minimize
+ obj: y
+Subject To
+ c1: y + x1 + x2 >= 3.0000014
+ c2: y + x1 + x2 <= 3.0000016
+Bounds
+ 0 <= y <= 5
+ 1 <= x1 <= 1.0000008
+ 1 <= x2 <= 1.0000008
+General
+ y
+End
+",
+    ),
+    (
         3691,
         1601.,
         r"Minimize
@@ -335,4 +365,30 @@ fn dcmulti_preserves_the_reference_objective() {
     let s = m.solve(&Options::default().threads(1)).unwrap().into_optimal().unwrap();
     assert!((s.objective() - 188182.).abs() < 1e-4);
     assert!(m.violations(&s, false).max_primal() < 1e-5);
+}
+
+#[test]
+fn mip_gap_does_not_promote_the_incumbent_to_a_proven_bound() {
+    // HiGHS #3646. (-4,4,1) is feasible. Supply the weaker incumbent
+    // found by parallel heuristics to exercise the same cutoff serially.
+    let m = parse(
+        r"Minimize
+ obj: 0.25 x + 0.49999995 y + 2.625 z
+Subject To
+ r: x + 1.9999998 y + 2 z >= 5.9999992
+Bounds
+ -5 <= x <= 60000
+ -29998 <= y <= 5
+ 1 <= z <= 1.000000002
+General
+ x y
+End
+",
+    )
+    .unwrap();
+    for pre in [false, true] {
+        let opts = Options::default().threads(1).presolve(pre).mip_start(vec![0., 2., 1.]);
+        let sol = m.solve(&opts).unwrap().into_optimal().unwrap();
+        assert!(sol.stats().best_bound <= 3.6249998 + 1e-12, "{:?}", sol.stats());
+    }
 }
