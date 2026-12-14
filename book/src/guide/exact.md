@@ -22,14 +22,16 @@ Every `f64` in the model is a rational number (a binary fraction), and the solve
 
 That reading can change the answer of a model written in decimals. Three balance rows with coefficients `0.1`, `0.2` and `-0.3` on one variable `p` cancel as written and leave `p` free. As `f64`s they sum to `5.6e-17 p = 0`, which fixes `p` at zero: the exact optimum of the stored model is 0 where the model that was meant has 10.
 
-`Options::exact_decimal(true)` reads each `f64` as the shortest decimal that rounds to it, which is the number that was typed or parsed (`0.1` is `1/10`), and solves that model exactly. Values, duals and certificates are exact for the decimal model.
+`Options::exact_decimal(true)` reads each `f64` as the shortest decimal that rounds to it, which can differ from the number that was typed or parsed (`0.1` is `1/10`), and solves that model exactly. Values, duals and certificates are exact for the decimal model.
 
 ```rust,noplayground
 let opts = Options::default().exact_decimal(true);
 let outcome = model.solve_exact(&opts)?;
 ```
 
-Use it for models typed in or read from LP and MPS files. A number produced by floating-point arithmetic (`0.1 + 0.2`) has no shorter decimal than its own digits and is read as itself.
+For LP or MPS text use `io::DecimalModel::parse` and its `solve_exact` method, or the CLI's `--exact`. This checks the source literals and rejects unsupported precision. A model already read with `Model::read` retains only binary64 values.
+
+The Rust builder combines duplicate linear terms as binary numbers with one rounding per coefficient. Pass each contribution separately. `sum_coefficients` gives the same result for a single group. Neither operation can recover digits lost before the call. A number produced by floating-point arithmetic (`0.1 + 0.2`) has no shorter decimal than its own digits and is read as itself.
 
 ## How it works
 

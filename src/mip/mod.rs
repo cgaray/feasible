@@ -1729,14 +1729,28 @@ impl<'a> Worker<'a> {
     }
 
     fn fractional(&self, x: &[f64]) -> Vec<usize> {
-        self.branch_cols
-            .iter()
-            .copied()
-            .filter(|&j| {
-                let f = x[j] - x[j].floor();
-                f.min(1.0 - f) > self.opts.int_tol
-            })
-            .collect()
+        let mut frac = Vec::new();
+        let mut near = false;
+        for &j in &self.branch_cols {
+            let distance = (x[j] - x[j].round()).abs();
+            if distance > self.opts.int_tol {
+                frac.push(j);
+            } else if distance > self.opts.primal_tol {
+                near = true;
+            }
+        }
+        // A distance within the integer tolerance can still move a row
+        // outside its primal tolerance. Branch instead of accepting that point.
+        if frac.is_empty() && near {
+            let mut rounded = x.to_vec();
+            for &j in &self.branch_cols {
+                rounded[j] = x[j].round();
+            }
+            if !self.rounded_feasible(&rounded, self.m) {
+                frac.extend(self.branch_cols.iter().copied().filter(|&j| (x[j] - rounded[j]).abs() > self.opts.primal_tol));
+            }
+        }
+        frac
     }
 
     // ----- domain propagation -------------------------------------------------------

@@ -157,6 +157,19 @@ impl<'a> Worker<'a> {
         r
     }
 
+    /// Keep rounding cheap. If the candidate itself cannot improve the
+    /// incumbent, skip the speculative LP repair. This is only a heuristic
+    /// filter, never a bound on a node or on the cost after repair.
+    fn try_rounding(&mut self, x: &[f64]) {
+        if self.opts.internal.master.lazy_callback().is_none()
+            && self.opts.pool_limit <= 1
+            && self.internal_obj(x) >= self.z_inc()
+        {
+            return;
+        }
+        self.try_incumbent(x);
+    }
+
     /// Simple rounding: round each fractional integer in the direction in
     /// which it cannot violate any row (if such a direction exists).
     pub(super) fn simple_rounding(&mut self, x: &[f64], frac: &[usize]) {
@@ -173,7 +186,7 @@ impl<'a> Worker<'a> {
         for (j, v) in moves {
             y[j] = v;
         }
-        self.try_incumbent(&y);
+        self.try_rounding(&y);
     }
 
     /// ZI-Round (Wallace 2010): LP-free O(nnz) shifting heuristic that moves
@@ -270,7 +283,7 @@ impl<'a> Worker<'a> {
                 }
             }
             if remaining == 0 {
-                self.try_incumbent(&y);
+                self.try_rounding(&y);
                 return;
             }
             if !moved {

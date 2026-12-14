@@ -93,7 +93,7 @@ struct RowInfo {
 
 struct ColInfo {
     name: String,
-    obj: f64,
+    obj: Vec<f64>,
     coefs: Vec<(usize, f64)>,
     int: bool,
     lb: f64,
@@ -139,6 +139,14 @@ pub fn parse(text: &str, format: MpsFormat) -> Result<Model, Error> {
 }
 
 pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, Names), Error> {
+    parse_with(text, format, &mut Default::default())
+}
+
+pub(super) fn parse_with(
+    text: &str,
+    format: MpsFormat,
+    numbers: &mut super::numbers::Numbers,
+) -> Result<(Problem, Names), Error> {
     let mut name = String::new();
     let mut dir = Sense::Minimize;
     let mut obj_row: Option<String> = None;
@@ -160,13 +168,19 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
     let mut section = Section::None;
     let mut ended = false;
 
-    let num = |s: &str, ln: usize| -> Result<f64, Error> {
+    let raw_num = |s: &str, ln: usize| -> Result<f64, Error> {
         match s.parse::<f64>() {
             Ok(v) if v.is_finite() => Ok(v),
             _ => parse_err(ln, format!("invalid number '{s}'")),
         }
     };
 
+    let strict = numbers.strict;
+    let num = |s: &str, ln: usize| {
+        let v = raw_num(s, ln)?;
+        super::numbers::Numbers::check(strict, s, v)?;
+        Ok::<_, Error>(v)
+    };
     for (idx, raw) in text.lines().enumerate() {
         let ln = idx + 1;
         let line = raw.trim_end();
@@ -303,7 +317,7 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                         col_ix.insert(cname.to_string(), cols.len());
                         cols.push(ColInfo {
                             name: cname.to_string(),
-                            obj: 0.0,
+                            obj: Default::default(),
                             coefs: Vec::new(),
                             int: in_int,
                             lb: 0.0,
@@ -323,10 +337,7 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                     }
                     let v = num(pair[1], ln)?;
                     if obj_row.as_deref() == Some(pair[0]) {
-                        cols[j].obj += v;
-                        if !cols[j].obj.is_finite() {
-                            return parse_err(ln, "non-finite objective coefficient");
-                        }
+                        cols[j].obj.push(v);
                     } else if let Some(&i) = row_ix.get(pair[0]) {
                         cols[j].coefs.push((i, v));
                     } else {
@@ -359,8 +370,9 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                     if pair.len() != 2 || pair[1].is_empty() {
                         return parse_err(ln, "row name without value");
                     }
-                    let v = num(pair[1], ln)?;
+                    let v = raw_num(pair[1], ln)?;
                     if obj_row.as_deref() == Some(pair[0]) {
+                        super::numbers::Numbers::check(strict, pair[1], v)?;
                         if section == Section::Rhs {
                             obj_const = -v;
                         } else {
@@ -372,8 +384,10 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                         return parse_err(ln, format!("unknown row '{}'", pair[0]));
                     };
                     if section == Section::Rhs {
+                        numbers.token(i, pair[1], v)?;
                         rows[i].1.rhs = v;
                     } else {
+                        numbers.range(i, pair[1], v)?;
                         if rows[i].1.kind == 'N' {
                             return parse_err(ln, "range on free row");
                         }
@@ -416,10 +430,18 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                 let Some(&j) = col_ix.get(cname) else {
                     return parse_err(ln, format!("unknown column '{cname}'"));
                 };
-                let v = if needs_value || !val.is_empty() { num(val, ln)? } else { 0.0 };
+                let v = if needs_value && !strict {
+                    raw_num(val, ln)?
+                } else if needs_value || !val.is_empty() {
+                    num(val, ln)?
+                } else {
+                    0.0
+                };
                 let c = &mut cols[j];
+                let source = if needs_value && !strict { numbers.source(val, v)? } else { None };
                 match typ.as_str() {
                     "UP" | "UI" => {
+                        numbers.column(j, false, source);
                         c.ub = v;
                         c.ub_set = true;
                         if v < 0.0 && c.lb == 0.0 && !c.lb_set {
@@ -430,6 +452,7 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                         }
                     }
                     "LO" | "LI" => {
+                        numbers.column(j, true, source);
                         c.lb = v;
                         c.lb_set = true;
                         if typ == "LI" {
@@ -441,12 +464,16 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                         }
                     }
                     "FX" => {
+                        numbers.column(j, true, source.clone());
+                        numbers.column(j, false, source);
                         c.lb = v;
                         c.ub = v;
                         c.lb_set = true;
                         c.ub_set = true;
                     }
                     "FR" => {
+                        numbers.column(j, true, None);
+                        numbers.column(j, false, None);
                         c.lb = f64::NEG_INFINITY;
                         c.ub = f64::INFINITY;
                         c.lb_set = true;
@@ -455,14 +482,18 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
                     // The lower bound alone, as the format is now read and documented; the
                     // first MPS readers also set the upper bound to zero.
                     "MI" => {
+                        numbers.column(j, true, None);
                         c.lb = f64::NEG_INFINITY;
                         c.lb_set = true;
                     }
                     "PL" => {
+                        numbers.column(j, false, None);
                         c.ub = f64::INFINITY;
                         c.ub_set = true;
                     }
                     "BV" => {
+                        numbers.column(j, true, None);
+                        numbers.column(j, false, None);
                         c.int = true;
                         c.lb = 0.0;
                         c.ub = 1.0;
@@ -614,10 +645,10 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
             ('L', None) => (f64::NEG_INFINITY, r),
             ('G', None) => (r, f64::INFINITY),
             ('E', None) => (r, r),
-            ('L', Some(rg)) => (r - rg.abs(), r),
-            ('G', Some(rg)) => (r, r + rg.abs()),
-            ('E', Some(rg)) if rg >= 0.0 => (r, r + rg),
-            ('E', Some(rg)) => (r + rg, r),
+            ('L', Some(rg)) => (numbers.add(r, -rg.abs())?, r),
+            ('G', Some(rg)) => (r, numbers.add(r, rg.abs())?),
+            ('E', Some(rg)) if rg >= 0.0 => (r, numbers.add(r, rg)?),
+            ('E', Some(rg)) => (numbers.add(r, rg)?, r),
             _ => unreachable!(),
         };
         if l.is_nan() || u.is_nan() || l == f64::INFINITY || u == f64::NEG_INFINITY || l > u {
@@ -627,6 +658,9 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
         if !qc_rows.contains_key(&ri) && !ind_rows.contains_key(&ri) {
             let c = p.add_constr(LinExpr::new(), (l, u));
             lin_row_map[ri] = c.0;
+            if info.kind != 'N' {
+                numbers.mps_row(ri, c.0, info.kind, r, info.range.is_some())?;
+            }
             nm.constr_names.insert(c.0, rname.clone());
         }
     }
@@ -645,7 +679,11 @@ pub(crate) fn parse_problem(text: &str, format: MpsFormat) -> Result<(Problem, N
             return parse_err(0, format!("duplicate coefficient in row '{}'", rows[w[0].0].0));
         }
         coefs.retain(|&(_, a)| a != 0.0);
-        let v = if c.int { p.add_int_var((c.lb, c.ub), c.obj) } else { p.add_var((c.lb, c.ub), c.obj) };
+        let obj = numbers.sum(c.obj.iter().copied())?.value();
+        if !obj.is_finite() {
+            return parse_err(0, format!("non-finite objective coefficient on '{}'", c.name));
+        }
+        let v = if c.int { p.add_int_var((c.lb, c.ub), obj) } else { p.add_var((c.lb, c.ub), obj) };
         let mut mapped_coefs = Vec::with_capacity(coefs.len());
         for (ri, a) in coefs {
             let mi = lin_row_map[ri];
@@ -1066,7 +1104,7 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names, format: MpsFormat) -> Strin
     }
     if p.has_quadratic() {
         w.out.push_str("QUADOBJ\n");
-        for &(i, j, q) in &p.quad {
+        for (i, j, q) in p.hessian_entries() {
             let v = w.num(q);
             w.line(&["", &cnames[i], &cnames[j], &v]);
         }

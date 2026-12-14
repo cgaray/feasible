@@ -824,7 +824,9 @@ impl Solution {
     /// bound when minimizing, upper bound when maximizing), computed from
     /// the duals with outward-rounded arithmetic, so it holds regardless of
     /// floating-point error in the solver (Neumaier & Shcherbina 2004).
-    /// Together with [`Solution::objective`] it brackets the true optimum.
+    /// The reported objective gives the opposite bound only if the point
+    /// is mathematically feasible. Passing floating tolerances alone does
+    /// not establish this, especially for ill-conditioned models.
     /// `None` for MIP solutions, and when no finite proven bound could be
     /// derived (e.g. a column without finite implied bounds whose computed
     /// reduced cost has the wrong sign by round-off).
@@ -875,8 +877,23 @@ impl Violations {
     }
 
     pub(crate) fn of(prob: &crate::problem::Problem, sol: &Solution, relax_integrality: bool) -> Self {
+        Residuals::measure(prob, sol, relax_integrality).violations
+    }
+}
+
+/// Measurements for one point in one model. Keep the unrounded sums
+/// for checking implied rows, even when the returned activities round.
+pub(crate) struct Residuals {
+    pub sums: Vec<crate::accum::Sum>,
+    pub violations: crate::Violations,
+    pub dual_sign: bool,
+}
+
+impl Residuals {
+    pub(crate) fn measure(prob: &crate::problem::Problem, sol: &Solution, relax_integrality: bool) -> Self {
+        let sums = prob.activity_sums(sol.values());
         let x = sol.values();
-        let act = prob.eval_activities(x);
+        let act: Vec<_> = sums.iter().map(crate::accum::Sum::value).collect();
         let (mut bv, mut bvr, mut rv, mut rvr) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut iv = 0.0f64;
         let check_int = prob.has_integers() && !relax_integrality;
@@ -891,7 +908,7 @@ impl Violations {
         }
         for (i, row) in prob.rows.iter().enumerate() {
             let a = act[i];
-            let e = box_viol(a, row.lb, row.ub);
+            let e = row.correction(&sums[i]).abs();
             rv = rv.max(e);
             rvr = rvr.max(e / (1.0 + a.abs()));
         }
@@ -902,7 +919,7 @@ impl Violations {
                 rvr = rvr.max(te / (1.0 + x[t].abs()));
             }
             let val = qc.eval(x);
-            let e = (val - qc.ub).max(0.0);
+            let e = box_viol(val, f64::NEG_INFINITY, qc.ub);
             rv = rv.max(e);
             rvr = rvr.max(e / (1.0 + val.abs().max(qc.ub.abs())));
         }
@@ -911,7 +928,11 @@ impl Violations {
                 let z = x[ind.bin];
                 let active = if ind.active_val { z >= 0.5 } else { z <= 0.5 };
                 if active {
-                    let a: f64 = ind.terms.iter().map(|&(j, c)| c * x[j]).sum();
+                    let mut sum = crate::accum::Sum::default();
+                    for &(j, c) in &ind.terms {
+                        sum.product(c, x[j]);
+                    }
+                    let a = sum.value();
                     let e = box_viol(a, ind.lb, ind.ub);
                     rv = rv.max(e);
                     rvr = rvr.max(e / (1.0 + a.abs()));
@@ -924,8 +945,25 @@ impl Violations {
                 rvr = rvr.max(e / (1.0 + scale));
             }
         }
-        let dual = sol.duals().map(|duals| eval_dual_viol(prob, x, &act, duals));
-        Violations { bound: bv, bound_rel: bvr, constr: rv, constr_rel: rvr, integrality: check_int.then_some(iv), dual }
+        if !bv.is_finite() {
+            bvr = f64::INFINITY;
+        }
+        if !rv.is_finite() {
+            rvr = f64::INFINITY;
+        }
+        let (dual, sign) = sol.duals().map(|duals| eval_dual_viol(prob, x, &act, duals, sol.basis())).unzip();
+        Self {
+            sums,
+            violations: Violations {
+                bound: bv,
+                bound_rel: bvr,
+                constr: rv,
+                constr_rel: rvr,
+                integrality: check_int.then_some(iv),
+                dual,
+            },
+            dual_sign: sign.unwrap_or(false),
+        }
     }
 }
 
@@ -970,11 +1008,14 @@ fn sos_viol(s: &crate::problem::Sos, x: &[f64]) -> f64 {
 
 #[inline]
 fn box_viol(v: f64, l: f64, u: f64) -> f64 {
-    (l - v).max(v - u).max(0.0)
+    if v.is_finite() { (l - v).max(v - u).max(0.0) } else { f64::INFINITY }
 }
 
 #[inline]
 fn kkt_side_viol(val: f64, l: f64, u: f64, ds: f64) -> f64 {
+    if !val.is_finite() || !ds.is_finite() {
+        return f64::INFINITY;
+    }
     let dl = ds.max(0.0);
     let du = (-ds).max(0.0);
     let vl = if l.is_finite() { (val - l).max(0.0) * dl } else { dl };
@@ -982,24 +1023,44 @@ fn kkt_side_viol(val: f64, l: f64, u: f64, ds: f64) -> f64 {
     vl.max(vu)
 }
 
-fn eval_dual_viol(prob: &crate::problem::Problem, x: &[f64], act: &[f64], duals: &[f64]) -> f64 {
+fn eval_dual_viol(prob: &crate::problem::Problem, x: &[f64], act: &[f64], duals: &[f64], basis: Option<&Basis>) -> (f64, bool) {
     let sgn = match prob.sense {
         crate::problem::Sense::Minimize => 1.0,
         crate::problem::Sense::Maximize => -1.0,
     };
-    let grad = prob.eval_gradient(x);
+    let grad = prob.has_quadratic().then(|| prob.eval_gradient(x));
     let mut dv = 0.0f64;
+    let mut dual_sign = false;
+    let mut basic_error = false;
+    let mut significant = false;
     for (i, row) in prob.rows.iter().enumerate() {
+        basic_error |= duals[i] != 0. && basis.is_some_and(|b| b.constrs[i] == BasisStatus::Basic);
         dv = dv.max(kkt_side_viol(act[i], row.lb, row.ub, sgn * duals[i]));
     }
     for (j, col) in prob.cols.iter().enumerate() {
-        let mut d = grad[j];
+        let cost = grad.as_ref().map_or(col.obj, |g| g[j]);
+        let mut d = crate::accum::Sum::from(cost);
+        let mut magnitude = cost.abs();
         for &(i, a) in &col.coefs {
-            d -= a * duals[i];
+            d.product(-a, duals[i]);
+            magnitude += (a * duals[i]).abs();
         }
-        dv = dv.max(kkt_side_viol(x[j], col.lb, col.ub, sgn * d));
+        let price = sgn * d.value();
+        // A basic column has zero reduced cost in exact arithmetic.
+        // For other columns even a tiny wrong sign can permit unbounded
+        // improvement when there is no finite bound in that direction.
+        if basis.is_some_and(|b| b.vars[j] == BasisStatus::Basic) {
+            basic_error |= price != 0.;
+        } else if (price > 0. && !col.lb.is_finite()) || (price < 0. && !col.ub.is_finite()) {
+            let noise = f64::EPSILON * (col.coefs.len() + 1) as f64 * magnitude;
+            dual_sign = true;
+            significant |= cost != 0. && price.abs() > noise;
+        }
+        dv = dv.max(kkt_side_viol(x[j], col.lb, col.ub, price));
     }
-    dv
+    // If the prices satisfy the basic equations exactly, even a one-bit
+    // difference is meaningful. Otherwise allow for rounding in the duals.
+    (dv, significant || (dual_sign && basis.is_some() && !basic_error))
 }
 
 pub(crate) use crate::error::Error;

@@ -5,17 +5,27 @@ use super::{FEAS_TOL, Op, Presolved, Restored, Snapshot};
 use crate::problem::{Problem, Sense};
 use crate::solution::BasisStatus as St;
 
+use crate::accum::Sum;
+
+fn reconstruct(b: f64, rest: &[(usize, f64)], x: &[f64], a: f64) -> f64 {
+    let mut rhs = Sum::from(b);
+    for &(k, v) in rest {
+        rhs.product(-v, x[k]);
+    }
+    rhs.value() / a
+}
+
 impl Snapshot {
     /// Reduced cost (model sense) of this column snapshot, excluding row `skip`.
     fn reduced_cost(&self, sense: Sense, y: &[f64], skip: usize) -> f64 {
         let sign = if sense == Sense::Maximize { -1.0 } else { 1.0 };
-        let mut d = sign * self.cost;
+        let mut d = Sum::from(sign * self.cost);
         for &(i, a) in &self.entries {
             if i != skip {
-                d -= a * y[i];
+                d.product(-a, y[i]);
             }
         }
-        d
+        d.value()
     }
 }
 
@@ -327,15 +337,13 @@ impl Presolved {
                     st.undo_singleton_row(i, j, a, rl, ru, before, after, col);
                 }
                 Op::FreeColSingleton { i, j, a, b, cj, ref rest, row_stat } => {
-                    let s: f64 = rest.iter().map(|&(k, ak)| ak * st.x[k]).sum();
-                    st.x[j] = (b - s) / a;
+                    st.x[j] = reconstruct(b, rest, st.x, a);
                     st.y[i] = st.sense_sign * cj / a;
                     st.cstat[j] = St::Basic;
                     st.rstat[i] = row_stat;
                 }
                 Op::Aggregate { i, j, a, b, ref rest, ref col } => {
-                    let s: f64 = rest.iter().map(|&(k, ak)| ak * st.x[k]).sum();
-                    st.x[j] = (b - s) / a;
+                    st.x[j] = reconstruct(b, rest, st.x, a);
                     st.cstat[j] = St::Basic;
                     st.rstat[i] = St::Fixed;
                     st.y[i] = col.reduced_cost(st.sense, st.y, i) / a;
@@ -382,11 +390,11 @@ impl Presolved {
         let reduced_costs = with_duals.then(|| {
             (0..n)
                 .map(|j| {
-                    let mut d = orig.cols[j].obj;
+                    let mut d = Sum::from(orig.cols[j].obj);
                     for &(i, a) in &orig.cols[j].coefs {
-                        d -= a * y[i];
+                        d.product(-a, y[i]);
                     }
-                    d
+                    d.value()
                 })
                 .collect()
         });
@@ -457,8 +465,7 @@ impl Presolved {
                     x[j] = v;
                 }
                 Op::FreeColSingleton { j, a, b, ref rest, .. } => {
-                    let s: f64 = rest.iter().map(|&(k, ak)| ak * x[k]).sum();
-                    let req = (b - s) / a;
+                    let req = reconstruct(b, rest, &x, a);
                     if (x[j] - req).abs() > 1e-5 * (1.0 + req.abs()) {
                         return None;
                     }

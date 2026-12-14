@@ -158,7 +158,7 @@ fn restricted(prob: &Problem, keep: &[IisMember]) -> Problem {
         m.set_obj(v, 0.0);
     }
     m.set_obj_offset(0.0);
-    m.quad.clear();
+    m.clear_quadratic();
     m
 }
 

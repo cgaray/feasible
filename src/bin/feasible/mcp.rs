@@ -5,7 +5,6 @@
 //! format conversion as MCP tools.
 
 use std::io::{self, BufRead, Read, Write};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use feasible::io::{MpsFormat, lp, mps};
@@ -84,42 +83,15 @@ pub fn serve_stdio() -> io::Result<()> {
     Ok(())
 }
 
-/// Parse a JSON document and round-trip it through the serializer (used by the
-/// out-of-crate `parse_mcp` fuzz target without touching files or running solves).
-#[allow(dead_code)]
-pub fn fuzz_json(input: &str) {
-    if let Ok(v) = serde_json::from_str::<Value>(input) {
-        let serialized = v.to_string();
-        let _ = serde_json::from_str::<Value>(&serialized);
-    }
+#[path = "rpc.rs"]
+mod rpc;
+use rpc::rpc_error;
+
+pub fn handle_message(line: &str) -> Option<String> {
+    rpc::handle(line, dispatch)
 }
 
-/// Process one JSON-RPC 2.0 request/notification line and return the response
-/// JSON string (or `None` for notifications).
-pub fn handle_message(line: &str) -> Option<String> {
-    let msg: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => return Some(rpc_error(&Value::Null, -32700, &format!("Parse error: {e}"))),
-    };
-    let Some(obj) = msg.as_object() else {
-        return Some(rpc_error(&Value::Null, -32600, "Invalid Request: expected JSON object"));
-    };
-    let id = match obj.get("id") {
-        None => None,
-        Some(v @ (Value::Null | Value::Number(_) | Value::String(_))) => Some(v.clone()),
-        Some(_) => return Some(rpc_error(&Value::Null, -32600, "Invalid Request: invalid id")),
-    };
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(rpc_error(id.as_ref().unwrap_or(&Value::Null), -32600, "Invalid Request: expected jsonrpc '2.0'"));
-    }
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return Some(rpc_error(id.as_ref().unwrap_or(&Value::Null), -32600, "Invalid Request: missing method"));
-    };
-    let params = obj.get("params");
-
-    // Notifications carry no `id` and expect no reply.
-    let id = id?;
-
+fn dispatch(id: Value, method: &str, params: Option<&Value>) -> Option<String> {
     match method {
         "initialize" => {
             const SUPPORTED: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -158,10 +130,6 @@ pub fn handle_message(line: &str) -> Option<String> {
 
 fn rpc_result(id: &Value, result: Value) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
-}
-
-fn rpc_error(id: &Value, code: i64, message: &str) -> String {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }).to_string()
 }
 
 fn tool_ok(payload: Value) -> Value {
@@ -334,14 +302,13 @@ fn dispatch_tool(name: &str, args: Option<&JsonObj>) -> Result<Value, String> {
         "solve_lp_text" => {
             let text = opt_str(args, "model")?.ok_or("missing required string parameter 'model'")?;
             let fmt = opt_str(args, "format")?.unwrap_or("lp");
-            let model = parse_inline(text, fmt)?;
-            solve_model(&model, args)
+            solve_model(text, inline_format(fmt)?, args)
         }
         "solve_file" => {
             let path = opt_str(args, "path")?.ok_or("missing required string parameter 'path'")?;
             let fixed = opt_bool(args, "fixed_mps")?.unwrap_or(false);
-            let model = read_model_file(path, fixed)?;
-            solve_model(&model, args)
+            let (text, fmt) = crate::file_input(path, fixed)?;
+            solve_model(&text, fmt, args)
         }
         "model_info" => {
             let model = load_model_arg(args)?;
@@ -362,24 +329,22 @@ fn dispatch_tool(name: &str, args: Option<&JsonObj>) -> Result<Value, String> {
     }
 }
 
-fn parse_inline(text: &str, fmt: &str) -> Result<Model, String> {
+fn inline_format(fmt: &str) -> Result<Option<MpsFormat>, String> {
     match fmt {
-        "lp" | "LP" => lp::parse(text).map_err(|e| format!("LP parse error: {e}")),
-        "mps" | "MPS" => mps::parse(text, MpsFormat::Free).map_err(|e| format!("MPS parse error: {e}")),
-        "fixed_mps" => mps::parse(text, MpsFormat::Fixed).map_err(|e| format!("MPS parse error: {e}")),
+        "lp" | "LP" => Ok(None),
+        "mps" | "MPS" => Ok(Some(MpsFormat::Free)),
+        "fixed_mps" => Ok(Some(MpsFormat::Fixed)),
         _ => Err(format!("unknown format '{fmt}': expected 'lp', 'mps', or 'fixed_mps'")),
     }
 }
 
+fn parse_inline(text: &str, fmt: &str) -> Result<Model, String> {
+    crate::parse_standard(text, inline_format(fmt)?)
+}
+
 fn read_model_file(file: &str, fixed: bool) -> Result<Model, String> {
-    let path = Path::new(file);
-    let text = feasible::io::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
-    let parsed = if feasible::io::is_lp_path(path) {
-        lp::parse(&text)
-    } else {
-        mps::parse(&text, if fixed { MpsFormat::Fixed } else { MpsFormat::Free })
-    };
-    parsed.map_err(|e| format!("{file}: {e}"))
+    let (text, fmt) = crate::file_input(file, fixed)?;
+    crate::parse_standard(&text, fmt).map_err(|e| format!("{file}: {e}"))
 }
 
 fn load_model_arg(args: &JsonObj) -> Result<Model, String> {
@@ -394,7 +359,7 @@ fn load_model_arg(args: &JsonObj) -> Result<Model, String> {
     }
 }
 
-fn solve_model(model: &Model, args: &JsonObj) -> Result<Value, String> {
+fn solve_model(text: &str, fmt: Option<MpsFormat>, args: &JsonObj) -> Result<Value, String> {
     let mut opts = Options::default();
     let tl = opt_f64(args, "time_limit")?.unwrap_or(30.0);
     let dur = Duration::try_from_secs_f64(tl).map_err(|_| format!("invalid time_limit: {tl}"))?;
@@ -440,8 +405,11 @@ fn solve_model(model: &Model, args: &JsonObj) -> Result<Value, String> {
         };
     }
 
-    if opt_bool(args, "exact")?.unwrap_or(false) {
-        return solve_model_exact(model, &opts);
+    let exact = opt_bool(args, "exact")?.unwrap_or(false);
+    let input = crate::Input::parse(text, fmt, exact, opts.relax_integrality)?;
+    let model = input.model();
+    if exact {
+        return solve_model_exact(&input, &opts);
     }
 
     let t0 = Instant::now();
@@ -510,10 +478,11 @@ fn solve_model(model: &Model, args: &JsonObj) -> Result<Value, String> {
 }
 
 #[cfg(feature = "exact")]
-fn solve_model_exact(model: &Model, opts: &Options) -> Result<Value, String> {
+fn solve_model_exact(input: &crate::Input, opts: &Options) -> Result<Value, String> {
     use feasible::{ExactOutcome, Limit};
     let t0 = Instant::now();
-    let outcome = crate::solve_exact_as_written(model, opts).map_err(|e| e.to_string())?;
+    let model = input.model();
+    let outcome = input.decimal().solve_exact(opts).map_err(|e| e.to_string())?;
     let elapsed = t0.elapsed().as_secs_f64();
     match outcome {
         ExactOutcome::Optimal(sol) => {
@@ -550,7 +519,7 @@ fn solve_model_exact(model: &Model, opts: &Options) -> Result<Value, String> {
 }
 
 #[cfg(not(feature = "exact"))]
-fn solve_model_exact(_: &Model, _: &Options) -> Result<Value, String> {
+fn solve_model_exact(_: &crate::Input, _: &Options) -> Result<Value, String> {
     Err("exact solving requires building `feasible` with `--features exact`".into())
 }
 
@@ -786,6 +755,15 @@ mod tests {
         let resp = handle_message(&req.to_string()).unwrap();
         assert!(resp.contains("optimal"), "unexpected response: {resp}");
         assert!(resp.contains("733.333333"), "unexpected objective: {resp}");
+    }
+
+    #[cfg(feature = "exact")]
+    #[test]
+    fn exact_input_survives_mcp() {
+        let text = "Maximize\n obj: x\nSubject To\n c: 0.99999999999999999 >= x\nGenerals\n x\nEnd\n";
+        let args = json!({"exact":true});
+        let result = solve_model(text, None, args.as_object().unwrap()).unwrap();
+        assert_eq!(result["objective_exact"], "0");
     }
 
     #[test]

@@ -51,6 +51,7 @@ use std::fmt::Write as _;
 use super::{Bnd, classify};
 use super::{Error, fmt_num, parse_err};
 use crate::model::Model;
+
 use crate::problem::{LinExpr, Names, Problem, Sense, SosKind, Var};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +75,26 @@ enum Cmp {
     Le,
     Ge,
     Eq,
+}
+
+// Keep each signed number with its token until we know whether it
+// limits an integer. The same comparisons apply to rows and columns.
+type Literal = (f64, usize);
+
+fn limits(
+    lead: Option<(Literal, Cmp)>,
+    tail: Option<(Cmp, Literal)>,
+    line: usize,
+) -> Result<(Option<Literal>, Option<Literal>), Error> {
+    use Cmp::*;
+    match (lead, tail) {
+        (Some((l, Le)), Some((Le, u))) | (Some((u, Ge)), Some((Ge, l))) => Ok((Some(l), Some(u))),
+        (Some((l, Le)), None) | (None, Some((Ge, l))) => Ok((Some(l), None)),
+        (Some((u, Ge)), None) | (None, Some((Le, u))) => Ok((None, Some(u))),
+        (Some((v, Eq)), None) | (None, Some((Eq, v))) => Ok((Some(v), Some(v))),
+        (None, None) => parse_err(line, "comparison operator expected"),
+        _ => parse_err(line, "invalid chained constraint"),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -104,7 +125,7 @@ fn is_name_char(c: char) -> bool {
     is_name_start(c) || c.is_ascii_digit() || c == '.'
 }
 
-fn tokenize(text: &str) -> Result<Vec<Token>, Error> {
+fn tokenize(text: &str, numbers: &mut super::numbers::Numbers) -> Result<Vec<Token>, Error> {
     let mut out = Vec::new();
     for (idx, raw) in text.lines().enumerate() {
         let line = idx + 1;
@@ -141,7 +162,10 @@ fn tokenize(text: &str) -> Result<Vec<Token>, Error> {
                 }
                 let s: String = chars[start..i].iter().collect();
                 match s.parse::<f64>() {
-                    Ok(v) if v.is_finite() => Tok::Num(v),
+                    Ok(v) if v.is_finite() => {
+                        numbers.token(out.len(), &s, v)?;
+                        Tok::Num(v)
+                    }
                     _ => return parse_err(line, format!("invalid number '{s}'")),
                 }
             } else if c == '/' && out.last().is_some_and(|t: &Token| t.tok == Tok::RBracket) {
@@ -188,7 +212,8 @@ fn tokenize(text: &str) -> Result<Vec<Token>, Error> {
     Ok(out)
 }
 
-struct Parser {
+struct Parser<'a> {
+    numbers: &'a mut super::numbers::Numbers,
     toks: Vec<Token>,
     pos: usize,
     p: Problem,
@@ -203,7 +228,7 @@ struct Parser {
     pending_indicators: Vec<(usize, usize, bool, LinExpr, (f64, f64))>,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos).map(|t| &t.tok)
     }
@@ -322,9 +347,9 @@ impl Parser {
     }
 
     /// Parse a linear expression; returns its terms and constant part.
-    fn expr(&mut self) -> Result<(Vec<(usize, f64)>, f64), Error> {
+    fn expr(&mut self) -> Result<(Vec<(usize, f64)>, Vec<(usize, f64)>), Error> {
         let mut terms: Vec<(usize, f64)> = Vec::new();
-        let mut constant = 0.0;
+        let mut constant = Vec::new();
         loop {
             if self.keyword().is_some() && !terms.is_empty() {
                 break;
@@ -367,7 +392,7 @@ impl Parser {
                     self.pos = save;
                     break;
                 }
-                None if saw_num => constant += coef,
+                None if saw_num => constant.push((self.pos - 1, coef)),
                 None if saw_sign => return parse_err(self.line(), "term expected after sign"),
                 None => {
                     self.pos = save;
@@ -504,21 +529,13 @@ impl Parser {
         if let Some(name) = self.label() {
             self.names.obj_name = Some(name);
         }
-        let mut constant = 0.0;
+        let mut objective = LinExpr::new();
+        let mut constants = Vec::new();
         loop {
             let (terms, c_part) = self.expr()?;
-            constant += c_part;
-            if !constant.is_finite() {
-                return parse_err(line, "non-finite objective constant");
-            }
+            constants.extend(c_part);
             for (j, c) in terms {
-                if !c.is_finite() {
-                    return parse_err(line, "non-finite objective coefficient");
-                }
-                self.p.cols[j].obj += c;
-                if !self.p.cols[j].obj.is_finite() {
-                    return parse_err(line, "non-finite objective coefficient");
-                }
+                objective.add_term(Var(j), c);
             }
             // Check for an optional `[ ... ] / 2` quadratic block (possibly preceded by `[+/-] [num [*]]`).
             let save = self.pos;
@@ -548,7 +565,14 @@ impl Parser {
             self.pos = save;
             break;
         }
-        self.p.set_obj_offset(constant);
+        objective.constant = self.numbers.sum(constants.into_iter().map(|(_, v)| v))?;
+        self.numbers.group(&mut objective)?;
+        let (terms, constant) =
+            crate::problem::check_expr(&self.p, objective).map_err(|e| Error::Parse { line, msg: e.to_string() })?;
+        for (j, c) in terms {
+            self.p.cols[j].obj = c;
+        }
+        self.p.set_obj_offset(constant.value());
         Ok(())
     }
 
@@ -602,6 +626,7 @@ impl Parser {
                     }
                 }
             };
+            let lead_token = self.pos.saturating_sub(2);
             let (mut terms, mut constant) = self.expr()?;
             let mut quad_c_terms: Vec<(usize, usize, f64)> = Vec::new();
             loop {
@@ -627,13 +652,15 @@ impl Parser {
                     quad_c_terms.extend(qt);
                     let (more_t, more_c) = self.expr()?;
                     terms.extend(more_t);
-                    constant += more_c;
+                    constant.extend(more_c);
                     continue;
                 }
                 self.pos = save_q;
                 break;
             }
-            if !constant.is_finite() {
+            let offsets = constant;
+            let constant = self.numbers.sum(offsets.iter().map(|&(_, v)| v))?;
+            if !constant.value().is_finite() {
                 return parse_err(line, "non-finite constraint constant");
             }
             if terms.is_empty() && quad_c_terms.is_empty() {
@@ -642,50 +669,21 @@ impl Parser {
             let tail = match self.peek() {
                 Some(Tok::Cmp(_)) => {
                     let c = self.cmp()?;
-                    Some((c, self.number()? - constant))
+                    let v = self.number()?;
+                    Some((c, v))
                 }
                 _ => None,
             };
-            let lead = lead.map(|(v, c)| (v - constant, c));
-            let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
-            // `v op expr` is equivalent to `expr op' v` with the operator reversed
-            let mut apply = |cmp: Cmp, v: f64, expr_on_left: bool| {
-                let cmp = match (cmp, expr_on_left) {
-                    (Cmp::Le, false) => Cmp::Ge,
-                    (Cmp::Ge, false) => Cmp::Le,
-                    (c, _) => c,
-                };
-                match cmp {
-                    Cmp::Le => hi = hi.min(v),
-                    Cmp::Ge => lo = lo.max(v),
-                    Cmp::Eq => {
-                        lo = v;
-                        hi = v;
-                    }
-                }
+            let (lower, upper) =
+                limits(lead.map(|(v, cmp)| ((v, lead_token), cmp)), tail.map(|(cmp, v)| (cmp, (v, self.pos - 1))), line)?;
+            let lo = match lower {
+                Some((v, _)) => self.numbers.shift(v, &constant)?,
+                None => f64::NEG_INFINITY,
             };
-            match (lead, tail) {
-                (None, None) => return parse_err(line, "comparison operator expected"),
-                (Some((v1, c1)), Some((c2, v2))) => match (c1, c2) {
-                    (Cmp::Le, Cmp::Le) => {
-                        lo = v1;
-                        hi = v2;
-                    }
-                    (Cmp::Ge, Cmp::Ge) => {
-                        lo = v2;
-                        hi = v1;
-                    }
-                    _ => return parse_err(line, "invalid chained constraint"),
-                },
-                (lead, tail) => {
-                    if let Some((v, c)) = lead {
-                        apply(c, v, false);
-                    }
-                    if let Some((c, v)) = tail {
-                        apply(c, v, true);
-                    }
-                }
-            }
+            let hi = match upper {
+                Some((v, _)) => self.numbers.shift(v, &constant)?,
+                None => f64::INFINITY,
+            };
             if matches!(self.peek(), Some(Tok::Cmp(_))) {
                 return parse_err(line, "unexpected extra comparison operator");
             }
@@ -696,14 +694,7 @@ impl Parser {
             for (j, a) in terms {
                 e.add_term(Var(j), a);
             }
-            let (norm_terms, _) = e.normalized();
-            if norm_terms.iter().any(|&(_, a)| !a.is_finite()) {
-                return parse_err(line, "non-finite constraint coefficient");
-            }
-            let mut e = LinExpr::new();
-            for (j, a) in norm_terms {
-                e.add_term(Var(j), a);
-            }
+            self.numbers.group(&mut e)?;
             if !quad_c_terms.is_empty() {
                 if ind_prefix.is_some() {
                     return parse_err(line, "indicator constraint cannot contain quadratic terms");
@@ -727,7 +718,18 @@ impl Parser {
                 self.pending_indicators.push((line, bcol, active_val, e, (lo, hi)));
                 continue;
             }
-            let c = self.p.add_constr(e, (lo, hi));
+            let c = self.p.try_add_constr(e, (lo, hi)).map_err(|err| Error::Parse { line, msg: err.to_string() })?;
+            for (is_lower, bound) in [(true, lower), (false, upper)] {
+                if let Some((v, index)) = bound {
+                    self.numbers.lp_row(c.0, is_lower, index, v, &offsets)?;
+                }
+            }
+            for (_, index) in [lower, upper].into_iter().flatten() {
+                self.numbers.consumed(index);
+            }
+            for (index, _) in offsets {
+                self.numbers.consumed(index);
+            }
             if let Some(n) = name {
                 self.names.constr_names.insert(c.0, n);
             }
@@ -738,79 +740,53 @@ impl Parser {
     fn bounds(&mut self) -> Result<(), Error> {
         while self.pos < self.toks.len() && self.keyword().is_none() {
             let line = self.line();
-            let mut lbub: Option<(usize, Option<f64>, Option<f64>)> = None;
-            if let Some(v) = self.try_number() {
-                // v op x [op w]
-                let c1 = self.cmp()?;
-                let Some(Tok::Name(n)) = self.peek().cloned() else {
-                    return parse_err(line, "variable name expected");
-                };
-                if Self::is_reserved_var(&n) {
-                    return parse_err(line, format!("reserved word '{n}' cannot be used as a variable name"));
-                }
+            let lead = if let Some(v) = self.try_number() { Some(((v, self.pos - 1), self.cmp()?)) } else { None };
+            let Some(Tok::Name(n)) = self.peek().cloned() else {
+                return parse_err(line, "variable name expected");
+            };
+            if Self::is_reserved_var(&n) {
+                return parse_err(line, format!("reserved word '{n}' cannot be used as a variable name"));
+            }
+            self.pos += 1;
+            let j = self.col(&n);
+            let (lb, ub) = if lead.is_none() && matches!(self.peek(), Some(Tok::Name(f)) if f.eq_ignore_ascii_case("free")) {
                 self.pos += 1;
-                let j = self.col(&n);
-                let (lb, ub) = if let Some(Tok::Cmp(_)) = self.peek() {
-                    let c2 = self.cmp()?;
-                    let w = self.number()?;
-                    match (c1, c2) {
-                        (Cmp::Le, Cmp::Le) => (Some(v), Some(w)),
-                        (Cmp::Ge, Cmp::Ge) => (Some(w), Some(v)),
-                        _ => return parse_err(line, "invalid bound"),
-                    }
+                (Some((f64::NEG_INFINITY, self.pos - 1)), Some((f64::INFINITY, self.pos - 1)))
+            } else {
+                let tail = if matches!(self.peek(), Some(Tok::Cmp(_))) {
+                    Some((self.cmp()?, (self.number()?, self.pos - 1)))
                 } else {
-                    match c1 {
-                        Cmp::Le => (Some(v), None),
-                        Cmp::Ge => (None, Some(v)),
-                        Cmp::Eq => (Some(v), Some(v)),
-                    }
+                    None
                 };
                 if matches!(self.peek(), Some(Tok::Cmp(_))) {
                     return parse_err(line, "invalid bound");
                 }
-                lbub = Some((j, lb, ub));
-            } else if let Some(Tok::Name(n)) = self.peek().cloned() {
-                if Self::is_reserved_var(&n) {
-                    return parse_err(line, format!("reserved word '{n}' cannot be used as a variable name"));
-                }
-                self.pos += 1;
-                let j = self.col(&n);
-                match self.peek().cloned() {
-                    Some(Tok::Name(f)) if f.eq_ignore_ascii_case("free") => {
-                        self.pos += 1;
-                        lbub = Some((j, Some(f64::NEG_INFINITY), Some(f64::INFINITY)));
-                    }
-                    Some(Tok::Cmp(c)) => {
-                        self.pos += 1;
-                        let v = self.number()?;
-                        if matches!(self.peek(), Some(Tok::Cmp(_))) {
-                            return parse_err(line, "invalid bound");
-                        }
-                        lbub = Some(match c {
-                            Cmp::Le => (j, None, Some(v)),
-                            Cmp::Ge => (j, Some(v), None),
-                            Cmp::Eq => (j, Some(v), Some(v)),
-                        });
-                    }
-                    _ => return parse_err(line, "invalid bound"),
-                }
-            }
-            let Some((j, lb, ub)) = lbub else {
-                return parse_err(line, "invalid bound");
+                limits(lead, tail, line)?
             };
-            if let Some(l) = lb {
+            if let Some((l, index)) = lb {
                 if l.is_nan() || l == f64::INFINITY {
                     return parse_err(line, "inconsistent bounds");
                 }
+                if !self.numbers.strict {
+                    let source = self.numbers.lp_source(index, l);
+                    self.numbers.column(j, true, source);
+                }
                 self.col_lb[j] = Some(l);
             }
-            if let Some(u) = ub {
+            if let Some((u, index)) = ub {
                 if u.is_nan() || u == f64::NEG_INFINITY {
                     return parse_err(line, "inconsistent bounds");
                 }
+                if !self.numbers.strict {
+                    let source = self.numbers.lp_source(index, u);
+                    self.numbers.column(j, false, source);
+                }
                 self.col_ub[j] = Some(u);
             }
-            if let (Some(l), Some(u)) = (lb, ub)
+            for (_, index) in [lb, ub].into_iter().flatten() {
+                self.numbers.consumed(index);
+            }
+            if let (Some((l, _)), Some((u, _))) = (lb, ub)
                 && l > u
             {
                 return parse_err(line, "inconsistent bounds");
@@ -908,8 +884,13 @@ pub fn parse(text: &str) -> Result<Model, Error> {
 }
 
 pub(crate) fn parse_problem(text: &str) -> Result<(Problem, Names), Error> {
-    let toks = tokenize(text)?;
+    parse_with(text, &mut Default::default())
+}
+
+pub(super) fn parse_with(text: &str, numbers: &mut super::numbers::Numbers) -> Result<(Problem, Names), Error> {
+    let toks = tokenize(text, numbers)?;
     let mut ps = Parser {
+        numbers,
         toks,
         pos: 0,
         p: Problem::new(Sense::Minimize),
@@ -1063,7 +1044,7 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
             referenced[j] = true;
         }
     }
-    for &(i, j, _) in &p.quad {
+    for (i, j, _) in p.hessian_entries() {
         referenced[i] = true;
         referenced[j] = true;
     }
@@ -1114,7 +1095,7 @@ pub(crate) fn write_problem(p: &Problem, nm: &Names) -> String {
             let coef_str = if mag == 1.0 { String::new() } else { format!("{} ", fmt_num(mag)) };
             push_piece(&mut out, &mut line, &format!("{sign}{coef_str}{term}"));
         };
-        for &(i, j, q) in &p.quad {
+        for (i, j, q) in p.hessian_entries() {
             // Inside `[ ... ] / 2`: diagonal `q x_i ^ 2` contributes `0.5 * q * x_i^2`,
             // off-diagonal `(2*q) x_i * x_j` contributes `q * x_i * x_j`.
             if i == j {

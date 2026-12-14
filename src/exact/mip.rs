@@ -57,37 +57,24 @@ fn rat_from_f64(v: f64) -> Option<BigRational> {
     if v.is_finite() { BigRational::from_float(v) } else { None }
 }
 
-/// Outward-convert a rational lower bound to `f64` (`<= r`) and upper bound (`>= r`)
-/// when representable so float LP relaxations stay valid outer relaxations.
-fn bounds_to_f64(lb: &[Option<BigRational>], ub: &[Option<BigRational>]) -> Option<(Vec<f64>, Vec<f64>)> {
-    let n = lb.len();
-    let mut fl = Vec::with_capacity(n);
-    let mut fu = Vec::with_capacity(n);
-    for j in 0..n {
-        let lj = match &lb[j] {
-            None => f64::NEG_INFINITY,
-            Some(q) => {
-                let f = q.to_f64()?;
-                if !f.is_finite() {
+/// Continuous bounds came from binary64 and must round-trip. Branching
+/// also needs consecutive integers to be distinguishable on integer columns.
+fn bounds_to_f64(prob: &Problem, lb: &[Option<BigRational>], ub: &[Option<BigRational>]) -> Option<(Vec<f64>, Vec<f64>)> {
+    let convert = |bounds: &[Option<BigRational>], infinity: f64| {
+        bounds
+            .iter()
+            .zip(&prob.cols)
+            .map(|(bound, col)| {
+                let Some(q) = bound else { return Some(infinity) };
+                let v = q.to_f64()?;
+                if col.integer && (!q.is_integer() || v.abs() > (1u64 << 53) as f64) {
                     return None;
                 }
-                if q.is_integer() && f.abs() <= 9_007_199_254_740_992.0 { f } else { return None }
-            }
-        };
-        let uj = match &ub[j] {
-            None => f64::INFINITY,
-            Some(q) => {
-                let f = q.to_f64()?;
-                if !f.is_finite() {
-                    return None;
-                }
-                if q.is_integer() && f.abs() <= 9_007_199_254_740_992.0 { f } else { return None }
-            }
-        };
-        fl.push(lj);
-        fu.push(uj);
-    }
-    Some((fl, fu))
+                (rat_from_f64(v)?.eq(q)).then_some(v)
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    Some((convert(lb, f64::NEG_INFINITY)?, convert(ub, f64::INFINITY)?))
 }
 
 fn is_mip_integral(prob: &Problem, sol: &ExactSolution) -> Option<(usize, BigRational)> {
@@ -147,7 +134,7 @@ pub(super) fn solve_exact_mip(prob: &Problem, opts: &Options) -> Result<ExactOut
     }
 
     // 1. Solve continuous LP relaxation with rounded initial integer bounds.
-    let Some((root_fl, root_fu)) = bounds_to_f64(&init_lb, &init_ub) else {
+    let Some((root_fl, root_fu)) = bounds_to_f64(prob, &init_lb, &init_ub) else {
         return Err(Error::Unsupported("exact MIP initial integer bounds exceed 2^53".into()));
     };
     let mut root_lp = prob.clone();
@@ -236,7 +223,7 @@ pub(super) fn solve_exact_mip(prob: &Problem, opts: &Options) -> Result<ExactOut
         }
         nodes += 1;
 
-        let Some((fl, fu)) = bounds_to_f64(&node.lb, &node.ub) else {
+        let Some((fl, fu)) = bounds_to_f64(prob, &node.lb, &node.ub) else {
             return Err(Error::Unsupported("exact MIP node integer bound exceeds 2^53".into()));
         };
         let mut node_lp = prob.clone();

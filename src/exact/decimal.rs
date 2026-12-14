@@ -6,8 +6,8 @@
 //! `-0.3 p + y = 0` sum to zero in decimal and leave `p` free; in binary they sum to
 //! `5.6e-17 p = 0` and force `p = 0`.
 //!
-//! Here every `f64` is read as its shortest decimal that rounds to it, which is the number
-//! that was written for anything typed or parsed as a decimal. The decimal model is then
+//! Here every `f64` is read as its shortest decimal that rounds to it, which may differ
+//! from the source. The file reader checks this before solving. The decimal model is then
 //! made integral, which changes nothing about it: each column is counted in units of
 //! `10^-p`, and each row and the objective are multiplied by a power of ten. Integers are
 //! exact in `f64`, so the solver proper gets a model it reads as meant, and its answer is
@@ -21,44 +21,7 @@ use super::{ExactOutcome, solve_exact_scaled};
 use crate::problem::Problem;
 use crate::solution::{Error, Options};
 
-/// A decimal number `digits / 10^places`.
-#[derive(Clone, Debug)]
-struct Dec {
-    digits: BigInt,
-    places: u32,
-}
-
-impl Dec {
-    /// The shortest decimal that rounds to `v` (finite).
-    fn of(v: f64) -> Dec {
-        // `{:e}` prints the shortest digits that round-trip: `-1.2345e-3`
-        let text = format!("{v:e}");
-        let (mantissa, exp) = text.split_once('e').expect("an exponent");
-        let exp: i64 = exp.parse().expect("a decimal exponent");
-        let frac_len = mantissa.split_once('.').map_or(0, |(_, f)| f.len()) as i64;
-        let digits: BigInt = mantissa.replace('.', "").parse().expect("decimal digits");
-        // value = digits * 10^(exp - frac_len)
-        let shift = exp - frac_len;
-        if shift >= 0 || digits.is_zero() {
-            Dec { digits: digits * pow10(shift.max(0) as u32), places: 0 }
-        } else {
-            Dec { digits, places: (-shift) as u32 }
-        }
-    }
-
-    /// `self * 10^k` as an integer; `k` must be at least `self.places`.
-    fn times_pow10(&self, k: u32) -> BigInt {
-        &self.digits * pow10(k - self.places)
-    }
-
-    fn to_ratio(&self) -> BigRational {
-        BigRational::new(self.digits.clone(), pow10(self.places))
-    }
-}
-
-fn pow10(k: u32) -> BigInt {
-    num_traits::pow(BigInt::from(10), k as usize)
-}
+use crate::io::decimal::{Dec, pow10};
 
 /// An integer as an `f64`, if it is one exactly.
 fn exact_f64(v: &BigInt) -> Result<f64, Error> {

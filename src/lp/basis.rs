@@ -22,7 +22,7 @@ pub(crate) struct Singular {
     pub free_rows: Vec<usize>,
 }
 
-const PIVOT_TOL: f64 = 1e-11;
+pub(super) const PIVOT_TOL: f64 = 1e-11;
 
 impl BasisInverse {
     /// Factorize the basis whose `k`-th column is given by `column(k)` as a list

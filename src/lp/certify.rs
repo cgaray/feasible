@@ -82,7 +82,9 @@ impl Iv {
                 hi = hi.max(p);
             }
         }
-        Iv { lo: if lo.is_finite() { lo.next_down() } else { lo }, hi: if hi.is_finite() { hi.next_up() } else { hi } }
+        // Finite products can overflow. The inward neighbor of +inf (or
+        // -inf) still bounds the exact product on the opposite side.
+        Iv { lo: lo.next_down(), hi: hi.next_up() }
     }
 
     /// Upper bound of `num / den` for `num >= 0` and `den > 0` (rounded up).
@@ -450,29 +452,29 @@ pub(crate) fn safe_convex_dual_bound_min(
     // kappa_j |x_j| terms the cones keep (below)
     let mut kappa = vec![0.0f64; n];
     let mut h_off = vec![Iv::point(0.0); n];
-    let mut add_quadratic = |q: &[(usize, usize, f64)], w: f64, grad: &mut [Iv]| {
-        for &(i, j, v) in q {
-            let wq = Iv::point(w).mul_point(v);
-            if i == j {
-                h_diag[i] = h_diag[i].add(wq);
-            } else {
-                let abs = Iv::point(wq.lo.abs().max(wq.hi.abs()));
-                h_off[i] = h_off[i].add(abs);
-                h_off[j] = h_off[j].add(abs);
-            }
-            if i == j {
-                let xi = x_ref[i];
-                grad[i] = grad[i].add(wq.mul_point(xi));
-                quad_half = quad_half.add(wq.mul_point(0.5).mul_point(xi).mul_point(xi));
-            } else {
-                let (xi, xj) = (x_ref[i], x_ref[j]);
-                grad[i] = grad[i].add(wq.mul_point(xj));
-                grad[j] = grad[j].add(wq.mul_point(xi));
-                quad_half = quad_half.add(wq.mul_point(xi).mul_point(xj));
-            }
+    let mut add_quadratic = |(i, j, v): (usize, usize, f64), w: f64, grad: &mut [Iv]| {
+        let wq = Iv::point(w).mul_point(v);
+        if i == j {
+            h_diag[i] = h_diag[i].add(wq);
+        } else {
+            let abs = Iv::point(wq.lo.abs().max(wq.hi.abs()));
+            h_off[i] = h_off[i].add(abs);
+            h_off[j] = h_off[j].add(abs);
+        }
+        if i == j {
+            let xi = x_ref[i];
+            grad[i] = grad[i].add(wq.mul_point(xi));
+            quad_half = quad_half.add(wq.mul_point(0.5).mul_point(xi).mul_point(xi));
+        } else {
+            let (xi, xj) = (x_ref[i], x_ref[j]);
+            grad[i] = grad[i].add(wq.mul_point(xj));
+            grad[j] = grad[j].add(wq.mul_point(xi));
+            quad_half = quad_half.add(wq.mul_point(xi).mul_point(xj));
         }
     };
-    add_quadratic(&model.quad, s, &mut grad);
+    for term in model.hessian_entries() {
+        add_quadratic(term, s, &mut grad);
+    }
     let mut total = Iv::point(s * model.obj_offset);
     for (k, (qc, &lam)) in model.qconstrs.iter().zip(lambdas).enumerate() {
         if lam == 0.0 {
@@ -481,7 +483,9 @@ pub(crate) fn safe_convex_dual_bound_min(
         match qc.soc_rhs {
             None => {
                 // lam * (0.5 x'Qx + lin'x - ub)
-                add_quadratic(&qc.q, lam, &mut grad);
+                for &term in &qc.q {
+                    add_quadratic(term, lam, &mut grad);
+                }
                 for &(j, a) in &qc.lin {
                     grad[j] = grad[j].add(Iv::point(lam).mul_point(a));
                 }
@@ -744,4 +748,54 @@ pub(crate) fn verify_problem_farkas(model: &Problem, col_lb: &[f64], col_ub: &[f
         }
     }
     false
+}
+
+#[cfg(all(test, feature = "exact"))]
+#[test]
+fn interval_products_enclose_exact_corners() {
+    use num_rational::BigRational as Q;
+    let values = [0., f64::from_bits(1), f64::MIN_POSITIVE, 0.1, 1., 2., 1e200, f64::MAX];
+    for a in values {
+        for b in values.into_iter().flat_map(|v| [v, -v]) {
+            let product = Q::from_float(a).unwrap() * Q::from_float(b).unwrap();
+            for iv in [Iv::point(a).mul_range(b, b), Iv::point(a).mul_point(b)] {
+                assert!(iv.lo == f64::NEG_INFINITY || Q::from_float(iv.lo).is_some_and(|x| x <= product), "{a} * {b}: {iv:?}");
+                assert!(iv.hi == f64::INFINITY || Q::from_float(iv.hi).is_some_and(|x| x >= product), "{a} * {b}: {iv:?}");
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "exact"))]
+#[test]
+fn dual_bounds_are_conservative_against_rational_arithmetic() {
+    use num_rational::BigRational as Q;
+    let q = |v| Q::from_float(v).unwrap();
+    let mut seed = 42u64;
+    let mut draw = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((seed >> 32) as i32 as f64) / 1e8
+    };
+    for sense in [Sense::Minimize, Sense::Maximize] {
+        let sign = if sense == Sense::Minimize { 1. } else { -1. };
+        for _ in 0..256 {
+            let mut p = Problem::new(sense);
+            let (a, b, c, d, y) = (draw(), draw(), draw(), draw(), draw());
+            let x = p.add_var((-1., 3.), c);
+            let z = p.add_var((-2., 4.), d);
+            p.add_constr(a * x + b * z, (-5., 6.));
+            // The minimum of the Lagrangian over a box is at a corner.
+            let corner = |x: f64, z: f64| {
+                q(sign) * (q(c) * q(x) + q(d) * q(z)) + q(y) * (q(if y >= 0. { -5. } else { 6. }) - q(a) * q(x) - q(b) * q(z))
+            };
+            let exact = [corner(-1., -2.), corner(-1., 4.), corner(3., -2.), corner(3., 4.)].into_iter().min().unwrap();
+            let direct = sign * safe_dual_bound(&p, &[sign * y]);
+            let data = LpData::from_model(&p);
+            let (internal, _) = safe_dual_bound_lpdata(&data, &[y], &[-1., -2.], &[3., 4.], true);
+            for bound in [direct, internal] {
+                assert!(q(bound) <= exact);
+                assert!(exact.clone() - q(bound) < q(1e-9));
+            }
+        }
+    }
 }

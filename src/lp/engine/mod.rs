@@ -1016,6 +1016,35 @@ impl<'a, F: Factor> Engine<'a, F> {
         }
     }
 
+    /// Evaluate the residual in original row order. Only the magnitude
+    /// estimate used for deciding whether to refine is accumulated naively.
+    fn primal_residual(&self, residual: &mut [f64]) -> f64 {
+        let m = self.m;
+        let mut sums: Vec<_> = self.x[..m].iter().copied().map(crate::accum::Sum::from).collect();
+        let mut mag: Vec<_> = self.x[..m].iter().map(|x| x.abs()).collect();
+        for j in 0..self.data.n {
+            let x = self.x[m + j];
+            if x == 0.0 {
+                continue;
+            }
+            for p in self.data.col_start[j]..self.data.col_start[j + 1] {
+                let i = self.data.row_idx[p];
+                let a = self.data.vals[p];
+                sums[i].product(-a, x);
+                mag[i] += (a * x).abs();
+            }
+        }
+        let mut worst = 0.0f64;
+        for i in 0..m {
+            residual[i] = sums[i].value();
+            if !residual[i].is_finite() {
+                return f64::INFINITY;
+            }
+            worst = worst.max(residual[i].abs() / (1.0 + mag[i]));
+        }
+        worst
+    }
+
     fn compute_primal(&mut self) {
         self.inf_ok = false;
         let mut rhs = std::mem::replace(&mut self.aux, WorkVec::new(0));
@@ -1034,52 +1063,16 @@ impl<'a, F: Factor> Engine<'a, F> {
         for p in 0..self.m {
             self.x[self.head[p]] = rhs.val[p];
         }
-        // Lazy compensated iterative refinement (Ogita-Rump-Oishi TwoSum/TwoProd):
-        // only on numerically stressed bases (mismatch, singularity, or tiny pivot),
-        // compute exact residual r = [I -A] x in double-double precision and commit
-        // one refinement step only if it strictly reduces the relative residual.
+        // Try one correction only on stressed bases and keep it only
+        // when it reduces the relative residual.
         if self.need_refine || self.ill_conditioned {
             let m = self.m;
-            let mut sum = vec![0.0f64; m];
-            let mut err = vec![0.0f64; m];
-            let mut mag = vec![0.0f64; m];
-            let add_comp = |s: &mut f64, e: &mut f64, x: f64| {
-                let t = *s + x;
-                let z = t - *s;
-                *e += (*s - (t - z)) + (x - z);
-                *s = t;
-            };
-            for i in 0..m {
-                let xi = self.x[i];
-                sum[i] = xi;
-                mag[i] = xi.abs();
-            }
-            for j in 0..self.data.n {
-                let xj = self.x[m + j];
-                if xj == 0.0 {
-                    continue;
-                }
-                for p in self.data.col_start[j]..self.data.col_start[j + 1] {
-                    let i = self.data.row_idx[p];
-                    let a = -self.data.vals[p];
-                    let prod = a * xj;
-                    let pe = a.mul_add(xj, -prod);
-                    add_comp(&mut sum[i], &mut err[i], prod);
-                    err[i] += pe;
-                    mag[i] += prod.abs();
-                }
-            }
-            let mut max_rel = 0.0f64;
-            for i in 0..m {
-                let rel = (sum[i] + err[i]).abs() / (1.0 + mag[i]);
-                if rel > max_rel {
-                    max_rel = rel;
-                }
-            }
-            if max_rel > 1e-10 {
+            let mut residual = vec![0.; m];
+            let max_rel = self.primal_residual(&mut residual);
+            if max_rel.is_finite() && max_rel > 1e-10 {
                 rhs.clear();
                 for i in 0..m {
-                    let r = sum[i] + err[i];
+                    let r = residual[i];
                     if r != 0.0 {
                         rhs.add(i, -r);
                     }
@@ -1100,36 +1093,7 @@ impl<'a, F: Factor> Engine<'a, F> {
                         x_old[p] = self.x[k];
                         self.x[k] += rhs.val[p];
                     }
-                    sum.fill(0.0);
-                    err.fill(0.0);
-                    mag.fill(0.0);
-                    for i in 0..m {
-                        let xi = self.x[i];
-                        sum[i] = xi;
-                        mag[i] = xi.abs();
-                    }
-                    for j in 0..self.data.n {
-                        let xj = self.x[m + j];
-                        if xj == 0.0 {
-                            continue;
-                        }
-                        for p in self.data.col_start[j]..self.data.col_start[j + 1] {
-                            let i = self.data.row_idx[p];
-                            let a = -self.data.vals[p];
-                            let prod = a * xj;
-                            let pe = a.mul_add(xj, -prod);
-                            add_comp(&mut sum[i], &mut err[i], prod);
-                            err[i] += pe;
-                            mag[i] += prod.abs();
-                        }
-                    }
-                    let mut new_rel = 0.0f64;
-                    for i in 0..m {
-                        let rel = (sum[i] + err[i]).abs() / (1.0 + mag[i]);
-                        if rel > new_rel {
-                            new_rel = rel;
-                        }
-                    }
+                    let new_rel = self.primal_residual(&mut residual);
                     if !(new_rel < max_rel) {
                         for p in 0..m {
                             self.x[self.head[p]] = x_old[p];

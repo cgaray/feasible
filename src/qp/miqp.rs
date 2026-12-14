@@ -206,7 +206,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
 
     // Diagonal curvature `sign * Q_jj` for tie-breaking uninitialized pseudocosts.
     let mut q_diag = vec![0.0; n];
-    for &(i, j, qv) in &prob.quad {
+    for (i, j, qv) in prob.hessian_entries() {
         if i == j {
             q_diag[i] = (sign * qv).max(0.0);
         }
@@ -254,7 +254,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
     }
 
     if opts.node_limit == Some(0) {
-        if !super::ldl::is_psd(n, &prob.quad, sign) {
+        if !super::ldl::is_psd(n, &prob.hessian_entries().collect::<Vec<_>>(), sign) {
             return Err(Error::Unsupported("non-convex quadratic objective (Q is not positive semidefinite)".into()));
         }
         let best = best_x.map(|x| build_solution(prob, x, total_iters, 0, start, f64::NEG_INFINITY, sign));
@@ -281,7 +281,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
             // An unbounded continuous QP relaxation does not prove MIQP
             // unboundedness if no integer-feasible point exists.
             let mut feas = prob.clone();
-            feas.quad.clear();
+            feas.clear_quadratic();
             feas.obj_offset = 0.0;
             for c in &mut feas.cols {
                 c.obj = 0.0;
@@ -1000,7 +1000,7 @@ fn try_outer_approximation(
     let mut diag = vec![0.0; n];
     let mut off_abs = vec![0.0; n];
     let mut has_off_diag = false;
-    for &(i, j, qv) in &prob.quad {
+    for (i, j, qv) in prob.hessian_entries() {
         let sq = sign * qv;
         if sq == 0.0 {
             continue;
@@ -1072,7 +1072,7 @@ fn try_outer_approximation(
     let mut master = prob.clone();
     master.sense = Sense::Minimize;
     master.obj_offset = sign * prob.obj_offset + fixed_const;
-    master.quad.clear();
+    master.clear_quadratic();
     for j in 0..n {
         master.cols[j].obj = master.cols[j].obj * sign + fixed_lin[j];
         master.cols[j].lb = root_lb[j];

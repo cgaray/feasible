@@ -197,8 +197,8 @@ verify the optimal solution or infeasibility/unboundedness certificate.
 The numbers are read as the decimals written in the file (as with
 .BR Options::exact_decimal ),
 not as the nearest binary floating\-point values, which can describe a
-slightly different program; when the decimals cannot be made integral
-within 2^53 the floating\-point values are used
+slightly different program. Unsupported precision or scaling beyond
+2^53 returns an error
 (requires a binary built with the
 .B exact
 Cargo feature). It cannot be combined with

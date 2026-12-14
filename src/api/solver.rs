@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
-use super::{checked, lp_needs_cleanup, lp_params, lp_solution, solve_problem, try_unscaled_lp_cleanup};
+use super::checked_with_residuals;
 use crate::lp::{Engine, LpData, LpStatus, LuFactor, Stop};
 use crate::model::{IntoBounds, Model, Var};
 use crate::problem::Problem;
-use crate::solution::{Basis, BasisStatus, Error, Limit, Options, Outcome, Stats};
+use crate::solution::{Basis, BasisStatus, Error, Limit, Options, Outcome};
+use crate::solve::{lp_optimum, lp_params, solve_with_residuals};
 use crate::time::Instant;
 
 /// A linear program held ready to be solved again and again.
@@ -187,25 +188,17 @@ impl Solver {
             Err(Stop::Numerical) => return self.solve_afresh(start),
         };
         let prob = &self.prob;
+        let mut residuals = None;
         let out = match status {
             LpStatus::Optimal => {
-                let res = self.eng.result(status);
-                let stats = Stats { iterations: res.iterations, nodes: 0, solve_time: start.elapsed(), best_bound: f64::NAN };
-                let mut sol = lp_solution(prob, &self.data, &res, stats);
-                if lp_needs_cleanup(prob, &sol, &self.opts)
-                    && let Some(clean) = try_unscaled_lp_cleanup(prob, &res.stat, &params, start, &sol, &self.opts)
-                {
-                    sol = clean;
-                }
-                sol.stats.best_bound = sol.objective;
-                Outcome::Optimal(sol)
+                lp_optimum(prob, &self.opts, &self.data, &self.eng.result(status), &params, start, &mut residuals)
             }
             LpStatus::Infeasible => Outcome::Infeasible,
             LpStatus::Unbounded => Outcome::Unbounded,
             LpStatus::IterationLimit => Outcome::Stopped { limit: Limit::Iterations, best: None },
             LpStatus::TimeLimit | LpStatus::Cutoff => Outcome::Stopped { limit: Limit::Time, best: None },
         };
-        checked(prob, &self.opts, self.opts.surface_interrupt(out))
+        checked_with_residuals(prob, &self.opts, self.opts.surface_interrupt(out), residuals)
     }
 
     /// The kept simplex failed: solve the program from scratch, with presolve and the
@@ -214,7 +207,8 @@ impl Solver {
     fn solve_afresh(&mut self, start: Instant) -> Result<Outcome, Error> {
         let params = lp_params(&self.opts, start);
         self.eng = Engine::new_resolving(Arc::clone(&self.data), &params, LuFactor::new());
-        let out = checked(&self.prob, &self.opts, solve_problem(&self.prob, &self.opts)?)?;
+        let (out, residuals) = solve_with_residuals(&self.prob, &self.opts)?;
+        let out = checked_with_residuals(&self.prob, &self.opts, out, residuals)?;
         if let Outcome::Optimal(sol) = &out {
             self.start_basis = sol.basis().and_then(|b| b.to_internal(self.data.m, self.data.n));
         }

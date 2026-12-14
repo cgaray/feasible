@@ -5,7 +5,8 @@
 //! [`Names`] carries optional human-readable metadata used by [`crate::Model`]
 //! and [`crate::io`].
 
-use std::collections::HashMap;
+use crate::accum::Sum;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::{Add, AddAssign, Mul, Neg, RangeFrom, RangeFull, RangeInclusive, RangeToInclusive, Sub, SubAssign};
 
 /// Handle to a variable (column) of a [`Model`](crate::Model).
@@ -94,19 +95,51 @@ impl IntoBounds for (f64, f64) {
     }
 }
 
-fn checked_bounds(b: impl IntoBounds) -> (f64, f64) {
+pub(crate) fn invalid_model(msg: impl Into<String>) -> crate::Error {
+    crate::Error::InvalidModel(msg.into())
+}
+
+pub(crate) fn check_finite(v: f64, msg: &'static str) -> Result<(), crate::Error> {
+    if v.is_finite() { Ok(()) } else { Err(invalid_model(msg)) }
+}
+
+/// Validate a variable or constraint interval using the model's bound rules.
+/// Infinite endpoints must point outwards. Equal finite endpoints are allowed.
+pub fn validate_bounds(b: impl IntoBounds) -> Result<(f64, f64), crate::Error> {
     let (l, u) = b.into_bounds();
-    assert!(!l.is_nan() && !u.is_nan(), "bounds must not be NaN");
-    assert!(l != f64::INFINITY && u != f64::NEG_INFINITY, "invalid infinite bound");
-    assert!(l <= u, "lower bound {l} exceeds upper bound {u}");
-    (l, u)
+    if l.is_nan() || u.is_nan() {
+        return Err(invalid_model("bounds must not be NaN"));
+    }
+    if l == f64::INFINITY || u == f64::NEG_INFINITY {
+        return Err(invalid_model("invalid infinite bound"));
+    }
+    if l > u {
+        return Err(invalid_model(format!("lower bound {l} exceeds upper bound {u}")));
+    }
+    Ok((l, u))
+}
+
+pub(crate) fn check_expr(prob: &Problem, expr: LinExpr) -> Result<(Vec<(usize, f64)>, crate::accum::Sum), crate::Error> {
+    let (terms, constant) = expr.normalized();
+    check_finite(constant.value(), "constant must be finite")?;
+    for &(j, a) in &terms {
+        if j >= prob.num_vars() {
+            return Err(invalid_model("variable does not belong to this model"));
+        }
+        check_finite(a, "coefficient must be finite")?;
+    }
+    Ok((terms, constant))
+}
+
+fn checked_bounds(b: impl IntoBounds) -> (f64, f64) {
+    validate_bounds(b).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// A linear expression `sum a_k x_k + constant`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LinExpr {
     pub(crate) terms: Vec<(Var, f64)>,
-    pub(crate) constant: f64,
+    pub(crate) constant: Sum,
 }
 
 impl LinExpr {
@@ -128,33 +161,37 @@ impl LinExpr {
 
     /// Constant offset of the linear expression.
     pub fn constant(&self) -> f64 {
-        self.constant
+        self.constant.value()
     }
 
-    /// Merge duplicate variables and drop zero coefficients.
-    pub(crate) fn normalized(mut self) -> (Vec<(usize, f64)>, f64) {
+    /// Merge duplicate variables, rounding only after the whole group.
+    pub(crate) fn normalized(mut self) -> (Vec<(usize, f64)>, Sum) {
         self.terms.sort_unstable_by_key(|&(v, _)| v);
-        let mut out: Vec<(usize, f64)> = Vec::with_capacity(self.terms.len());
-        for (v, a) in self.terms {
-            match out.last_mut() {
-                Some(last) if last.0 == v.0 => last.1 += a,
-                _ => out.push((v.0, a)),
+        let mut out = Vec::with_capacity(self.terms.len());
+        for group in self.terms.chunk_by(|a, b| a.0 == b.0) {
+            let (v, first) = group[0];
+            let mut sum = Sum::from(first);
+            for &(_, a) in &group[1..] {
+                sum.add(a);
+            }
+            let a = sum.value();
+            if a != 0.0 {
+                out.push((v.0, a));
             }
         }
-        out.retain(|&(_, a)| a != 0.0);
         (out, self.constant)
     }
 }
 
 impl From<Var> for LinExpr {
     fn from(v: Var) -> LinExpr {
-        LinExpr { terms: vec![(v, 1.0)], constant: 0.0 }
+        LinExpr { terms: vec![(v, 1.0)], constant: Sum::default() }
     }
 }
 
 impl From<f64> for LinExpr {
     fn from(c: f64) -> LinExpr {
-        LinExpr { terms: Vec::new(), constant: c }
+        LinExpr { terms: Vec::new(), constant: c.into() }
     }
 }
 
@@ -162,7 +199,7 @@ impl<E: Into<LinExpr>> AddAssign<E> for LinExpr {
     fn add_assign(&mut self, rhs: E) {
         let rhs = rhs.into();
         self.terms.extend(rhs.terms);
-        self.constant += rhs.constant;
+        self.constant.merge(rhs.constant);
     }
 }
 
@@ -170,7 +207,9 @@ impl<E: Into<LinExpr>> SubAssign<E> for LinExpr {
     fn sub_assign(&mut self, rhs: E) {
         let rhs = rhs.into();
         self.terms.extend(rhs.terms.into_iter().map(|(v, a)| (v, -a)));
-        self.constant -= rhs.constant;
+        let mut c = rhs.constant;
+        c.scale(-1.);
+        self.constant.merge(c);
     }
 }
 
@@ -180,7 +219,7 @@ impl Neg for LinExpr {
         for t in &mut self.terms {
             t.1 = -t.1;
         }
-        self.constant = -self.constant;
+        self.constant.scale(-1.);
         self
     }
 }
@@ -188,7 +227,7 @@ impl Neg for LinExpr {
 impl Neg for Var {
     type Output = LinExpr;
     fn neg(self) -> LinExpr {
-        LinExpr { terms: vec![(self, -1.0)], constant: 0.0 }
+        LinExpr { terms: vec![(self, -1.0)], constant: Sum::default() }
     }
 }
 
@@ -198,7 +237,7 @@ impl Mul<f64> for LinExpr {
         for t in &mut self.terms {
             t.1 *= k;
         }
-        self.constant *= k;
+        self.constant.scale(k);
         self
     }
 }
@@ -213,7 +252,7 @@ impl Mul<LinExpr> for f64 {
 impl Mul<f64> for Var {
     type Output = LinExpr;
     fn mul(self, k: f64) -> LinExpr {
-        LinExpr { terms: vec![(self, k)], constant: 0.0 }
+        LinExpr { terms: vec![(self, k)], constant: Sum::default() }
     }
 }
 
@@ -327,15 +366,17 @@ pub(crate) struct QuadConstr {
 impl QuadConstr {
     /// Evaluate lhs value (constrained to be `<= self.ub`).
     pub(crate) fn eval(&self, x: &[f64]) -> f64 {
+        let mut s = Sum::default();
+        for &(i, j, q) in &self.q {
+            s.quadratic(i, j, q, x);
+        }
         if let Some((t, beta)) = self.soc_rhs {
-            let sq: f64 = self.q.iter().map(|&(j, _, qjj)| 0.5 * qjj * x[j] * x[j]).sum();
-            sq.max(0.0).sqrt() - beta * x[t]
+            s.value().sqrt() - beta * x[t]
         } else {
-            let mut s: f64 = self.lin.iter().map(|&(j, a)| a * x[j]).sum();
-            for &(i, j, q) in &self.q {
-                s += if i == j { 0.5 * q * x[i] * x[i] } else { q * x[i] * x[j] };
+            for &(j, a) in &self.lin {
+                s.product(a, x[j]);
             }
-            s
+            s.value()
         }
     }
 }
@@ -356,6 +397,25 @@ pub(crate) struct Row {
     pub ub: f64,
 }
 
+impl Row {
+    /// Signed change needed to reach the nearest feasible side. Subtract
+    /// before rounding, even when the rounded activity equals a bound.
+    pub(crate) fn correction(&self, sum: &Sum) -> f64 {
+        let a = sum.value();
+        if !a.is_finite() {
+            f64::INFINITY
+        } else if self.lb == self.ub {
+            sum.difference(self.lb)
+        } else if a <= self.lb {
+            sum.difference(self.lb).max(0.)
+        } else if a >= self.ub {
+            sum.difference(self.ub).min(0.)
+        } else {
+            0.
+        }
+    }
+}
+
 /// Optional human-readable names attached to a [`Problem`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Names {
@@ -363,6 +423,38 @@ pub(crate) struct Names {
     pub obj_name: Option<String>,
     pub var_names: HashMap<usize, String>,
     pub constr_names: HashMap<usize, String>,
+}
+
+/// The usual entry fits in three machine words on 64-bit targets. Keep
+/// the full sum when rounding would discard information, and the full
+/// indices when the smaller column cannot fit beside the enum tag.
+#[derive(Debug, Clone)]
+pub(crate) enum HessianEntry {
+    Inline(u32, usize, f64),
+    Full(Box<(usize, usize, Sum)>),
+}
+
+impl HessianEntry {
+    fn new(i: usize, j: usize, sum: Sum) -> Self {
+        if let (Ok(row), Sum::Pair(value, 0.)) = (u32::try_from(i), &sum) {
+            return Self::Inline(row, j, *value);
+        }
+        Self::Full(Box::new((i, j, sum)))
+    }
+
+    fn key(&self) -> (usize, usize) {
+        match self {
+            Self::Inline(i, j, _) => (*i as usize, *j),
+            Self::Full(entry) => (entry.0, entry.1),
+        }
+    }
+
+    fn total(&self) -> Sum {
+        match self {
+            Self::Inline(_, _, value) => Sum::from(*value),
+            Self::Full(entry) => entry.2.clone(),
+        }
+    }
 }
 
 /// Internal mathematical LP/QP/MIP data (no names, no solver/I/O methods).
@@ -375,7 +467,8 @@ pub(crate) struct Problem {
     /// Sparse upper-triangular symmetric Hessian `Q` of the quadratic
     /// objective `0.5 * x^T Q x`: sorted `(i, j, q_ij)` with `i <= j` and
     /// `q_ij != 0.0`.
-    pub quad: Vec<(usize, usize, f64)>,
+    /// Each entry keeps its sum across updates. Round only for readers.
+    pub quad: Vec<HessianEntry>,
     pub indicators: Vec<Indicator>,
     pub sos: Vec<Sos>,
     pub qconstrs: Vec<QuadConstr>,
@@ -444,20 +537,19 @@ impl Problem {
     }
 
     pub fn add_constr(&mut self, expr: impl Into<LinExpr>, bounds: impl IntoBounds) -> Constr {
-        let (terms, constant) = expr.into().normalized();
-        assert!(constant.is_finite(), "constant must be finite");
-        let (lb, ub) = checked_bounds(bounds);
-        let (lb, ub) = checked_bounds((lb - constant, ub - constant));
-        for &(j, a) in &terms {
-            assert!(j < self.cols.len(), "variable does not belong to this model");
-            assert!(a.is_finite(), "coefficient must be finite");
-        }
+        self.try_add_constr(expr.into(), bounds).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    pub(crate) fn try_add_constr(&mut self, expr: LinExpr, bounds: impl IntoBounds) -> Result<Constr, crate::Error> {
+        let (terms, constant) = check_expr(self, expr)?;
+        let (l, u) = validate_bounds(bounds)?;
+        let (lb, ub) = validate_bounds((constant.shift(l), constant.shift(u)))?;
         let i = self.rows.len();
         self.rows.push(Row { lb, ub });
         for (j, a) in terms {
             self.cols[j].coefs.push((i, a));
         }
-        Constr(i)
+        Ok(Constr(i))
     }
 
     pub fn num_constrs(&self) -> usize {
@@ -506,20 +598,20 @@ impl Problem {
     }
 
     pub fn set_objective(&mut self, expr: impl Into<LinExpr>) {
-        let (terms, constant) = expr.into().normalized();
-        assert!(constant.is_finite(), "objective offset must be finite");
-        for &(j, a) in &terms {
-            assert!(j < self.cols.len(), "variable does not belong to this model");
-            assert!(a.is_finite(), "objective coefficient must be finite");
-        }
+        self.try_set_objective(expr.into()).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    pub(crate) fn try_set_objective(&mut self, expr: LinExpr) -> Result<(), crate::Error> {
+        let (terms, constant) = check_expr(self, expr)?;
         for c in &mut self.cols {
             c.obj = 0.0;
         }
         for (j, a) in terms {
             self.cols[j].obj = a;
         }
-        self.quad.clear();
-        self.obj_offset = constant;
+        self.clear_quadratic();
+        self.obj_offset = constant.value();
+        Ok(())
     }
 
     pub fn obj_offset(&self) -> f64 {
@@ -543,19 +635,21 @@ impl Problem {
             return Ok(());
         }
         let (i, j) = if u.0 <= v.0 { (u.0, v.0) } else { (v.0, u.0) };
-        match self.quad.binary_search_by_key(&(i, j), |&(a, b, _)| (a, b)) {
+        match self.quad.binary_search_by_key(&(i, j), HessianEntry::key) {
             Ok(p) => {
-                let sum = self.quad[p].2 + q;
+                let mut total = self.quad[p].total();
+                total.add(q);
+                let sum = total.value();
                 if !sum.is_finite() {
                     return Err("quadratic objective coefficient must be finite");
                 }
                 if sum == 0.0 {
                     self.quad.remove(p);
                 } else {
-                    self.quad[p].2 = sum;
+                    self.quad[p] = HessianEntry::new(i, j, total);
                 }
             }
-            Err(p) => self.quad.insert(p, (i, j, q)),
+            Err(p) => self.quad.insert(p, HessianEntry::new(i, j, q.into())),
         }
         Ok(())
     }
@@ -584,8 +678,11 @@ impl Problem {
         !self.quad.is_empty()
     }
 
-    pub fn hessian_entries(&self) -> impl Iterator<Item = (Var, Var, f64)> + '_ {
-        self.quad.iter().map(|&(i, j, q)| (Var(i), Var(j), q))
+    pub fn hessian_entries(&self) -> impl ExactSizeIterator<Item = (usize, usize, f64)> + '_ {
+        self.quad.iter().map(|entry| match entry {
+            HessianEntry::Inline(i, j, v) => (*i as usize, *j, *v),
+            HessianEntry::Full(e) => (e.0, e.1, e.2.value()),
+        })
     }
 
     pub fn num_nonzeros(&self) -> usize {
@@ -615,7 +712,7 @@ impl Problem {
             return Err("indicator control variable must be binary (integer in [0, 1])");
         }
         let (terms, constant) = expr.normalized();
-        if !constant.is_finite() {
+        if !constant.value().is_finite() {
             return Err("indicator constant must be finite");
         }
         for &(j, a) in &terms {
@@ -626,7 +723,7 @@ impl Problem {
                 return Err("indicator coefficient must be finite");
             }
         }
-        let (lb, ub) = (bounds.0 - constant, bounds.1 - constant);
+        let (lb, ub) = (constant.shift(bounds.0), constant.shift(bounds.1));
         if lb.is_nan() || ub.is_nan() || lb == f64::INFINITY || ub == f64::NEG_INFINITY || lb > ub {
             return Err("inconsistent indicator constraint bounds");
         }
@@ -673,7 +770,7 @@ impl Problem {
             return Err("quadratic constraint right-hand side must be finite");
         }
         let (lin_terms, constant) = lin.normalized();
-        if !constant.is_finite() {
+        if !constant.value().is_finite() {
             return Err("quadratic constraint constant must be finite");
         }
         for &(j, a) in &lin_terms {
@@ -684,11 +781,11 @@ impl Problem {
                 return Err("quadratic constraint linear coefficient must be finite");
             }
         }
-        let rhs = ub - constant;
+        let rhs = constant.shift(ub);
         if !rhs.is_finite() {
             return Err("quadratic constraint right-hand side must be finite");
         }
-        let mut q: Vec<(usize, usize, f64)> = Vec::new();
+        let mut grouped = BTreeMap::<(usize, usize), Sum>::new();
         for &(u, v, coef) in quad_terms {
             if u.0 >= self.cols.len() || v.0 >= self.cols.len() {
                 return Err("variable in quadratic constraint does not belong to this model");
@@ -700,23 +797,9 @@ impl Problem {
                 continue;
             }
             let (i, j) = if u.0 <= v.0 { (u.0, v.0) } else { (v.0, u.0) };
-            let qv = if i == j { 2.0 * coef } else { coef };
-            if !qv.is_finite() {
-                return Err("quadratic constraint coefficient overflow");
-            }
-            match q.binary_search_by_key(&(i, j), |&(a, b, _)| (a, b)) {
-                Ok(p) => {
-                    q[p].2 += qv;
-                    if !q[p].2.is_finite() {
-                        return Err("quadratic constraint coefficient overflow");
-                    }
-                    if q[p].2 == 0.0 {
-                        q.remove(p);
-                    }
-                }
-                Err(p) => q.insert(p, (i, j, qv)),
-            }
+            grouped.entry((i, j)).or_default().add(coef);
         }
+        let q = quadratic_entries(grouped)?;
         self.qconstrs.push(QuadConstr { q, lin: lin_terms, ub: rhs, soc_rhs: None });
         Ok(())
     }
@@ -755,7 +838,7 @@ impl Problem {
         if !rhs_scale.is_finite() || rhs_scale <= 0.0 {
             return Err("SOC right-hand scale must be finite and positive");
         }
-        let mut q: Vec<(usize, usize, f64)> = Vec::new();
+        let mut grouped = BTreeMap::<(usize, usize), Sum>::new();
         for &(v, alpha) in terms {
             if v.0 >= self.cols.len() {
                 return Err("SOC variable does not belong to this model");
@@ -766,51 +849,79 @@ impl Problem {
             if alpha == 0.0 {
                 continue;
             }
-            let qjj = 2.0 * alpha * alpha;
-            if !qjj.is_finite() {
-                return Err("SOC coefficient overflow");
-            }
-            match q.binary_search_by_key(&v.0, |&(a, _, _)| a) {
-                Ok(p) => q[p].2 += qjj,
-                Err(p) => q.insert(p, (v.0, v.0, qjj)),
-            }
+            grouped.entry((v.0, v.0)).or_default().product(alpha, alpha);
         }
+        let q = quadratic_entries(grouped)?;
         self.qconstrs.push(QuadConstr { q, lin: Vec::new(), ub: 0.0, soc_rhs: Some((rhs.0, rhs_scale)) });
         Ok(())
     }
 
     pub fn eval_objective(&self, x: &[f64]) -> f64 {
         assert_eq!(x.len(), self.cols.len(), "solution length mismatch");
-        let mut z = self.obj_offset + self.cols.iter().zip(x).map(|(c, &v)| c.obj * v).sum::<f64>();
-        for &(i, j, q) in &self.quad {
-            z += if i == j { 0.5 * q * x[i] * x[i] } else { q * x[i] * x[j] };
+        let mut z = Sum::from(self.obj_offset);
+        for (c, &v) in self.cols.iter().zip(x) {
+            z.product(c.obj, v);
         }
-        z
+        for (i, j, q) in self.hessian_entries() {
+            z.quadratic(i, j, q, x);
+        }
+        z.value()
     }
 
     /// Objective gradient `c + Q x` at `x`.
     pub fn eval_gradient(&self, x: &[f64]) -> Vec<f64> {
         assert_eq!(x.len(), self.cols.len(), "solution length mismatch");
-        let mut g: Vec<f64> = self.cols.iter().map(|c| c.obj).collect();
-        for &(i, j, q) in &self.quad {
-            g[i] += q * x[j];
+        let mut g: Vec<Sum> = self.cols.iter().map(|c| c.obj.into()).collect();
+        for (i, j, q) in self.hessian_entries() {
+            g[i].product(q, x[j]);
             if i != j {
-                g[j] += q * x[i];
+                g[j].product(q, x[i]);
             }
         }
-        g
+        g.iter().map(Sum::value).collect()
     }
 
     pub fn eval_activities(&self, x: &[f64]) -> Vec<f64> {
+        self.activity_sums(x).iter().map(Sum::value).collect()
+    }
+
+    pub(crate) fn activity_sums(&self, x: &[f64]) -> Vec<Sum> {
         assert_eq!(x.len(), self.cols.len(), "solution length mismatch");
-        let mut r = vec![0.0; self.rows.len()];
+        let mut r = vec![Sum::default(); self.rows.len()];
         for (col, &v) in self.cols.iter().zip(x) {
             if v != 0.0 {
                 for &(i, a) in &col.coefs {
-                    r[i] += a * v;
+                    r[i].product(a, v);
                 }
             }
         }
         r
+    }
+}
+
+fn quadratic_entries(grouped: BTreeMap<(usize, usize), Sum>) -> Result<Vec<(usize, usize, f64)>, &'static str> {
+    let mut q = Vec::with_capacity(grouped.len());
+    for ((i, j), mut sum) in grouped {
+        if i == j {
+            sum.scale(2.0);
+        }
+        let v = sum.value();
+        if !v.is_finite() {
+            return Err("quadratic constraint coefficient overflow");
+        }
+        if v != 0.0 {
+            q.push((i, j, v));
+        }
+    }
+    Ok(q)
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn hessian_indices_keep_their_full_width() {
+    for i in [u32::MAX as usize, u32::MAX as usize + 1] {
+        let entry = HessianEntry::new(i, i + 1, Sum::from(3.));
+        assert_eq!(entry.key(), (i, i + 1));
+        assert_eq!(entry.total().value(), 3.);
     }
 }

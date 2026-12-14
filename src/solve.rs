@@ -1,59 +1,16 @@
-//! Top-level solve entry point.
+//! Floating-point engine shared by public solves and exact refinement.
 
 use crate::time::Instant;
 
 use crate::lp::certify;
 use crate::lp::{Engine, LpData, LpParams, LpResult, LpStatus, LuFactor, solve_lp};
 use crate::mip;
+#[cfg(test)]
 use crate::model::Model;
 use crate::presolve;
 use crate::presolve::mip as mip_presolve;
 use crate::problem::Problem;
-use crate::solution::{Basis, Error, Internal, Limit, ObjTransform, Options, Outcome, Solution, Stats};
-
-mod solver;
-
-pub use solver::Solver;
-
-impl Model {
-    /// Solve the model (LP, QP, MIP, or MIQP).
-    ///
-    /// Returns `Err` on unrecoverable numerical failure, and for a
-    /// [`warm_start`](Options::warm_start) basis that does not have the dimensions of
-    /// the model; infeasibility, unboundedness and limits are reported through
-    /// [`Outcome`].
-    pub fn solve(&self, opts: &Options) -> Result<Outcome, Error> {
-        if let Some(basis) = &opts.warm_start {
-            basis.check_dimensions(self.num_constrs(), self.num_vars())?;
-        }
-        #[cfg(any(test, debug_assertions))]
-        if opts.internal.debug_x.is_none()
-            && let Some(path) = std::env::var_os("FEASIBLE_DEBUG_SOLUTION")
-            && let Ok(text) = std::fs::read_to_string(path)
-        {
-            let mut x = vec![0.0; self.num_vars()];
-            for line in text.lines() {
-                let mut it = line.split_whitespace();
-                if let (Some(name), Some(v), None) = (it.next(), it.next(), it.next())
-                    && let (Some(var), Ok(v)) = (self.var_by_name(name), v.parse::<f64>())
-                {
-                    x[var.index()] = v;
-                }
-            }
-            eprintln!("debug solution loaded ({} columns)", x.len());
-            let mut o = opts.clone();
-            o.internal.debug_x = Some(x);
-            return checked(&self.prob, opts, solve_problem(&self.prob, &o)?);
-        }
-        checked(&self.prob, opts, solve_problem(&self.prob, opts)?)
-    }
-
-    /// Compute objective-coefficient and constraint-RHS stability intervals for
-    /// an optimal LP [`Solution`] carrying a simplex [`Basis`].
-    pub fn sensitivity(&self, sol: &Solution) -> Result<crate::lp::sensitivity::Sensitivity, Error> {
-        crate::lp::sensitivity::compute_sensitivity(&self.prob, sol)
-    }
-}
+use crate::solution::{Basis, Error, Internal, Limit, ObjTransform, Options, Outcome, Residuals, Solution, Stats};
 
 impl Options {
     /// A stop requested through the interrupt handle comes out of the algorithms as a
@@ -68,83 +25,30 @@ impl Options {
     }
 }
 
-/// How far `sol` is from holding, as a multiple of what is allowed: below 1 it holds.
-/// Measured on the model as given, after every scaling and presolve step is undone:
-/// bounds and rows (linear, quadratic, cone, indicator, SOS) relative to their size,
-/// integrality, and the reported objective against the one the point gives.
-pub(crate) fn answer_score(prob: &Problem, sol: &Solution, opts: &Options) -> f64 {
-    let v = crate::Violations::of(prob, sol, opts.relax_integrality);
-    let feas = CHECK_FEAS * opts.primal_tol.max(1e-12);
-    let mut score = (v.bound_rel / feas).max(v.constr_rel / feas);
-    if let Some(iv) = v.integrality {
-        score = score.max(iv / (CHECK_INT * opts.int_tol.max(1e-12)));
-    }
-    let obj = prob.eval_objective(sol.values());
-    let obj_err = (obj - sol.objective).abs() / (1.0 + obj.abs());
-    if !(obj_err <= CHECK_OBJ) {
-        score = score.max(obj_err / CHECK_OBJ).max(if obj_err.is_nan() { f64::INFINITY } else { 0.0 });
-    }
-    if score.is_nan() { f64::INFINITY } else { score }
-}
-
-/// Allowed relative violation of a bound or row, as a multiple of `primal_tol`.
-const CHECK_FEAS: f64 = 1e3;
-/// Allowed distance to an integer, as a multiple of `int_tol`.
-const CHECK_INT: f64 = 1e2;
-/// Allowed relative difference between the reported objective and the point's.
-const CHECK_OBJ: f64 = 1e-6;
-
-/// The last check before an answer leaves the library: an optimal point must hold
-/// in the model's own units, or the solve fails with [`Error::Numerical`]; a best
-/// point returned at a limit that does not hold is dropped.
-pub(crate) fn checked(prob: &Problem, opts: &Options, out: Outcome) -> Result<Outcome, Error> {
-    let log = std::env::var_os("FEASIBLE_CHECK_LOG").is_some();
-    match out {
-        Outcome::Optimal(sol) => {
-            let score = answer_score(prob, &sol, opts);
-            if log {
-                eprintln!("check optimal {score:.3e}");
-            }
-            if score <= 1.0 {
-                Ok(Outcome::Optimal(sol))
-            } else {
-                let v = crate::Violations::of(prob, &sol, opts.relax_integrality);
-                Err(Error::Numerical(format!(
-                    "the solution found does not hold in the model's units (bound {:.1e}, row {:.1e}, integrality {:.1e})",
-                    v.bound,
-                    v.constr,
-                    v.integrality.unwrap_or(0.0)
-                )))
-            }
-        }
-        Outcome::Stopped { limit, best: Some(sol) } => {
-            let score = answer_score(prob, &sol, opts);
-            if log {
-                eprintln!("check stopped {score:.3e}");
-            }
-            Ok(Outcome::Stopped { limit, best: (score <= 1.0).then_some(sol) })
-        }
-        other => Ok(other),
-    }
-}
-
 pub(crate) fn solve_problem(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
+    Ok(solve_with_residuals(prob, opts)?.0)
+}
+
+/// Only the final LP point can supply residuals to the public check.
+/// Nested solves keep their own measurements, never the caller's.
+pub(crate) fn solve_with_residuals(prob: &Problem, opts: &Options) -> Result<(Outcome, Option<Residuals>), Error> {
+    let mut residuals = None;
     let out = if opts.progress.is_some() && opts.internal.started.is_none() {
         let mut o = opts.clone();
         o.internal.started = Some(Instant::now());
-        solve_impl(prob, &o)?
+        solve_impl(prob, &o, &mut residuals)?
     } else {
-        solve_impl(prob, opts)?
+        solve_impl(prob, opts, &mut residuals)?
     };
     let out = opts.surface_interrupt(out);
     #[cfg(any(test, debug_assertions))]
     if let Some(dx) = opts.internal.debug_x.as_deref() {
         verify_debug_outcome(prob, dx, opts, &out);
     }
-    Ok(out)
+    Ok((out, residuals))
 }
 
-fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
+fn solve_impl(prob: &Problem, opts: &Options, residuals: &mut Option<Residuals>) -> Result<Outcome, Error> {
     if prob.has_extensions() {
         return crate::qp::qcp::solve_extended(prob, opts, &solve_problem);
     }
@@ -158,7 +62,7 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
         for col in &mut lp.cols {
             col.integer = false;
         }
-        return solve_impl(&lp, opts);
+        return solve_impl(&lp, opts, residuals);
     }
     let threads = crate::time::worker_threads(opts.threads, 16);
     let is_lp = !prob.has_integers() || opts.relax_integrality;
@@ -262,11 +166,10 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
                 };
                 match solve_problem(&pre.model, &sub) {
                     Ok(Outcome::Optimal(sol)) => {
-                        let sol = restore(sol);
-                        if lp_needs_cleanup(prob, &sol, opts)
-                            && opts.internal.interrupt.is_none()
-                            && remaining().is_none_or(|t| !t.is_zero())
-                        {
+                        return Ok(finish_lp(prob, opts, restore(sol), residuals, |sol| {
+                            if opts.internal.interrupt.is_some() || remaining().is_some_and(|t| t.is_zero()) {
+                                return None;
+                            }
                             let clean_opts = Options {
                                 presolve: false,
                                 concurrent: false,
@@ -274,15 +177,13 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
                                 time_limit: remaining(),
                                 ..opts.clone()
                             };
-                            if let Ok(Outcome::Optimal(mut csol)) = solve_problem(prob, &clean_opts)
-                                && lp_viol_score(prob, &csol, opts) < lp_viol_score(prob, &sol, opts)
-                            {
-                                csol.stats.iterations += sol.stats.iterations;
-                                csol.stats.solve_time = start.elapsed();
-                                return Ok(Outcome::Optimal(csol));
-                            }
-                        }
-                        return Ok(Outcome::Optimal(sol));
+                            let (Outcome::Optimal(mut clean), checks) = solve_with_residuals(prob, &clean_opts).ok()? else {
+                                return None;
+                            };
+                            clean.stats.iterations += sol.stats.iterations;
+                            clean.stats.solve_time = start.elapsed();
+                            Some((clean, checks))
+                        }));
                     }
                     Ok(Outcome::Stopped { limit, best }) => {
                         return Ok(Outcome::Stopped { limit, best: best.map(restore) });
@@ -471,22 +372,8 @@ fn solve_impl(prob: &Problem, opts: &Options) -> Result<Outcome, Error> {
             }
         }
     };
-    let stats =
-        |res: &LpResult| Stats { iterations: res.iterations, nodes: 0, solve_time: start.elapsed(), best_bound: f64::NAN };
     Ok(match res.status {
-        LpStatus::Optimal => {
-            let mut st = stats(&res);
-            let mut sol = lp_solution(prob, &data, &res, st.clone());
-            if lp_needs_cleanup(prob, &sol, opts)
-                && params.interrupt.is_none()
-                && let Some(clean_sol) = try_unscaled_lp_cleanup(prob, &res.stat, &params, start, &sol, opts)
-            {
-                sol = clean_sol;
-            }
-            st = sol.stats.clone();
-            st.best_bound = sol.objective;
-            Outcome::Optimal(Solution { stats: st, ..sol })
-        }
+        LpStatus::Optimal => lp_optimum(prob, opts, &data, &res, &params, start, residuals),
         LpStatus::Infeasible => Outcome::Infeasible,
         LpStatus::Unbounded => Outcome::Unbounded,
         LpStatus::IterationLimit => Outcome::Stopped { limit: Limit::Iterations, best: None },
@@ -673,11 +560,12 @@ pub(crate) fn lp_params(opts: &Options, start: Instant) -> LpParams {
 }
 
 /// Build a public solution (with duals and basis) from an optimal LP result.
-pub(crate) fn lp_solution(model: &Problem, data: &LpData, res: &LpResult, stats: Stats) -> Solution {
+fn lp_solution(model: &Problem, data: &LpData, res: &LpResult, mut stats: Stats) -> Solution {
     let m = data.m;
     let (activities, x) = data.unscale_primal(&res.x);
     let (duals, reduced_costs) = data.unscale_dual(&res.d);
     let objective = model.eval_objective(&x);
+    stats.best_bound = objective;
     let pool = vec![(objective, x.clone())];
     Solution {
         objective,
@@ -692,20 +580,57 @@ pub(crate) fn lp_solution(model: &Problem, data: &LpData, res: &LpResult, stats:
     }
 }
 
-/// Dimensionless residual score on the original unscaled LP (used to decide
-/// whether postsolve or unscaling magnified violations enough to warrant cleanup).
-fn lp_viol_score(prob: &Problem, sol: &Solution, opts: &Options) -> f64 {
-    let v = crate::Violations::of(prob, sol, true);
-    let p = (v.bound_rel / opts.primal_tol.max(1e-12)).max(v.constr_rel / opts.primal_tol.max(1e-12));
-    let d_scale = opts.dual_tol.max(1e-12) * (1.0 + sol.objective.abs());
-    let d = v.dual.unwrap_or(0.0) / d_scale;
-    p.max(d * 0.05)
+// Adding a constant to the objective cannot change stationarity.
+pub(crate) fn dual_limit(prob: &Problem, sol: &Solution, opts: &Options) -> f64 {
+    100.0 * opts.dual_tol.max(1e-12) * (1.0 + (sol.objective - prob.obj_offset).abs())
 }
 
-fn lp_needs_cleanup(prob: &Problem, sol: &Solution, opts: &Options) -> bool {
-    let v = crate::Violations::of(prob, sol, true);
-    let dual_lim = 100.0 * opts.dual_tol.max(1e-12) * (1.0 + sol.objective.abs());
-    v.bound_rel > 10.0 * opts.primal_tol || v.constr_rel > 10.0 * opts.primal_tol || v.dual.unwrap_or(0.0) > dual_lim
+fn finish_lp(
+    prob: &Problem,
+    opts: &Options,
+    sol: Solution,
+    residuals: &mut Option<Residuals>,
+    cleanup: impl FnOnce(&Solution) -> Option<(Solution, Option<Residuals>)>,
+) -> Outcome {
+    let measure = |s: &Solution| Residuals::measure(prob, s, true);
+    let checks = measure(&sol);
+    let v = checks.violations;
+    let score = |s: &Solution, v: crate::Violations| {
+        let p = v.bound_rel.max(v.constr_rel) / opts.primal_tol.max(1e-12);
+        let d = v.dual.unwrap_or(0.) / (dual_limit(prob, s, opts) / 100.);
+        p.max(d * 0.05)
+    };
+    let needs_cleanup = v.bound_rel > 10.0 * opts.primal_tol
+        || v.constr_rel > 10.0 * opts.primal_tol
+        || v.dual.unwrap_or(0.0) > dual_limit(prob, &sol, opts);
+    if needs_cleanup && let Some((candidate, measured)) = cleanup(&sol) {
+        let next = measured.unwrap_or_else(|| measure(&candidate));
+        if score(&candidate, next.violations) < score(&sol, v) {
+            *residuals = Some(next);
+            return Outcome::Optimal(candidate);
+        }
+    }
+    *residuals = Some(checks);
+    Outcome::Optimal(sol)
+}
+
+pub(crate) fn lp_optimum(
+    prob: &Problem,
+    opts: &Options,
+    data: &LpData,
+    res: &LpResult,
+    params: &LpParams,
+    start: Instant,
+    residuals: &mut Option<Residuals>,
+) -> Outcome {
+    let stats = Stats { iterations: res.iterations, nodes: 0, solve_time: start.elapsed(), best_bound: f64::NAN };
+    let sol = lp_solution(prob, data, res, stats);
+    finish_lp(prob, opts, sol, residuals, |prev| {
+        if params.interrupt.is_some() {
+            return None;
+        }
+        try_unscaled_lp_cleanup(prob, &res.stat, params, start, prev).map(|s| (s, None))
+    })
 }
 
 /// Escalation cleanup on unscaled `LpData` warm-started from `basis` with
@@ -716,7 +641,6 @@ fn try_unscaled_lp_cleanup(
     params: &LpParams,
     start: Instant,
     prev: &Solution,
-    opts: &Options,
 ) -> Option<Solution> {
     let rem_iters = params.iteration_limit.saturating_sub(prev.stats.iterations);
     if rem_iters == 0 || params.deadline.is_some_and(|dl| Instant::now() >= dl) {
@@ -738,8 +662,7 @@ fn try_unscaled_lp_cleanup(
     let mut res = eng.into_result(LpStatus::Optimal);
     res.iterations += prev.stats.iterations;
     let st = Stats { iterations: res.iterations, nodes: 0, solve_time: start.elapsed(), best_bound: f64::NAN };
-    let cand = lp_solution(prob, &unscaled, &res, st);
-    (lp_viol_score(prob, &cand, opts) < lp_viol_score(prob, prev, opts)).then_some(cand)
+    Some(lp_solution(prob, &unscaled, &res, st))
 }
 
 /// Re-polish continuous columns of a postsolved MIP solution on the original
@@ -993,45 +916,26 @@ mod tests {
     use super::*;
     use crate::{LinExpr, Sense};
 
-    /// The last check lets a point that holds through, fails an optimal one that
-    /// does not, and drops a best point at a limit that does not.
     #[test]
-    fn answers_that_do_not_hold_are_refused() {
-        let mut m = Model::new(Sense::Minimize);
-        let x = m.add_var(0.0..=10.0, 1.0);
-        let y = m.add_var(0.0..=10.0, 1.0);
-        let mut e = LinExpr::new();
-        e.add_term(x, 1.0);
-        e.add_term(y, 1.0);
-        m.add_constr(e, 4.0..);
-        let opts = Options::default();
-        let point = |v: [f64; 2], objective: f64| Solution {
-            objective,
-            x: v.to_vec(),
-            activities: vec![v[0] + v[1]],
-            duals: None,
-            reduced_costs: None,
-            basis: None,
-            stats: Stats::default(),
-            certified: None,
-            pool: Vec::new(),
-        };
-        let good = point([1.0, 3.0], 4.0);
-        assert!(matches!(checked(&m.prob, &opts, Outcome::Optimal(good)), Ok(Outcome::Optimal(_))));
-        // the row x + y >= 4 is violated by 1
-        let short = point([1.0, 2.0], 3.0);
-        assert!(matches!(checked(&m.prob, &opts, Outcome::Optimal(short.clone())), Err(Error::Numerical(_))));
-        let stopped = checked(&m.prob, &opts, Outcome::Stopped { limit: Limit::Time, best: Some(short) });
-        assert!(matches!(stopped, Ok(Outcome::Stopped { best: None, .. })));
-        // a bound is violated
-        let outside = point([-1.0, 5.0], 4.0);
-        assert!(checked(&m.prob, &opts, Outcome::Optimal(outside)).is_err());
-        // the point holds but the objective reported is not its own
-        let wrong_obj = point([1.0, 3.0], 3.5);
-        assert!(checked(&m.prob, &opts, Outcome::Optimal(wrong_obj)).is_err());
-        // within the tolerance it still holds
-        let close = point([1.0, 3.0 - 1e-9], 4.0 - 1e-9);
-        assert!(checked(&m.prob, &opts, Outcome::Optimal(close)).is_ok());
+    fn cleanup_keeps_the_measurements_of_the_selected_point() {
+        let mut model = Model::new(Sense::Minimize);
+        let x = model.add_var(0.0..=4., 0.);
+        model.add_constr(x, 1.);
+        let opts = Options::default().presolve(false);
+        let good = solve_problem(&model.prob, &opts).unwrap().into_optimal().unwrap();
+        for (candidate, expected) in [(1., 1.), (3., 2.)] {
+            let mut first = good.clone();
+            first.x[0] = 2.;
+            let mut next = good.clone();
+            next.x[0] = candidate;
+            let mut checks = None;
+            let out = finish_lp(&model.prob, &opts, first, &mut checks, |_| Some((next, None)));
+            let sol = out.into_optimal().unwrap();
+            let checks = checks.unwrap();
+            assert_eq!(sol[x], expected);
+            assert_eq!(checks.sums[0].value(), expected);
+            assert_eq!(checks.violations.constr, expected - 1.);
+        }
     }
 
     #[test]
