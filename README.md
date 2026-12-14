@@ -69,12 +69,7 @@ feasible model.lp --output model.sol    # write the solution
 [RunFROG](https://runfrog.de/) uses feasible for FROG reproducibility reports
 in systems biology. See the [project source](https://github.com/matthiaskoenig/fbc_curation).
 
-If you use feasible in a publication, cite the version you ran. For example,
-
-> Garay, Christopher (2026). *feasible* (Version 0.5.4) [Computer software].
-> https://github.com/cgaray/feasible/releases/tag/v0.5.4
-
-See [CITATION.cff](CITATION.cff) for machine-readable citation metadata.
+For citation information, see [CITATION.cff](CITATION.cff).
 
 ## License
 

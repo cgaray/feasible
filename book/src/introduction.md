@@ -35,6 +35,4 @@ where \\(Q \succeq 0\\) is an optional positive semidefinite quadratic objective
 in systems biology. The [project source](https://github.com/matthiaskoenig/fbc_curation)
 shows how it integrates the solver.
 
-When publishing results, cite the version of feasible you ran. See the
-[example citation](https://github.com/cgaray/feasible#research-use) and
-[citation metadata](https://github.com/cgaray/feasible/blob/main/CITATION.cff).
+For citation information, see [CITATION.cff](https://github.com/cgaray/feasible/blob/main/CITATION.cff).
