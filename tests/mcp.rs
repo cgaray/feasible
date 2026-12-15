@@ -77,6 +77,21 @@ fn mcp_stdio_roundtrip() {
     let bad_ver = send(&mut stdin, &mut stdout, r#"{"jsonrpc":"1.0","id":9,"method":"ping"}"#);
     assert!(bad_ver.contains("-32600"), "missing Invalid Request -32600: {bad_ver}");
 
+    #[cfg(not(feature = "exact"))]
+    for (name, args) in [
+        ("solve_lp_text", serde_json::json!({"model": "Minimize\n obj: x\nSubject To\n c: x >= 1\nEnd\n", "exact": true})),
+        ("verify_certificate", serde_json::json!({"vipr": "unused"})),
+    ] {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {"name": name, "arguments": args}
+        });
+        let response = send(&mut stdin, &mut stdout, &request.to_string());
+        let reply: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{response}");
+        assert!(response.contains("--features exact"), "{response}");
+    }
+
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success(), "feasible mcp exited with {status}");

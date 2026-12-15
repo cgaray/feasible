@@ -94,11 +94,13 @@ jobs:
         run: |
           command -v everystate >/dev/null || cargo install everystate --locked
           mkdir -p report-inputs/tla
-          for spec in ParallelBnB ConcurrentLP LazyOaBnB ExactRefine ExactRefineTrace; do
+          for spec in ParallelBnB ConcurrentLP LazyOaBnB LazyOaBnBTrace ExactRefine ExactRefineTrace; do
             everystate -workers auto "specs/${spec}.tla" | tee "report-inputs/tla/${spec}.log"
           done
 
       - name: Run release test suite (exact + TLA+ trace conformance)
+        env:
+          FEASIBLE_REQUIRE_EVERYSTATE: "1"
         run: |
           mkdir -p report-inputs
           cargo test --release --features exact | tee report-inputs/tests.log

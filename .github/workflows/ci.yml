@@ -60,13 +60,13 @@ jobs:
       - uses: crate-ci/typos@v1
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, rust-analyzer, rust-src
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: "rust-linux-lint"
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo check --all-targets --no-default-features
+      - run: cargo install --locked deslop-please --version '=0.1.4'
+      - run: sh scripts/check-rust.sh
       - name: docs (broken links and other rustdoc warnings)
         run: cargo doc --no-deps --all-features
         env:
@@ -95,9 +95,18 @@ jobs:
           everystate -workers auto specs/ParallelBnB.tla
           everystate -workers auto specs/ConcurrentLP.tla
           everystate -workers auto specs/LazyOaBnB.tla
+          everystate -workers auto specs/LazyOaBnBTrace.tla
           everystate -workers auto specs/ExactRefine.tla
           everystate -workers auto specs/ExactRefineTrace.tla
       - run: cargo nextest run --release
+        env:
+          FEASIBLE_REQUIRE_EVERYSTATE: "1"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: lazy-oa-traces
+          path: target/verification/lazy-oa/*.json
+          if-no-files-found: error
       - run: cargo test --release --no-default-features --test accumulation
       - run: cargo test --doc --release
       - uses: actions/setup-python@v7
@@ -196,7 +205,18 @@ jobs:
             bench/data/netlib-infeas
           key: netlib-${{ hashFiles('bench/fetch.py', 'bench/sha256sums.txt') }}
       - run: python3 -I bench/test_run.py
+      - run: python3 -I tools/verify.py presolve --suite smoke
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: presolve-evidence
+          path: target/verification/presolve/
       - run: python3 -I bench/fetch.py --lp --lp-infeasible
-      - run: cargo build --release --bin feasible
-      - run: python3 -I bench/run.py --solvers ours --set lp --time-limit 120 --jobs 2 --require-solved --no-logs
-      - run: python3 -I bench/run.py --solvers ours --set lp-infeasible --time-limit 120 --jobs 2 --require-solved --no-logs
+      - run: cmp bench/fixtures/afiro.mps bench/data/netlib/afiro.mps
+      - run: python3 -I bench/run.py --solvers ours --set lp --time-limit 120 --jobs 2 --require-solved --no-logs --out bench/results/netlib.csv
+      - run: python3 -I bench/run.py --solvers ours --set lp-infeasible --time-limit 120 --jobs 2 --require-solved --no-logs --out bench/results/netlib-infeasible.csv
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: netlib-correctness
+          path: bench/results/*.csv

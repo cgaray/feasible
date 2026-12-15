@@ -83,6 +83,20 @@ fn exact_refuses_the_options_it_cannot_honour() {
     assert!(!std::path::Path::new("unused.vipr").exists());
 }
 
+#[cfg(not(feature = "exact"))]
+#[test]
+fn cli_without_exact_refuses_exact_operations_without_falling_back() {
+    let lp = b"Minimize\n obj: x\nSubject To\n c: x >= 1\nEnd\n";
+    for args in [&["-", "--exact"][..], &["-", "--certificate", "unused.vipr"], &["verify", "unused.vipr"]] {
+        let out = run_cli(args, Some(lp));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{args:?}: {stdout}");
+        assert!(stderr.contains("--features exact") || stdout.contains("--features exact"), "{args:?}: {stdout}{stderr}");
+        assert!(!stdout.contains("optimal"));
+    }
+}
+
 #[cfg(feature = "exact")]
 #[test]
 fn exact_reads_the_numbers_as_written() {

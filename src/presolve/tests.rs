@@ -217,3 +217,58 @@ fn presolve_keeps_the_optimum_of_models_with_a_long_row() {
         assert!((obj - best.objective()).abs() <= 1e-6 * (1.0 + obj.abs()), "case {case}: {obj} vs {}", best.objective());
     }
 }
+
+#[test]
+fn redundant_rows_before_singleton_and_forcing_rows() {
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0..=5.0, 1.0);
+    let y = m.add_var(0.0..=5.0, 1.0);
+    let z = m.add_var(0.0..=5.0, 1.0);
+    m.add_constr(x + y, ..=11.0);
+    m.add_constr(x + z, ..=12.0);
+    m.add_constr(x, ..=3.0);
+    m.add_constr(y + z, ..=11.0);
+    m.add_constr(y + z, ..=0.0);
+
+    // Postsolve needs the column as it stood at each reduction. A stale
+    // entry can be invisible in the primal answer when its row has zero dual.
+    let pre = super::presolve(&m.prob, None).unwrap();
+    let mut dropped = vec![false; m.prob.num_constrs()];
+    for op in &pre.ops {
+        let check = |col: &super::Snapshot| {
+            for &(r, _) in &col.entries {
+                assert!(!dropped[r], "snapshot contains dropped row {r}: {op:?}");
+            }
+        };
+        match op {
+            super::Op::DropRow { i } => dropped[*i] = true,
+            super::Op::SingletonRow { col, .. } => check(col),
+            super::Op::ForcingRow { cols, .. } => {
+                for (_, _, _, _, col) in cols {
+                    check(col);
+                }
+            }
+            _ => {}
+        }
+    }
+    let sol = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    assert_eq!([sol[x], sol[y], sol[z]], [3.0, 0.0, 0.0]);
+}
+
+#[test]
+fn redundant_singletons_leave_the_dual_on_the_tightening_row() {
+    let mut m = Model::new(Sense::Maximize);
+    let x = m.add_var(0.0..=10.0, 2.0);
+    let loose = m.add_constr(x, ..=12.0);
+    let tight = m.add_constr(x, ..=3.0);
+    let duplicate = m.add_constr(-x, -3.0..);
+    let pre = super::presolve(&m.prob, None).unwrap();
+    assert_eq!(pre.ops.iter().filter(|op| matches!(op, super::Op::SingletonRow { .. })).count(), 1);
+    let sol = m.solve(&Options::default()).unwrap().into_optimal().unwrap();
+    assert_eq!(sol[x], 3.0);
+    assert_eq!(sol.dual(tight), Some(2.0));
+    for row in [loose, duplicate] {
+        assert_eq!(sol.dual(row), Some(0.0));
+        assert_eq!(sol.basis().unwrap().constr_status(row), super::St::Basic);
+    }
+}

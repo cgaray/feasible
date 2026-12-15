@@ -37,7 +37,7 @@ def generate(index):
     family = FAMILIES[index % len(FAMILIES)]
     n = rng.randint(4, 6) if family == "binary" else rng.randint(2, 4)
     bounds = [(0, 1) if family == "binary" else (rng.randint(-2, 0), rng.randint(1, 4)) for _ in range(n)]
-    witness = tuple(rng.randint(l, u) for l, u in bounds)
+    witness = tuple(rng.randint(lower, upper) for lower, upper in bounds)
     maximize = rng.choice([True, False])
 
     def vector():
@@ -73,7 +73,7 @@ def generate(index):
         else:
             lines.append(f" r{i}: {expr(coeffs, places)} {op} {decimal(rhs, places)}")
         rows.append((coeffs, op, rhs, 10**places))
-    lines += ["Bounds", *(f" {l} <= {x} <= {u}" for x, (l, u) in zip(NAMES, bounds)),
+    lines += ["Bounds", *(f" {lower} <= {x} <= {upper}" for x, (lower, upper) in zip(NAMES, bounds)),
               "Generals", " " + " ".join(NAMES[:n]), "End"]
 
     def violation(point):
@@ -84,7 +84,7 @@ def generate(index):
             worst = max(worst, error/(scale+abs(rhs)))
         return worst
 
-    points = itertools.product(*(range(l, u+1) for l, u in bounds))
+    points = itertools.product(*(range(lower, upper+1) for lower, upper in bounds))
     values = [dot(costs, p) for p in points if violation(p) == 0]
     optimum = (max if maximize else min)(values, default=None)
     return "\n".join(lines)+"\n", bounds, costs, optimum, violation
@@ -147,8 +147,8 @@ def run(index, args):
                     p = tuple(map(round, raw))
                     score = dot(p, costs)
                     error = violation(p)
-                    if any(abs(x-y) > (1e-6 if mode == "float" else 0) or not l <= y <= u
-                           for x, y, (l, u) in zip(raw, p, bounds)):
+                    if any(abs(x-y) > (1e-6 if mode == "float" else 0) or not lower <= y <= upper
+                           for x, y, (lower, upper) in zip(raw, p, bounds)):
                         verdict = "invalid_variable"
                     elif abs(Fraction(str(value))-score) > (1e-6 if mode == "float" else 0):
                         verdict = "wrong_objective"

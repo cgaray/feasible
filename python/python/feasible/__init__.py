@@ -715,13 +715,20 @@ def solve_lp(
     if bounds is None:
         lb = [0.0] * n
         ub = [INF] * n
-    elif len(bounds) == 2 and not hasattr(bounds[0], "__len__"):
-        lo, hi = bounds  # type: ignore[misc]
+    elif len(bounds) == 2 and not isinstance(bounds[0], Iterable):
+        lo, hi = bounds
+        if isinstance(lo, Iterable) or isinstance(hi, Iterable):
+            raise ValueError("expected a single bound pair or one pair per variable")
         lb = [-INF if lo is None else float(lo)] * n
         ub = [INF if hi is None else float(hi)] * n
     else:
-        lb = [-INF if b[0] is None else float(b[0]) for b in bounds]  # type: ignore[index]
-        ub = [INF if b[1] is None else float(b[1]) for b in bounds]  # type: ignore[index]
+        lb, ub = [], []
+        for pair in bounds:
+            if not isinstance(pair, Iterable):
+                raise ValueError("expected a bound pair per variable")
+            lo, hi = pair
+            lb.append(-INF if lo is None else float(lo))
+            ub.append(INF if hi is None else float(hi))
 
     col_entries: list[list[tuple[int, float]]] = [[] for _ in range(n)]
     row_lb: list[float] = []

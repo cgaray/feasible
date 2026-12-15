@@ -11,7 +11,7 @@ Results go to bench/results/<timestamp>.csv (+ solver logs in
 bench/results/<timestamp>-logs/), and a markdown summary is printed to stdout.
 
 Solvers
-  ours           target/release/feasible FILE --time-limit S
+  ours           target/release/feasible FILE --time-limit S --quiet --format json --check
                  (skipped with a notice if the binary does not exist)
   glpk           glpsol --freemps FILE --tmlim S [--mipgap G] -w SOLFILE
   highs          highs --model_file FILE --time_limit S --threads N
@@ -28,7 +28,10 @@ Correctness: an "optimal" objective is compared with the known optimum
 absolute 1e-6 near zero).  Claiming infeasible/unbounded on an instance with a
 known optimum is also WRONG.  On an instance known to be infeasible (known_opt
 "infeasible"), only a definite infeasible answer counts as solved,
-and optimal or unbounded is WRONG.
+and optimal or unbounded is WRONG. Feasible solutions must also satisfy the
+original rows, bounds and (for MIPs) integrality within 1e-6 absolute.
+Dual residuals are recorded when available. Replaying older Feasible CSVs
+without primal diagnostics requires a fresh run to establish feasibility.
 
 Aggregates: shifted geometric mean (SGM) of wall time, shift 1 s for LP and
 10 s for MIP; unsolved or wrong runs count as time_limit.  "x vs REF" is the
@@ -48,6 +51,7 @@ import argparse
 import concurrent.futures as cf
 import csv
 import datetime as dt
+import json
 import math
 import os
 import platform
@@ -65,6 +69,9 @@ BENCH = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(BENCH)
 INSTANCES_CSV = os.path.join(BENCH, "instances.csv")
 RESULTS = os.path.join(BENCH, "results")
+
+RESIDUALS = ("row_viol", "bound_viol", "int_viol", "dual_viol")
+PRIMAL_TOL = 1e-6
 
 ALL_SOLVERS = ["ours", "glpk", "highs", "highs-simplex"]
 SETS = ["lp", "lp-large", "lp-infeasible", "qp", "qp-large", "mip", "mip-holdout"]
@@ -137,33 +144,36 @@ def run_ours(inst, path, args, log_path):
     cmd = [args.ours_bin, path, "--time-limit", str(args.time_limit)] + shlex.split(args.ours_args)
     if inst.get("seed"):
         cmd += ["--seed", str(0x9E3779B97F4A7C15 ^ int(inst["seed"]))]
+    cmd.extend(["--quiet", "--format", "json", "--check"])
     rc, out, wall = run_proc(cmd, args.time_limit + args.grace, log_path)
     r = dict(status="error", objective=None, solver_time=None, parse_time=None,
              exit_code=rc, wall=wall, note="", cmd=cmd)
     if rc is None:
         r["status"] = "killed"
         return r
-    for line in out.splitlines():
-        m = re.match(r"^\s*(status|objective|time|parse_time)\s*:\s*(\S+)", line)
-        if not m:
-            continue
-        k, v = m.groups()
-        if k == "status":
-            r["status"] = v.strip().lower()
-        elif k == "objective":
-            r["objective"] = fnum(v)
-        elif k == "time":
-            r["solver_time"] = fnum(v)
-        elif k == "parse_time":
-            r["parse_time"] = fnum(v)
     if rc != 0:
         r["note"] = f"exit code {rc}"
-        if r["status"] not in ("error",):
-            r["note"] += f" (reported {r['status']})"
-        r["status"] = "error"
-    elif r["status"] not in STATUSES:
-        r["note"] = f"unrecognised status {r['status']!r}"
-        r["status"] = "error"
+        return r
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        r["note"] = "invalid solver JSON"
+        return r
+    if not isinstance(data, dict) or data.get("status") not in STATUSES:
+        r["note"] = "missing or unrecognised solver status"
+        return r
+    objective = data.get("objective")
+    if objective is not None and type(objective) not in (int, float):
+        r["note"] = "invalid solver objective"
+        return r
+    r.update(status=data["status"], objective=objective,
+             solver_time=data.get("time"), parse_time=data.get("parse_time"))
+    diagnostics = data.get("check")
+    if isinstance(diagnostics, dict):
+        for key in RESIDUALS:
+            value = diagnostics.get(key)
+            if type(value) in (int, float):
+                r[key] = value
     return r
 
 
@@ -341,6 +351,16 @@ def score(inst, solver, result, rtol):
     # Only glpsol uses the opposite sign for the objective constant.
     rhs = fnum(inst.get("obj_rhs")) if solver == "glpk" else None
     check, error = check_result(result, known, rtol, rhs)
+    if solver == "ours" and (result["status"] == "optimal" or result["objective"] is not None):
+        required = ["row_viol", "bound_viol"]
+        if inst["type"] == "mip":
+            required.append("int_viol")
+        for key in required:
+            value = result.get(key)
+            if value is None or not 0 <= value <= PRIMAL_TOL:
+                check = "WRONG"
+                result["violation"] = f"{key}={value!r} (required 0..{PRIMAL_TOL:g})"
+                break
     result.update(known=known, check=check, rel_err=error)
     return dict(known_opt=inst.get("known_opt", ""), check=check,
                 rel_err="" if error is None else f"{error:.3e}")
@@ -363,7 +383,7 @@ def solver_version(args, s):
         if s == "ours":
             st = os.stat(args.ours_bin)
             return f"{os.path.relpath(args.ours_bin, ROOT)} (built {dt.datetime.fromtimestamp(st.st_mtime):%Y-%m-%d %H:%M})"
-    except Exception:  # noqa: BLE001
+    except (OSError, IndexError, ValueError, OverflowError):
         return "?"
     return "?"
 
@@ -496,7 +516,7 @@ def main():
 
     fields = ["timestamp", "instance", "type", "solver", "status", "objective", "known_opt",
               "check", "rel_err", "wall_time", "solver_time", "parse_time", "exit_code",
-              "time_limit", "note", "command"]
+              "time_limit", "note", "command", *RESIDUALS]
     results = {}
     lock = threading.Lock()
     fcsv = open(out_csv, "w", newline="")
@@ -507,7 +527,7 @@ def main():
     def task(i, s):
         try:
             r = run_one(i, s)
-        except Exception as e:  # noqa: BLE001
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
             r = dict(status="error", objective=None, solver_time=None, parse_time=None,
                      exit_code=None, wall=0.0, note=f"harness error: {e}", cmd=[])
         row = dict(timestamp=stamp, instance=i["name"], type=i["type"], solver=s,
@@ -519,6 +539,7 @@ def main():
                    exit_code="" if r["exit_code"] is None else r["exit_code"],
                    time_limit=args.time_limit, note=r["note"],
                    command=" ".join(shlex.quote(c) for c in r["cmd"]))
+        row.update({key: r.get(key) for key in RESIDUALS})
         row.update(score(i, s, r, args.rtol))
         with lock:
             results[(i["name"], s)] = r
@@ -590,6 +611,7 @@ def summarize(args, solvers):
         selected[name] = dict(i, name=name)
         r = dict(status=row["status"], objective=fnum(row["objective"]), wall=float(row["wall_time"]),
                  note=row["note"], exit_code=row["exit_code"])
+        r.update({key: fnum(row.get(key)) for key in RESIDUALS})
         row.update(score(i, solver, r, args.rtol))
         results[name, solver] = r
         if args.time_limit == 60.0 and row.get("time_limit"):
@@ -626,12 +648,21 @@ def solved_ok(r):
     return r is not None and r["check"] in ("ok", "ok-conv")
 
 
+def effective_times(instances, results, solver, limit):
+    times = []
+    for inst in instances:
+        result = results.get((inst["name"], solver))
+        times.append(min(result["wall"], limit) if solved_ok(result) else limit)
+    return times
+
+
 def print_summary(insts, solvers, results, args, out_csv, notices):
     tl = args.time_limit
     P = print
     P(f"# Benchmark results {dt.datetime.now():%Y-%m-%d %H:%M}\n")
     P(f"- results CSV: `{os.path.relpath(out_csv, ROOT)}`")
     P(f"- time limit {tl:g}s; wall time in seconds; objective tolerance {args.rtol:g}")
+    P(f"- Feasible absolute primal tolerance {PRIMAL_TOL:g} (rows, bounds, integrality)")
     if not args.summarize:
         P(f"- host: {platform.platform()} ({platform.machine()}), jobs={args.jobs}, "
           f"MIP gap={args.mip_gap if args.mip_gap is not None else 'solver default'}")
@@ -648,7 +679,7 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
     P("Cells: wall seconds; `?` = no known optimum (unverified, excluded from solved); "
       "`c` = matches the known optimum only under a different objective-constant "
       "convention (objective-row RHS); TL = time limit; "
-      "ERR = error; **WRONG** = objective/status contradicts the known optimum.\n")
+      "ERR = error; **WRONG** = status, objective or primal check failed.\n")
 
     for typ in SETS:
         tin = [i for i in insts if inst_set(i) == typ]
@@ -664,13 +695,6 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
               + " | ".join(cell(results.get((i['name'], s))) for s in ss) + " |")
         P("")
 
-        def eff_times(s):
-            out = []
-            for i in tin:
-                r = results.get((i["name"], s))
-                out.append(min(r["wall"], tl) if solved_ok(r) else tl)
-            return out
-
         refs = [x for x in ("highs", "glpk") if x in ss]
         P(f"### {typ.upper()} aggregate (SGM shift {shift:g}s; unsolved/wrong = {tl:g}s)\n")
         hdr = "| solver | solved | failed | wrong | SGM time (s) |" + \
@@ -682,10 +706,10 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
             n_ok = sum(1 for r in rs if solved_ok(r))
             n_wrong = sum(1 for r in rs if r is not None and r["check"] == "WRONG")
             n_fail = len(rs) - n_ok - n_wrong
-            ts = eff_times(s)
+            ts = effective_times(tin, results, s, tl)
             cols = []
             for ref in refs:
-                tr = eff_times(ref)
+                tr = effective_times(tin, results, ref, tl)
                 g = math.exp(sum(math.log((a + shift) / (b + shift)) for a, b in zip(ts, tr)) / len(ts))
                 cols.append(f"{g:.2f}")
             P(f"| {s} | {n_ok} | {n_fail} | {n_wrong} | {sgm(ts, shift):.3f} |" + "".join(f" {c} |" for c in cols))
@@ -695,8 +719,9 @@ def print_summary(insts, solvers, results, args, out_csv, notices):
         if wrong:
             P("### !!! WRONG RESULTS !!!\n")
             for n, s, r in wrong:
+                detail = f", {r['violation']}" if "violation" in r else ""
                 P(f"- **{n} / {s}**: status {r['status']}, objective {r['objective']!r}, "
-                  f"known {r['known']!r}" + (f", rel err {r['rel_err']:.2e}" if r['rel_err'] is not None else ""))
+                  f"known {r['known']!r}{detail}" + (f", rel err {r['rel_err']:.2e}" if r['rel_err'] is not None else ""))
             P("")
         errs = [(i["name"], s, results[(i["name"], s)]) for i in tin for s in ss
                 if results.get((i["name"], s)) and results[(i["name"], s)]["note"]]
