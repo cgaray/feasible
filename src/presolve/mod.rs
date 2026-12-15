@@ -52,6 +52,7 @@
 mod activity;
 pub(crate) mod mip;
 mod postsolve;
+mod row_batch;
 
 use crate::accum::{exact_product, exact_sub_product};
 use crate::problem::{Names, Problem, Sense};
@@ -228,6 +229,83 @@ struct Work {
 
 /// Presolve failed because the model was found infeasible or unbounded.
 pub(crate) struct Abandon;
+
+fn pass_rows(work: &mut Work) -> Result<bool, Abandon> {
+    let mut changed = false;
+    let count = work.rows.len();
+    let mut batch = row_batch::RowBatch::new(work);
+    for i in 0..count {
+        let Some(row) = batch.row(i) else { continue };
+        let (rl, ru) = row.bounds;
+        match row.entries {
+            [] | [(_, 0.0)] => {
+                if rl > FEAS_TOL || ru < -FEAS_TOL {
+                    return Err(Abandon);
+                }
+                batch.drop_row(i);
+                changed = true;
+            }
+            &[(j, a)] => {
+                let (mut l, mut u) = if a > 0.0 { (rl / a, ru / a) } else { (ru / a, rl / a) };
+                if l == f64::INFINITY || u == f64::NEG_INFINITY || l.is_nan() || u.is_nan() {
+                    return Err(Abandon);
+                }
+                (l, u) = batch.round_int(j, l, u);
+                let before = batch.bounds(j);
+                let after = (before.0.max(l), before.1.min(u));
+                if after.0 > after.1
+                    && (!after.0.is_finite()
+                        || !after.1.is_finite()
+                        || after.0 - after.1 > FEAS_TOL * (1.0 + after.0.abs().min(after.1.abs()))
+                        || batch.is_integer(j))
+                {
+                    return Err(Abandon);
+                }
+                let after = if after.0 > after.1 { (after.0, after.0) } else { after };
+                // A redundant bound needs neither a column snapshot nor
+                // a dual transfer when the original solution is restored.
+                if before == after {
+                    batch.drop_row(i);
+                    changed = true;
+                    continue;
+                }
+                let work = batch.work_mut();
+                work.cl[j] = after.0;
+                work.cu[j] = after.1;
+                let col = Snapshot { entries: work.cols[j].clone(), cost: work.c[j] };
+                work.ops.push(Op::SingletonRow { i, j, a, rl, ru, before, after, col });
+                work.remove_row(i);
+                changed = true;
+            }
+            _ => {
+                let (lo, hi, mag) = batch.activity_bounds(i);
+                let cancel_err = 64.0 * f64::EPSILON * mag;
+                if lo > ru + FEAS_TOL * (1.0 + ru.abs()) + cancel_err || hi < rl - FEAS_TOL * (1.0 + rl.abs()) - cancel_err {
+                    return Err(Abandon);
+                }
+                if lo >= rl - FEAS_TOL * (1.0 + rl.abs()) + cancel_err && hi <= ru + FEAS_TOL * (1.0 + ru.abs()) - cancel_err {
+                    batch.drop_row(i);
+                    changed = true;
+                } else if lo.is_finite()
+                    && ru.is_finite()
+                    && cancel_err <= 1e-10 * (1.0 + ru.abs())
+                    && (lo - ru).abs() <= FEAS_TOL * (1.0 + ru.abs())
+                {
+                    batch.work_mut().forcing_row(i, true)?;
+                    changed = true;
+                } else if hi.is_finite()
+                    && rl.is_finite()
+                    && cancel_err <= 1e-10 * (1.0 + rl.abs())
+                    && (hi - rl).abs() <= FEAS_TOL * (1.0 + rl.abs())
+                {
+                    batch.work_mut().forcing_row(i, false)?;
+                    changed = true;
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
 
 impl Work {
     fn remove_row(&mut self, i: usize) {
@@ -1510,89 +1588,6 @@ impl Work {
         if self.integer[j] { ((l - INT_TOL).ceil(), (u + INT_TOL).floor()) } else { (l, u) }
     }
 
-    fn pass_rows(&mut self) -> Result<bool, Abandon> {
-        let mut changed = false;
-        for i in 0..self.rows.len() {
-            if !self.row_alive[i] {
-                continue;
-            }
-            match self.rows[i].len() {
-                0 => {
-                    if self.rl[i] > FEAS_TOL || self.ru[i] < -FEAS_TOL {
-                        return Err(Abandon);
-                    }
-                    self.ops.push(Op::DropRow { i });
-                    self.row_alive[i] = false;
-                    changed = true;
-                }
-                1 => {
-                    let (j, a) = self.rows[i][0];
-                    if a == 0.0 {
-                        if self.rl[i] > FEAS_TOL || self.ru[i] < -FEAS_TOL {
-                            return Err(Abandon);
-                        }
-                        self.ops.push(Op::DropRow { i });
-                        self.remove_row(i);
-                        changed = true;
-                        continue;
-                    }
-                    let (rl, ru) = (self.rl[i], self.ru[i]);
-                    let (mut l, mut u) = if a > 0.0 { (rl / a, ru / a) } else { (ru / a, rl / a) };
-                    if l == f64::INFINITY || u == f64::NEG_INFINITY || l.is_nan() || u.is_nan() {
-                        return Err(Abandon);
-                    }
-                    (l, u) = self.round_int(j, l, u);
-                    let before = (self.cl[j], self.cu[j]);
-                    let after = (before.0.max(l), before.1.min(u));
-                    if after.0 > after.1
-                        && (!after.0.is_finite()
-                            || !after.1.is_finite()
-                            || after.0 - after.1 > FEAS_TOL * (1.0 + after.0.abs().min(after.1.abs()))
-                            || self.integer[j])
-                    {
-                        return Err(Abandon);
-                    }
-                    let after = if after.0 > after.1 { (after.0, after.0) } else { after };
-                    self.cl[j] = after.0;
-                    self.cu[j] = after.1;
-                    let col = Snapshot { entries: self.cols[j].clone(), cost: self.c[j] };
-                    self.ops.push(Op::SingletonRow { i, j, a, rl, ru, before, after, col });
-                    self.remove_row(i);
-                    changed = true;
-                }
-                _ => {
-                    let (lo, hi, mag) = self.activity_bounds(i);
-                    let (rl, ru) = (self.rl[i], self.ru[i]);
-                    let cancel_err = 64.0 * f64::EPSILON * mag;
-                    if lo > ru + FEAS_TOL * (1.0 + ru.abs()) + cancel_err || hi < rl - FEAS_TOL * (1.0 + rl.abs()) - cancel_err {
-                        return Err(Abandon);
-                    }
-                    if lo >= rl - FEAS_TOL * (1.0 + rl.abs()) + cancel_err && hi <= ru + FEAS_TOL * (1.0 + ru.abs()) - cancel_err
-                    {
-                        self.ops.push(Op::DropRow { i });
-                        self.remove_row(i);
-                        changed = true;
-                    } else if lo.is_finite()
-                        && ru.is_finite()
-                        && cancel_err <= 1e-10 * (1.0 + ru.abs())
-                        && (lo - ru).abs() <= FEAS_TOL * (1.0 + ru.abs())
-                    {
-                        self.forcing_row(i, true)?;
-                        changed = true;
-                    } else if hi.is_finite()
-                        && rl.is_finite()
-                        && cancel_err <= 1e-10 * (1.0 + rl.abs())
-                        && (hi - rl).abs() <= FEAS_TOL * (1.0 + rl.abs())
-                    {
-                        self.forcing_row(i, false)?;
-                        changed = true;
-                    }
-                }
-            }
-        }
-        Ok(changed)
-    }
-
     fn pass_cols(&mut self) -> Result<bool, Abandon> {
         let mut changed = false;
         self.refresh_implied_bounds();
@@ -1798,45 +1793,45 @@ impl Work {
         }
         Ok(changed)
     }
+}
 
-    fn pass(&mut self) -> Result<bool, Abandon> {
-        let t0 = crate::time::Instant::now();
-        let mut changed = self.pass_rows()?;
-        changed |= self.with_stale_rows(Self::pass_cols)?;
-        changed |= self.pass_doubletons()?;
-        self.times[0] += t0.elapsed().as_secs_f64();
-        let mut t = crate::time::Instant::now();
-        let mut lap = |w: &mut Work, k: usize| {
-            w.times[k] += t.elapsed().as_secs_f64();
-            t = crate::time::Instant::now();
-        };
-        // aggregation of implied free columns through equality rows; after an
-        // (almost) unproductive call only now and then, or when all other
-        // rules stall (below)
-        let agg_now = !self.agg_idle || self.passes.is_multiple_of(8);
-        if agg_now {
-            changed |= self.run_aggregate();
-        }
-        lap(self, 3);
-        // columns dominated through implied dual bounds
-        changed |= self.with_stale_rows(Self::dual_bound_domination)?;
-        lap(self, 4);
-        // The hashing and two-column dominance rules cost a sweep over the
-        // matrix: run them when the cheap rules stall, and now and then.
-        if !changed || self.passes.is_multiple_of(8) {
-            changed |= self.with_stale_rows(Self::duplicate_columns)?;
-            changed |= self.dominated_columns()?;
-            lap(self, 1);
-            changed |= self.parallel_rows()?;
-            lap(self, 2);
-        }
-        if !changed && !agg_now {
-            changed |= self.run_aggregate();
-            lap(self, 3);
-        }
-        self.passes += 1;
-        Ok(changed)
+fn pass(work: &mut Work) -> Result<bool, Abandon> {
+    let t0 = crate::time::Instant::now();
+    let mut changed = pass_rows(work)?;
+    changed |= work.with_stale_rows(Work::pass_cols)?;
+    changed |= work.pass_doubletons()?;
+    work.times[0] += t0.elapsed().as_secs_f64();
+    let mut t = crate::time::Instant::now();
+    let mut lap = |w: &mut Work, k: usize| {
+        w.times[k] += t.elapsed().as_secs_f64();
+        t = crate::time::Instant::now();
+    };
+    // aggregation of implied free columns through equality rows; after an
+    // (almost) unproductive call only now and then, or when all other
+    // rules stall (below)
+    let agg_now = !work.agg_idle || work.passes.is_multiple_of(8);
+    if agg_now {
+        changed |= work.run_aggregate();
     }
+    lap(work, 3);
+    // columns dominated through implied dual bounds
+    changed |= work.with_stale_rows(Work::dual_bound_domination)?;
+    lap(work, 4);
+    // The hashing and two-column dominance rules cost a sweep over the
+    // matrix: run them when the cheap rules stall, and now and then.
+    if !changed || work.passes.is_multiple_of(8) {
+        changed |= work.with_stale_rows(Work::duplicate_columns)?;
+        changed |= work.dominated_columns()?;
+        lap(work, 1);
+        changed |= work.parallel_rows()?;
+        lap(work, 2);
+    }
+    if !changed && !agg_now {
+        changed |= work.run_aggregate();
+        lap(work, 3);
+    }
+    work.passes += 1;
+    Ok(changed)
 }
 
 /// Presolve `model`. Returns `None` if nothing was reduced or presolve gave up.
@@ -1903,7 +1898,7 @@ pub(crate) fn presolve(model: &Problem, deadline: Option<crate::time::Instant>) 
         if deadline.is_some_and(|d| crate::time::Instant::now() >= d) {
             break;
         }
-        match w.pass() {
+        match pass(&mut w) {
             Ok(true) => {}
             Ok(false) => {
                 // once the cheap reductions are exhausted, look for linearly

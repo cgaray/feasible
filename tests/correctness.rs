@@ -629,6 +629,9 @@ fn presolvable_lp(rng: &mut Rng) -> Model {
             hi += if a > 0.0 { a * u } else { a * l };
             e.add_term(v, a);
         }
+        // Drop a redundant row sharing every column with the forcing row.
+        // Reconstruction must still satisfy KKT and restore a valid basis.
+        model.add_constr(e.clone(), (lo - 1.0, hi + 1.0));
         if rng.chance(0.5) {
             model.add_constr(e, (f64::NEG_INFINITY, lo));
         } else {
