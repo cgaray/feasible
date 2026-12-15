@@ -1476,3 +1476,6 @@ fn try_outer_approximation(
         }
     }
 }
+
+#[cfg(test)]
+mod trace;

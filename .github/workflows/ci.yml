@@ -95,9 +95,18 @@ jobs:
           everystate -workers auto specs/ParallelBnB.tla
           everystate -workers auto specs/ConcurrentLP.tla
           everystate -workers auto specs/LazyOaBnB.tla
+          everystate -workers auto specs/LazyOaBnBTrace.tla
           everystate -workers auto specs/ExactRefine.tla
           everystate -workers auto specs/ExactRefineTrace.tla
       - run: cargo nextest run --release
+        env:
+          FEASIBLE_REQUIRE_EVERYSTATE: "1"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: lazy-oa-traces
+          path: target/verification/lazy-oa/*.json
+          if-no-files-found: error
       - run: cargo test --release --no-default-features --test accumulation
       - run: cargo test --doc --release
       - uses: actions/setup-python@v7
