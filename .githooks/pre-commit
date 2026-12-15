@@ -1,7 +1,6 @@
 #!/bin/sh
 # Fast checks on every commit (enable once per clone with
-# `git config core.hooksPath .githooks`). CI runs the same commands, so a
-# passing hook means those CI checks pass too. Skip once with --no-verify.
+# `git config core.hooksPath .githooks`). Skip once with --no-verify.
 set -eu
 
 if ! cargo fmt --all --check >/dev/null 2>&1; then
@@ -13,6 +12,6 @@ if command -v typos >/dev/null 2>&1; then
     typos || { echo "pre-commit: spelling errors (fix them, or run: typos --write-changes)" >&2; exit 1; }
 fi
 
-if git diff --cached --name-only | grep -q '^bench/.*\.py$' && command -v ruff >/dev/null 2>&1; then
-    ruff check bench || { echo "pre-commit: ruff found problems in bench/" >&2; exit 1; }
+if ! git diff --cached --quiet -- '*.py' '*.pyi' ruff.toml scripts/ruff.txt scripts/lint-python.sh; then
+    sh scripts/lint-python.sh
 fi

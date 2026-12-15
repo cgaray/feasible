@@ -30,7 +30,7 @@ def run_cmd(cmd: list[str]) -> str:
     try:
         out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True)
         return out.strip()
-    except Exception:
+    except (OSError, subprocess.CalledProcessError, UnicodeError):
         return ""
 
 

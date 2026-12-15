@@ -18,11 +18,11 @@ def cases():
             ("Maximize", "<=", ">=", "L", math.floor),
             ("Minimize", ">=", "<=", "G", math.ceil),
         ]:
-            def lp(row, bounds="-5 <= x <= 5"):
+            def lp(row, bounds="-5 <= x <= 5", *, sense=sense):
                 return (f"{sense}\n obj: x\nSubject To\n c: {row}\nBounds\n"
                         f" {bounds}\nGenerals\n x\nEnd\n")
 
-            def mps(rhs, bounds=(-5, 5), ranges=""):
+            def mps(rhs, bounds=(-5, 5), ranges="", *, sense=sense, kind=kind):
                 return (f"NAME TEST\nOBJSENSE\n {sense[:3].upper()}\nROWS\n N OBJ\n {kind} C\n"
                         f"COLUMNS\n X OBJ 1 C 1\nRHS\n B C {rhs}\n{ranges}BOUNDS\n"
                         f" LI BND X {bounds[0]}\n UI BND X {bounds[1]}\nENDATA\n")

@@ -60,13 +60,13 @@ jobs:
       - uses: crate-ci/typos@v1
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, rust-analyzer, rust-src
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: "rust-linux-lint"
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo check --all-targets --no-default-features
+      - run: cargo install --locked deslop-please --version '=0.1.4'
+      - run: sh scripts/check-rust.sh
       - name: docs (broken links and other rustdoc warnings)
         run: cargo doc --no-deps --all-features
         env:

@@ -242,11 +242,11 @@ def solve_matrix(
 
 def _cvxpy_solver_class() -> Any:
     """The CVXPY solver interface, defined on first use so that `cvxpy` stays optional."""
-    import cvxpy.settings as s  # type: ignore[import-not-found]
-    import numpy as np  # type: ignore[import-not-found]
-    from cvxpy.constraints import SOC  # type: ignore[import-not-found]
-    from cvxpy.reductions.solution import Solution, failure_solution  # type: ignore[import-not-found]
-    from cvxpy.reductions.solvers.conic_solvers.conic_solver import ConicSolver  # type: ignore[import-not-found]
+    import cvxpy.settings as s
+    import numpy as np
+    from cvxpy.constraints import SOC
+    from cvxpy.reductions.solution import Solution, failure_solution
+    from cvxpy.reductions.solvers.conic_solvers.conic_solver import ConicSolver
 
     class FEASIBLE(ConicSolver):
         """`feasible` as a CVXPY solver: LP, convex QP, SOCP, and their mixed-integer forms."""

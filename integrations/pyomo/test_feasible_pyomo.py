@@ -2,11 +2,13 @@ import pyomo.environ as p
 import pytest
 from pyomo.opt import TerminationCondition as TC
 
-import feasible_pyomo  # noqa: F401
+from feasible_pyomo import FeasibleSolver
 
 
 def solver():
-    return p.SolverFactory("feasible")
+    adapter = p.SolverFactory("feasible")
+    assert isinstance(adapter, FeasibleSolver)
+    return adapter
 
 
 def test_indexed_mip_and_deferred_loading():

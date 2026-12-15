@@ -53,6 +53,7 @@ import argparse
 import csv
 import gzip
 import hashlib
+import http.client
 import os
 import re
 import sys
@@ -266,7 +267,7 @@ def download(url, dest, force=False, tries=3):
                     f.write(chunk)
             os.replace(tmp, dest)
             return True
-        except Exception as e:  # noqa: BLE001 - report and retry
+        except (OSError, http.client.HTTPException) as e:
             log(f"  download failed ({attempt}/{tries}) {url}: {e}")
             if os.path.exists(tmp):
                 os.remove(tmp)
