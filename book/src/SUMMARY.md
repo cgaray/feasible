@@ -20,3 +20,4 @@
 
 - [How it works](methods.md)
 - [Benchmarks and testing](testing.md)
+- [Scope and limitations](limitations.md)

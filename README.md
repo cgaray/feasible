@@ -61,6 +61,8 @@ feasible model.lp --output model.sol    # write the solution
 
 - [The book](https://cgaray.github.io/feasible/book/): a guide to modeling, solving, the command line and Python, plus
   [how it works](https://cgaray.github.io/feasible/book/methods.html) and [benchmarks and testing](https://cgaray.github.io/feasible/book/testing.html).
+- [Scope and limitations](https://cgaray.github.io/feasible/book/limitations.html): what is supported and tested,
+  known weak spots, and who maintains it.
 - [API reference](https://docs.rs/feasible) on docs.rs.
 - [Contributing](CONTRIBUTING.md): building, testing and the git hooks.
 
