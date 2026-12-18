@@ -83,14 +83,26 @@ The exit status is 0 whenever the solver finished, whatever the status, 1 on a r
 
 ## MCP server
 
-`feasible mcp` runs a built-in JSON-RPC 2.0 MCP server over stdio exposing `solve_lp_text`, `solve_file`, `model_info`, `sensitivity_analysis`, `explain_infeasible` (IIS), `convert_model`, and `verify_certificate`:
+`feasible mcp` runs a built-in JSON-RPC 2.0 MCP server over stdio. Every tool takes a model as text in `model` or as a file in `path`:
+
+| Tool | Toolset | What it does |
+|---|---|---|
+| `solve_model` | solve | Solve an LP, QP, conic or MIP model |
+| `analyze_sensitivity` | solve | Objective and right-hand-side ranges of an LP |
+| `inspect_model` | diagnose | Size and structure without solving |
+| `explain_infeasibility` | diagnose | A minimal conflicting set of constraints and bounds (IIS) |
+| `convert_model` | convert | Return the model as LP, MPS or fixed MPS text |
+| `write_model` | convert | Write the model to a file (the only tool that writes) |
+| `verify_certificate` | verify | Check a VIPR 1.0 certificate (needs the `exact` feature) |
+
+`--read-only` hides `write_model`, and `--toolsets solve,diagnose` shows only the groups named. Arguments that a tool does not declare are refused before anything is read, and long results are cut to 500 entries per map with a `truncated` note.
 
 ```json
 {
   "mcpServers": {
     "feasible": {
       "command": "feasible",
-      "args": ["mcp"]
+      "args": ["mcp", "--read-only"]
     }
   }
 }

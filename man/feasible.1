@@ -87,14 +87,19 @@ to read from standard input).
 .B mcp
 Run a built\-in Model Context Protocol (MCP) JSON\-RPC 2.0 server over stdio
 exposing
-.BR solve_lp_text ,
-.BR solve_file ,
-.BR model_info ,
-.BR sensitivity_analysis ,
-.BR explain_infeasible ,
+.BR solve_model ,
+.BR analyze_sensitivity ,
+.BR inspect_model ,
+.BR explain_infeasibility ,
 .BR convert_model ,
+.BR write_model ,
 and
 .BR verify_certificate .
+.B \-\-read\-only
+and
+.B \-\-toolsets
+narrow the tools shown; see
+.BR feasible\-mcp (1).
 .TP
 .BI completions\  SHELL
 Print a shell completion script to stdout for
