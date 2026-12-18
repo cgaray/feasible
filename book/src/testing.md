@@ -1,6 +1,14 @@
 # Benchmarks and testing
 
-## Benchmarks
+Two separate questions are answered here. *Validation* asks whether feasible
+gets the right answer on real models that people solve: the benchmarks compare
+every result with a published optimum or verdict. *Verification* asks whether
+the code does what its design says: the correctness tests check optimality
+conditions, enumerate small models by brute force and check proofs
+independently. Passing one does not show the other. What neither covers is
+listed in [Scope and limitations](limitations.md).
+
+## Validation: benchmarks
 
 `bench/` contains a reproducible harness (`python3 -I bench/fetch.py`, then
 `python3 -I bench/run.py --set lp|lp-large|lp-infeasible|qp|qp-large|mip`) for
@@ -55,7 +63,7 @@ python3 -I bench/run.py --set lp-large --solvers ours --time-limit 30 --filter '
 FEASIBLE_IPM_DEBUG=1 target/release/feasible bench/data/miplib-relax/irish-electricity-relax.mps --verbose --time-limit 30
 ```
 
-## Correctness testing
+## Verification: correctness testing
 
 `cargo test --release --features exact` runs, among others: shrinking
 property-based tests (`tests/properties.rs`), KKT optimality certificates on
