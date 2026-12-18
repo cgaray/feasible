@@ -29,7 +29,9 @@ USAGE:
     feasible convert IN OUT             convert between MPS and LP files (OUT ends
                                         in .lp or .mps)
     feasible verify CERT.vipr           verify a VIPR 1.0 certificate in exact arithmetic
-    feasible mcp                        run an MCP (Model Context Protocol) server over stdio
+    feasible mcp                        run an MCP (Model Context Protocol) server over stdio;
+                                        --read-only hides write_model, --toolsets LIST
+                                        shows only solve, diagnose, convert or verify
     feasible completions SHELL          print shell completions (bash, zsh, fish)
 
 FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed
@@ -126,10 +128,9 @@ fn run() -> Result<ExitCode, CliError> {
                 print!("{HELP}");
                 return Ok(ExitCode::SUCCESS);
             }
-            if args.len() > 1 {
-                return Err(CliError::Args("usage: feasible mcp".into()));
-            }
-            mcp::serve_stdio().map_err(|e| CliError::Runtime(e.to_string()))?;
+            let scope = mcp::Scope::parse(&args[1..])
+                .map_err(|e| CliError::Args(format!("{e}\nusage: feasible mcp [--read-only] [--toolsets LIST]")))?;
+            mcp::serve_stdio(scope).map_err(|e| CliError::Runtime(e.to_string()))?;
             return Ok(ExitCode::SUCCESS);
         }
         Some("completions") => return completions(&args[1..]),

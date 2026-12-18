@@ -5,9 +5,12 @@ USAGE:
     feasible info FILE                  print the model's size and structure
     feasible iis FILE                   explain an infeasible model: a minimal set
                                         of constraints and bounds that conflict
-    feasible convert IN OUT             convert between MPS and LP files
+    feasible convert IN OUT             convert between MPS and LP files (OUT ends
+                                        in .lp or .mps)
     feasible verify CERT.vipr           verify a VIPR 1.0 certificate in exact arithmetic
-    feasible mcp                        run an MCP (Model Context Protocol) server over stdio
+    feasible mcp                        run an MCP (Model Context Protocol) server over stdio;
+                                        --read-only hides write_model, --toolsets LIST
+                                        shows only solve, diagnose, convert or verify
     feasible completions SHELL          print shell completions (bash, zsh, fish)
 
 FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed
@@ -15,7 +18,8 @@ FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed
 auto-detected; gzip supported).
 
 SOLVE OPTIONS:
-    -t, --time-limit SECS   stop after SECS seconds and report the best solution
+    -t, --time-limit SECS   stop after SECS seconds (0: at the first check) and
+                            report the best solution
     -j, --threads N         threads to use (default: all cores; 1 = fully serial)
         --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)
         --node-limit N      stop the MIP search after N nodes
