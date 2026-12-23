@@ -173,3 +173,54 @@ test "numbers are read exactly or refused" {
         assert accepted(changed(ROUNDED, "half G 3/2", "half G $same")) == ok
     }
 }
+
+test "joining a split keeps the other assumptions of each side" {
+    // x = 1, y = 0 is a solution. The proof rests on `x <= 0`, used on one side of a split of y.
+    let head = "VER 1.0\nVAR 2\nx y\nINT 2\n0 1\nOBJ min\n0\nCON 6 6\nlx G 0 1 0 1\nux L 1 1 0 1\nly G 0 1 1 1\nuy L 1 1 1 1\n"
+    let tail = "RTP infeas\nSOL 0\nDER 6\na L 0 1 0 1 { asm } 11\nc L 0 1 1 1 { asm } 11\n"
+    let down = "l G 1 0 { lin 2 4 1 6 -1 } 11\nd G 1 1 1 1 { asm } 11\ne G 1 0 { lin 2 9 1 5 -1 } 11\nu G 1 0 { uns 8 7 10 9 } -1\n"
+    let up = "l G 1 0 { lin 2 5 1 7 -1 } 11\nd G 1 1 1 1 { asm } 11\ne G 1 0 { lin 2 4 1 6 -1 } 11\nu G 1 0 { uns 8 7 10 9 } -1\n"
+    let no_y = "${head}rx G 1 1 0 1\nry L 0 1 1 1\n$tail$down"
+    let with_y = "${head}rx G 1 1 0 1\nry G 1 1 1 1\n$tail$up"
+    assert !accepted(no_y) && !accepted(with_y)
+    // With `x <= 0` in the model both are proofs.
+    assert accepted(changed(changed(no_y, "ux L 1 1 0 1", "ux L 0 1 0 1"), "lin 2 4 1 6 -1", "lin 2 4 1 1 -1"))
+    assert accepted(changed(changed(with_y, "ux L 1 1 0 1", "ux L 0 1 0 1"), "lin 2 4 1 6 -1", "lin 2 4 1 1 -1"))
+}
+
+/// The complaint about a certificate with the given derived constraints, numbered from 5, over
+/// integers `x`, `y` in 0..2 with `x + y = 1`.
+priv fn complaint(lines: [str]) -> str {
+    let text = "VER 1.0\nVAR 2\nx y\nINT 2\n0 1\nOBJ min\n0\nCON 5 4\nlx G 0 1 0 1\nux L 2 1 0 1\nly G 0 1 1 1\nuy L 2 1 1 1\nr E 1 2 0 1 1 1\nRTP infeas\nSOL 0\nDER ${lines.len()}\n"
+    let last = 4 + lines.len()
+    for k in 0..lines.len() { text.push("d$k ${lines[k]} ${if k + 1 == lines.len() { "-1" } else { "$last" }}\n") }
+    let _ = feasible.verify_vipr(text) catch { e => return e.message() }
+    "none"
+}
+
+test "each condition of each rule is checked by itself" {
+    // The certificates break one condition only, so the complaint names it.
+    assert complaint(["G 0 1 0 1 { lin 2 0 1 1 1 }"]).contains("mix <= and >=")
+    assert complaint(["G 0 1 0 1 { lin 2 0 1 0 1 }"]).contains("refers to 0 twice")
+    assert complaint(["G 1 1 0 1 { lin 1 0 1 }"]).contains("does not follow from its combination")
+    assert complaint(["G 0 1 1 1 { lin 1 0 1 }"]).contains("does not follow from its combination")
+    assert complaint(["L 0 1 0 1 { lin 1 0 1 }"]).contains("does not follow from its combination")
+    assert complaint(["E 1 2 0 1 1 1 { rnd 1 4 1 }"]).contains("rounds an equality")
+    assert complaint(["G 0 1 0 1/2 { rnd 1 0 1/2 }"]).contains("need not be an integer")
+    let low = "L 0 1 0 1 { asm }"
+    let high = "G 1 1 0 1 { asm }"
+    let one = "G 1 1 1 1 { lin 2 4 1 5 -1 }"
+    let two = "G 0 1 1 1 { lin 1 2 1 }"
+    assert complaint(["$low", "$high", "$one", "$two", "G 1 1 1 1 { uns 7 5 8 6 }"]).contains("both of its branches")
+    assert complaint(["$low", "$high", "$one", "$two", "G 1 1 1 1 { uns 8 5 7 6 }"]).contains("both of its branches")
+    // `x >= 0` follows from the model on either side, so only the split can be at fault.
+    let join = "G 0 1 0 1 { uns 0 5 0 6 }"
+    for pair in [("L 0 1 0 1", "L 1 1 0 1"), ("G 1 1 0 1", "G 0 1 0 1"), ("E 0 1 0 1", "G 1 1 0 1"), ("L 0 1 0 1", "E 1 1 0 1")
+        ("L 0 1 0 1", "G 1 1 1 1"), ("L 0 1 0 1", "G 2 1 0 1"), ("L 1/2 1 0 1", "G 3/2 1 0 1"), ("L 0 1 0 1/2", "G 1 1 0 1/2")] {
+        assert complaint(["${pair.0} { asm }", "${pair.1} { asm }", "$join"]).contains("do not cover every integer point")
+    }
+    // The sound ones only lack a contradiction.
+    assert complaint(["$low", "$high", "$join"]).contains("does not prove the claim")
+    assert complaint(["$high", "$low", "$join"]).contains("does not prove the claim")
+    assert complaint(["$low"]).contains("still depends on assumptions")
+}

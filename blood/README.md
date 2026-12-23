@@ -34,14 +34,17 @@ lines as the Rust command line. `build/feasible --help` lists the options.
 - **Quadratic and conic** (`qp*.blood`): convex QP, quadratic and second-order cone constraints,
   indicators, ordered sets, and all of these with integers. MIQPs use branch and bound only, without
   the crate's outer approximation, so portfolio models with a cardinality limit are much slower.
+- **Exact MIPs** (`ex_mip.blood`): the exact optimum, or a proof by exhaustion that there is none.
+- **Certificates** (`vipr_*.blood`): VIPR 1.0 proofs of LP and MIP results, and a checker that shares
+  nothing with the solver but the integer type.
 - **Files** (`io*.blood`): readers and writers for MPS and LP.
 - **Checks** (`certify.blood`, `api.blood`): `optimal` needs a feasible point in the unscaled model
   (and, for an LP, a matching dual bound), `infeasible` a Farkas proof, `unbounded` a ray. An answer
   that fails its check is an error, not an answer. For conic models `infeasible` and `unbounded` rest
   on certificates that hold to a tolerance, as in Rust.
 
-Not ported yet: symmetry, conflict learning and most MIP heuristics; exact
-MIPs and VIPR certificates; IIS, threads, the MCP server, and the Python and WebAssembly bindings.
+Not ported yet: symmetry, conflict learning and most MIP heuristics;
+IIS, threads, the MCP server, and the Python and WebAssembly bindings.
 What isn't supported is refused, never answered as something else.
 
 On the Netlib LPs it agrees with the Rust solver. Of the 20 MIPLIB instances in the `mip` set it
