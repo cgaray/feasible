@@ -1,0 +1,373 @@
+/// What the search learns from closed nodes: clauses and dual proofs from infeasible and cut-off
+/// LPs, and bounds from reduced costs. As `src/mip/learn.rs`.
+namespace feasible
+
+/// A learned constraint with the objective its points are below, kept for tests.
+enum Learned { Clause { lits: Vec<Lit>, below: f64 }, Row { idx: Vec<u64>, val: Vec<f64>, lo: f64, hi: f64, below: f64 } }
+
+/// Whether `v`, next to the largest coefficient `top`, is what rounding leaves of a zero.
+priv fn is_roundoff(v: f64, top: f64) -> bool { v.abs() <= 1e-12 * std.f64.max(top, 1.0) }
+
+priv fn largest(v: [f64]) -> f64 {
+    let top = 0.0
+    for a in v { top = std.f64.max(top, a.abs()) }
+    top
+}
+
+/// The most literals of a clause worth keeping.
+priv fn Tree.max_clause(w: Tree) -> u64 { std.num.max(w.num_whole / 10, 25) }
+
+/// The most columns of a dual proof worth keeping.
+priv fn Tree.max_proof(w: Tree) -> u64 { std.num.max(w.p.n / 5, 20) }
+
+/// Stores a clause. One with a single literal tightens the tree's bounds instead.
+fn Tree.add_clause(mut w: Tree, move c: Clause) {
+    if w.opts.tune.record { w.learned.push(.Clause { lits: c.lits.clone(), below: w.target() }) }
+    if c.lits.len() == 1 {
+        let l = c.lits[0]
+        w.g.tighten(l.col, !l.ge, l.v)
+        return
+    }
+    let cols: Vec<u64> = Vec.from_fn(c.lits.len()) { k => c.lits[k].col }
+    w.pc.record_conflict(cols)
+    w.g.new_clauses.push(move c)
+}
+
+/// Learns from propagation that failed on `trail`, which is that of the node or of a probe.
+fn Tree.learn_conflict(mut w: Tree) {
+    if !w.opts.tune.learn { return }
+    if std.mem.take(mut w.g.conflict) is .Some(init) {
+        if w.g.resolve(w.trail, init, w.max_clause()) is .Some(c) { w.add_clause(c.clone()) }
+    }
+}
+
+/// Resolves a row `beta x <= rhs` that the bounds on the trail violate.
+priv fn Tree.analyze_proof(mut w: Tree, beta: [f64], rhs: f64) {
+    // Only bounds on the trail can be explained. Any other column counts with its bound in the whole
+    // tree, which is what the clause assumes.
+    let before = w.trail.ent.len()
+    let act = 0.0
+    let loose: Vec<(f64, u64)> = []
+    let init: Vec<u64> = []
+    let top = largest(beta)
+    for j in 0..w.p.n {
+        let v = beta[j]
+        if v == 0.0 { continue }
+        let g = v * (if v < 0.0 { w.g.ub[j] } else { w.g.lb[j] })
+        let e = if w.whole[j] { w.trail.at(j, v < 0.0, before) } else { NONE }
+        if e == NONE {
+            if !g.is_finite() {
+                if is_roundoff(v, top) { continue }
+                return
+            }
+            act += g
+            continue
+        }
+        let l = v * w.trail.ent[e].v
+        if !l.is_finite() { return }
+        act += l
+        if g.is_finite() { loose.push((l - g, e)) } else { init.push(e) }
+    }
+    let slack = act - rhs
+    let tol = 1e-6 * (1.0 + rhs.abs())
+    if !(slack > tol) { return }
+    loose.sort_by { a, b => if a.0 < b.0 { .Less } else { if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } } }
+    let used = 0.0
+    for (l, e) in loose {
+        if used + l < slack - tol { used += l } else { init.push(e) }
+    }
+    if w.g.resolve(w.trail, init, w.max_clause()) is .Some(c) { w.add_clause(c.clone()) }
+}
+
+/// Whether a row of the node's LP holds only below some node.
+priv fn Tree.local_row(w: Tree, i: u64) -> bool { i >= w.l.base.m && w.store.cuts[w.l.active[i - w.l.base.m]].local }
+
+/// The row `lo <= beta x <= hi` that the multipliers `rho` of an infeasible LP combine from its rows.
+/// None if one of the rows is local or both sides are infinite.
+priv fn Tree.farkas_row(w: Tree, rho: [f64]) -> Option<(Vec<f64>, f64, f64)> {
+    let d = w.l.lp
+    let lo = Iv.point(0.0)
+    let hi = Iv.point(0.0)
+    let used: Vec<f64> = Vec.filled(d.m, 0.0)
+    for i in 0..d.m {
+        let r = rho[i]
+        if r == 0.0 || !r.is_finite() { continue }
+        if w.local_row(i) { return .None }
+        used[i] = r
+        let t = Iv.point(r).mul_range(d.row_lb[i], d.row_ub[i])
+        lo = if t.lo.is_finite() { lo.add(Iv.point(t.lo)) } else { Iv.point(NEG_INF) }
+        hi = if t.hi.is_finite() { hi.add(Iv.point(t.hi)) } else { Iv.point(INF) }
+    }
+    let a = lo.lo
+    let b = hi.hi
+    if !a.is_finite() && !b.is_finite() { return .None }
+    let beta: Vec<f64> = Vec.filled(d.n, 0.0)
+    for j in 0..d.n {
+        let t = Iv.point(0.0)
+        for e in d.col_start[j]..d.col_start[j + 1] {
+            let r = used[d.row_idx[e]]
+            if r != 0.0 { t = t.add(Iv.point(r).mul_point(d.vals[e])) }
+        }
+        if t.lo == 0.0 && t.hi == 0.0 { continue }
+        if !t.lo.is_finite() || !t.hi.is_finite() { return .None }
+        let l = w.g.lb[j]
+        let u = w.g.ub[j]
+        // One number stands for the interval, and the sides give way by what that can change. With
+        // one bound missing, the end that keeps the side in use finite.
+        let v = t.midpoint()
+        if t.lo < t.hi && !(l.is_finite() && u.is_finite()) {
+            if !a.is_finite() { v = if l.is_finite() { t.lo } else { t.hi } } else {
+                if !b.is_finite() { v = if l.is_finite() { t.hi } else { t.lo } }
+            }
+        }
+        beta[j] = v
+        if t.lo < t.hi {
+            let off = Iv { lo: if v == t.hi { 0.0 } else { next_down(v - t.hi) }, hi: if v == t.lo { 0.0 } else { next_up(v - t.lo) } }
+            let err = off.mul_range(l, u)
+            if a.is_finite() { a = if err.lo.is_finite() { Iv.point(a).add(Iv.point(err.lo)).lo } else { NEG_INF } }
+            if b.is_finite() { b = if err.hi.is_finite() { Iv.point(b).add(Iv.point(err.hi)).hi } else { INF } }
+        }
+    }
+    if !a.is_finite() && !b.is_finite() { return .None }
+    .Some((beta, a, b))
+}
+
+/// Stores the dual proof of an infeasible LP (Witzig, Berthold and Heinz 2017), with all its columns.
+priv fn Tree.add_proof(mut w: Tree, beta: [f64], a: f64, b: f64) {
+    let lo = a
+    let hi = b
+    let top = largest(beta)
+    let idx: Vec<u64> = []
+    let val: Vec<f64> = []
+    for j in 0..w.p.n {
+        let v = beta[j]
+        if v == 0.0 { continue }
+        if v.abs() <= 1e-9 * top {
+            // Dropped, with the sides moved by what it can add, unless that leaves neither side.
+            let t = Iv.point(v).mul_range(w.g.lb[j], w.g.ub[j])
+            let nlo = if lo.is_finite() && t.hi.is_finite() { Iv.point(lo).sub(Iv.point(t.hi)).lo } else { NEG_INF }
+            let nhi = if hi.is_finite() && t.lo.is_finite() { Iv.point(hi).sub(Iv.point(t.lo)).hi } else { INF }
+            if nlo.is_finite() || nhi.is_finite() {
+                lo = nlo
+                hi = nhi
+                continue
+            }
+        }
+        idx.push(j)
+        val.push(v)
+    }
+    if (!lo.is_finite() && !hi.is_finite()) || idx.is_empty() || idx.len() > w.max_proof() { return }
+    w.keep_proof(Proof { idx, val, lo, hi })
+}
+
+priv fn Tree.keep_proof(mut w: Tree, move c: Proof) {
+    if w.opts.tune.record { w.learned.push(.Row { idx: c.idx.clone(), val: c.val.clone(), lo: c.lo, hi: c.hi, below: w.target() }) }
+    w.pc.record_conflict(c.idx)
+    w.g.new_proofs.push(move c)
+}
+
+/// Learns from an LP that is infeasible in the box `lb..ub`, which the trail led to.
+fn Tree.learn_infeasible(mut w: Tree, lb: Vec<f64>, ub: Vec<f64>) {
+    if !w.opts.tune.learn { return }
+    let rho = w.l.s.ray.clone()
+    let .Some((beta, lo, hi)) = w.farkas_row(rho) else { return }
+    w.add_proof(beta, lo, hi)
+    let least = 0.0
+    let most = 0.0
+    for j in 0..w.p.n {
+        let v = beta[j]
+        if v == 0.0 { continue }
+        least += if v > 0.0 { v * lb[j] } else { v * ub[j] }
+        most += if v > 0.0 { v * ub[j] } else { v * lb[j] }
+    }
+    if hi.is_finite() && least > hi { w.analyze_proof(beta, hi) } else {
+        if lo.is_finite() && most < lo { w.analyze_proof(Vec.from_fn(w.p.n) { j => -beta[j] }, -lo) }
+    }
+}
+
+/// Learns from an LP whose bound in the box `lb..ub` reached the target.
+fn Tree.learn_cutoff(mut w: Tree, lb: Vec<f64>, ub: Vec<f64>) {
+    if !w.opts.tune.learn { return }
+    let .Some((beta, rhs)) = w.cutoff_row(true) else { return }
+    w.store_cutoff(beta, rhs, lb, ub)
+    w.analyze_proof(beta, rhs)
+}
+
+/// The row `beta x <= rhs` that every point below the target satisfies: the objective less the rows
+/// of the LP times their duals. None if a row's term is unbounded, or with `global` if one with a
+/// dual is local.
+priv fn Tree.cutoff_row(mut w: Tree, global: bool) -> Option<(Vec<f64>, f64)> {
+    let below = w.target()
+    if !below.is_finite() { return .None }
+    let y = w.l.s.duals()
+    let d = w.l.lp
+    let ymax = largest(y)
+    for i in 0..d.m {
+        if y[i] == 0.0 || !y[i].is_finite() || is_roundoff(y[i], ymax) {
+            y[i] = 0.0
+            continue
+        }
+        if global && w.local_row(i) { return .None }
+        if (y[i] > 0.0 && !d.row_lb[i].is_finite()) || (y[i] < 0.0 && !d.row_ub[i].is_finite()) {
+            // The wrong sign, within the tolerance on reduced costs.
+            if y[i].abs() > 1e-5 * std.f64.max(ymax, 1.0) { return .None }
+            y[i] = 0.0
+        }
+    }
+    let beta: Vec<f64> = Vec.filled(d.n, 0.0)
+    for j in 0..d.n {
+        let v = w.sign * d.obj[j]
+        for e in d.col_start[j]..d.col_start[j + 1] { v -= y[d.row_idx[e]] * d.vals[e] }
+        beta[j] = v
+    }
+    // A small coefficient of a column without a bound on that side, where the column is in one row
+    // only: the row's dual moves to make it zero.
+    let top = largest(beta)
+    let moved: Set<u64> = Set.new()
+    for j in 0..d.n {
+        let v = w.sign * d.obj[j]
+        if d.col_start[j + 1] - d.col_start[j] != 1 || beta[j] == 0.0 || beta[j].abs() > 1e-5 * std.f64.max(top, 1.0) { continue }
+        if !((beta[j] < 0.0 && !w.g.ub[j].is_finite()) || (beta[j] > 0.0 && !w.g.lb[j].is_finite())) { continue }
+        let i = d.row_idx[d.col_start[j]]
+        let a = d.vals[d.col_start[j]]
+        if moved.contains(i) || a.abs() <= 1e-12 || (global && w.local_row(i)) { continue }
+        let to = v / a
+        if (to > 0.0 && !d.row_lb[i].is_finite()) || (to < 0.0 && !d.row_ub[i].is_finite()) { continue }
+        y[i] = to
+        moved.insert(i)
+    }
+    let rhs = Iv.point(below)
+    for i in 0..d.m {
+        if y[i] == 0.0 { continue }
+        let t = Iv.point(y[i]).mul_range(d.row_lb[i], d.row_ub[i]).lo
+        if !t.is_finite() { return .None }
+        rhs = rhs.sub(Iv.point(t))
+    }
+    let exact: Vec<Iv> = Vec.with_capacity(d.n)
+    top = 0.0
+    for j in 0..d.n {
+        let t = Iv.point(w.sign * d.obj[j])
+        for e in d.col_start[j]..d.col_start[j + 1] {
+            let r = y[d.row_idx[e]]
+            if r != 0.0 { t = t.sub(Iv.point(r).mul_point(d.vals[e])) }
+        }
+        exact.push(t)
+        top = std.f64.max(top, std.f64.max(t.lo.abs(), t.hi.abs()))
+    }
+    for j in 0..d.n {
+        let t = exact[j]
+        beta[j] = 0.0
+        if t.lo == 0.0 && t.hi == 0.0 { continue }
+        let l = w.g.lb[j]
+        let u = w.g.ub[j]
+        if std.f64.max(t.lo.abs(), t.hi.abs()) <= 1e-12 * std.f64.max(top, 1.0) {
+            let least = t.mul_range(l, u).lo
+            if least.is_finite() {
+                rhs = rhs.sub(Iv.point(least))
+                continue
+            }
+        }
+        // One number stands for the interval, and the side gives way by what that can change.
+        if t.lo == t.hi {
+            beta[j] = t.lo
+            continue
+        }
+        if !l.is_finite() && !u.is_finite() { return .None }
+        let v = if l.is_finite() && u.is_finite() { t.midpoint() } else { if l.is_finite() { t.lo } else { t.hi } }
+        beta[j] = v
+        let off = Iv { lo: if v == t.lo { 0.0 } else { next_down(t.lo - v) }, hi: if v == t.hi { 0.0 } else { next_up(t.hi - v) } }
+        let least = off.mul_range(l, u).lo
+        if !least.is_finite() { return .None }
+        rhs = rhs.sub(Iv.point(least))
+    }
+    if rhs.hi.is_finite() { .Some((beta, rhs.hi)) } else { .None }
+}
+
+/// Stores `beta x <= rhs`, which the box `lb..ub` violates, without the columns whose bounds there are
+/// the tree's: their least term moves to the side, which loses nothing at this node.
+priv fn Tree.store_cutoff(mut w: Tree, beta: [f64], rhs: f64, lb: Vec<f64>, ub: Vec<f64>) {
+    let top = largest(beta)
+    if top == 0.0 { return }
+    let side = Iv.point(rhs)
+    let idx: Vec<u64> = []
+    let val: Vec<f64> = []
+    let least = 0.0
+    for j in 0..w.p.n {
+        let v = beta[j]
+        if v == 0.0 { continue }
+        let g = Iv.point(v).mul_range(w.g.lb[j], w.g.ub[j]).lo
+        if g.is_finite() && ((lb[j] <= w.g.lb[j] && ub[j] >= w.g.ub[j]) || v.abs() <= 1e-9 * top) {
+            side = side.sub(Iv.point(g))
+            continue
+        }
+        least += if v > 0.0 { v * lb[j] } else { v * ub[j] }
+        idx.push(j)
+        val.push(v)
+    }
+    let hi = side.hi
+    if !hi.is_finite() || !(least - hi > 1e-6 * (1.0 + hi.abs())) || idx.is_empty() || idx.len() > w.max_proof() { return }
+    w.keep_proof(Proof { idx, val, lo: NEG_INF, hi })
+}
+
+/// Tightens a node's bounds with the row of its LP that every better point satisfies. False if that
+/// leaves nothing.
+fn Tree.fix_by_costs(mut w: Tree, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
+    if !w.opts.tune.costs { return true }
+    let .Some((beta, rhs)) = w.cutoff_row(false) else { return true }
+    let idx: Vec<u64> = []
+    let val: Vec<f64> = []
+    for j in 0..w.p.n {
+        if beta[j] == 0.0 { continue }
+        idx.push(j)
+        val.push(beta[j])
+    }
+    w.scratch.clear()
+    let end = propagate_row(w.g.integer, idx, val, NEG_INF, rhs, mut lb, mut ub, mut w.scratch, .Decision, 0)
+    if end is .Fine { true } else { false }
+}
+
+/// What the root LP leaves for later: its proven bound, its point, and for each column the end of its
+/// reduced cost that is nearer to zero, with the bound it stood at.
+struct RootLp { z: f64, x: Vec<f64>, cost: Vec<f64>, stat: Vec<u8> }
+
+fn Tree.keep_root(mut w: Tree, z: f64) {
+    let y = w.l.s.duals()
+    let lb: Vec<f64> = Vec.from_fn(w.p.n) { j => w.l.s.lb0[w.l.s.m + j] * w.l.s.cscale[j] }
+    let ub: Vec<f64> = Vec.from_fn(w.p.n) { j => w.l.s.ub0[w.l.s.m + j] * w.l.s.cscale[j] }
+    let (safe, rcs) = safe_dual_bound_lp(w.l.lp, y, lb, ub, true)
+    let stat = w.l.s.stat.slice(w.l.s.m, w.l.s.nt)
+    let x = w.l.s.solution()
+    let cost: Vec<f64> = Vec.filled(w.p.n, 0.0)
+    if safe.is_finite() && rcs.len() == w.p.n {
+        for j in 0..w.p.n {
+            if stat[j] == LOWER { cost[j] = std.f64.max(rcs[j].lo, 0.0) }
+            if stat[j] == UPPER { cost[j] = std.f64.min(rcs[j].hi, 0.0) }
+        }
+    }
+    w.root = .Some(RootLp { z: std.f64.min(z, safe), x, cost, stat })
+}
+
+/// Tightens the tree's bounds of the integer columns: a step away from its bound at the root costs a
+/// column its reduced cost, which has to fit between the root's bound and the target.
+fn Tree.fix_by_root_costs(mut w: Tree) {
+    if !w.opts.tune.costs { return }
+    let .Some(r) = w.root else { return }
+    let goal = w.target()
+    let gap = goal - r.z
+    if !gap.is_finite() || gap < 0.0 { return }
+    gap = next_up(next_up(gap) + 1e-9 * (1.0 + goal.abs()))
+    for j in 0..w.p.n {
+        let c = r.cost[j]
+        if !w.whole[j] || c.abs() <= 1e-6 { continue }
+        // Measured from the bound the column had in the root LP, which is where the point has it:
+        // propagation can have moved that from the model's.
+        if c > 0.0 && r.stat[j] == LOWER {
+            let from = std.f64.ceil(r.x[j] - 1e-6)
+            w.g.tighten(j, true, std.f64.floor(next_up(from + next_up(gap / c)) + 1e-9))
+        }
+        if c < 0.0 && r.stat[j] == UPPER {
+            let from = std.f64.floor(r.x[j] + 1e-6)
+            w.g.tighten(j, false, std.f64.ceil(next_down(from - next_up(gap / -c)) - 1e-9))
+        }
+    }
+}

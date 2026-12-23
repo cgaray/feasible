@@ -1,43 +1,115 @@
+/// Branch and bound, as `src/mip/search.rs` and the driver in `src/mip/mod.rs`, for one thread.
 namespace feasible
 
 const INT_TOL: f64 = 1e-6
 const FEAS_TOL: f64 = 1e-6
+/// Open nodes above which new ones are kept without a basis.
+const BASIS_LIMIT: u64 = 100000
 
-/// An open subproblem: bounds of the integer columns, a basis to start from, and a bound on
-/// its objective (minimization sense, without the offset).
-priv struct Node {
-    bound: f64
-    lb: Vec<f64>
-    ub: Vec<f64>
-    stat: Vec<u8>
-    /// The cuts in the LP that `stat` belongs to.
-    cuts: Vec<u64>
-    depth: u64
+/// How a bound of a node came about, for the propagation of symmetries: a branching on a column that
+/// isn't binary, a binary branched to 0 or 1, or a bound derived at a node.
+const KIND_WIDE: u8 = 0
+const KIND_DOWN: u8 = 1
+const KIND_UP: u8 = 2
+const KIND_DERIVED: u8 = 3
+
+/// Switches of the search, for tests: what is on, and how soon.
+@derive(Copy, std.Show)
+struct MipTuning {
+    learn: bool = true
+    costs: bool = true
+    heuristics: bool = true
+    /// Keep what is learned, with the bounds of the whole tree at the end.
+    record: bool = false
 }
 
-/// Branch and bound over the integer columns.
-priv struct Search {
+/// How to search a model with integer columns.
+struct MipOptions {
+    limits: Limits = Limits {}
+    branching: Branching = .Pseudocost
+    node_selection: NodeSelection = .Hybrid
+    /// Only points better than this count, in the model's sense.
+    cutoff: Option<f64> = .None
+    tune: MipTuning = MipTuning {}
+}
+
+/// Bounds of a column set below the root, with the place of the one before it on the way up.
+@derive(Copy)
+priv struct Fork { col: u64, lb: f64, ub: f64, kind: u8, up: u64 }
+
+/// An open subproblem.
+struct Node {
+    /// A proven bound on its objective, minimizing and without the offset.
+    bound: f64
+    /// The last of its bounds in `Tree.forks`.
+    fork: u64
+    /// A basis to start from, empty for none, of the LP with the cuts `cuts`.
+    stat: Vec<u8>
+    cuts: Vec<u64>
+    depth: u64
+    /// The branching that made it (NONE: another way): column, side, distance to the split and the
+    /// bound above.
+    col: u64
+    up: bool
+    dist: f64
+    from: f64
+    /// Bounds tighter than the tree's after propagation above.
+    tight: u64
+}
+
+/// The state of a search.
+struct Tree {
+    p: Lp
+    sign: f64
+    opts: MipOptions
+    /// The columns that must be integral, and those with the ones that then are.
     ints: Vec<u64>
+    whole: Vec<bool>
+    num_whole: u64
+    zero_obj: bool
+    /// Bounds of the columns at the start of the search.
+    first: (Vec<f64>, Vec<f64>)
+    g: Propagator
+    trail: Trail
+    scratch: Trail
+    pc: PseudoCosts
+    l: CutLp
+    store: CutStore
+    sepr: NodeCuts
+    /// The model without cuts. At a vertex on a cut the continuous columns would be off by what the
+    /// cut's right-hand side was relaxed.
+    fix: Simplex
     open: Vec<Node>
+    forks: Vec<Fork>
+    /// The objective of the best point, or what a point has to beat.
     best: f64
+    /// The objective that any point has to beat.
+    goal: f64
     best_x: Vec<f64>
     has_best: bool
-    // Objective gains per unit of fraction, down then up, by integer column.
-    gain: Vec<f64>
-    count: Vec<f64>
-    // Every feasible objective is a multiple of this (0: unknown).
+    /// The best distinct points, best first, when more than one is wanted.
+    pool: Vec<(f64, Vec<f64>)>
+    /// Every feasible objective is a multiple of this (0: unknown).
     grid: f64
-    gap: f64
-    // The lowest bound of a subproblem dropped without a proof.
+    root: Option<RootLp>
+    /// The lowest bound of a subproblem dropped without a proof.
     lost: f64
     nodes: u64
-    // The best distinct points, best first, when more than one is wanted.
-    pool: Vec<(f64, Vec<f64>)>
-    pool_limit: u64
+    root_iters: u64
+    probe_iters: u64
+    start: u64
+    deadline: u64
+    stop: Status
+    /// The answer of a model whose relaxation is unbounded.
+    early: Option<Answer>
+    learned: Vec<Learned>
 }
 
 /// Solves `p`: an LP by simplex, a model with integer columns by branch and bound.
-pub fn solve_core(p: Lp, limits: Limits) -> Answer needs { std.sys.Clock } {
+pub fn solve_core(p: Lp, limits: Limits) -> Answer needs { std.sys.Clock } { solve_core_with(p, MipOptions { limits }) }
+
+fn solve_core_with(p: Lp, opts: MipOptions) -> Answer needs { std.sys.Clock } {
+    let limits = opts.limits
     let deadline = if limits.time_ns == 0 { 0u64 } else { std.sys.Clock.now() + limits.time_ns }
     for i in 0..p.m {
         if p.row_lb[i] > p.row_ub[i] { return Answer.none(.Infeasible, 0) }
@@ -46,13 +118,18 @@ pub fn solve_core(p: Lp, limits: Limits) -> Answer needs { std.sys.Clock } {
         if p.col_lb[j] > p.col_ub[j] { return Answer.none(.Infeasible, 0) }
     }
     if p.num_int() == 0 {
-        return match limits.method {
+        let a = match limits.method {
             .Barrier => solve_barrier(p, deadline)
             .Pdlp => solve_pdlp(p, deadline)
             .Auto | .Primal => solve_lp(p, deadline)
         }
+        if opts.cutoff is .Some(c) {
+            let better = (if p.maximize { a.objective - c } else { c - a.objective }) > 1e-9 * (1.0 + c.abs())
+            if a.status == .Optimal && !better { return Answer.none(.Infeasible, a.iterations) }
+        }
+        return a
     }
-    solve_mip(p, limits, deadline)
+    solve_mip(p, opts, deadline).0
 }
 
 pub fn Answer.none(status: Status, iterations: u64) -> Answer {
@@ -121,46 +198,50 @@ priv fn objective_grid(p: Lp) -> f64 {
     g.to_f64()
 }
 
-/// The objective value a subproblem must stay below to be worth exploring.
-priv fn Search.target(t: Search) -> f64 {
-    if !t.has_best { return INF }
-    let best = t.best
-    if t.pool_limit > 1 {
+/// The objective a subproblem must stay below to be worth exploring.
+fn Tree.target(w: Tree) -> f64 {
+    let best = w.best
+    if w.opts.limits.pool_limit > 1 {
         // Every point counts until the pool is full, then those better than its last.
-        if t.pool.len() < t.pool_limit { return INF }
-        best = t.pool[t.pool.len() - 1].0
+        best = if w.pool.len() >= w.opts.limits.pool_limit { w.pool[w.pool.len() - 1].0 } else { w.goal }
     }
-    let slack = std.f64.max(1e-9, t.gap * best.abs())
-    // The grid step less a margin for the tolerance of the LP bound.
-    if t.grid > 0.0 { slack = std.f64.max(slack, t.grid - 1e-4 * t.grid - 1e-9 * best.abs()) }
-    best - slack
+    if best == INF { return INF }
+    // The gap is relative to the objective as the user sees it, with the offset.
+    let slack = std.f64.max(1e-9 * (1.0 + best.abs()), w.opts.limits.gap * (w.sign * best + w.p.offset).abs())
+    if w.grid == 0.0 { return best - slack }
+    // The next lower objective on the grid, with a margin for the tolerance of the LP bound. A cutoff
+    // from outside need not be on it.
+    let q = best / w.grid
+    let below = (std.f64.ceil(q - 1e-6 * (1.0 + q.abs())) - 1.0) * w.grid
+    std.f64.min(best - slack, below + 1e-4 * w.grid + 1e-9 * best.abs())
 }
 
-/// Keeps a feasible point with objective `z`.
-priv fn Search.offer(mut t: Search, z: f64, x: Vec<f64>) {
-    if t.pool_limit > 1 && (t.pool.len() < t.pool_limit || z < t.pool[t.pool.len() - 1].0) && !t.has_point(x) {
-        let i: u64 = 0
-        while i < t.pool.len() && t.pool[i].0 <= z { i += 1 }
-        t.pool.push((z, x.clone()))
-        let k = t.pool.len() - 1
-        while k > i {
-            t.pool.swap(k - 1, k)
-            k -= 1
-        }
-        if t.pool.len() > t.pool_limit { t.pool.truncate(t.pool_limit) }
+fn Tree.out_of_time(w: Tree) -> bool needs { std.sys.Clock } { w.deadline != 0 && std.sys.Clock.now() >= w.deadline }
+
+/// Keeps a feasible point with objective `z`. Whether it is the best one.
+priv fn Tree.offer(mut w: Tree, z: f64, x: Vec<f64>) -> bool {
+    let most = w.opts.limits.pool_limit
+    // As close to a cutoff from outside counts as equal, like a node's bound does.
+    if w.goal < INF && z >= w.goal - 1e-9 * (1.0 + w.goal.abs()) { return false }
+    if most > 1 && (w.pool.len() < most || z < w.pool[w.pool.len() - 1].0) && !w.has_point(x) {
+        w.pool.push((z, x.clone()))
+        w.pool.sort_by { a, b => if a.0 < b.0 { .Less } else { if a.0 > b.0 { .Greater } else { .Equal } } }
+        if w.pool.len() > most { w.pool.truncate(most) }
     }
-    if z < t.best {
-        t.best = z
-        t.best_x = x.clone()
-        t.has_best = true
-    }
+    if z >= w.best { return false }
+    w.best = z
+    w.best_x = x.clone()
+    w.has_best = true
+    w.fix_by_root_costs()
+    w.g.settle_tree(w.first)
+    true
 }
 
 /// Whether the pool has `x`, up to small differences of the continuous columns.
-priv fn Search.has_point(t: Search, x: Vec<f64>) -> bool {
-    for e in t.pool {
+priv fn Tree.has_point(w: Tree, x: Vec<f64>) -> bool {
+    for e in w.pool {
         let same = true
-        for j in t.ints {
+        for j in w.ints {
             if (x[j] - e.1[j]).abs() > 1e-5 { same = false }
         }
         for j in 0..x.len() {
@@ -171,548 +252,528 @@ priv fn Search.has_point(t: Search, x: Vec<f64>) -> bool {
     false
 }
 
-/// The average gain of a branching, from the gains per unit in both directions.
-priv fn Search.branch_gain(t: Search) -> Option<f64> {
-    let sum = 0.0
-    for side in 0..2u64 {
-        let g = 0.0
-        let c = 0.0
-        for i in 0..t.ints.len() {
-            g += t.gain[2 * i + side]
-            c += t.count[2 * i + side]
-        }
-        if c == 0.0 { return .None }
-        sum += g / c
-    }
-    .Some(0.25 * sum)
+/// The objective of `x`, minimizing and without the offset.
+fn Tree.cost(w: Tree, x: Vec<f64>) -> f64 { w.sign * (w.p.objective(x) - w.p.offset) }
+
+/// Offers the point `x` with its integers rounded, if it then satisfies the model.
+fn Tree.try_point(mut w: Tree, x: Vec<f64>) -> bool {
+    let y = x.clone()
+    for j in 0..w.p.n { y[j] = snap(y[j], w.p.col_lb[j], w.p.col_ub[j]) }
+    for j in w.ints { y[j] = std.f64.round(y[j]) }
+    if !(violation(w.p, y, true) <= FEAS_TOL) { return false }
+    w.offer(w.cost(y), y)
 }
 
-/// Tightens integer bounds from row activities. False proves the box holds no solution.
-priv fn propagate(p: Lp, s: Simplex, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
-    for pass in 0..10u64 {
-        let changed = false
-        for i in 0..p.m {
-            let lo = 0.0
-            let hi = 0.0
-            let nlo: u64 = 0
-            let nhi: u64 = 0
-            let mag = 1.0
-            for e in s.rs[i]..s.rs[i + 1] {
-                let j = s.ci[e]
-                let a = s.rv[e] / s.cscale[j] / s.rscale[i]
-                let l = if a > 0.0 { a * lb[j] } else { a * ub[j] }
-                let u = if a > 0.0 { a * ub[j] } else { a * lb[j] }
-                if l.is_finite() {
-                    lo += l
-                    mag = std.f64.max(mag, l.abs())
-                } else {
-                    nlo += 1
-                }
-                if u.is_finite() {
-                    hi += u
-                    mag = std.f64.max(mag, u.abs())
-                } else {
-                    nhi += 1
-                }
-            }
-            let rl = p.row_lb[i]
-            let ru = p.row_ub[i]
-            let tol = 1e-6 * (1.0 + (if ru.is_finite() { ru.abs() } else { 0.0 })) + 1e-9 * mag
-            let tol2 = 1e-6 * (1.0 + (if rl.is_finite() { rl.abs() } else { 0.0 })) + 1e-9 * mag
-            if nlo == 0 && lo > ru + tol { return false }
-            if nhi == 0 && hi < rl - tol2 { return false }
-            if (nlo > 1 || !ru.is_finite()) && (nhi > 1 || !rl.is_finite()) { continue }
-            for e in s.rs[i]..s.rs[i + 1] {
-                let j = s.ci[e]
-                if !p.integer[j] || lb[j] == ub[j] { continue }
-                let a = s.rv[e] / s.cscale[j] / s.rscale[i]
-                let l = if a > 0.0 { a * lb[j] } else { a * ub[j] }
-                let u = if a > 0.0 { a * ub[j] } else { a * lb[j] }
-                let nl = lb[j]
-                let nu = ub[j]
-                if ru.is_finite() && (nlo == 0 || (nlo == 1 && !l.is_finite())) {
-                    let rest = if nlo == 0 { lo - l } else { lo }
-                    let v = (ru + tol - rest) / a
-                    if a > 0.0 { nu = std.f64.min(nu, std.f64.floor(v + INT_TOL)) } else { nl = std.f64.max(nl, std.f64.ceil(v - INT_TOL)) }
-                }
-                if rl.is_finite() && (nhi == 0 || (nhi == 1 && !u.is_finite())) {
-                    let rest = if nhi == 0 { hi - u } else { hi }
-                    let v = (rl - tol2 - rest) / a
-                    if a > 0.0 { nl = std.f64.max(nl, std.f64.ceil(v - INT_TOL)) } else { nu = std.f64.min(nu, std.f64.floor(v + INT_TOL)) }
-                }
-                if nl > nu { return false }
-                if nl > lb[j] || nu < ub[j] {
-                    lb[j] = nl
-                    ub[j] = nu
-                    changed = true
-                    // The activity sums are out of date: finish this row on the next pass.
-                    break
-                }
-            }
+/// Fixes the integer columns at the rounded values of `x`, solves for the rest without cuts, and
+/// offers the point if it satisfies the model. Returns its objective, or infinity.
+fn Tree.complete(mut w: Tree, x: Vec<f64>, stat: Vec<u8>) -> f64 needs { std.sys.Clock } {
+    if stat.len() == w.fix.nt {
+        let basic: u64 = 0
+        for k in stat {
+            if k == BASIC { basic += 1 }
         }
-        if !changed { return true }
+        if basic == w.p.m { w.fix.set_basis(stat) }
     }
-    true
-}
-
-priv fn Simplex.set_int_bounds(mut s: Simplex, ints: Vec<u64>, lb: Vec<f64>, ub: Vec<f64>) {
-    for i in 0..ints.len() {
-        s.lb0[s.m + ints[i]] = lb[i]
-        s.ub0[s.m + ints[i]] = ub[i]
+    for j in w.ints {
+        let v = std.f64.clamp(std.f64.round(x[j]), std.f64.ceil(w.p.col_lb[j] - INT_TOL), std.f64.floor(w.p.col_ub[j] + INT_TOL))
+        w.fix.lb0[w.p.m + j] = v
+        w.fix.ub0[w.p.m + j] = v
     }
-}
-
-/// Fixes the integer columns at the rounded values of the node LP `s`, solves for the rest, and
-/// keeps the point if it meets the unscaled model. Returns its objective, or infinity.
-///
-/// `fix` holds the model `p` without cuts. At a vertex on a cut the continuous columns would be off
-/// by what the cut's right-hand side was relaxed.
-priv fn try_round(p: Lp, s: Simplex, mut fix: Simplex, mut t: Search, sign: f64) -> f64 needs { std.sys.Clock } {
-    let v: Vec<f64> = Vec.from_fn(t.ints.len()) { i =>
-        let k = s.m + t.ints[i]
-        std.f64.clamp(std.f64.round(s.x[k]), s.lb0[k], s.ub0[k])
-    }
-    // The node's basis serves when every cut is slack, and else the last one here.
-    let stat: Vec<u8> = s.stat.slice(0, p.m)
-    stat.append_copy(s.stat.slice(s.m, s.nt))
-    let basic: u64 = 0
-    for k in stat {
-        if k == BASIC { basic += 1 }
-    }
-    if basic == p.m { fix.set_basis(stat) }
-    fix.set_int_bounds(t.ints, v, v)
-    let st = fix.run(p, 20000)
-    let z = INF
-    if st == .Optimal {
-        let x = fix.solution()
-        for j in 0..p.n { x[j] = snap(x[j], p.col_lb[j], p.col_ub[j]) }
-        for i in 0..t.ints.len() { x[t.ints[i]] = v[i] }
-        if violation(p, x, true) <= FEAS_TOL {
-            z = sign * (p.objective(x) - p.offset)
-            t.offer(z, x)
-        }
-    }
+    if w.fix.run(w.p, 20000) != .Optimal { return INF }
+    let y = w.fix.solution()
+    for j in 0..w.p.n { y[j] = snap(y[j], w.p.col_lb[j], w.p.col_ub[j]) }
+    for j in w.ints { y[j] = w.fix.lb0[w.p.m + j] }
+    if !(violation(w.p, y, true) <= FEAS_TOL) { return INF }
+    let z = w.cost(y)
+    w.offer(z, y)
     z
 }
 
-/// Puts a node on the heap of open nodes, lowest bound on top.
-priv fn Search.push(mut t: Search, move node: Node) {
-    t.open.push(move node)
-    let i = t.open.len() - 1
+/// The statuses of the current LP without its cuts.
+fn Tree.plain_basis(w: Tree) -> Vec<u8> {
+    let stat: Vec<u8> = w.l.s.stat.slice(0, w.p.m)
+    stat.append_copy(w.l.s.stat.slice(w.l.s.m, w.l.s.nt))
+    stat
+}
+
+/// Whether node `a` comes before `b`: by bound, then the deeper one.
+priv fn Node.before(a: Node, b: Node) -> bool { a.bound < b.bound || (a.bound == b.bound && a.depth > b.depth) }
+
+/// Adds an open node: to a heap with the lowest bound on top, or a stack for depth first.
+fn Tree.push(mut w: Tree, move node: Node) {
+    if node.bound >= w.target() { return }
+    w.open.push(move node)
+    if w.opts.node_selection == .DepthFirst { return }
+    let i = w.open.len() - 1
     while i > 0 {
         let up = (i - 1) / 2
-        if t.open[up].bound <= t.open[i].bound { return }
-        t.open.swap(up, i)
+        if !w.open[i].before(w.open[up]) { return }
+        w.open.swap(up, i)
         i = up
     }
 }
 
-priv fn Search.pop(mut t: Search) -> Option<Node> {
-    if t.open.is_empty() { return .None }
-    let last = t.open.len() - 1
-    t.open.swap(0, last)
-    let top = t.open.pop() catch { NotFound => return .None }
+priv fn Tree.pop(mut w: Tree) -> Option<Node> {
+    if w.opts.node_selection == .DepthFirst { return w.open.try_pop() }
+    if w.open.is_empty() { return .None }
+    let last = w.open.len() - 1
+    w.open.swap(0, last)
+    let top = w.open.try_pop()
     let i: u64 = 0
     while true {
         let c = 2 * i + 1
         if c >= last { break }
-        if c + 1 < last && t.open[c + 1].bound < t.open[c].bound { c += 1 }
-        if t.open[i].bound <= t.open[c].bound { break }
-        t.open.swap(i, c)
+        if c + 1 < last && w.open[c + 1].before(w.open[c]) { c += 1 }
+        if !w.open[c].before(w.open[i]) { break }
+        w.open.swap(i, c)
         i = c
     }
-    .Some(top)
+    top
 }
 
-/// The objective after bounding integer column `i` on one side of its value, from a few dual
-/// simplex iterations. Infinity means the side is proven empty or no better than the best.
-priv fn probe(p: Lp, mut s: Simplex, k: u64, l: f64, u: f64, stat: Vec<u8>, base: f64) -> f64 needs { std.sys.Clock } {
-    let l0 = s.lb0[k]
-    let u0 = s.ub0[k]
-    s.lb0[k] = l
-    s.ub0[k] = u
-    s.set_basis(stat)
-    let st = s.run(p, 60)
-    let z = base
-    if st == .Optimal || st == .Cutoff || (st == .Limit && !s.shifted) { z = std.f64.max(base, s.proven_obj(p)) }
-    if st == .Infeasible || (st == .Cutoff && z >= s.cutoff) { z = INF }
-    s.lb0[k] = l0
-    s.ub0[k] = u0
-    z
+/// Drops the forks that no open node nor `cur` is below.
+priv fn Tree.sweep_forks(mut w: Tree, mut cur: Node) {
+    let to: Vec<u64> = Vec.filled(w.forks.len(), 0)
+    for k in 0..w.open.len() + 1 {
+        let f = if k < w.open.len() { w.open[k].fork } else { cur.fork }
+        while f != NONE && to[f] == 0 {
+            to[f] = 1
+            f = w.forks[f].up
+        }
+    }
+    let kept: Vec<Fork> = []
+    for f in 0..w.forks.len() {
+        if to[f] == 0 { continue }
+        let e = w.forks[f]
+        if e.up != NONE { e.up = to[e.up] }
+        to[f] = kept.len()
+        kept.push(e)
+    }
+    for k in 0..w.open.len() {
+        if w.open[k].fork != NONE { w.open[k].fork = to[w.open[k].fork] }
+    }
+    if cur.fork != NONE { cur.fork = to[cur.fork] }
+    w.forks = kept
 }
 
-priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Answer needs { std.sys.Clock } {
+/// Sets the bounds of the columns in the node's LP.
+fn Tree.set_bounds(mut w: Tree, lb: Vec<f64>, ub: Vec<f64>) {
+    let m = w.l.s.m
+    for j in 0..w.p.n {
+        if !w.whole[j] { continue }
+        w.l.s.lb0[m + j] = lb[j] / w.l.s.cscale[j]
+        w.l.s.ub0[m + j] = ub[j] / w.l.s.cscale[j]
+    }
+}
+
+/// Propagates bounds inside a node, without a trail to learn from.
+fn Tree.propagate(mut w: Tree, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
+    w.g.start_trail(mut w.scratch, lb, ub, .None)
+    w.g.run(mut w.scratch, 0, mut lb, mut ub, false)
+}
+
+/// The columns that must be integral and are off by more than `tol` in `x`.
+fn Tree.fractional(w: Tree, x: Vec<f64>, tol: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in w.ints {
+        if (x[j] - std.f64.round(x[j])).abs() > tol { out.push(j) }
+    }
+    out
+}
+
+priv fn Tree.count_tight(w: Tree, lb: Vec<f64>, ub: Vec<f64>) -> u64 {
+    let k: u64 = 0
+    for j in 0..w.p.n {
+        if w.whole[j] && (lb[j] > w.g.lb[j] || ub[j] < w.g.ub[j]) { k += 1 }
+    }
+    k
+}
+
+/// Adds a bound under fork `up`.
+priv fn Tree.fork(mut w: Tree, up: u64, col: u64, lb: f64, ub: f64, kind: u8) -> u64 {
+    w.forks.push(Fork { col, lb, ub, kind, up })
+    w.forks.len() - 1
+}
+
+/// Solves `p` by branch and bound. Also returns what was learned when that is recorded.
+fn solve_mip(p: Lp, opts: MipOptions, deadline: u64) -> (Answer, Vec<Learned>) needs { std.sys.Clock } {
+    let limits = opts.limits
     let sign = if p.maximize { -1.0 } else { 1.0 }
     let start = std.sys.Clock.now()
     let ints: Vec<u64> = []
     // The model the LPs come from: `p` with the root's bounds, and the root's cuts further on.
     let q = p.clone()
+    let zero_obj = true
     for j in 0..p.n {
+        if p.obj[j] != 0.0 { zero_obj = false }
         if p.integer[j] {
             ints.push(j)
             q.col_lb[j] = std.f64.ceil(p.col_lb[j] - INT_TOL)
             q.col_ub[j] = std.f64.floor(p.col_ub[j] + INT_TOL)
-            if q.col_lb[j] > q.col_ub[j] { return Answer.none(.Infeasible, 0) }
+            if q.col_lb[j] > q.col_ub[j] { return (Answer.none(.Infeasible, 0), []) }
         }
     }
+    let s = Simplex.new(p, true)
+    let g = Propagator.new(q, s.rscale)
+    let trail = Trail.new(p.n)
     let lb = q.col_lb.clone()
     let ub = q.col_ub.clone()
-    let s = Simplex.new(p, true)
-    if !propagate(q, s, mut lb, mut ub) { return Answer.none(.Infeasible, 0) }
-    q.col_lb = lb.clone()
-    q.col_ub = ub.clone()
-    let ni = ints.len()
-    let t = Search {
-        ints: ints, open: [], best: INF, best_x: [], has_best: false
-        gain: Vec.filled(2 * ni, 0.0), count: Vec.filled(2 * ni, 0.0)
-        grid: objective_grid(p), gap: limits.gap, lost: INF, nodes: 0
-        pool: [], pool_limit: limits.pool_limit
+    if !g.run(mut trail, 0, mut lb, mut ub, true) { return (Answer.none(.Infeasible, 0), []) }
+    for j in ints {
+        q.col_lb[j] = lb[j]
+        q.col_ub[j] = ub[j]
     }
+    let grid = objective_grid(p)
     let rows = CutRows.from_lp(q)
     let sep = SepData.empty()
     let stat = s.stat.clone()
     let iters: u64 = 0
     let spare: Vec<Cut> = []
+    let whole = p.integer.clone()
     if limits.cuts {
         // Columns integral by implication are integer to the cuts and get unit scale, but are
         // not branched on. When several points are wanted only what holds at all of them counts.
-        if rows.mark_implied(lb, ub, limits.pool_limit <= 1) > 0 {
+        if rows.mark_implied(q.col_lb, q.col_ub, limits.pool_limit <= 1) > 0 {
             for j in 0..q.n {
                 if !rows.integer[j] || q.integer[j] { continue }
                 q.integer[j] = true
-                q.col_lb[j] = std.f64.ceil(lb[j] - INT_TOL)
-                q.col_ub[j] = std.f64.floor(ub[j] + INT_TOL)
+                whole[j] = true
+                q.col_lb[j] = std.f64.ceil(q.col_lb[j] - INT_TOL)
+                q.col_ub[j] = std.f64.floor(q.col_ub[j] + INT_TOL)
             }
         }
         s = Simplex.new(q, true)
-        let r = root_cuts(q, s, mut rows, t.grid, limits.time_ns, deadline)
+        let r = root_cuts(q, s, mut rows, grid, limits.time_ns, deadline)
         iters = r.iters
         stat = if r.stat.is_empty() { s.stat.clone() } else { r.stat.clone() }
         q = q.with_cuts(r.kept)
         spare = r.spare.clone()
         sep = r.sep
     }
-    let fix = Simplex.new(p, true)
-    fix.deadline = deadline
     let scale = s.rscale.clone()
     while scale.len() < q.m { scale.push(1.0) }
     let store = CutStore.new(s.cscale)
     for c in spare { store.add(c, false) }
-    let l = CutLp { lp: q.clone(), s: Simplex.scaled(q, scale, s.cscale), base: q.clone(), rscale: scale, active: [], age: [] }
+    let l = CutLp { lp: q.clone(), s: Simplex.scaled(q, scale, s.cscale), base: q.clone(), rscale: scale.clone(), active: [], age: [] }
     l.s.deadline = deadline
     l.s.iters = iters
     let sepr = NodeCuts {
         on: limits.cuts, sep: move sep, m0: p.m, lb: q.col_lb.clone(), ub: q.col_ub.clone(), round: 0, calls: 0, gain: 0.0, skipped: 0
         choice: CutChoice { n: p.n, nnz: rows.num_nonzeros(), max: NODE_CUT_ADD, max_cos: 0.95 }, start, spent: 0, rows: move rows
     }
-    let cur = Node {
-        bound: std.f64.NEG_INFINITY
-        lb: Vec.from_fn(ni) { i => q.col_lb[t.ints[i]] }
-        ub: Vec.from_fn(ni) { i => q.col_ub[t.ints[i]] }
-        stat: stat, cuts: [], depth: 0
+    let fix = Simplex.new(p, true)
+    fix.deadline = deadline
+    let num_whole: u64 = 0
+    for j in 0..p.n {
+        if whole[j] { num_whole += 1 }
     }
-    let live = true
-    let stop: Status = .Optimal
-    while true {
-        if !live {
-            // Next node: the lowest bound.
-            match t.pop() {
-                .None => break
-                .Some(node) => {
-                    if node.bound >= t.target() { break }
-                    cur = node
-                }
-            }
-            live = true
+    let goal = if opts.cutoff is .Some(c) { sign * (c - p.offset) } else { INF }
+    let w = Tree {
+        p: p.clone(), sign, opts: opts.clone(), ints, whole, num_whole, zero_obj, first: (q.col_lb.clone(), q.col_ub.clone())
+        g: Propagator.new(q, scale), trail: Trail.new(p.n), scratch: Trail.new(p.n), pc: PseudoCosts.new(p.n), l: move l, store: move store, sepr: move sepr, fix: move fix
+        open: [], forks: [], best: goal, goal, best_x: [], has_best: false, pool: [], grid, root: .None, lost: INF, nodes: 0
+        root_iters: iters, probe_iters: 0, start, deadline, stop: .Optimal, early: .None, learned: []
+    }
+    w.search(stat)
+    if w.early is .Some(a) { return (a.clone(), []) }
+    let a = w.answer()
+    if opts.tune.record {
+        for j in 0..p.n {
+            if w.changed(j) { w.learned.push(.Row { idx: [j], val: [1.0], lo: w.g.lb[j], hi: w.g.ub[j], below: w.target() }) }
         }
-        if deadline != 0 && std.sys.Clock.now() >= deadline { stop = .TimeLimit }
-        if limits.nodes != 0 && t.nodes >= limits.nodes { stop = .NodeLimit }
-        if stop != .Optimal {
-            t.push(cur)
+    }
+    (a, w.learned.clone())
+}
+
+priv fn Tree.changed(w: Tree, j: u64) -> bool { w.g.lb[j] > w.first.0[j] || w.g.ub[j] < w.first.1[j] }
+
+/// Works through the tree from the root, whose LP starts from the basis `stat`.
+priv fn Tree.search(mut w: Tree, stat: Vec<u8>) needs { std.sys.Clock } {
+    let next: Option<Node> = .Some(Node { bound: NEG_INF, fork: NONE, stat: stat.clone(), cuts: [], depth: 0, col: NONE, up: false, dist: 0.0, from: 0.0, tight: 0 })
+    let sweep_at: u64 = 100000
+    while true {
+        if next.is_none() { next = w.pop() }
+        let .Some(node) = std.mem.take(mut next) else { break }
+        if node.bound >= w.target() { continue }
+        if w.out_of_time() { w.stop = .TimeLimit }
+        if w.opts.limits.nodes != 0 && w.nodes >= w.opts.limits.nodes { w.stop = .NodeLimit }
+        if w.stop != .Optimal {
+            w.push(move node)
             break
         }
-        t.nodes += 1
-        l.enter(store, cur.cuts, cur.stat)
-        l.s.set_int_bounds(t.ints, cur.lb, cur.ub)
-        let r = l.solve(t.target())
-        if r.0 == .Failed && !l.active.is_empty() {
-            // Once more without the cuts, from the start.
-            l.set_active(store, [])
-            l.s.slack_basis()
-            r = l.solve(t.target())
+        if w.forks.len() >= sweep_at {
+            w.sweep_forks(mut node)
+            sweep_at = std.num.max(100000, 2 * w.forks.len())
         }
-        if r.0 == .Optimal && r.1 < t.target() && l.fractional(t.ints) > 0 && sepr.wanted(cur.depth, t.nodes, t.branch_gain()) {
-            if store.stored() >= store.sweep_at { t.sweep(mut store, cur, l.active) }
-            let before = std.f64.max(cur.bound, r.1)
-            r = sepr.run(mut l, mut store, t.best_x, r.1, t.target())
-            let gain = 0.0
-            if r.0 == .Optimal { gain = std.f64.max(r.1 - before, 0.0) }
-            // A pruned node counts for the whole distance to the best point.
-            if r.0 == .Infeasible || r.0 == .Cutoff { gain = std.f64.clamp(t.target() - before, 0.0, 1e3 * (1.0 + before.abs())) }
-            sepr.record(gain)
-        }
-        live = false
-        match r.0 {
-            .Infeasible | .Cutoff => continue
-            .Unbounded => {
-                // The data is rational, so a ray of the relaxation has an integer multiple:
-                // the model is unbounded if it has any integer point, and infeasible if not.
-                let zero = p.clone()
-                for j in 0..zero.n { zero.obj[j] = 0.0 }
-                let one = limits
-                one.pool_limit = 1
-                let a = solve_mip(zero, one, deadline)
-                a.iterations += l.s.iters
-                a.nodes += t.nodes
-                a.has_point = false
-                if a.status == .Optimal { a.status = .Unbounded }
-                a.bound = p.offset - sign * INF
-                return a
-            }
-            .Limit => {
-                t.push(cur)
-                stop = .TimeLimit
-                break
-            }
-            .Failed => {
-                // Nothing is known of this box, but its halves may have LPs that can be solved.
-                l.set_active(store, [])
-                let i = l.split_column(t.ints, cur)
-                if i == NONE {
-                    t.lost = std.f64.min(t.lost, cur.bound)
-                    continue
-                }
-                let v = std.f64.clamp(std.f64.floor(l.s.x[l.s.m + t.ints[i]]), cur.lb[i], cur.ub[i] - 1.0)
-                l.s.slack_basis()
-                for side in [false, true] {
-                    let half = Node { bound: cur.bound, lb: cur.lb.clone(), ub: cur.ub.clone(), stat: l.s.stat.clone(), cuts: [], depth: cur.depth + 1 }
-                    if side { half.lb[i] = v + 1.0 } else { half.ub[i] = v }
-                    if t.shrink(l.base, l.s, mut lb, mut ub, mut half) { t.push(half) }
-                }
-                continue
-            }
-            .Optimal => {}
-        }
-        let z = std.f64.max(cur.bound, r.1)
-        if z >= t.target() { continue }
-        cur.bound = z
-        cur.stat = l.s.stat.clone()
-        cur.cuts = l.active.clone()
-        let nfrac = l.fractional(t.ints)
-        let obj = std.f64.max(z, l.s.obj())
-        let x: Vec<f64> = Vec.from_fn(ni) { i => l.s.x[l.s.m + t.ints[i]] }
-        // A column that isn't fixed, for a split at an integral point.
-        let loose = NONE
-        for i in 0..ni {
-            if cur.lb[i] < cur.ub[i] { loose = i }
-        }
-        let pick = Pick { col: NONE, down: std.f64.NEG_INFINITY, up: std.f64.NEG_INFINITY }
-        if nfrac == 0 || t.nodes == 1 || t.nodes % 50 == 0 {
-            let got = try_round(p, l.s, mut fix, mut t, sign)
-            l.s.cutoff = t.target()
-            if z >= t.target() { continue }
-            if nfrac == 0 {
-                // With every integer column fixed, `got` is the optimum of the box.
-                if loose == NONE && got < INF { continue }
-                if got <= obj + 1e-9 * (1.0 + obj.abs()) {
-                    if t.pool_limit <= 1 { continue }
-                    // Other points of this box are wanted too: split it at this one.
-                    pick.col = loose
-                }
-            }
-        }
-        let at_point = pick.col != NONE
-        if !at_point {
-            pick = pick_branch(l.lp, mut l.s, mut t, cur, x, if nfrac == 0 { 1e-12 } else { INT_TOL })
-            if pick.col == NONE {
-                pick.col = loose
-                at_point = true
-            }
-        }
-        if pick.col == NONE {
-            // One integer point is left, and rounding to it didn't give a feasible one.
-            t.lost = std.f64.min(t.lost, z)
-            continue
-        }
-        if z >= t.target() { continue }
-        let i = pick.col
-        cur.stat = l.age_cuts(store, cur.stat)
-        cur.cuts = l.active.clone()
-        let down = Node { bound: std.f64.max(z, pick.down), lb: cur.lb.clone(), ub: cur.ub.clone(), stat: cur.stat.clone(), cuts: cur.cuts.clone(), depth: cur.depth + 1 }
-        let up = Node { bound: std.f64.max(z, pick.up), lb: cur.lb.clone(), ub: cur.ub.clone(), stat: cur.stat.clone(), cuts: cur.cuts.clone(), depth: cur.depth + 1 }
-        // Both sides must be smaller boxes, or the search need not end.
-        let split = std.f64.floor(x[i])
-        if at_point { split = std.f64.min(std.f64.clamp(std.f64.round(x[i]), cur.lb[i], cur.ub[i]), cur.ub[i] - 1.0) }
-        down.ub[i] = split
-        up.lb[i] = split + 1.0
-        let f = x[i] - split
-        let ok_down = t.shrink(l.base, l.s, mut lb, mut ub, mut down)
-        let ok_up = t.shrink(l.base, l.s, mut lb, mut ub, mut up)
-        // Dive towards the nearer integer; the other side waits.
-        if ok_down && (f <= 0.5 || !ok_up) {
-            cur = down
-            live = true
-            if ok_up { t.push(up) }
-        } else {
-            if ok_up {
-                cur = up
-                live = true
-                if ok_down { t.push(down) }
-            }
+        next = w.visit(move node)
+        if w.early.is_some() { break }
+        if w.stop != .Optimal {
+            if std.mem.take(mut next) is .Some(rest) { w.push(rest.clone()) }
+            break
         }
     }
+}
+
+priv fn Tree.answer(mut w: Tree) -> Answer needs { std.sys.Clock } {
     // Everything still open bounds the optimum from below.
-    let low = std.f64.min(t.best, t.lost)
-    for k in 0..t.open.len() { low = std.f64.min(low, t.open[k].bound) }
-    let status: Status = stop
-    if stop == .Optimal {
-        let settled = t.lost >= t.target()
-        status = if settled { if t.has_best { .Optimal } else { .Infeasible } } else { .Unproven }
-    }
-    let r = Answer.none(status, l.s.iters + fix.iters)
-    r.nodes = t.nodes
-    r.bound = p.offset + sign * low
-    if t.has_best {
+    let low = std.f64.min(w.best, w.lost)
+    for node in w.open { low = std.f64.min(low, node.bound) }
+    let status: Status = w.stop
+    if w.stop == .Optimal { status = if w.lost >= w.target() { if w.has_best { .Optimal } else { .Infeasible } } else { .Unproven } }
+    let r = Answer.none(status, w.l.s.iters + w.fix.iters)
+    r.nodes = w.nodes
+    r.bound = w.p.offset + w.sign * low
+    if w.has_best {
         r.has_point = true
-        r.objective = p.objective(t.best_x)
-        r.x = t.best_x.clone()
+        r.objective = w.p.objective(w.best_x)
+        r.x = w.best_x.clone()
     }
-    for e in t.pool { r.pool.push((p.objective(e.1), e.1.clone())) }
+    for e in w.pool { r.pool.push((w.p.objective(e.1), e.1.clone())) }
     r
 }
 
-/// The column that isn't fixed in `cur` with the most fractional value at the LP's last point,
-/// NONE if all are fixed or a value is not a number.
-priv fn CutLp.split_column(l: CutLp, ints: Vec<u64>, cur: Node) -> u64 {
-    let best = NONE
-    let most = -1.0
-    for i in 0..ints.len() {
-        if cur.lb[i] >= cur.ub[i] { continue }
-        let v = l.s.x[l.s.m + ints[i]]
-        if !v.is_finite() { return NONE }
-        let f = (v - std.f64.round(v)).abs()
-        if f > most {
-            most = f
-            best = i
-        }
-    }
-    best
+/// The model's relaxation is unbounded. The data is rational, so a ray has an integer multiple: the
+/// model is unbounded if it has any integer point, and infeasible if not.
+priv fn Tree.unbounded(mut w: Tree) needs { std.sys.Clock } {
+    let zero = w.p.clone()
+    for j in 0..zero.n { zero.obj[j] = 0.0 }
+    let opts = w.opts.clone()
+    opts.limits.pool_limit = 1
+    opts.cutoff = .None
+    let a = solve_mip(zero, opts, w.deadline).0
+    a.iterations += w.l.s.iters
+    a.nodes += w.nodes
+    a.has_point = false
+    if a.status == .Optimal { a.status = .Unbounded }
+    a.bound = w.p.offset - w.sign * INF
+    w.early = .Some(a)
 }
 
-/// How many of the integer columns are not integral at the LP's point.
-priv fn CutLp.fractional(l: CutLp, ints: Vec<u64>) -> u64 {
-    let k: u64 = 0
-    for j in ints {
-        let v = l.s.x[l.s.m + j]
-        if (v - std.f64.round(v)).abs() > INT_TOL { k += 1 }
+/// Splits a node whose LP can't be solved: nothing is known of its box, but halves of it may have LPs
+/// that can be.
+priv fn Tree.split_blind(mut w: Tree, node: Node, lb: Vec<f64>, ub: Vec<f64>) {
+    let j = NONE
+    let width = 0.0
+    for i in w.ints {
+        let d = std.f64.min(ub[i] - lb[i], 1e9)
+        if d > width {
+            width = d
+            j = i
+        }
     }
-    k
+    if j == NONE {
+        w.lost = std.f64.min(w.lost, node.bound)
+        return
+    }
+    let mid = 0.0
+    if lb[j].is_finite() { mid = if ub[j].is_finite() { std.f64.floor(0.5 * (lb[j] + ub[j])) } else { lb[j] } } else {
+        if ub[j].is_finite() { mid = ub[j] - 1.0 }
+    }
+    for up in [false, true] {
+        let f = if up { w.fork(node.fork, j, mid + 1.0, INF, KIND_WIDE) } else { w.fork(node.fork, j, NEG_INF, mid, KIND_WIDE) }
+        w.push(Node { bound: node.bound, fork: f, stat: [], cuts: [], depth: node.depth + 1, col: NONE, up, dist: 0.0, from: 0.0, tight: 0 })
+    }
+}
+
+/// Bounds a node and closes or splits it. Returns the child to go on with, if any.
+priv fn Tree.visit(mut w: Tree, move node: Node) -> Option<Node> needs { std.sys.Clock } {
+    w.nodes += 1
+    let root = node.depth == 0
+    let lb = w.g.lb.clone()
+    let ub = w.g.ub.clone()
+    let ok = true
+    let f = node.fork
+    while f != NONE {
+        let e = w.forks[f]
+        lb[e.col] = std.f64.max(lb[e.col], e.lb)
+        ub[e.col] = std.f64.min(ub[e.col], e.ub)
+        if lb[e.col] > ub[e.col] { ok = false }
+        f = e.up
+    }
+    w.g.sync(true)
+    if ok {
+        w.g.start_trail(mut w.trail, lb, ub, if node.col == NONE { .None } else { .Some((node.col, node.up)) })
+        ok = w.g.run(mut w.trail, 0, mut lb, mut ub, root)
+        if !ok && !root { w.learn_conflict() }
+        if ok && root {
+            // This holds in the whole tree.
+            for j in 0..w.p.n {
+                w.g.tighten(j, false, lb[j])
+                w.g.tighten(j, true, ub[j])
+            }
+            w.trail.clear()
+        }
+    }
+    let tight = if ok { w.count_tight(lb, ub) } else { 0 }
+    if node.col != NONE { w.pc.record_inference(node.col, node.up, if tight > node.tight + 1 { (tight - node.tight - 1).to_f64() } else { 0.0 }, !ok) }
+    if !ok { return .None }
+
+    if node.stat.is_empty() {
+        w.l.set_active(w.store, [])
+        w.l.s.slack_basis()
+    } else { w.l.enter(w.store, node.cuts, node.stat) }
+    w.set_bounds(lb, ub)
+    let r = w.l.solve(w.target())
+    if r.0 == .Failed {
+        // Once more without the cuts, from the start.
+        w.l.set_active(w.store, [])
+        w.l.s.slack_basis()
+        w.set_bounds(lb, ub)
+        r = w.l.solve(w.target())
+    }
+    if node.col != NONE && r.0 == .Optimal { w.pc.record(node.col, node.up, node.dist, r.1 - node.from) }
+    if r.0 == .Optimal && r.1 < w.target() && !w.fractional(w.l.s.solution(), INT_TOL).is_empty() && w.sepr.wanted(node.depth, w.nodes, w.pc.branch_gain()) {
+        if w.store.stored() >= w.store.sweep_at { w.sweep_cuts() }
+        w.sepr.lb = w.g.lb.clone()
+        w.sepr.ub = w.g.ub.clone()
+        let before = std.f64.max(node.bound, r.1)
+        r = w.sepr.run(mut w.l, mut w.store, w.best_x, r.1, w.target())
+        let gain = if r.0 == .Optimal { std.f64.max(r.1 - before, 0.0) } else { 0.0 }
+        // A pruned node counts for the whole distance to the best point.
+        if r.0 == .Infeasible || r.0 == .Cutoff { gain = std.f64.clamp(w.target() - before, 0.0, 1e3 * (1.0 + before.abs())) }
+        w.sepr.record(gain)
+    }
+    match r.0 {
+        .Infeasible | .Cutoff => {
+            if node.col != NONE { w.pc.record_closed(node.col, node.up) }
+            if !root {
+                if r.0 == .Infeasible { w.learn_infeasible(lb, ub) } else { w.learn_cutoff(lb, ub) }
+            }
+            return .None
+        }
+        .Unbounded => {
+            w.unbounded()
+            return .None
+        }
+        .Limit => {
+            w.push(move node)
+            w.stop = .TimeLimit
+            return .None
+        }
+        .Failed => {
+            w.split_blind(node, lb, ub)
+            return .None
+        }
+        .Optimal => {}
+    }
+    // The parent's bound holds as well, also when cuts were left out since.
+    let z = std.f64.max(node.bound, r.1)
+    if z >= w.target() {
+        if r.1 >= w.target() { w.learn_cutoff(lb, ub) }
+        return .None
+    }
+    let stat = w.l.s.stat.clone()
+    let x = w.l.s.solution()
+    if root {
+        w.keep_root(r.1)
+        w.fix_by_root_costs()
+        w.g.settle_tree(w.first)
+    }
+    let frac = w.fractional(x, INT_TOL)
+    let whole = frac.is_empty()
+    if whole || (w.opts.tune.heuristics && (root || w.nodes % 50 == 0)) {
+        let basis = w.plain_basis()
+        let got = w.complete(x, basis)
+        if z >= w.target() { return .None }
+        if whole {
+            // The first is the optimum of the box unless rounding cost something. Other points of the
+            // box can be wanted too.
+            let obj = std.f64.max(z, w.l.s.obj())
+            if got <= obj + 1e-9 * (1.0 + obj.abs()) && w.opts.limits.pool_limit <= 1 { return .None }
+            if got > obj + 1e-9 * (1.0 + obj.abs()) {
+                for j in w.fractional(x, 1e-12) {
+                    if lb[j] < ub[j] { frac.push(j) }
+                }
+            }
+            if frac.is_empty() {
+                for j in w.ints {
+                    if lb[j] < ub[j] {
+                        frac.push(j)
+                        break
+                    }
+                }
+            }
+            if frac.is_empty() {
+                // One integer point is left. Without a feasible point there, nothing is proven of it.
+                if got == INF { w.lost = std.f64.min(w.lost, z) }
+                return .None
+            }
+        }
+    }
+
+    // What is derived here goes to the children: bounds from reduced costs, sides closed by probes.
+    let lb0 = lb.clone()
+    let ub0 = ub.clone()
+    if w.target() < INF && !w.fix_by_costs(mut lb, mut ub) { return .None }
+    let narrowed = lb != lb0 || ub != ub0
+    if narrowed && !w.propagate(mut lb, mut ub) { return .None }
+    let left: Vec<u64> = []
+    for j in frac {
+        if lb[j] < ub[j] { left.push(j) }
+    }
+    let fixed: Vec<(u64, u8)> = []
+    let pick = Pick { col: NONE, split: 0.0, down: 0.0, up: 0.0 }
+    if !left.is_empty() { pick = w.pick_branch(left, x, mut lb, mut ub, stat, z, mut fixed, narrowed) }
+    if z >= w.target() || (pick.down == INF && pick.up == INF) { return .None }
+    let under = node.fork
+    for (j, kind) in fixed { under = if kind == KIND_UP { w.fork(under, j, 1.0, INF, kind) } else { w.fork(under, j, NEG_INF, 0.0, kind) } }
+    for j in 0..w.p.n {
+        if !w.whole[j] || (lb[j] <= lb0[j] && ub[j] >= ub0[j]) || fixed.view_of().any({ e => e.0 == j }) { continue }
+        under = w.fork(under, j, if lb[j] > lb0[j] { lb[j] } else { NEG_INF }, if ub[j] < ub0[j] { ub[j] } else { INF }, KIND_DERIVED)
+    }
+    if pick.col != NONE { stat = w.l.age_cuts(w.store, stat) }
+    if w.open.len() > BASIS_LIMIT { stat = [] }
+    let child = Node { bound: z, fork: under, stat, cuts: w.l.active.clone(), depth: node.depth + 1, col: NONE, up: false, dist: 0.0, from: z, tight }
+    // Every candidate got fixed: the smaller box is solved again.
+    if pick.col == NONE { return .Some(child) }
+    let j = pick.col
+    let f = std.f64.clamp(x[j] - pick.split, 0.0, 1.0)
+    let binary = w.binary_split(j, pick.split)
+    // Where neither the branching above nor the probes of this one moved the bound, two partitioning
+    // rows with the column may give a better split.
+    let tiny = 1e-9 * (1.0 + z.abs())
+    if pick.down < INF && pick.up < INF && node.col != NONE && r.1 - node.from <= tiny {
+        if w.pair_split(j, x, lb, ub) is .Some(halves) {
+            let other = child.clone()
+            for k in halves.0 { child.fork = w.fork(child.fork, k, NEG_INF, 0.0, KIND_WIDE) }
+            for k in halves.1 { other.fork = w.fork(other.fork, k, NEG_INF, 0.0, KIND_WIDE) }
+            return w.go_on(move child, move other)
+        }
+    }
+    let down = child.clone()
+    down.col = j
+    down.dist = f
+    down.bound = std.f64.max(z, z + pick.down)
+    down.fork = w.fork(under, j, NEG_INF, pick.split, if binary { KIND_DOWN } else { KIND_WIDE })
+    let up = child
+    up.col = j
+    up.up = true
+    up.dist = 1.0 - f
+    up.bound = std.f64.max(z, z + pick.up)
+    up.fork = w.fork(under, j, pick.split + 1.0, INF, if binary { KIND_UP } else { KIND_WIDE })
+    if pick.down == INF { return w.go_on_one(move up) }
+    if pick.up == INF { return w.go_on_one(move down) }
+    // Towards the nearer integer; the other side waits.
+    if f > 0.5 { w.go_on(move up, move down) } else { w.go_on(move down, move up) }
+}
+
+priv fn Tree.go_on_one(mut w: Tree, move only: Node) -> Option<Node> {
+    if w.opts.node_selection != .BestBound { return .Some(only) }
+    w.push(move only)
+    .None
+}
+
+priv fn Tree.go_on(mut w: Tree, move first: Node, move second: Node) -> Option<Node> {
+    w.push(move second)
+    w.go_on_one(move first)
 }
 
 /// Clears the stored cuts that neither the pool, nor an open node, nor the current one uses.
-priv fn Search.sweep(t: Search, mut store: CutStore, cur: Node, active: Vec<u64>) {
-    let used: Vec<bool> = Vec.filled(store.cuts.len(), false)
-    for node in t.open {
+priv fn Tree.sweep_cuts(mut w: Tree) {
+    let used: Vec<bool> = Vec.filled(w.store.cuts.len(), false)
+    for node in w.open {
         for id in node.cuts { used[id] = true }
     }
-    for id in cur.cuts { used[id] = true }
-    for id in active { used[id] = true }
-    store.sweep(used)
-}
-
-/// Propagates a child's bounds. False means it can be dropped.
-priv fn Search.shrink(t: Search, p: Lp, s: Simplex, mut lb: Vec<f64>, mut ub: Vec<f64>, mut node: Node) -> bool {
-    if node.bound >= t.target() { return false }
-    // `propagate` also tightens columns that are integral by implication. What it found in
-    // another subtree doesn't hold here.
-    for j in 0..p.n {
-        lb[j] = p.col_lb[j]
-        ub[j] = p.col_ub[j]
-    }
-    for i in 0..t.ints.len() {
-        lb[t.ints[i]] = node.lb[i]
-        ub[t.ints[i]] = node.ub[i]
-        if node.lb[i] > node.ub[i] { return false }
-    }
-    if !propagate(p, s, mut lb, mut ub) { return false }
-    for i in 0..t.ints.len() {
-        node.lb[i] = lb[t.ints[i]]
-        node.ub[i] = ub[t.ints[i]]
-    }
-    true
-}
-
-@derive(Copy)
-priv struct Pick {
-    col: u64
-    down: f64
-    up: f64
-}
-
-/// Chooses the integer column to branch on: the best product of expected gains, where the
-/// few most promising columns without a history are probed first. Leaves `cur`'s basis.
-priv fn pick_branch(p: Lp, mut s: Simplex, mut t: Search, cur: Node, x: Vec<f64>, tol: f64) -> Pick needs { std.sys.Clock } {
-    let ni = t.ints.len()
-    let avg: [f64; 2] = [1.0, 1.0]
-    for side in 0..2u64 {
-        let sum = 0.0
-        let cnt = 0.0
-        for i in 0..ni {
-            sum += t.gain[2 * i + side]
-            cnt += t.count[2 * i + side]
-        }
-        if cnt > 0.0 { avg[side] = std.f64.max(sum / cnt, 1e-6) }
-    }
-    let cand: Vec<(f64, u64)> = []
-    for i in 0..ni {
-        let f = x[i] - std.f64.floor(x[i])
-        if std.f64.min(f, 1.0 - f) <= tol { continue }
-        // Slightly outside its bounds: a split there would leave the box as it is.
-        if std.f64.floor(x[i]) < cur.lb[i] || std.f64.floor(x[i]) >= cur.ub[i] { continue }
-        let d = if t.count[2 * i] > 0.0 { t.gain[2 * i] / t.count[2 * i] } else { avg[0] }
-        let u = if t.count[2 * i + 1] > 0.0 { t.gain[2 * i + 1] / t.count[2 * i + 1] } else { avg[1] }
-        cand.push((std.f64.max(d * f, 1e-6) * std.f64.max(u * (1.0 - f), 1e-6), i))
-    }
-    cand.sort_by { a, b =>
-        if a.0 > b.0 { Ordering.Less } else { if a.0 < b.0 { Ordering.Greater } else { a.1.cmp(b.1) } }
-    }
-    let best = Pick { col: NONE, down: std.f64.NEG_INFINITY, up: std.f64.NEG_INFINITY }
-    let top = -1.0
-    let probes: u64 = 0
-    let since: u64 = 0
-    for c in 0..cand.len() {
-        let i = cand[c].1
-        let score = cand[c].0
-        let pick = Pick { col: i, down: std.f64.NEG_INFINITY, up: std.f64.NEG_INFINITY }
-        if std.f64.min(t.count[2 * i], t.count[2 * i + 1]) < 4.0 && probes < 16 && since < 6 {
-            probes += 1
-            since += 1
-            let k = s.m + t.ints[i]
-            let fl = std.f64.floor(x[i])
-            let f = x[i] - fl
-            let zd = probe(p, mut s, k, cur.lb[i], fl, cur.stat, cur.bound)
-            let zu = probe(p, mut s, k, fl + 1.0, cur.ub[i], cur.stat, cur.bound)
-            pick.down = zd
-            pick.up = zu
-            let gd = zd - cur.bound
-            let gu = zu - cur.bound
-            if gd < INF {
-                t.gain[2 * i] += gd / f
-                t.count[2 * i] += 1.0
-            }
-            if gu < INF {
-                t.gain[2 * i + 1] += gu / (1.0 - f)
-                t.count[2 * i + 1] += 1.0
-            }
-            // One side closed: branching here costs nothing.
-            if gd == INF || gu == INF { return pick }
-            score = std.f64.max(gd, 1e-6) * std.f64.max(gu, 1e-6)
-        }
-        if score > top {
-            top = score
-            best = pick
-            since = 0
-        }
-    }
-    best
+    for id in w.l.active { used[id] = true }
+    w.store.sweep(used)
 }

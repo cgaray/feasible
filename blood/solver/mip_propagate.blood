@@ -1,0 +1,549 @@
+/// Bound propagation in the search: an event-driven index of the rows and the learned
+/// constraints, the trail of bound changes with their reasons, and the resolution of a conflict to
+/// a clause. As `src/mip/propagate.rs` and the propagation part of `src/mip/learn.rs`.
+namespace feasible
+
+const MAX_CLAUSES: u64 = 10000
+/// Most stored dual proofs.
+const MAX_PROOFS: u64 = 5000
+/// The largest bound that propagation records. A larger one says nothing, and summed into an
+/// activity its rounding error swamps the tolerances.
+const BOUND_MAX: f64 = 1e9
+
+/// A learned row `lo <= sum val x[idx] <= hi`. It holds at every point better than the best known.
+struct Proof {
+    idx: Vec<u64>
+    val: Vec<f64>
+    lo: f64
+    hi: f64
+}
+
+/// `x_col >= v` with `ge`, else `x_col <= v`, for an integer column.
+@derive(Copy, std.Show)
+struct Lit { col: u64, ge: bool, v: f64 }
+
+/// A learned clause: one of `lits` holds at every point better than the best known.
+struct Clause { lits: Vec<Lit> }
+
+/// Why a bound on the trail holds. A decision is a branching, a bound handed down, or one from a
+/// rule that doesn't explain itself.
+@derive(Copy, Eq)
+enum Why { Decision, Row, Proof, Clause }
+
+/// A bound change: the new upper or lower bound `v` of `col`, from the upper (`side`) or lower side
+/// of row, proof or clause number `id`. `prev` is the change before it of the same bound.
+@derive(Copy)
+struct Step { col: u64, upper: bool, v: f64, why: Why, id: u64, side: bool, prev: u64 }
+
+/// The bound changes of a node in the order they were made.
+struct Trail {
+    ent: Vec<Step>
+    /// The latest change by `2 * column + upper`; NONE for the bound of the whole tree.
+    last: Vec<u64>
+    /// Where the changes since the last branching start.
+    level: u64
+}
+
+fn Trail.new(n: u64) -> Trail { Trail { ent: [], last: Vec.filled(2 * n, NONE), level: 0 } }
+
+fn bound_key(col: u64, upper: bool) -> u64 { if upper { 2 * col + 1 } else { 2 * col } }
+
+fn Trail.clear(mut t: Trail) {
+    for e in t.ent { t.last[bound_key(e.col, e.upper)] = NONE }
+    t.ent.clear()
+    t.level = 0
+}
+
+fn Trail.push(mut t: Trail, col: u64, upper: bool, v: f64, why: Why, id: u64, side: bool) {
+    let k = bound_key(col, upper)
+    t.ent.push(Step { col, upper, v, why, id, side, prev: t.last[k] })
+    t.last[k] = t.ent.len() - 1
+}
+
+fn Trail.decide(mut t: Trail, col: u64, upper: bool, v: f64) { t.push(col, upper, v, .Decision, 0, false) }
+
+/// Undoes the changes from place `len` on. The caller restores the bounds.
+fn Trail.cut_back(mut t: Trail, len: u64) {
+    while t.ent.len() > len {
+        if t.ent.try_pop() is .Some(e) { t.last[bound_key(e.col, e.upper)] = e.prev }
+    }
+}
+
+/// The latest change of the bound before place `before`.
+fn Trail.at(t: Trail, col: u64, upper: bool, before: u64) -> u64 {
+    let e = t.last[bound_key(col, upper)]
+    while e != NONE && e >= before { e = t.ent[e].prev }
+    e
+}
+
+/// Why a row failed: its activity misses the upper or lower side, or the bounds of a column crossed.
+@derive(Copy)
+enum RowEnd { Fine, Side { upper: bool }, Crossed { col: u64 } }
+
+/// Tightens the bounds of the columns of `rl <= sum val x[idx] <= ru`, with the changes on the trail.
+fn propagate_row(integer: [bool], idx: [u64], val: [f64], rl: f64, ru: f64, mut lb: Vec<f64>, mut ub: Vec<f64>, mut t: Trail, why: Why, id: u64) -> RowEnd {
+    // Activity bounds, with the infinite terms counted apart, the size of the terms, which
+    // rounding errors scale with, and the widest range of a column that could be tightened.
+    let lo = 0.0
+    let hi = 0.0
+    let lo_inf: u64 = 0
+    let hi_inf: u64 = 0
+    let mag = 0.0
+    let span = 0.0
+    for k in 0..idx.len() {
+        let l = lb[idx[k]]
+        let u = ub[idx[k]]
+        let a = val[k]
+        let cmin = if a > 0.0 { a * l } else { a * u }
+        let cmax = if a > 0.0 { a * u } else { a * l }
+        if cmin.is_finite() {
+            lo += cmin
+            mag += cmin.abs()
+        } else { lo_inf += 1 }
+        if cmax.is_finite() {
+            hi += cmax
+            mag += cmax.abs()
+        } else { hi_inf += 1 }
+        if l < u { span = std.f64.max(span, cmax - cmin) }
+    }
+    let tol = 1e-6 * (1.0 + std.f64.min(rl.abs(), ru.abs())) + 1e-12 * mag
+    if lo_inf == 0 && lo > ru + tol { return .Side { upper: true } }
+    if hi_inf == 0 && hi < rl - tol { return .Side { upper: false } }
+    // Nothing can be tightened when the widest column fits in the slack.
+    let up_quiet = !ru.is_finite() || lo_inf >= 2 || (lo_inf == 0 && ru - lo >= span)
+    let low_quiet = !rl.is_finite() || hi_inf >= 2 || (hi_inf == 0 && hi - rl >= span)
+    if up_quiet && low_quiet { return .Fine }
+    let err = 1e-12 * mag
+    for k in 0..idx.len() {
+        let j = idx[k]
+        let a = val[k]
+        if lb[j] == ub[j] || a.abs() < 1e-6 || err / a.abs() > 1e-3 { continue }
+        let whole = integer[j]
+        let cmin = if a > 0.0 { a * lb[j] } else { a * ub[j] }
+        let cmax = if a > 0.0 { a * ub[j] } else { a * lb[j] }
+        for side in [true, false] {
+            // `a x_j <= ru - least activity of the rest`, and the same from below.
+            let lim = 0.0
+            if side {
+                if !ru.is_finite() || lo_inf > 1 || (lo_inf == 1 && cmin.is_finite()) { continue }
+                lim = (ru + err - (if lo_inf == 0 { lo - cmin } else { lo })) / a
+            } else {
+                if !rl.is_finite() || hi_inf > 1 || (hi_inf == 1 && cmax.is_finite()) { continue }
+                lim = (rl - err - (if hi_inf == 0 { hi - cmax } else { hi })) / a
+            }
+            if side == (a > 0.0) {
+                let nu = if whole { std.f64.floor(lim + 1e-6) } else { lim + 1e-9 * (1.0 + lim.abs()) }
+                // Small steps of a continuous bound would go on for long.
+                let step = whole || !ub[j].is_finite() || nu < ub[j] - 1e-4 * (1.0 + ub[j].abs()) || (lb[j].is_finite() && nu <= lb[j] + 1e-6 && nu < ub[j] - 1e-9)
+                if step && nu < ub[j] && nu.abs() <= BOUND_MAX {
+                    ub[j] = nu
+                    t.push(j, true, nu, why, id, side)
+                }
+            } else {
+                let nl = if whole { std.f64.ceil(lim - 1e-6) } else { lim - 1e-9 * (1.0 + lim.abs()) }
+                let step = whole || !lb[j].is_finite() || nl > lb[j] + 1e-4 * (1.0 + lb[j].abs()) || (ub[j].is_finite() && nl >= ub[j] - 1e-6 && nl > lb[j] + 1e-9)
+                if step && nl > lb[j] && nl.abs() <= BOUND_MAX {
+                    lb[j] = nl
+                    t.push(j, false, nl, why, id, side)
+                }
+            }
+        }
+        if lb[j] > ub[j] {
+            if whole || lb[j] > ub[j] + 1e-6 * (1.0 + std.f64.max(lb[j].abs(), ub[j].abs())) { return .Crossed { col: j } }
+            let mid = 0.5 * (lb[j] + ub[j])
+            lb[j] = mid
+            ub[j] = mid
+        }
+    }
+    .Fine
+}
+
+/// The rows, the learned constraints, and which of them each bound can move.
+struct Propagator {
+    integer: Vec<bool>
+    m: u64
+    n: u64
+    row_start: Vec<u64>
+    row_col: Vec<u64>
+    row_val: Vec<f64>
+    row_lb: Vec<f64>
+    row_ub: Vec<f64>
+    col_start: Vec<u64>
+    col_row: Vec<u64>
+    /// Bounds that hold at every point better than the best known.
+    lb: Vec<f64>
+    ub: Vec<f64>
+    proofs: Vec<Proof>
+    proof_of: Vec<Vec<u64>>
+    clauses: Vec<Clause>
+    /// The places of the two watched literals of each clause.
+    watched: Vec<(u64, u64)>
+    /// Propagations and conflicts of each clause.
+    activity: Vec<u64>
+    /// The clauses watching a literal that a change of this bound can falsify.
+    watch: Vec<Vec<u64>>
+    /// Learned since the last `sync`: a trail refers to the constraints in use by number.
+    new_proofs: Vec<Proof>
+    new_clauses: Vec<Clause>
+    queue: Vec<u64>
+    queued: Vec<bool>
+    /// The changes that together contradict a constraint, after a failure that has an explanation.
+    conflict: Option<Vec<u64>>
+}
+
+/// `scale` has a factor for each row, which its tolerance is measured with.
+fn Propagator.new(p: Lp, scale: [f64]) -> Propagator {
+    let r = p.by_rows()
+    for i in 0..p.m {
+        for e in r.start[i]..r.start[i + 1] { r.val[e] *= scale[i] }
+    }
+    Propagator {
+        integer: p.integer.clone(), m: p.m, n: p.n, row_start: r.start.clone(), row_col: r.col.clone(), row_val: r.val.clone()
+        row_lb: Vec.from_fn(p.m) { i => p.row_lb[i] * scale[i] }
+        row_ub: Vec.from_fn(p.m) { i => p.row_ub[i] * scale[i] }
+        col_start: p.col_start.clone(), col_row: p.row_idx.clone(), lb: p.col_lb.clone(), ub: p.col_ub.clone()
+        proofs: [], proof_of: Vec.from_fn(p.n) { _ => [] }, clauses: [], watched: [], activity: []
+        watch: Vec.from_fn(2 * p.n) { _ => [] }, new_proofs: [], new_clauses: [], queue: [], queued: [], conflict: .None
+    }
+}
+
+priv fn Propagator.index_proof(mut g: Propagator, move c: Proof) {
+    for j in c.idx { g.proof_of[j].push(g.proofs.len()) }
+    g.proofs.push(move c)
+}
+
+priv fn Propagator.index_clause(mut g: Propagator, move c: Clause, activity: u64) {
+    let id = g.clauses.len()
+    for k in 0..2u64 { g.watch[bound_key(c.lits[k].col, c.lits[k].ge)].push(id) }
+    g.watched.push((0, 1))
+    g.activity.push(activity)
+    g.clauses.push(move c)
+}
+
+/// Indexes what was learned since the last call. Only with `trim`, when no trail is in use, are old
+/// constraints dropped: the older half of the proofs, the less active half of the clauses.
+fn Propagator.sync(mut g: Propagator, trim: bool) {
+    for c in move std.mem.take(mut g.new_proofs) { g.index_proof(move c) }
+    for c in move std.mem.take(mut g.new_clauses) { g.index_clause(move c, 0) }
+    if !trim { return }
+    if g.proofs.len() > MAX_PROOFS {
+        let all = std.mem.take(mut g.proofs)
+        for j in 0..g.n { g.proof_of[j].clear() }
+        let first = all.len() - MAX_PROOFS / 2
+        for k in first..all.len() { g.index_proof(all[k].clone()) }
+    }
+    if g.clauses.len() > MAX_CLAUSES {
+        let order: Vec<u64> = Vec.from_fn(g.clauses.len()) { k => k }
+        let act = std.mem.take(mut g.activity)
+        order.sort_by { a, b => if act[a] == act[b] { b.cmp(a) } else { act[b].cmp(act[a]) } }
+        order.truncate(MAX_CLAUSES / 2)
+        order.sort()
+        let all = std.mem.take(mut g.clauses)
+        g.watched.clear()
+        for k in 0..2 * g.n { g.watch[k].clear() }
+        for k in order { g.index_clause(all[k].clone(), act[k] / 2) }
+    }
+}
+
+/// Puts the bounds of the integer columns that are tighter than the tree's on a fresh trail as
+/// decisions, that of the branching `(column, up)` last, as a level of its own.
+fn Propagator.start_trail(g: Propagator, mut t: Trail, lb: Vec<f64>, ub: Vec<f64>, branch: Option<(u64, bool)>) {
+    t.clear()
+    let own = NONE
+    if branch is .Some(b) { own = bound_key(b.0, !b.1) }
+    for j in 0..g.n {
+        if !g.integer[j] { continue }
+        if lb[j] > g.lb[j] && own != 2 * j { t.decide(j, false, lb[j]) }
+        if ub[j] < g.ub[j] && own != 2 * j + 1 { t.decide(j, true, ub[j]) }
+    }
+    t.level = t.ent.len()
+    if own != NONE {
+        let j = own / 2
+        if own % 2 == 0 {
+            if lb[j] > g.lb[j] { t.decide(j, false, lb[j]) }
+        } else {
+            if ub[j] < g.ub[j] { t.decide(j, true, ub[j]) }
+        }
+    }
+}
+
+fn Lit.is_false(l: Lit, lb: Vec<f64>, ub: Vec<f64>) -> bool { if l.ge { ub[l.col] < l.v - 1e-9 } else { lb[l.col] > l.v + 1e-9 } }
+
+fn Lit.is_true(l: Lit, lb: Vec<f64>, ub: Vec<f64>) -> bool { if l.ge { lb[l.col] >= l.v - 1e-9 } else { ub[l.col] <= l.v + 1e-9 } }
+
+/// Propagates to a fixpoint, or until the work is too much, the changes on the trail from place
+/// `from` on; with `all_rows` every row once at least. False proves that no better point is within
+/// the bounds, and leaves the reason in `conflict` when there is one.
+fn Propagator.run(mut g: Propagator, mut t: Trail, from: u64, mut lb: Vec<f64>, mut ub: Vec<f64>, all_rows: bool) -> bool {
+    g.conflict = .None
+    let rows = g.m + g.proofs.len()
+    for i in g.queue { g.queued[i] = false }
+    g.queue.clear()
+    while g.queued.len() < rows { g.queued.push(false) }
+    if all_rows {
+        for back in 0..rows {
+            g.queue.push(rows - 1 - back)
+            g.queued[rows - 1 - back] = true
+        }
+    }
+    let budget = 20 * rows + 10000
+    let work: u64 = 0
+    let next = from
+    while true {
+        while next < t.ent.len() {
+            let e = t.ent[next]
+            next += 1
+            for k in g.col_start[e.col]..g.col_start[e.col + 1] {
+                let i = g.col_row[k]
+                if !g.queued[i] {
+                    g.queued[i] = true
+                    g.queue.push(i)
+                }
+            }
+            for c in g.proof_of[e.col] {
+                if !g.queued[g.m + c] {
+                    g.queued[g.m + c] = true
+                    g.queue.push(g.m + c)
+                }
+            }
+            if !g.visit_clauses(mut t, mut lb, mut ub, bound_key(e.col, e.upper)) { return false }
+        }
+        let .Some(i) = g.queue.try_pop() else { break }
+        g.queued[i] = false
+        work += 1
+        if work > budget { break }
+        if i < g.m {
+            let a = g.row_start[i]
+            let b = g.row_start[i + 1]
+            let end = propagate_row(g.integer, g.row_col[a..b], g.row_val[a..b], g.row_lb[i], g.row_ub[i], mut lb, mut ub, mut t, .Row, i)
+            if g.explain(t, end, g.row_col[a..b], g.row_val[a..b], g.row_lb[i], g.row_ub[i], lb, ub) is .Some(why) {
+                g.conflict = .Some(why)
+                return false
+            }
+        } else {
+            let c = i - g.m
+            let end = propagate_row(g.integer, g.proofs[c].idx, g.proofs[c].val, g.proofs[c].lo, g.proofs[c].hi, mut lb, mut ub, mut t, .Proof, c)
+            if g.explain(t, end, g.proofs[c].idx, g.proofs[c].val, g.proofs[c].lo, g.proofs[c].hi, lb, ub) is .Some(why) {
+                g.conflict = .Some(why)
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Visits the clauses watching a literal that the changed bound `key` may have falsified: watches
+/// another literal, or propagates the last one that isn't false, or fails.
+priv fn Propagator.visit_clauses(mut g: Propagator, mut t: Trail, mut lb: Vec<f64>, mut ub: Vec<f64>, key: u64) -> bool {
+    if g.watch[key].is_empty() { return true }
+    let list = std.mem.take(mut g.watch[key])
+    let ok = true
+    let k: u64 = 0
+    while k < list.len() {
+        let c = list[k]
+        let w = g.watched[c]
+        let first = g.clauses[c].lits[w.0]
+        let mine = bound_key(first.col, first.ge) == key
+        let me = if mine { first } else { g.clauses[c].lits[w.1] }
+        let other = g.clauses[c].lits[if mine { w.1 } else { w.0 }]
+        if !me.is_false(lb, ub) || other.is_true(lb, ub) {
+            k += 1
+            continue
+        }
+        let free = NONE
+        for r in 0..g.clauses[c].lits.len() {
+            if r != w.0 && r != w.1 && !g.clauses[c].lits[r].is_false(lb, ub) {
+                free = r
+                break
+            }
+        }
+        if free != NONE {
+            g.watched[c] = if mine { (free, w.1) } else { (w.0, free) }
+            let l = g.clauses[c].lits[free]
+            let to = bound_key(l.col, l.ge)
+            // A literal on the same bound stays in this list.
+            if to == key {
+                k += 1
+                continue
+            }
+            g.watch[to].push(c)
+            list.swap(k, list.len() - 1)
+            list.truncate(list.len() - 1)
+            continue
+        }
+        g.activity[c] += 1
+        if other.is_false(lb, ub) {
+            let init: Vec<u64> = []
+            for l in g.clauses[c].lits {
+                let e = t.at(l.col, l.ge, t.ent.len())
+                if e != NONE { init.push(e) }
+            }
+            g.conflict = .Some(init)
+            ok = false
+            break
+        }
+        if other.ge { lb[other.col] = other.v } else { ub[other.col] = other.v }
+        t.push(other.col, !other.ge, other.v, .Clause, c, false)
+        k += 1
+    }
+    g.watch[key] = list
+    ok
+}
+
+/// Adds the changes before place `before` that give the least (`upper`) or greatest activity of the
+/// row but for column `skip`: the bounds that are tighter than the tree's.
+priv fn row_reason(t: Trail, idx: [u64], val: [f64], upper: bool, skip: u64, before: u64, mut out: Vec<u64>) {
+    for k in 0..idx.len() {
+        if idx[k] == skip { continue }
+        let e = t.at(idx[k], (val[k] < 0.0) == upper, before)
+        if e != NONE { out.push(e) }
+    }
+}
+
+/// The changes that make a row fail, without those for which the tree's bounds do as well, the ones
+/// that cost the least slack first. None for a row that didn't fail.
+priv fn Propagator.explain(g: Propagator, t: Trail, end: RowEnd, idx: [u64], val: [f64], rl: f64, ru: f64, lb: Vec<f64>, ub: Vec<f64>) -> Option<Vec<u64>> {
+    let before = t.ent.len()
+    let out: Vec<u64> = []
+    match end {
+        .Fine => return .None
+        .Crossed { col } => {
+            for upper in [false, true] {
+                let e = t.at(col, upper, before)
+                if e != NONE { out.push(e) }
+            }
+        }
+        .Side { upper } => {
+            let act = 0.0
+            let loss: Vec<(f64, u64)> = []
+            for k in 0..idx.len() {
+                let j = idx[k]
+                let use_ub = (val[k] < 0.0) == upper
+                act += val[k] * (if use_ub { ub[j] } else { lb[j] })
+                let e = t.at(j, use_ub, before)
+                if e != NONE { loss.push(((val[k] * ((if use_ub { g.ub[j] } else { g.lb[j] }) - t.ent[e].v)).abs(), e)) }
+            }
+            let slack = if upper { act - ru } else { rl - act }
+            let room = if slack.is_finite() { slack - 1e-6 * (1.0 + std.f64.min(rl.abs(), ru.abs())) - 1e-9 } else { 0.0 }
+            loss.sort_by { a, b => if a.0 < b.0 { .Less } else { if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } } }
+            let used = 0.0
+            for (l, e) in loss {
+                if used + l < room { used += l } else { out.push(e) }
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// The changes that a change on the trail follows from.
+priv fn Propagator.reason(g: Propagator, t: Trail, e: u64, mut out: Vec<u64>) {
+    out.clear()
+    let s = t.ent[e]
+    match s.why {
+        .Decision => {}
+        .Row => {
+            let a = g.row_start[s.id]
+            let b = g.row_start[s.id + 1]
+            row_reason(t, g.row_col[a..b], g.row_val[a..b], s.side, s.col, e, mut out)
+        }
+        .Proof => row_reason(t, g.proofs[s.id].idx, g.proofs[s.id].val, s.side, s.col, e, mut out)
+        .Clause => {
+            for l in g.clauses[s.id].lits {
+                // Every literal but the propagated one is false. Another one on the same column is
+                // false by its other bound.
+                if l.col == s.col && l.ge != s.upper { continue }
+                let f = t.at(l.col, l.ge, e)
+                if f != NONE { out.push(f) }
+            }
+        }
+    }
+}
+
+/// Resolves the changes `init`, which can't hold together, to a clause of negated ones: back to
+/// the decisions, but at the last level only to the first change that all of the conflict goes
+/// through. None when that takes more than `max_len` literals. `t` must be the trail of the
+/// constraints in place, without a `sync` that trimmed since.
+fn Propagator.resolve(g: Propagator, t: Trail, init: Vec<u64>, max_len: u64) -> Option<Clause> {
+    let len = t.ent.len()
+    let mark: Vec<bool> = Vec.filled(len, false)
+    let level = std.num.min(t.level, len)
+    let here: u64 = 0
+    for e in init {
+        if !mark[e] {
+            mark[e] = true
+            if e >= level { here += 1 }
+        }
+    }
+    let kept: Vec<u64> = []
+    let why: Vec<u64> = []
+    for back in 0..len {
+        let e = len - 1 - back
+        if !mark[e] { continue }
+        let s = t.ent[e]
+        let stop = s.why == .Decision || (e >= level && here == 1 && g.integer[s.col])
+        if e >= level { here -= 1 }
+        if stop {
+            if !g.integer[s.col] { return .None }
+            kept.push(e)
+            if kept.len() > 2 * max_len { return .None }
+            continue
+        }
+        g.reason(t, e, mut why)
+        for f in why {
+            if mark[f] { continue }
+            mark[f] = true
+            if f >= level { here += 1 }
+        }
+    }
+    // A change that follows from others in the clause is left out (Sorensson and Biere).
+    let within: Vec<bool> = Vec.filled(len, false)
+    for e in kept { within[e] = true }
+    let lits: Vec<Lit> = []
+    for e in kept {
+        let s = t.ent[e]
+        g.reason(t, e, mut why)
+        let implied = !why.is_empty()
+        for f in why {
+            if !within[f] { implied = false }
+        }
+        if !implied { lits.push(Lit { col: s.col, ge: s.upper, v: if s.upper { s.v + 1.0 } else { s.v - 1.0 } }) }
+    }
+    // One literal by bound: the weakest, which the others imply.
+    lits.sort_by { a, b =>
+        let ka = bound_key(a.col, a.ge)
+        let kb = bound_key(b.col, b.ge)
+        if ka != kb { ka.cmp(kb) } else {
+            let weaker = if a.ge { a.v < b.v } else { a.v > b.v }
+            if a.v == b.v { .Equal } else { if weaker { .Less } else { .Greater } }
+        }
+    }
+    let out: Vec<Lit> = []
+    for l in lits {
+        if out.is_empty() || out[out.len() - 1].col != l.col || out[out.len() - 1].ge != l.ge { out.push(l) }
+    }
+    if out.is_empty() || out.len() > max_len { return .None }
+    .Some(Clause { lits: out })
+}
+
+/// Sets a bound of the whole tree. The bounds never cross: a contradiction shows in the nodes.
+fn Propagator.tighten(mut g: Propagator, col: u64, upper: bool, v: f64) {
+    if upper { g.ub[col] = std.f64.max(std.f64.min(g.ub[col], v), g.lb[col]) } else { g.lb[col] = std.f64.min(std.f64.max(g.lb[col], v), g.ub[col]) }
+}
+
+/// Propagates the tree's own bounds over all rows and learned constraints, so that a node only has
+/// to propagate its changes. `first` holds the bounds the model came with.
+fn Propagator.settle_tree(mut g: Propagator, first: (Vec<f64>, Vec<f64>)) {
+    let lb = g.lb.clone()
+    let ub = g.ub.clone()
+    let t = Trail.new(g.n)
+    // The tightened bounds are changes too, for the clauses that watch them.
+    for j in 0..g.n {
+        if !g.integer[j] { continue }
+        if lb[j] > first.0[j] { t.decide(j, false, lb[j]) }
+        if ub[j] < first.1[j] { t.decide(j, true, ub[j]) }
+    }
+    let len = t.ent.len()
+    g.sync(false)
+    if !g.run(mut t, 0, mut lb, mut ub, true) { return }
+    for k in len..t.ent.len() { g.tighten(t.ent[k].col, t.ent[k].upper, t.ent[k].v) }
+}

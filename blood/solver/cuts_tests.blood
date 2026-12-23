@@ -5,11 +5,11 @@ const INF: f64 = feasible.INF
 const NEG: f64 = std.f64.NEG_INFINITY
 
 /// xorshift64*
-struct Rng { z: u64 }
+pub struct Rng { z: u64 }
 
-fn Rng.new(seed: u64) -> Rng { Rng { z: (seed + 1).wrapping_mul(11400714819323198485) ^ 88172645463325252 } }
+pub fn Rng.new(seed: u64) -> Rng { Rng { z: (seed + 1).wrapping_mul(11400714819323198485) ^ 88172645463325252 } }
 
-fn Rng.next(mut r: Rng) -> u64 {
+pub fn Rng.next(mut r: Rng) -> u64 {
     r.z = r.z ^ (r.z << 13)
     r.z = r.z ^ (r.z >> 7)
     r.z = r.z ^ (r.z << 17)
@@ -17,33 +17,33 @@ fn Rng.next(mut r: Rng) -> u64 {
 }
 
 /// An integer in `lo..=hi`.
-fn Rng.int(mut r: Rng, lo: i64, hi: i64) -> f64 { (lo + (r.next() % (hi - lo + 1).to_u64()).to_i64()).to_f64() }
+pub fn Rng.int(mut r: Rng, lo: i64, hi: i64) -> f64 { (lo + (r.next() % (hi - lo + 1).to_u64()).to_i64()).to_f64() }
 
-fn Rng.count(mut r: Rng, lo: u64, hi: u64) -> u64 { lo + r.next() % (hi - lo + 1) }
+pub fn Rng.count(mut r: Rng, lo: u64, hi: u64) -> u64 { lo + r.next() % (hi - lo + 1) }
 
-fn Rng.chance(mut r: Rng, percent: u64) -> bool { r.next() % 100 < percent }
+pub fn Rng.chance(mut r: Rng, percent: u64) -> bool { r.next() % 100 < percent }
 
 /// A model built by rows.
-struct Build {
+pub struct Build {
     cols: Vec<(f64, f64, f64, bool)>
     rows: Vec<(Vec<(u64, f64)>, f64, f64)>
 }
 
-fn Build.col(mut b: Build, obj: f64, lb: f64, ub: f64, integer: bool) -> u64 {
+pub fn Build.col(mut b: Build, obj: f64, lb: f64, ub: f64, integer: bool) -> u64 {
     b.cols.push((obj, lb, ub, integer))
     b.cols.len() - 1
 }
 
-fn Build.bin(mut b: Build, obj: f64) -> u64 { b.col(obj, 0.0, 1.0, true) }
+pub fn Build.bin(mut b: Build, obj: f64) -> u64 { b.col(obj, 0.0, 1.0, true) }
 
-fn Build.row(mut b: Build, terms: Vec<(u64, f64)>, lo: f64, hi: f64) { b.rows.push((terms.clone(), lo, hi)) }
+pub fn Build.row(mut b: Build, terms: Vec<(u64, f64)>, lo: f64, hi: f64) { b.rows.push((terms.clone(), lo, hi)) }
 
 /// `terms <= hi`, or the same row negated.
-fn Build.at_most(mut b: Build, terms: Vec<(u64, f64)>, hi: f64, flip: bool) {
+pub fn Build.at_most(mut b: Build, terms: Vec<(u64, f64)>, hi: f64, flip: bool) {
     if flip { b.row(Vec.from_fn(terms.len()) { k => (terms[k].0, -terms[k].1) }, -hi, INF) } else { b.row(terms, NEG, hi) }
 }
 
-fn Build.lp(b: Build, maximize: bool) -> feasible.Lp {
+pub fn Build.lp(b: Build, maximize: bool) -> feasible.Lp {
     let p = feasible.Lp.new(b.rows.len())
     p.maximize = maximize
     for i in 0..b.rows.len() { p.set_row(i, b.rows[i].1, b.rows[i].2) }
@@ -71,7 +71,7 @@ fn Build.lp(b: Build, maximize: bool) -> feasible.Lp {
 /// capacities (6),
 /// general integers with bounds of any sign (7), packing on an odd cycle with chords (8), and
 /// continuous columns that are integral because a row defines them (9).
-fn structured(mut r: Rng, kind: u64) -> feasible.Lp {
+pub fn structured(mut r: Rng, kind: u64) -> feasible.Lp {
     let b = Build { cols: [], rows: [] }
     let maximize = r.chance(50)
     if kind == 0 {
@@ -281,14 +281,14 @@ fn structured(mut r: Rng, kind: u64) -> feasible.Lp {
 }
 
 /// `p` without integrality.
-fn relaxed(p: feasible.Lp) -> feasible.Lp {
+pub fn relaxed(p: feasible.Lp) -> feasible.Lp {
     let q = p.clone()
     for j in 0..q.n { q.integer[j] = false }
     q
 }
 
 /// The next integer point of the box in `x`, whose other entries stay. False after the last.
-fn step(p: feasible.Lp, mut x: Vec<f64>) -> bool {
+pub fn step(p: feasible.Lp, mut x: Vec<f64>) -> bool {
     for j in 0..p.n {
         if !p.integer[j] { continue }
         if x[j] < p.col_ub[j] {
@@ -301,7 +301,7 @@ fn step(p: feasible.Lp, mut x: Vec<f64>) -> bool {
 }
 
 /// Whether the rows without continuous columns hold at `x`.
-fn integer_rows_hold(p: feasible.Lp, x: Vec<f64>) -> bool {
+pub fn integer_rows_hold(p: feasible.Lp, x: Vec<f64>) -> bool {
     let act: Vec<f64> = Vec.filled(p.m, 0.0)
     let mixed: Vec<bool> = Vec.filled(p.m, false)
     for j in 0..p.n {
@@ -315,17 +315,17 @@ fn integer_rows_hold(p: feasible.Lp, x: Vec<f64>) -> bool {
     true
 }
 
-fn is_pure(p: feasible.Lp) -> bool {
+pub fn is_pure(p: feasible.Lp) -> bool {
     for b in p.integer {
         if !b { return false }
     }
     true
 }
 
-fn start_point(p: feasible.Lp) -> Vec<f64> { Vec.from_fn(p.n) { j => if p.integer[j] { p.col_lb[j] } else { 0.0 } } }
+pub fn start_point(p: feasible.Lp) -> Vec<f64> { Vec.from_fn(p.n) { j => if p.integer[j] { p.col_lb[j] } else { 0.0 } } }
 
 /// Fixes the integer columns of the relaxation `q` at `x`.
-fn fix(p: feasible.Lp, mut q: feasible.Lp, x: Vec<f64>) {
+pub fn fix(p: feasible.Lp, mut q: feasible.Lp, x: Vec<f64>) {
     for j in 0..p.n {
         if p.integer[j] {
             q.col_lb[j] = x[j]
@@ -376,7 +376,7 @@ fn violated(p: feasible.Lp, cuts: [(feasible.Cut, str)]) -> str needs { std.sys.
 
 /// The objectives of the integer points, each with the best continuous columns, best first.
 /// `.None` for an unbounded one.
-fn values(p: feasible.Lp) -> Option<Vec<f64>> needs { std.sys.Clock } {
+pub fn values(p: feasible.Lp) -> Option<Vec<f64>> needs { std.sys.Clock } {
     let out: Vec<f64> = []
     let x = start_point(p)
     let q = relaxed(p)
@@ -455,7 +455,7 @@ test "no separator cuts off a feasible point" (seed: u64) {
 }
 
 /// `p` with random costs.
-fn with_costs(p: feasible.Lp, mut r: Rng) -> feasible.Lp {
+pub fn with_costs(p: feasible.Lp, mut r: Rng) -> feasible.Lp {
     let q = p.clone()
     for j in 0..q.n { q.obj[j] = r.int(-9, 9) }
     q
@@ -658,10 +658,10 @@ test "zero-half cuts use odd bounds and relax continuous columns" {
 }
 
 /// Whether two objectives agree.
-fn near(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-6 * (1.0 + b.abs()) }
+pub fn near(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-6 * (1.0 + b.abs()) }
 
 /// Solves with these limits and compares with the sorted objectives of the integer points.
-fn wrong_answer(p: feasible.Lp, want: Vec<f64>, limits: feasible.Limits) -> str needs { std.sys.Clock } {
+pub fn wrong_answer(p: feasible.Lp, want: Vec<f64>, limits: feasible.Limits) -> str needs { std.sys.Clock } {
     let a = feasible.solve_core(p, limits)
     let who = "cuts ${limits.cuts}, pool ${limits.pool_limit}"
     if want.is_empty() { return if a.status == .Infeasible { "" } else { "$who: not infeasible" } }
@@ -692,7 +692,7 @@ test "answers with and without cuts match enumeration" (seed: u64) {
 /// A model that takes a tree: equality knapsacks, where points are rare, over sums that
 /// continuous columns stand for. The second model has the sums written out, so that its integer
 /// points can be enumerated without LPs.
-fn tree_model(mut r: Rng) -> (feasible.Lp, feasible.Lp) {
+pub fn tree_model(mut r: Rng) -> (feasible.Lp, feasible.Lp) {
     let ni = r.count(12, 14)
     let b = Build { cols: [], rows: [] }
     let c = Build { cols: [], rows: [] }

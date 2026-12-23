@@ -1,0 +1,218 @@
+/// The search against enumeration: answers, and everything it learns on the way.
+namespace feasible.mip_tests
+
+
+const INF: f64 = feasible.INF
+const NEG: f64 = std.f64.NEG_INFINITY
+
+/// Pure integer models that take some search: knapsack and covering rows over many binaries (kind 0),
+/// a few general integers (1) or three with wide domains, which branching splits again and again (2),
+/// and in every kind sometimes columns without an upper bound.
+pub fn knapsacks(mut r: feasible.cuts_tests.Rng, kind: u64) -> feasible.Lp {
+    let b = feasible.cuts_tests.Build { cols: [], rows: [] }
+    let n = if kind == 0 { r.count(9, 13) } else { if kind == 1 { r.count(4, 6) } else { 3 } }
+    for _ in 0..n {
+        let c = r.int(-20, 20)
+        if kind == 2 { let _ = b.col(c, 0.0, r.int(20, 35), true) } else {
+            if kind == 1 && r.chance(80) { let _ = b.col(c, r.int(-3, 0), r.int(2, 4), true) } else {
+                if r.chance(75) { let _ = b.bin(c) } else { let _ = b.col(c, 0.0, r.int(1, 2), true) }
+            }
+        }
+    }
+    for _ in 0..r.count(3, 8) {
+        let e: Vec<(u64, f64)> = []
+        let sum = 0.0
+        for j in 0..n {
+            let a = r.int(-6, 15)
+            if !r.chance(60) || a == 0.0 { continue }
+            e.push((j, a))
+            sum += a.abs()
+        }
+        let d = std.f64.round(sum * (if kind == 2 { 20.0 } else { 1.0 }) * 0.01 * r.int(15, 60))
+        let k = r.count(0, 3)
+        b.row(e, if k == 0 { d } else { if k == 1 { d - 4.0 } else { NEG } }, if k == 0 { INF } else { d })
+    }
+    // Few enough that a box around them can be enumerated.
+    if r.chance(25) {
+        for _ in 0..2u64 { b.cols[r.count(0, n - 1)].2 = INF }
+    }
+    b.lp(r.chance(50))
+}
+
+/// The first learned constraint that cuts off a point of `p` better than it assumes, or "". The integer
+/// points of a box are tried: columns without a bound up to 6 above the other one.
+pub fn wrong_lesson(p: feasible.Lp, learned: [feasible.Learned]) -> str {
+    let box = p.clone()
+    for j in 0..p.n {
+        if box.col_ub[j] == INF { box.col_ub[j] = box.col_lb[j] + 6.0 }
+    }
+    let x = feasible.cuts_tests.start_point(box)
+    while true {
+        if feasible.cuts_tests.integer_rows_hold(p, x) {
+            let z = (if p.maximize { -1.0 } else { 1.0 }) * (p.objective(x) - p.offset)
+            for l in learned {
+                match l {
+                    .Clause { lits, below } => {
+                        if z >= below - 1e-9 * (1.0 + below.abs()) { continue }
+                        let any = false
+                        for t in lits {
+                            if (t.ge && x[t.col] >= t.v - 1e-9) || (!t.ge && x[t.col] <= t.v + 1e-9) { any = true }
+                        }
+                        if !any { return "clause $lits below $below cuts off $x with $z" }
+                    }
+                    .Row { idx, val, lo, hi, below } => {
+                        if z >= below - 1e-9 * (1.0 + below.abs()) { continue }
+                        let a = 0.0
+                        for k in 0..idx.len() { a += val[k] * x[idx[k]] }
+                        let tol = 1e-6 * (1.0 + a.abs())
+                        if a < lo - tol || a > hi + tol { return "row $idx $val in $lo..$hi below $below cuts off $x with $z" }
+                    }
+                }
+            }
+        }
+        if !feasible.cuts_tests.step(box, mut x) { return "" }
+    }
+    ""
+}
+
+/// Solves random models with everything learned checked, and the answer too where the points can be
+/// enumerated. Returns what went wrong, and the clauses, rows and nodes seen.
+pub fn check_lessons(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std.sys.Clock } {
+    let r = feasible.cuts_tests.Rng.new(seed)
+    let clauses: u64 = 0
+    let rows: u64 = 0
+    let nodes: u64 = 0
+    for trial in 0..trials {
+        let p = knapsacks(mut r, trial % 3)
+        let bounded = true
+        for j in 0..p.n {
+            if p.col_ub[j] == INF { bounded = false }
+        }
+        let opts = feasible.MipOptions { limits: feasible.Limits { gap: 0.0, cuts: trial % 4 == 0, nodes: 3000 }, tune: feasible.MipTuning { record: true, heuristics: trial % 5 == 0 } }
+        // Without probes the trees get larger.
+        opts.branching = [feasible.Branching.Pseudocost, .FirstFractional, .MostFractional, .LastFractional][trial % 7 % 4]
+        opts.node_selection = [feasible.NodeSelection.Hybrid, .DepthFirst, .BestBound][trial % 11 % 3]
+        let want: Vec<f64> = if bounded { feasible.cuts_tests.values(p) ?? [] } else { [] }
+        // Often something to beat from the start, which gives cut-off LPs and fixings at once.
+        if bounded && trial % 2 == 0 && !want.is_empty() { opts.cutoff = .Some(want[std.num.min(r.count(1, 6), want.len() - 1)]) }
+        let (a, learned) = feasible.solve_mip(p, opts, 0)
+        nodes += a.nodes
+        for l in learned {
+            match l {
+                .Clause { .. } => clauses += 1
+                .Row { .. } => rows += 1
+            }
+        }
+        let bad = wrong_lesson(p, learned)
+        if bad != "" { return ("seed $seed trial $trial: $bad", clauses, rows, nodes) }
+        if !bounded || a.status == .NodeLimit { continue }
+        // Nothing beats a cutoff at the optimum.
+        let none = want.is_empty() || (opts.cutoff is .Some(c) && c == want[0])
+        if none != (a.status == .Infeasible) || (!none && (a.status != .Optimal || !feasible.cuts_tests.near(a.objective, want[0]) || feasible.violation(p, a.x, true) > 1e-6)) {
+            return ("seed $seed trial $trial: ${a.status.label()} ${a.objective}, points $want", clauses, rows, nodes)
+        }
+    }
+    ("", clauses, rows, nodes)
+}
+
+/// Options picked at random, for a search in which some technique has to do without the others.
+pub fn any_options(mut r: feasible.cuts_tests.Rng) -> feasible.MipOptions {
+    let opts = feasible.MipOptions { limits: feasible.Limits { gap: 0.0, cuts: r.chance(30) } }
+    opts.branching = [feasible.Branching.Pseudocost, .Pseudocost, .FirstFractional, .MostFractional, .LastFractional][r.count(0, 4)]
+    opts.node_selection = [feasible.NodeSelection.Hybrid, .Hybrid, .DepthFirst, .BestBound][r.count(0, 3)]
+    opts.tune = feasible.MipTuning { learn: r.chance(70), costs: r.chance(70), heuristics: r.chance(50) }
+    opts
+}
+
+/// What is wrong with the answer of `p` for these options, given the objectives of its points, best
+/// first; or "".
+pub fn wrong_result(p: feasible.Lp, want: Vec<f64>, opts: feasible.MipOptions) -> str needs { std.sys.Clock } {
+    let a = feasible.solve_core_with(p, opts)
+    let left: Vec<f64> = []
+    for z in want {
+        if opts.cutoff is .Some(c) && !(if p.maximize { z > c + 1e-6 } else { z < c - 1e-6 }) { continue }
+        left.push(z)
+    }
+    let who = "${a.status.label()} ${a.objective} bound ${a.bound}, tune ${opts.tune}, cuts ${opts.limits.cuts}, pool ${opts.limits.pool_limit}, cutoff ${opts.cutoff}, nodes ${a.nodes}"
+    if left.is_empty() { return if a.status == .Infeasible { "" } else { "$who: not infeasible" } }
+    if a.status != .Optimal || !feasible.cuts_tests.near(a.objective, left[0]) { return "$who: not ${left[0]}" }
+    let gap = if p.maximize { a.bound - left[0] } else { left[0] - a.bound }
+    if gap < -1e-6 * (1.0 + left[0].abs()) { return "$who: bound beyond ${left[0]}" }
+    if feasible.violation(p, a.x, true) > 1e-6 || !feasible.cuts_tests.near(p.objective(a.x), a.objective) { return "$who: a bad point" }
+    ""
+}
+
+/// Random models with random options and cutoffs. Returns what went wrong, and the models and nodes.
+pub fn check_answers(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std.sys.Clock } {
+    let r = feasible.cuts_tests.Rng.new(seed)
+    let models: u64 = 0
+    for trial in 0..trials {
+        let p = feasible.cuts_tests.structured(mut r, trial % 10)
+        if trial % 3 == 1 { p = feasible.cuts_tests.with_costs(p, mut r) }
+        if trial % 3 == 2 { p = knapsacks(mut r, trial % 2) }
+        let sums = p.clone()
+        if trial % 16 == 15 {
+            let (deep, flat) = feasible.cuts_tests.tree_model(mut r)
+            p = deep
+            sums = flat
+        }
+        let bounded = true
+        for j in 0..p.n {
+            if sums.integer[j % sums.n] && !(sums.col_ub[j % sums.n] - sums.col_lb[j % sums.n]).is_finite() { bounded = false }
+        }
+        if !bounded { continue }
+        let want = feasible.cuts_tests.values(sums) ?? []
+        if want.is_empty() && feasible.solve_core(p, feasible.Limits {}).status == .Unbounded { continue }
+        if r.chance(20) { p.offset = r.int(-1000, 1000) }
+        for z in mut want { z += p.offset }
+        for _ in 0..3u64 {
+            let opts = any_options(mut r)
+            if !want.is_empty() && r.chance(40) { opts.cutoff = .Some(want[std.num.min(r.count(0, 4), want.len() - 1)] + 0.5 * r.int(-1, 1)) }
+            let bad = wrong_result(p, want, opts)
+            if bad != "" { return ("seed $seed trial $trial: $bad", models, 0, 0) }
+        }
+        models += 1
+    }
+    ("", models, 0, 0)
+}
+
+test "answers match enumeration whatever is on" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let (bad, models, _, _) = check_answers(seed + 300, 60)
+        assert bad == "" && models > 40
+    }
+}
+
+test "what the search learns holds at every better point" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let (bad, clauses, rows, nodes) = check_lessons(seed + 100, 150)
+        assert bad == ""
+        assert clauses >= 5 && rows >= 20 && nodes >= 150
+    }
+}
+
+/// Resolution through a clause with two literals on the propagated column: the other one is false by the
+/// column's other bound, which must enter the conflict.
+test "resolution through a clause with two literals on a column" {
+    let p = feasible.Lp.new(1)
+    let _ = p.add_col(0.0, 0.0, 100.0, true, [], [])
+    let _ = p.add_col(0.0, 0.0, 100.0, true, [0], [1.0])
+    let _ = p.add_col(0.0, 0.0, 100.0, true, [0], [1.0])
+    p.set_row(0, NEG, 77.0)
+    let g = feasible.Propagator.new(p, [1.0])
+    g.new_clauses.push(feasible.Clause { lits: [feasible.Lit { col: 0, ge: false, v: 11.0 }, feasible.Lit { col: 1, ge: false, v: 72.0 }, feasible.Lit { col: 1, ge: true, v: 74.0 }] })
+    g.sync(true)
+    let t = feasible.Trail.new(3)
+    t.decide(0, false, 12.0)
+    t.decide(1, false, 72.0)
+    t.decide(1, true, 73.0)
+    let lb: Vec<f64> = [12.0, 72.0, 0.0]
+    let ub: Vec<f64> = [100.0, 73.0, 100.0]
+    assert g.run(mut t, 0, mut lb, mut ub, false)
+    // The clause gives x1 <= 72, the row x2 <= 5.
+    assert ub == [100.0, 72.0, 5.0] && t.ent.len() == 5
+    let c = g.resolve(t, [t.last[3], t.last[5]], 10) ?? feasible.Clause { lits: [] }
+    let got: Vec<(u64, bool, f64)> = Vec.from_fn(c.lits.len()) { k => (c.lits[k].col, c.lits[k].ge, c.lits[k].v) }
+    // From x1 <= 72 on level 0 to x0 >= 12 and x1 <= 73, from x2 <= 5 to x1 >= 72.
+    assert got == [(0, false, 11.0), (1, false, 71.0), (1, true, 74.0)]
+}
