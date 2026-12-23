@@ -27,15 +27,18 @@ lines as the Rust command line. `build/feasible --help` lists the options.
 - **Exact LP** (`exact.blood`, `--exact`): rational optima, Farkas proofs and rays, with the file's
   numbers read as decimals.
 - **MIP** (`mip.blood`): branch and bound with bound propagation, pseudocosts and probing.
+- **Quadratic and conic** (`qp*.blood`): convex QP, quadratic and second-order cone constraints,
+  indicators, ordered sets, and all of these with integers. MIQPs use branch and bound only, without
+  the crate's outer approximation, so portfolio models with a cardinality limit are much slower.
 - **Files** (`io*.blood`): readers and writers for MPS and LP.
 - **Checks** (`certify.blood`, `api.blood`): `optimal` needs a feasible point in the unscaled model
   (and, for an LP, a matching dual bound), `infeasible` a Farkas proof, `unbounded` a ray. An answer
-  that fails its check is an error, not an answer.
+  that fails its check is an error, not an answer. For conic models `infeasible` and `unbounded` rest
+  on certificates that hold to a tolerance, as in Rust.
 
-Not ported yet: cuts, presolve for MIPs, symmetry, conflict learning and most MIP heuristics;
-quadratic and conic models, SOS and indicator constraints; exact MIPs and VIPR certificates; IIS,
-threads, the MCP server, and the Python and WebAssembly bindings. The readers accept models with
-quadratic, SOS and indicator parts, but solving one is refused, never answered as something else.
+Not ported yet: cuts, presolve for MIPs, symmetry, conflict learning and most MIP heuristics; exact
+MIPs and VIPR certificates; IIS, threads, the MCP server, and the Python and WebAssembly bindings.
+What isn't supported is refused, never answered as something else.
 
 On the Netlib LPs it agrees with the Rust solver. MIPs are much weaker without cuts and presolve: of
 the 20 MIPLIB instances in the `mip` set, it finishes 7 in 20 seconds, against 15 for the Rust solver
