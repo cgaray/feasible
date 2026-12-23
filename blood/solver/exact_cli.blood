@@ -1,6 +1,10 @@
 /// A command line for the exact solver alone, to compare it with `feasible FILE --exact` of the
 /// Rust crate: `exact_cli FILE [--binary] [--print] [-t SECS]`. Numbers are read as decimals
 /// unless `--binary` is given; integrality is relaxed.
+///
+/// The decimals are the shortest ones of the binary numbers the MPS reader made. Unlike the
+/// crate's checked decimal input, that reader rounds literals of more than 17 digits, and the
+/// sum of a right-hand side and its range.
 namespace feasible
 
 priv fn listed_values(name: str, v: [Rational]) -> str {

@@ -121,9 +121,41 @@ pub fn ex_solve_decimal(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Cl
     let offset = Decimal.of(p.offset)?.to_rational()
     let unit = row.clone()
     unit.append_copy(col)
-    match ex_solve_lp(q, opts)? {
+    // The powers of ten can stall the simplex method, and positive factors leave a basis what it
+    // was. So without a basis from the caller, take the one floating point finds for the model
+    // before scaling. It is checked like any other. (The crate solves the scaled model directly.)
+    let o = opts.clone()
+    let used: u64 = 0
+    let first: u64 = 0
+    if o.warm_start.is_none() {
+        let t0 = std.sys.Clock.now()
+        let deadline = if opts.time_limit_ns is .Some(t) { std.num.max(t0 + t, 1) } else { 0 }
+        let f = ex_float_solve(p, ExLp.new(p).c, [], NONE / 4, deadline)
+        used = f.iterations
+        first = 1
+        if f.status == .Optimal {
+            // Settle what the rounding of the data changed, which takes few pivots or is given up.
+            let g = ex_float_solve(q, ExLp.new(q).c, f.stat, 1000 + (p.m + p.n) / 10, deadline)
+            used += g.iterations
+            first = 2
+            let stat = if g.status == .Optimal { g.stat.clone() } else { f.stat.clone() }
+            let b = Basis { constrs: [], vars: [] }
+            for k in 0..stat.len() {
+                if k < p.m { b.constrs.push(status_name(stat[k])) } else { b.vars.push(status_name(stat[k])) }
+            }
+            o.warm_start = .Some(b)
+        }
+        let spent = std.sys.Clock.now() - t0
+        if o.time_limit_ns is .Some(t) {
+            if f.timed_out || spent >= t { return .Stopped { limit: .Time } }
+            o.time_limit_ns = .Some(t - spent)
+        }
+    }
+    match ex_solve_lp(q, o)? {
         .Optimal { sol } => {
             let s = sol.clone()
+            s.stats.float_solves += first
+            s.stats.simplex_iterations += used
             // Primal values over their power of ten, written over one common denominator.
             let top: u64 = 0
             for u in unit { top = std.num.max(top, u) }
@@ -138,11 +170,15 @@ pub fn ex_solve_decimal(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Cl
         }
         .Infeasible { cert } => {
             let c = cert.clone()
+            c.stats.float_solves += first
+            c.stats.simplex_iterations += used
             for i in 0..p.m { c.farkas[i] = c.farkas[i].mul(Rational.int(big_pow10(row[i]))) }
             .Infeasible { cert: c }
         }
         .Unbounded { cert } => {
             let c = cert.clone()
+            c.stats.float_solves += first
+            c.stats.simplex_iterations += used
             for j in 0..p.n {
                 let t = Rational.int(big_pow10(col[j]))
                 c.point[j] = c.point[j].div(t)

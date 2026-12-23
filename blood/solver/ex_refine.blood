@@ -56,17 +56,19 @@ pub fn ex_float_solve(p: Lp, c: [f64], start: [u8], max: u64, deadline: u64) -> 
         q.obj[j] = v
     }
     let used: u64 = 0
+    // The simplex method can stall for good, so each attempt has a cap of its own. Only one that
+    // `max` or the deadline ended counts as a limit.
+    let cap = std.num.min(max, 20000 + 50 * (q.m + q.n))
     for attempt in 0..4u64 {
         if attempt >= 2 && start.is_empty() { break }
         let s = Simplex.new(q, attempt % 2 == 0)
         for k in 0..s.nt { s.c0[k] = if k < s.m { c[k] / s.rscale[k] } else { c[k] * s.cscale[k - s.m] } }
         s.deadline = deadline
         if attempt < 2 && !start.is_empty() { s.set_basis(start.to_vec()) }
-        let st = s.run(q, max)
+        let st = s.run(q, cap)
         used += s.iters
-        if st != .Failed && st != .Cutoff {
-            return ExFloat { status: st, stat: s.stat.clone(), iterations: used, timed_out: st == .Limit && s.iters < max }
-        }
+        if st == .Failed || st == .Cutoff || (st == .Limit && s.iters >= cap && cap < max) { continue }
+        return ExFloat { status: st, stat: s.stat.clone(), iterations: used, timed_out: st == .Limit && s.iters < cap }
     }
     ExFloat { status: .Failed, stat: [], iterations: used, timed_out: false }
 }
