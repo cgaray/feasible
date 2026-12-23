@@ -1,0 +1,191 @@
+namespace feasible.ex_num_tests
+
+/// The generator of the Rust tests.
+pub struct Rng { pub s: u64 }
+
+@overflow(wrap) pub fn Rng.next(mut r: Rng) -> u64 {
+    r.s ^= r.s << 13
+    r.s ^= r.s >> 7
+    r.s ^= r.s << 17
+    r.s
+}
+
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+priv fn q(n: i64, d: i64) -> feasible.Rational { feasible.Rational.frac(n, d) }
+
+test "rationals are reduced and ordered" {
+    assert q(6, -4) == q(-3, 2) && q(0, -7) == feasible.Rational.zero()
+    assert q(1, 3).add(q(1, 6)) == q(1, 2) && q(1, 3).sub(q(1, 3)).is_zero()
+    assert q(2, 3).mul(q(-9, 4)) == q(-3, 2) && q(2, 3).div(q(-4, 9)) == q(-3, 2)
+    assert q(1, 3).cmp(q(33, 100)) == .Greater && q(-1, 3).cmp(q(-33, 100)) == .Less
+    assert q(-7, 21).text() == "-1/3" && q(8, 4).text() == "2"
+    assert feasible.Rational.from_f64(0.1).text() == "3602879701896397/36028797018963968"
+    assert q(1, 10).to_f64() == 0.1 && q(-1, 3).to_f64() == -1.0 / 3.0
+}
+
+test "dyadic arithmetic matches rationals" (seed: u64) {
+    let r = Rng { s: seed * 7919 + 11 }
+    for round in 0..200u64 {
+        let a = (r.below(2001).to_f64() - 1000.0) * std.f64.exp2(r.below(200).to_f64() - 100.0)
+        let b = (r.below(2001).to_f64() - 1000.0) * std.f64.exp2(r.below(200).to_f64() - 100.0)
+        let x = feasible.Dy.from_f64(a)
+        let y = feasible.Dy.from_f64(b)
+        let qa = feasible.Rational.from_f64(a)
+        let qb = feasible.Rational.from_f64(b)
+        let one = feasible.big(1)
+        assert feasible.Rational.of_dy(x.sub(y), one) == qa.sub(qb)
+        assert feasible.Rational.of_dy(x.mul(y).normalized(), one) == qa.mul(qb)
+        assert feasible.Rational.of_dy(x.mul_int(feasible.big(-12)).shl(-3), one) == qa.mul(q(-3, 2))
+        assert x.cmp(y) == qa.cmp(qb) && x.cmp(x.shl(0)) == .Equal
+        if x.low_exp() is .Some(e) { assert feasible.Rational.of_dy(feasible.Dy.int(x.to_int_scaled(e - 5)).shl(e - 5), one) == qa }
+    }
+}
+
+test "integer helpers" {
+    assert feasible.big_mod(feasible.big(-7), feasible.big(5)) == feasible.big(3)
+    assert feasible.big_mod(feasible.big(-10), feasible.big(5)).is_zero()
+    assert feasible.big_gcd(feasible.big(-84), feasible.big(36)) == feasible.big(12)
+    assert feasible.big_pow10(20).to_str() == "100000000000000000000"
+    for k in [0u64, 1, 63, 64, 65, 200] {
+        assert feasible.big_trailing_zeros(feasible.big(-3).shl(k)) == k
+    }
+}
+
+test "shortest decimals" {
+    let cases: Vec<(f64, i64, u64)> = [
+        (0.1, 1, 1), (-0.3, -3, 1), (0.000223, 223, 6), (45.5608, 455608, 4), (999999.0, 999999, 0), (1e6, 1000000, 0)
+        (2.5e-7, 25, 8), (0.0, 0, 0), (-0.0, 0, 0), (0.125, 125, 3), (0.1 + 0.2, 30000000000000004, 17), (1.5e10, 15000000000, 0)
+    ]
+    for c in cases {
+        let d = feasible.Decimal.of(c.0)?
+        assert d.digits == feasible.big(c.1) && d.places == c.2
+    }
+}
+
+test "integers beyond 2^53 are refused" {
+    let top = feasible.big(1).shl(53)
+    assert feasible.integer_f64(top)? == 9007199254740992.0
+    assert try { let _ = feasible.integer_f64(top.add(feasible.big(1)))?; false } catch { feasible.Error.Unsupported { .. } => true, _ => false }
+}
+
+priv const P: u64 = 2147483647
+
+priv fn product(cols: [Vec<(u64, u64)>], x: [u64], k: u64, trans: bool) -> Vec<u64> {
+    let r: Vec<u64> = Vec.filled(k, 0)
+    for j in 0..k {
+        for (i, v) in cols[j] {
+            if trans { r[j] = (r[j] + v * x[i]) % P } else { r[i] = (r[i] + v * x[j]) % P }
+        }
+    }
+    r
+}
+
+test "modular solves" {
+    let r = Rng { s: 12345 }
+    for k in [1u64, 2, 5, 30, 80] {
+        let cols: Vec<Vec<(u64, u64)>> = []
+        for j in 0..k {
+            let col: Vec<(u64, u64)> = [(j, r.below(P - 1) + 1)]
+            for z in 0..3u64 {
+                let i = r.below(k)
+                let seen = false
+                for e in col {
+                    if e.0 == i { seen = true }
+                }
+                if !seen { col.push((i, r.below(P - 1) + 1)) }
+            }
+            cols.push(move col)
+        }
+        let .Ok { lu } = feasible.mod_factor(k, cols, P) else { assert false; return }
+        let b: Vec<u64> = []
+        for i in 0..k { b.push(r.below(P)) }
+        let c = b.clone()
+        assert product(cols, lu.solve(mut c), k, false) == b
+        c = b.clone()
+        assert product(cols, lu.solve_t(mut c), k, true) == b
+    }
+}
+
+test "a singular matrix leaves one row and one column" {
+    let cols: Vec<Vec<(u64, u64)>> = [[(0, 1), (1, 2)], [(0, 1), (1, 2)], [(2, 5)]]
+    let .Singular { rows, cols: left } = feasible.mod_factor(3, cols, P) else { assert false; return }
+    assert rows.len() == 1 && left.len() == 1
+}
+
+test "primes" {
+    for n in [2u64, 3, 31, 61, 2147483647, 2147483629, 2147483587] { assert feasible.is_prime_u32(n) }
+    // 3215031751 is a strong pseudoprime to 2, 3, 5 and 7; 25326001 to 2, 3 and 5.
+    for n in [0u64, 1, 4, 25326001, 2147483641, 2147483645, 3215031751] { assert !feasible.is_prime_u32(n) }
+}
+
+priv fn int_matrix(cols: [Vec<(u64, std.bigint.BigInt)>]) -> feasible.IntMat { feasible.IntMat.new(cols.len(), cols) }
+
+test "a small system" {
+    // [2 1; 1 3] x = [1; 2]
+    let b1 = feasible.big(1)
+    let b2 = feasible.big(2)
+    let b3 = feasible.big(3)
+    let .Ok { f } = feasible.ex_factorize(int_matrix([[(0, b2.clone()), (1, b1.clone())], [(0, b1.clone()), (1, b3.clone())]])) else { assert false; return }
+    for t in [false, true] {
+        let s = f.solve([b1.clone(), b2.clone()], t)?
+        assert feasible.Rational.new(s.num[0], s.den) == q(1, 5) && feasible.Rational.new(s.num[1], s.den) == q(3, 5)
+    }
+}
+
+/// `K x == b` in rationals, independent of the solver's own check.
+priv fn solves(cols: [Vec<(u64, std.bigint.BigInt)>], s: feasible.RatSol, b: [std.bigint.BigInt], trans: bool) -> bool {
+    let k = b.len()
+    let acc: Vec<feasible.Rational> = Vec.filled(k, feasible.Rational.zero())
+    for j in 0..k {
+        for z in 0..cols[j].len() {
+            let i = cols[j][z].0
+            let from = if trans { i } else { j }
+            let to = if trans { j } else { i }
+            acc[to] = acc[to].add(feasible.Rational.int(cols[j][z].1).mul(feasible.Rational.new(s.num[from], s.den)))
+        }
+    }
+    for i in 0..k {
+        if acc[i] != feasible.Rational.int(b[i]) { return false }
+    }
+    true
+}
+
+test "a scaled Hilbert matrix with large entries" {
+    let n: u64 = 12
+    let l: i64 = 27720 * 23 * 19 * 17 * 13
+    let cols: Vec<Vec<(u64, std.bigint.BigInt)>> = []
+    for j in 0..n {
+        let col: Vec<(u64, std.bigint.BigInt)> = []
+        for i in 0..n { col.push((i, feasible.big(l / (i + j + 1).to_i64()).shl(70))) }
+        cols.push(move col)
+    }
+    let .Ok { f } = feasible.ex_factorize(int_matrix(cols)) else { assert false; return }
+    let b: Vec<std.bigint.BigInt> = []
+    for i in 0..n { b.push(feasible.big(i.to_i64() - 5)) }
+    for t in [false, true] { assert solves(cols, f.solve(b, t)?, b, t) }
+}
+
+test "random integer systems with entries and right sides of mixed size" (seed: u64) {
+    let r = Rng { s: seed * 104729 + 5 }
+    for k in [1u64, 3, 9, 20] {
+        let cols: Vec<Vec<(u64, std.bigint.BigInt)>> = []
+        for j in 0..k {
+            let col: Vec<(u64, std.bigint.BigInt)> = []
+            for i in 0..k {
+                if i != j && r.below(3) != 0 { continue }
+                let v = feasible.big(r.below(1 << 40).to_i64() - (1i64 << 39)).shl(r.below(5) * 31)
+                if !v.is_zero() { col.push((i, move v)) }
+            }
+            cols.push(move col)
+        }
+        let b: Vec<std.bigint.BigInt> = []
+        for i in 0..k { b.push(feasible.big(r.below(2001).to_i64() - 1000).shl(r.below(4) * 100)) }
+        match feasible.ex_factorize(int_matrix(cols)) {
+            .Ok { f } => {
+                for t in [false, true] { assert solves(cols, f.solve(b, t)?, b, t) }
+            }
+            .Singular { .. } => {}
+        }
+    }
+}

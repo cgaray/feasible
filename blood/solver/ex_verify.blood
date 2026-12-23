@@ -1,0 +1,84 @@
+/// Exact checks of the answers, as in `src/exact/verify.rs`. They recompute everything from
+/// the model and the candidate vectors and share no code with the basis solves.
+namespace feasible
+
+/// `A x_S`.
+priv fn row_activities(lp: ExLp, x: [Dy]) -> Vec<Dy> {
+    let act: Vec<Dy> = Vec.filled(lp.m, Dy.zero())
+    for j in 0..lp.n {
+        if x[lp.m + j].is_zero() { continue }
+        for e in lp.p.col_start[j]..lp.p.col_start[j + 1] {
+            act[lp.p.row_idx[e]].add_assign(Dy.from_f64(lp.p.vals[e]).mul(x[lp.m + j]))
+        }
+    }
+    act
+}
+
+priv fn holds_rows(lp: ExLp, x: [Dy]) -> bool {
+    let act = row_activities(lp, x)
+    for i in 0..lp.m {
+        if !act[i].equals(x[i]) { return false }
+    }
+    true
+}
+
+/// Whether `x / den` meets the rows and every bound.
+pub fn ex_primal_feasible(lp: ExLp, x: [Dy], den: std.bigint.BigInt) -> bool {
+    if !den.is_pos() || x.len() != lp.m + lp.n || !holds_rows(lp, x) { return false }
+    for k in 0..x.len() {
+        if lp.lb[k].is_finite() && !Dy.from_f64(lp.lb[k]).mul_int(den).le(x[k]) { return false }
+        if lp.ub[k].is_finite() && !x[k].le(Dy.from_f64(lp.ub[k]).mul_int(den)) { return false }
+    }
+    true
+}
+
+/// `s c - A_j' y`, exactly.
+priv fn column_dual(lp: ExLp, j: u64, y: [Dy], c: f64, s: std.bigint.BigInt) -> Dy {
+    let d = Dy.from_f64(c).mul_int(s)
+    for e in lp.p.col_start[j]..lp.p.col_start[j + 1] {
+        let i = lp.p.row_idx[e]
+        if !y[i].is_zero() { d.sub_assign(Dy.from_f64(lp.p.vals[e]).mul(y[i])) }
+    }
+    d
+}
+
+/// Whether `x / xden` is optimal, proved by the row duals `y / yden`: it is feasible, and a
+/// positive multiplier meets its lower bound and a negative one its upper bound.
+pub fn ex_optimal(lp: ExLp, x: [Dy], xden: std.bigint.BigInt, y: [Dy], yden: std.bigint.BigInt) -> bool {
+    if !yden.is_pos() || y.len() != lp.m || !ex_primal_feasible(lp, x, xden) { return false }
+    for k in 0..lp.m + lp.n {
+        let s = if k < lp.m { y[k].signum() } else { column_dual(lp, k - lp.m, y, lp.c[k], yden).signum() }
+        if s == 0 { continue }
+        let b = if s > 0 { lp.lb[k] } else { lp.ub[k] }
+        if !b.is_finite() || !Dy.from_f64(b).mul_int(xden).equals(x[k]) { return false }
+    }
+    true
+}
+
+/// Whether `y` proves infeasibility: with `g = (y, -A'y)`, every solution has `g'x = 0`, yet the
+/// least `g'x` over the bounds is positive.
+pub fn ex_farkas(lp: ExLp, y: [Dy]) -> bool {
+    if y.len() != lp.m { return false }
+    let total = Dy.zero()
+    for k in 0..lp.m + lp.n {
+        let g = if k < lp.m { y[k].clone() } else { column_dual(lp, k - lp.m, y, 0.0, std.bigint.BigInt.one()) }
+        let s = g.signum()
+        if s == 0 { continue }
+        let b = if s > 0 { lp.lb[k] } else { lp.ub[k] }
+        if !b.is_finite() { return false }
+        total.add_assign(g.mul(Dy.from_f64(b)))
+    }
+    total.signum() > 0
+}
+
+/// Whether `w` is a direction that keeps every row and bound and lowers the objective.
+pub fn ex_ray(lp: ExLp, w: [Dy]) -> bool {
+    if w.len() != lp.m + lp.n || !holds_rows(lp, w) { return false }
+    let obj = Dy.zero()
+    for k in 0..w.len() {
+        let s = w[k].signum()
+        if (s < 0 && lp.lb[k].is_finite()) || (s > 0 && lp.ub[k].is_finite()) { return false }
+        obj.add_assign(Dy.from_f64(lp.c[k]).mul(w[k]))
+    }
+    obj.signum() < 0
+}

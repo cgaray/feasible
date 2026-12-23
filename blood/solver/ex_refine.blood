@@ -1,0 +1,286 @@
+/// Basis-level iterative refinement, as in `src/exact/refine.rs` (after Gleixner, Steffy &
+/// Wolter, INFORMS J. Computing 28(3), 2016).
+///
+/// Each round computes the basic solution `(x*, d*)` of the current basis exactly and checks it
+/// exactly. If that fails, the LP is rewritten around it,
+/// `min D_d d*'z, z_R = A z_S, D_p (lb - x*) <= z <= D_p (ub - x*)`, the same LP up to an affine
+/// change of variables but with its violations magnified to order one, and the floating-point
+/// simplex pivots on that. When floating point makes no progress, exact pivots with Bland's
+/// rule take over for a while; if the basis is neither primal nor dual feasible, costs are first
+/// shifted (exactly) to make it dual feasible.
+///
+/// Floating point only ever proposes a basis; every claim is checked exactly.
+namespace feasible
+
+const EX_MAX_ROUNDS: u64 = 60
+const EX_MAX_PIVOTS: u64 = 100000
+/// The largest magnitude in a corrected LP. It only guides the next basis.
+const EX_CLIP: f64 = 1048576.0
+
+/// Work done by an exact solve.
+@derive(Copy)
+pub struct ExactStats {
+    /// Exact basis checks.
+    pub refinement_rounds: u64 = 0
+    pub float_solves: u64 = 0
+    pub simplex_iterations: u64 = 0
+    pub basis_repairs: u64 = 0
+    pub exact_pivots: u64 = 0
+    /// Time in exact arithmetic, and in all.
+    pub exact_ns: u64 = 0
+    pub solve_ns: u64 = 0
+}
+
+/// What the floating-point solver proposed. `stat` is a basis, rows first, when `Optimal`.
+pub struct ExFloat {
+    pub status: LpStatus
+    pub stat: Vec<u8>
+    pub iterations: u64
+    /// Whether `Limit` was the deadline rather than the iteration cap.
+    pub timed_out: bool
+}
+
+/// The one place the exact code calls floating point: minimizes `c'(A x, x)` over the rows and
+/// bounds of `p`, from the basis `start` if it isn't empty. `c` holds costs for the rows and then
+/// the columns; the objective of `p` is ignored. Its answer is only a hint. Fails over from
+/// scaled to unscaled data and then to a start from scratch.
+pub fn ex_float_solve(p: Lp, c: [f64], start: [u8], max: u64, deadline: u64) -> ExFloat needs { std.sys.Clock } {
+    let q = p.clone()
+    q.maximize = false
+    q.offset = 0.0
+    // The simplex checks a ray against the column costs alone, so give it the combined ones.
+    for j in 0..q.n {
+        q.integer[j] = false
+        let v = c[q.m + j]
+        for e in q.col_start[j]..q.col_start[j + 1] { v += q.vals[e] * c[q.row_idx[e]] }
+        q.obj[j] = v
+    }
+    let used: u64 = 0
+    // The simplex method can stall for good, so each attempt has a cap of its own. Only one that
+    // `max` or the deadline ended counts as a limit.
+    let cap = std.num.min(max, 20000 + 50 * (q.m + q.n))
+    for attempt in 0..4u64 {
+        if attempt >= 2 && start.is_empty() { break }
+        let s = Simplex.new(q, attempt % 2 == 0)
+        for k in 0..s.nt { s.c0[k] = if k < s.m { c[k] / s.rscale[k] } else { c[k] * s.cscale[k - s.m] } }
+        s.deadline = deadline
+        if attempt < 2 && !start.is_empty() { s.set_basis(start.to_vec()) }
+        let st = s.run(q, cap)
+        used += s.iters
+        if st == .Failed || st == .Cutoff || (st == .Limit && s.iters >= cap && cap < max) { continue }
+        return ExFloat { status: st, stat: s.stat.clone(), iterations: used, timed_out: st == .Limit && s.iters < cap }
+    }
+    ExFloat { status: .Failed, stat: [], iterations: used, timed_out: false }
+}
+
+pub enum CoreOutcome {
+    /// Proven by `ex_optimal`.
+    Optimal { stat: Vec<u8>, pt: ExactPoint }
+    /// Only hints: the caller has to prove them.
+    Infeasible
+    Unbounded { stat: Vec<u8> }
+    Stopped { limit: Limit }
+}
+
+pub struct Refiner {
+    pub lp: ExLp
+    pub deadline: u64
+    /// For LPs known to be feasible and bounded: start from the slack basis when floating
+    /// point claims otherwise.
+    pub fallback_slack: bool
+}
+
+priv fn Refiner.float(r: Refiner, p: Lp, c: [f64], start: [u8], max: u64, mut stats: ExactStats) -> ExFloat needs { std.sys.Clock } {
+    stats.float_solves += 1
+    let f = ex_float_solve(p, c, start, max, r.deadline)
+    stats.simplex_iterations += f.iterations
+    f
+}
+
+/// A float status that isn't `Optimal`, as a hint. A float solve that failed says nothing; it
+/// counts as infeasible, which sends the caller to phase 1, a feasible and bounded LP. (The
+/// crate gives up with an error instead.)
+priv fn float_hint(f: ExFloat) -> CoreOutcome {
+    match f.status {
+        .Infeasible | .Failed => .Infeasible
+        .Unbounded => .Unbounded { stat: [] }
+        .Limit => .Stopped { limit: if f.timed_out { .Time } else { .Iterations } }
+        .Optimal | .Cutoff => .Stopped { limit: .Time }
+    }
+}
+
+priv fn Refiner.slack_basis(r: Refiner) -> Vec<u8> {
+    let s: Vec<u8> = Vec.filled(r.lp.m + r.lp.n, LOWER)
+    for i in 0..r.lp.m { s[i] = BASIC }
+    let _ = ex_normalize(r.lp, mut s)
+    s
+}
+
+/// `2^round(-log2 viol)`, 1 without a violation, within the exponents of binary64.
+priv fn magnifier(viol: f64) -> f64 {
+    if viol == 0.0 { return 1.0 }
+    std.f64.exp2(std.f64.clamp(std.f64.round(-std.f64.log2(viol)), -200.0, 900.0))
+}
+
+/// The LP shifted to the exact point, with its violations magnified.
+priv fn Refiner.corrected(r: Refiner, pt: ExactPoint, dp: f64, dd: f64) -> (Lp, Vec<f64>) {
+    let q = r.lp.p.clone()
+    let c: Vec<f64> = Vec.with_capacity(pt.x.len())
+    for k in 0..r.lp.m + r.lp.n {
+        let l = r.lp.lb[k]
+        let u = r.lp.ub[k]
+        if l.is_finite() { l = std.f64.clamp(dp * ex_shifted(l, pt.x[k], pt.xden), -EX_CLIP, EX_CLIP) }
+        if u.is_finite() { u = std.f64.clamp(dp * ex_shifted(u, pt.x[k], pt.xden), -EX_CLIP, EX_CLIP) }
+        // Rounding of a tiny range.
+        if l > u { u = l }
+        if k < r.lp.m { q.set_row(k, l, u) } else {
+            q.col_lb[k - r.lp.m] = l
+            q.col_ub[k - r.lp.m] = u
+        }
+        c.push(std.f64.clamp(dd * pt.d[k].round_div(pt.dden), -EX_CLIP, EX_CLIP))
+    }
+    (q, c)
+}
+
+/// Refines `start`, or the basis of a fresh float solve if it isn't one, to an exactly optimal
+/// basis.
+pub fn Refiner.run(r: Refiner, start: [u8], mut stats: ExactStats) -> CoreOutcome needs { std.sys.Clock } fails { Error } {
+    let m = r.lp.m
+    let n = r.lp.n
+    let no_cap = NONE / 4
+    let stat = start.to_vec()
+    if stat.len() != m + n || ex_count_basic(stat) != m {
+        let f = r.float(r.lp.p, r.lp.c, [], no_cap, mut stats)
+        if f.status == .Optimal { stat = f.stat.clone() } else {
+            if !r.fallback_slack || f.status == .Limit { return float_hint(f) }
+            stat = r.slack_basis()
+        }
+    }
+    let seen = std.Map.new<Vec<u8>, u64>()
+    let exact_mode = false
+    let budget: u64 = 0
+    let next_budget: u64 = 25
+    let hint: Option<CoreOutcome> = .None
+    let shift: Option<(Vec<Dy>, std.bigint.BigInt)> = .None
+    let float_rounds: u64 = 0
+    let pivots: u64 = 0
+    loop {
+        if r.deadline != 0 && std.sys.Clock.now() >= r.deadline { return .Stopped { limit: .Time } }
+        stats.refinement_rounds += 1
+        let t = std.sys.Clock.now()
+        let built = Kernel.new(r.lp, mut stat)
+        stats.exact_ns += std.sys.Clock.now() - t
+        let ker = match built {
+            .Ok { ker } => ker.clone()
+            .Invalid => {
+                // Only a repair can lose the count of basic variables.
+                float_rounds += 1
+                if float_rounds > EX_MAX_ROUNDS { fail Error.Numerical { msg: "exact: no valid basis" } }
+                let f = r.float(r.lp.p, r.lp.c, [], no_cap, mut stats)
+                if f.status != .Optimal { return float_hint(f) }
+                stat = f.stat.clone()
+                continue
+            }
+            .Singular { cols, rows } => {
+                stats.basis_repairs += 1
+                if stats.basis_repairs > 20 { fail Error.Numerical { msg: "exact: repeated singular bases" } }
+                for j in cols { stat[m + j] = LOWER }
+                for i in rows { stat[i] = BASIC }
+                let _ = ex_normalize(r.lp, mut stat)
+                if !exact_mode {
+                    let f = r.float(r.lp.p, r.lp.c, stat, no_cap, mut stats)
+                    if f.status != .Optimal { return float_hint(f) }
+                    stat = f.stat.clone()
+                }
+                continue
+            }
+        }
+        t = std.sys.Clock.now()
+        let pt = ker.basic_solution(r.lp, stat, shift)?
+        let (pv, dv) = ex_violations(r.lp, stat, pt)
+        stats.exact_ns += std.sys.Clock.now() - t
+        if pv == 0.0 && shift.is_some() {
+            // Primal feasible under shifted costs: on with the true ones.
+            shift = .None
+            continue
+        }
+        if pv == 0.0 && dv == 0.0 {
+            t = std.sys.Clock.now()
+            let ok = ex_optimal(r.lp, pt.x, pt.xden, pt.d[0..m], pt.dden)
+            stats.exact_ns += std.sys.Clock.now() - t
+            if !ok { fail Error.Numerical { msg: "exact: optimality certificate failed verification" } }
+            return .Optimal { stat, pt }
+        }
+        if !exact_mode {
+            let visits = (seen.get_cloned(stat) ?? 0) + 1
+            seen.insert(stat.clone(), visits)
+            if visits > 6 { fail Error.Numerical { msg: "exact: refinement is stalling" } }
+            if visits > 1 {
+                // Floating point can't leave this basis.
+                exact_mode = true
+                budget = next_budget
+                next_budget *= 2
+            }
+        }
+        if exact_mode {
+            if pv > 0.0 && dv > 0.0 {
+                // Shift the costs of the dual infeasible variables by their reduced costs. The dual
+                // simplex then restores primal feasibility, and the primal one finishes.
+                let cost: Vec<Dy> = Vec.with_capacity(m + n)
+                if shift is .Some(old) {
+                    // `d` is over the old denominator times the solve's own.
+                    let scale = big_div_rem(pt.dden, old.1).0
+                    for k in 0..m + n { cost.push(old.0[k].mul_int(scale)) }
+                } else {
+                    for k in 0..m + n { cost.push(Dy.from_f64(r.lp.c[k]).mul_int(pt.dden)) }
+                }
+                for k in 0..m + n {
+                    if stat[k] != BASIC && dual_violation(stat[k], pt.d[k]) {
+                        cost[k].sub_assign(pt.d[k])
+                        pt.d[k] = Dy.zero()
+                    }
+                }
+                shift = .Some((cost, pt.dden.clone()))
+            }
+            t = std.sys.Clock.now()
+            let step = exact_pivot(r.lp, mut stat, ker, pt)?
+            stats.exact_ns += std.sys.Clock.now() - t
+            match step {
+                .Moved => {
+                    pivots += 1
+                    stats.exact_pivots += 1
+                    if pivots > EX_MAX_PIVOTS { fail Error.Numerical { msg: "exact: too many exact pivots" } }
+                    if budget > 0 { budget -= 1 }
+                    if budget == 0 && shift.is_none() {
+                        // Another chance for floating point from here.
+                        exact_mode = false
+                        hint = .None
+                    }
+                    continue
+                }
+                // A dual step proves infeasibility whatever the costs.
+                .Infeasible => return .Infeasible
+                .Unbounded => return .Unbounded { stat }
+                .NotApplicable => {
+                    if hint is .Some(h) { return h.clone() }
+                    fail Error.Numerical { msg: "exact: no exact pivot applies" }
+                }
+            }
+        }
+        float_rounds += 1
+        if float_rounds > EX_MAX_ROUNDS { fail Error.Numerical { msg: "exact: iterative refinement did not converge" } }
+        let (q, c) = r.corrected(pt, magnifier(pv), magnifier(dv))
+        // The corrected LP starts next to its optimum; the cap guards against stalling.
+        let f = r.float(q, c, stat, 20000 + 10 * (m + n), mut stats)
+        if f.status == .Optimal {
+            stat = f.stat.clone()
+            continue
+        }
+        if f.status == .Limit && f.timed_out { return .Stopped { limit: .Time } }
+        // It is the original LP in disguise and nearly optimal, so exact pivots settle the claim.
+        hint = if f.status == .Limit || f.status == .Failed { .None } else { .Some(float_hint(f)) }
+        exact_mode = true
+        budget = next_budget
+        next_budget *= 2
+    }
+}

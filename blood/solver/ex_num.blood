@@ -1,0 +1,183 @@
+/// Exact numbers for the exact solver: integer helpers, the rest of the dyadic arithmetic of
+/// `src/exact/dy.rs` (its base is in `accum.blood`), and rationals.
+namespace feasible
+
+pub fn big(v: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_i64(v) }
+
+pub fn big_pow10(k: u64) -> std.bigint.BigInt {
+    let r = std.bigint.BigInt.one()
+    let base = big(10)
+    let e = k
+    while e > 0 {
+        if (e & 1) == 1 { r = r.mul(base) }
+        e = e >> 1
+        if e > 0 { base = base.mul(base) }
+    }
+    r
+}
+
+/// Quotient and remainder rounded toward zero, for `b != 0`.
+pub fn big_div_rem(a: std.bigint.BigInt, b: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) requires !b.is_zero() {
+    // The contract rules the failure out; a trap is better than a made-up value.
+    a.div_rem(b) catch {
+        std.DivByZero => {
+            assert false
+            (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+        }
+    }
+}
+
+/// `a mod m` in `0..m`, for `m > 0`.
+pub fn big_mod(a: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt requires m.is_pos() {
+    if !a.is_neg() && a.bit_len() < m.bit_len() { return a.clone() }
+    let r = big_div_rem(a, m).1
+    if r.is_neg() { r.add(m) } else { r }
+}
+
+pub fn big_gcd(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    let x = a.abs()
+    let y = b.abs()
+    while !y.is_zero() {
+        let r = big_div_rem(x, y).1
+        x = move y
+        y = move r
+    }
+    x
+}
+
+/// The number of trailing zero bits of `a != 0`.
+pub fn big_trailing_zeros(a: std.bigint.BigInt) -> u64 requires !a.is_zero() {
+    let low = a.to_u64_wrapping()
+    if low != 0 { return low.trailing_zeros() }
+    let t: u64 = 64
+    let y = a.shr(64)
+    while y.to_u64_wrapping() == 0 {
+        y = y.shr(64)
+        t += 64
+    }
+    t + y.to_u64_wrapping().trailing_zeros()
+}
+
+pub fn Dy.int(m: std.bigint.BigInt) -> Dy { Dy { m: m.clone(), e: 0 } }
+
+pub fn Dy.is_zero(d: Dy) -> bool { d.m.is_zero() }
+
+pub fn Dy.signum(d: Dy) -> i64 { if d.m.is_zero() { 0 } else { if d.m.is_neg() { -1 } else { 1 } } }
+
+/// The same value with an odd mantissa.
+pub fn Dy.normalized(d: Dy) -> Dy {
+    if d.m.is_zero() { return Dy.zero() }
+    let t = big_trailing_zeros(d.m)
+    if t == 0 { return d.clone() }
+    // The bits shifted out are zero, so the floor is exact for negative values too.
+    Dy { m: d.m.shr(t), e: d.e + t.to_i64() }
+}
+
+pub fn Dy.neg(d: Dy) -> Dy { Dy { m: d.m.neg(), e: d.e } }
+
+pub fn Dy.abs(d: Dy) -> Dy { Dy { m: d.m.abs(), e: d.e } }
+
+/// `d -= o`.
+pub fn Dy.sub_assign(mut d: Dy, o: Dy) {
+    if !o.m.is_zero() { d.add_assign(o.neg()) }
+}
+
+pub fn Dy.sub(d: Dy, o: Dy) -> Dy {
+    let r = d.clone()
+    r.sub_assign(o)
+    r
+}
+
+pub fn Dy.mul_int(d: Dy, k: std.bigint.BigInt) -> Dy {
+    if d.m.is_zero() || k.is_zero() { return Dy.zero() }
+    Dy { m: d.m.mul(k), e: d.e }
+}
+
+/// `d * 2^s`.
+pub fn Dy.shl(d: Dy, s: i64) -> Dy { if d.m.is_zero() { Dy.zero() } else { Dy { m: d.m.clone(), e: d.e + s } } }
+
+pub fn Dy.cmp(d: Dy, o: Dy) -> Ordering {
+    let a = d.signum()
+    let b = o.signum()
+    if a != b { return a.cmp(b) }
+    if a == 0 { return .Equal }
+    let h1 = d.m.bit_len().to_i64() + d.e
+    let h2 = o.m.bit_len().to_i64() + o.e
+    if h1 != h2 { return if a > 0 { h1.cmp(h2) } else { h2.cmp(h1) } }
+    if d.e == o.e { return d.m.cmp(o.m) }
+    if d.e < o.e { d.m.cmp(o.m.shl((o.e - d.e).to_u64())) } else { d.m.shl((d.e - o.e).to_u64()).cmp(o.m) }
+}
+
+pub fn Dy.le(d: Dy, o: Dy) -> bool { d.cmp(o) != .Greater }
+
+pub fn Dy.equals(d: Dy, o: Dy) -> bool { d.cmp(o) == .Equal }
+
+/// The integer `d * 2^-s`, which must be one.
+pub fn Dy.to_int_scaled(d: Dy, s: i64) -> std.bigint.BigInt {
+    if d.m.is_zero() { return std.bigint.BigInt.zero() }
+    let sh = d.e - s
+    if sh >= 0 { return d.m.shl(sh.to_u64()) }
+    let cut = (0 - sh).to_u64()
+    assert big_trailing_zeros(d.m) >= cut
+    d.m.shr(cut)
+}
+
+/// The exponent of the lowest set bit, `.None` for zero.
+pub fn Dy.low_exp(d: Dy) -> Option<i64> {
+    if d.m.is_zero() { .None } else { .Some(d.e + big_trailing_zeros(d.m).to_i64()) }
+}
+
+/// A rational number in lowest terms with a positive denominator, so equal values are equal
+/// structures.
+@derive(Eq)
+pub struct Rational {
+    pub num: std.bigint.BigInt
+    pub den: std.bigint.BigInt
+}
+
+/// `num / den` for `den != 0`, reduced.
+pub fn Rational.new(num: std.bigint.BigInt, den: std.bigint.BigInt) -> Rational requires !den.is_zero() {
+    if num.is_zero() { return Rational.zero() }
+    let g = big_gcd(num, den)
+    if den.is_neg() { g = g.neg() }
+    Rational { num: big_div_rem(num, g).0, den: big_div_rem(den, g).0 }
+}
+
+pub fn Rational.zero() -> Rational { Rational { num: std.bigint.BigInt.zero(), den: std.bigint.BigInt.one() } }
+
+pub fn Rational.int(v: std.bigint.BigInt) -> Rational { Rational { num: v.clone(), den: std.bigint.BigInt.one() } }
+
+pub fn Rational.frac(n: i64, d: i64) -> Rational requires d != 0 { Rational.new(big(n), big(d)) }
+
+/// `num / den` for `den > 0`.
+pub fn Rational.of_dy(num: Dy, den: std.bigint.BigInt) -> Rational requires den.is_pos() {
+    if num.e >= 0 { Rational.new(num.m.shl(num.e.to_u64()), den) } else { Rational.new(num.m, den.shl((0 - num.e).to_u64())) }
+}
+
+/// The exact value of a finite number.
+pub fn Rational.from_f64(v: f64) -> Rational requires v - v == 0.0 { Rational.of_dy(Dy.from_f64(v), std.bigint.BigInt.one()) }
+
+pub fn Rational.is_zero(a: Rational) -> bool { a.num.is_zero() }
+
+pub fn Rational.signum(a: Rational) -> i64 { if a.num.is_zero() { 0 } else { if a.num.is_neg() { -1 } else { 1 } } }
+
+pub fn Rational.neg(a: Rational) -> Rational { Rational { num: a.num.neg(), den: a.den.clone() } }
+
+pub fn Rational.add(a: Rational, b: Rational) -> Rational { Rational.new(a.num.mul(b.den).add(b.num.mul(a.den)), a.den.mul(b.den)) }
+
+pub fn Rational.sub(a: Rational, b: Rational) -> Rational { a.add(b.neg()) }
+
+pub fn Rational.mul(a: Rational, b: Rational) -> Rational { Rational.new(a.num.mul(b.num), a.den.mul(b.den)) }
+
+/// `a / b` for `b != 0`.
+pub fn Rational.div(a: Rational, b: Rational) -> Rational requires !b.num.is_zero() { Rational.new(a.num.mul(b.den), a.den.mul(b.num)) }
+
+pub fn Rational.cmp(a: Rational, b: Rational) -> Ordering { a.num.mul(b.den).cmp(b.num.mul(a.den)) }
+
+/// The nearest binary64 number, ties to even; infinite beyond the range.
+pub fn Rational.to_f64(a: Rational) -> f64 { Dy.int(a.num).round_div(a.den) }
+
+/// `n/d`, or `n` for an integer.
+pub fn Rational.text(a: Rational) -> str {
+    if a.den == std.bigint.BigInt.one() { a.num.to_str() } else { "${a.num.to_str()}/${a.den.to_str()}" }
+}

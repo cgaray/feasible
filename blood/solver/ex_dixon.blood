@@ -1,0 +1,442 @@
+/// Exact solution of sparse integer systems by Dixon's p-adic lifting, as in
+/// `src/exact/dixon.rs` (Dixon, Numer. Math. 40, 1982). The matrix is factored once modulo a
+/// 31-bit prime; each step solves modulo `p` and updates the residual `r <- (r - K d) / p`.
+/// Rational reconstruction is tried now and then and every candidate is verified exactly, so
+/// the work follows the size of the answer. The Hadamard bound only says when to give up.
+namespace feasible
+
+/// The primes tried first; a product of two residues fits in 64 bits.
+const EX_PRIMES: [u64; 3] = [2147483647, 2147483629, 2147483587]
+
+/// Miller-Rabin with bases that decide every `n < 2^32`.
+pub fn is_prime_u32(n: u64) -> bool requires n < 4294967296 {
+    if n < 2 { return false }
+    for q in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+        if n == q { return true }
+        if n % q == 0 { return false }
+    }
+    let s = (n - 1).trailing_zeros()
+    let d = (n - 1) >> s
+    for a in [2u64, 7, 61] {
+        if a >= n { continue }
+        let x = mod_pow(a, d, n)
+        if x == 1 || x == n - 1 { continue }
+        let composite = true
+        for i in 1..s {
+            x = mod_mul(x, x, n)
+            if x == n - 1 {
+                composite = false
+                break
+            }
+        }
+        if composite { return false }
+    }
+    true
+}
+
+/// A square sparse integer matrix by columns.
+pub struct IntMat {
+    pub k: u64
+    priv col_start: Vec<u64>
+    priv row_idx: Vec<u64>
+    priv vals: Vec<std.bigint.BigInt>
+    // The same values as a sign and 64-bit limbs, lowest first.
+    priv neg: Vec<bool>
+    priv limb_start: Vec<u64>
+    priv limbs: Vec<u64>
+    // Bits of the largest entry, and the number of entries, of each column and row.
+    priv col_bits: Vec<u64>
+    priv row_bits: Vec<u64>
+    priv col_nnz: Vec<u64>
+    priv row_nnz: Vec<u64>
+}
+
+/// Appends the limbs of `|v|`, at least `min` of them.
+priv fn push_limbs(mut out: Vec<u64>, v: std.bigint.BigInt) {
+    let a = v.abs()
+    while a.bit_len() > 64 {
+        out.push(a.to_u64_wrapping())
+        a = a.shr(64)
+    }
+    out.push(a.to_u64_wrapping())
+}
+
+pub fn IntMat.new(k: u64, cols: [Vec<(u64, std.bigint.BigInt)>]) -> IntMat {
+    let a = IntMat {
+        k, col_start: [0], row_idx: [], vals: [], neg: [], limb_start: [0], limbs: []
+        col_bits: Vec.filled(k, 0), row_bits: Vec.filled(k, 0), col_nnz: Vec.filled(k, 0), row_nnz: Vec.filled(k, 0)
+    }
+    for j in 0..k {
+        for z in 0..cols[j].len() {
+            let i = cols[j][z].0
+            let v = cols[j][z].1.clone()
+            if v.is_zero() { continue }
+            let b = v.bit_len()
+            a.col_bits[j] = std.num.max(a.col_bits[j], b)
+            a.row_bits[i] = std.num.max(a.row_bits[i], b)
+            a.col_nnz[j] += 1
+            a.row_nnz[i] += 1
+            a.row_idx.push(i)
+            a.neg.push(v.is_neg())
+            push_limbs(mut a.limbs, v)
+            a.limb_start.push(a.limbs.len())
+            a.vals.push(move v)
+        }
+        a.col_start.push(a.row_idx.len())
+    }
+    a
+}
+
+/// The columns modulo `p`, without zero residues.
+priv fn IntMat.mod_p(a: IntMat, p: u64) -> Vec<Vec<(u64, u64)>> {
+    let out: Vec<Vec<(u64, u64)>> = Vec.with_capacity(a.k)
+    for j in 0..a.k {
+        let col: Vec<(u64, u64)> = []
+        for q in a.col_start[j]..a.col_start[j + 1] {
+            let r: u64 = 0
+            let z = a.limb_start[q + 1]
+            while z > a.limb_start[q] {
+                z -= 1
+                r = shift_mod(r, a.limbs[z], p)
+            }
+            if a.neg[q] && r != 0 { r = p - r }
+            if r != 0 { col.push((a.row_idx[q], r)) }
+        }
+        out.push(move col)
+    }
+    out
+}
+
+/// `(r * 2^64 + limb) mod p` for `r < p < 2^31`.
+priv fn shift_mod(r: u64, limb: u64, p: u64) -> u64 {
+    let t = (r << 32 | limb >> 32) % p
+    (t << 32 | (limb & LOW32)) % p
+}
+
+/// Hadamard bounds in bits: of the determinant, and of the product of the system's column
+/// norms, which bounds the numerators of Cramer's rule over the right side's norm.
+priv fn IntMat.det_bits(a: IntMat, trans: bool) -> (f64, f64) {
+    let by_col = 0.0
+    let by_row = 0.0
+    for i in 0..a.k {
+        by_col += a.col_bits[i].to_f64() + 0.5 * std.f64.log2(std.num.max(a.col_nnz[i], 1).to_f64())
+        by_row += a.row_bits[i].to_f64() + 0.5 * std.f64.log2(std.num.max(a.row_nnz[i], 1).to_f64())
+    }
+    (std.f64.min(by_col, by_row), if trans { by_row } else { by_col })
+}
+
+/// Residuals in two's complement, `w` limbs each, wide enough that nothing overflows.
+priv struct Residue {
+    w: u64
+    v: Vec<u64>
+}
+
+/// `r[at] -= (-1)^neg * |a| * d` for the limbs `lo..hi` of `a` and `d < 2^31`.
+@overflow(wrap) priv fn Residue.sub_product(mut r: Residue, at: u64, a: IntMat, q: u64, d: u64) {
+    let lo = a.limb_start[q]
+    let n = a.limb_start[q + 1] - lo
+    let base = at * r.w
+    // The product's running high half, and the borrow (or carry) of the subtraction.
+    let high: u64 = 0
+    let c: u64 = 0
+    let z: u64 = 0
+    while z < r.w {
+        let t = high
+        high = 0
+        if z < n {
+            let x = a.limbs[lo + z]
+            let l = x * d
+            t = t + l
+            high = x.mul_hi(d) + (if t < l { 1 } else { 0 })
+        } else {
+            if t == 0 && c == 0 { return }
+        }
+        let old = r.v[base + z]
+        if a.neg[q] {
+            let s = old + t
+            let o = s + c
+            c = (if s < old { 1 } else { 0 }) + (if o < s { 1 } else { 0 })
+            r.v[base + z] = o
+        } else {
+            let s = old - t
+            let o = s - c
+            c = (if s > old { 1 } else { 0 }) + (if o > s { 1 } else { 0 })
+            r.v[base + z] = o
+        }
+        z += 1
+    }
+}
+
+/// `r[at] mod p`. `wrap` is `2^(64 w) mod p`, taken off for a negative value.
+priv fn Residue.rem(r: Residue, at: u64, p: u64, wrap: u64) -> u64 {
+    let base = at * r.w
+    let t: u64 = 0
+    let z = r.w
+    while z > 0 {
+        z -= 1
+        t = shift_mod(t, r.v[base + z], p)
+    }
+    if (r.v[base + r.w - 1] >> 63) == 1 { (t + p - wrap) % p } else { t }
+}
+
+/// `r[at] /= p` when `p` divides it. `inv` is the inverse of `p` modulo 2^64. Returns whether
+/// the value is zero.
+@overflow(wrap) priv fn Residue.div_exact(mut r: Residue, at: u64, p: u64, inv: u64) -> bool {
+    let base = at * r.w
+    let borrow: u64 = 0
+    let any: u64 = 0
+    // Exact division from the low limb up works modulo 2^(64 w), so it keeps the sign.
+    for z in 0..r.w {
+        let x = r.v[base + z]
+        let t = x - borrow
+        let q = t * inv
+        borrow = q.mul_hi(p) + (if t > x { 1 } else { 0 })
+        r.v[base + z] = q
+        any = any | q
+    }
+    any == 0
+}
+
+/// The inverse of odd `p` modulo 2^64.
+@overflow(wrap) priv fn inverse_2_64(p: u64) -> u64 {
+    let x = p
+    for i in 0..6u64 { x = x * (2 - p * x) }
+    x
+}
+
+/// `r <- r - K d`, or `r - K' d`.
+priv fn IntMat.sub_product(a: IntMat, mut r: Residue, d: [u64], trans: bool) {
+    for j in 0..a.k {
+        if !trans && d[j] == 0 { continue }
+        for q in a.col_start[j]..a.col_start[j + 1] {
+            let i = a.row_idx[q]
+            if trans {
+                if d[i] != 0 { r.sub_product(j, a, q, d[i]) }
+            } else {
+                r.sub_product(i, a, q, d[j])
+            }
+        }
+    }
+}
+
+/// The exact solution `num[i] / den`, with `den > 0`.
+pub struct RatSol {
+    pub num: Vec<std.bigint.BigInt>
+    pub den: std.bigint.BigInt
+}
+
+/// Whether `K num = den * b` (or `K' num = den * b`), exactly.
+priv fn IntMat.is_solution(a: IntMat, s: RatSol, b: [std.bigint.BigInt], trans: bool) -> bool {
+    if !s.den.is_pos() { return false }
+    let lhs: Vec<std.bigint.BigInt> = Vec.filled(a.k, std.bigint.BigInt.zero())
+    for j in 0..a.k {
+        for q in a.col_start[j]..a.col_start[j + 1] {
+            let i = a.row_idx[q]
+            let from = if trans { i } else { j }
+            let to = if trans { j } else { i }
+            if !s.num[from].is_zero() { lhs[to] = lhs[to].add(a.vals[q].mul(s.num[from])) }
+        }
+    }
+    for i in 0..a.k {
+        if lhs[i] != b[i].mul(s.den) { return false }
+    }
+    true
+}
+
+/// An integer matrix with its factors modulo a prime.
+pub struct Factored {
+    priv mat: IntMat
+    priv lu: ModLu
+}
+
+pub enum FactorOutcome {
+    Ok { f: Factored }
+    Singular { rows: Vec<u64>, cols: Vec<u64> }
+}
+
+/// Factors modulo the first prime that leaves the matrix regular. After eleven primes, whose
+/// product has over 340 bits, it is taken as singular. That claim only guides the repair of a
+/// basis: the pivoted part is regular modulo `p`, hence over the rationals.
+pub fn ex_factorize(move mat: IntMat) -> FactorOutcome {
+    let rows: Vec<u64> = []
+    let cols: Vec<u64> = []
+    let tried: u64 = 0
+    let p = EX_PRIMES[0]
+    while tried < 11 {
+        if tried < 3 { p = EX_PRIMES[tried] } else {
+            p -= 2
+            while !is_prime_u32(p) { p -= 2 }
+        }
+        tried += 1
+        match mod_factor(mat.k, mat.mod_p(p), p) {
+            .Ok { lu } => return .Ok { f: Factored { mat: move mat, lu: lu.clone() } }
+            .Singular { rows: r, cols: c } => {
+                rows = r.clone()
+                cols = c.clone()
+            }
+        }
+    }
+    .Singular { rows, cols }
+}
+
+/// Solves `K x = b` (or `K' x = b`) exactly.
+pub fn Factored.solve(f: Factored, b: [std.bigint.BigInt], trans: bool) -> RatSol fails { Error } {
+    let k = f.mat.k
+    let p = f.lu.p
+    let zero = std.bigint.BigInt.zero()
+    let b_bits: u64 = 0
+    for v in b { b_bits = std.num.max(b_bits, v.bit_len()) }
+    if b_bits == 0 { return RatSol { num: Vec.filled(k, zero), den: std.bigint.BigInt.one() } }
+    let (det_bits, cramer_bits) = f.mat.det_bits(trans)
+    let need = det_bits + cramer_bits + b_bits.to_f64() + 0.5 * std.f64.log2(k.to_f64()) + 4.0
+    let max_iter = std.f64.ceil(need / std.f64.log2(p.to_f64())).to_u64() + 2
+    // The residual starts at |b| and then stays below the largest row sum of |K|, times 2.
+    let entry: u64 = 0
+    for v in f.mat.col_bits { entry = std.num.max(entry, v) }
+    let width = std.num.max(b_bits, entry + 32 + (64 - k.leading_zeros())) + 2
+    let r = Residue { w: (width + 63) / 64, v: [] }
+    for v in b {
+        let limbs: Vec<u64> = []
+        push_limbs(mut limbs, v)
+        while limbs.len() < r.w { limbs.push(0) }
+        if v.is_neg() { negate(mut limbs) }
+        r.v.append_copy(limbs)
+    }
+    let wrap = mod_pow(2, 64 * r.w, p)
+    let inv = inverse_2_64(p)
+    // Digits not yet in `acc`, k per step.
+    let pending: Vec<u64> = []
+    let steps: u64 = 0
+    let acc: Vec<std.bigint.BigInt> = Vec.filled(k, zero)
+    let folded: u64 = 0
+    let pows = std.Map.new<u64, std.bigint.BigInt>()
+    let next_check: u64 = 2
+    let iter: u64 = 0
+    let rm: Vec<u64> = Vec.filled(k, 0)
+    loop {
+        for i in 0..k { rm[i] = r.rem(i, p, wrap) }
+        let d = if trans { f.lu.solve_t(mut rm) } else { f.lu.solve(mut rm) }
+        f.mat.sub_product(mut r, d, trans)
+        let done = true
+        for i in 0..k {
+            if !r.div_exact(i, p, inv) { done = false }
+        }
+        pending.append_copy(d)
+        steps += 1
+        iter += 1
+        if !done && iter < next_check && iter < max_iter { continue }
+        let shift = p_power(mut pows, p, folded)
+        let digits: Vec<u64> = Vec.filled(steps, 0)
+        for i in 0..k {
+            for t in 0..steps { digits[t] = pending[t * k + i] }
+            let v = p_combine(mut pows, p, digits)
+            if !v.is_zero() { acc[i] = acc[i].add(v.mul(shift)) }
+        }
+        folded += steps
+        steps = 0
+        pending.clear()
+        // A zero residual ends the expansion: the solution is integral.
+        if done { return RatSol { num: acc, den: std.bigint.BigInt.one() } }
+        let modulus = p_power(mut pows, p, folded)
+        // Bounds with 2 N D <= modulus: balanced, leaning to the numerators by the size of the
+        // right side, and at the end the guaranteed one. Any of them is safe, as candidates
+        // are verified; powers of two stand in for the crate's square roots.
+        let bits = modulus.bit_len() - 2
+        let splits: Vec<u64> = [bits / 2]
+        let skew = std.num.min(b_bits + 2, bits / 2)
+        if skew > 8 { splits.push((bits - skew) / 2) }
+        if iter >= max_iter { splits.push(std.num.min(std.f64.ceil(det_bits).to_u64() + 1, bits)) }
+        for db in splits {
+            if reconstruct(acc, modulus, bits - db, db) is .Some(s) {
+                if f.mat.is_solution(s, b, trans) { return s.clone() }
+            }
+        }
+        if iter >= max_iter { fail Error.Numerical { msg: "p-adic lifting exceeded the Hadamard bound" } }
+        next_check = std.num.min(std.num.max(iter + iter / 3, iter + 2), max_iter)
+    }
+}
+
+/// Two's complement negation.
+@overflow(wrap) priv fn negate(mut v: Vec<u64>) {
+    let c: u64 = 1
+    for i in 0..v.len() {
+        let t = (v[i] ^ NONE) + c
+        c = if c == 1 && t == 0 { 1 } else { 0 }
+        v[i] = t
+    }
+}
+
+/// `p^e`, remembered.
+priv fn p_power(mut pows: Map<u64, std.bigint.BigInt>, p: u64, e: u64) -> std.bigint.BigInt {
+    if e == 0 { return std.bigint.BigInt.one() }
+    if e == 1 { return std.bigint.BigInt.from_u64(p) }
+    if pows.get_cloned(e) is .Some(v) { return v.clone() }
+    let h = p_power(mut pows, p, e / 2)
+    let v = h.mul(h)
+    if e % 2 == 1 { v = v.mul(std.bigint.BigInt.from_u64(p)) }
+    pows.insert(e, v.clone())
+    v
+}
+
+/// `sum d[t] p^t`, by halves.
+priv fn p_combine(mut pows: Map<u64, std.bigint.BigInt>, p: u64, d: [u64]) -> std.bigint.BigInt {
+    if d.len() == 1 { return std.bigint.BigInt.from_u64(d[0]) }
+    if d.len() == 2 { return std.bigint.BigInt.from_u64(d[0] + d[1] * p) }
+    let mid = d.len() / 2
+    if mid > 1 { mid -= mid % 2 }
+    let lo = p_combine(mut pows, p, d[0..mid])
+    let hi = p_combine(mut pows, p, d[mid..])
+    if hi.is_zero() { lo } else { lo.add(hi.mul(p_power(mut pows, p, mid))) }
+}
+
+/// Rationals `|num| <= 2^nb`, `0 < den <= 2^db` with the residues `acc` modulo `modulus`, with a
+/// running common denominator: most components then need no Euclid at all.
+priv fn reconstruct(acc: [std.bigint.BigInt], modulus: std.bigint.BigInt, nb: u64, db: u64) -> Option<RatSol> {
+    let nbound = std.bigint.BigInt.one().shl(nb)
+    let dbound = std.bigint.BigInt.one().shl(db)
+    let half = modulus.shr(1)
+    let den = std.bigint.BigInt.one()
+    // Each numerator, and which denominator it is over.
+    let num: Vec<std.bigint.BigInt> = Vec.with_capacity(acc.len())
+    let over: Vec<u64> = Vec.with_capacity(acc.len())
+    let dens: Vec<std.bigint.BigInt> = [den.clone()]
+    for a in acc {
+        let u = big_mod(a.mul(den), modulus)
+        let v = if u > half { u.sub(modulus) } else { u.clone() }
+        if v.abs() <= nbound {
+            num.push(move v)
+            over.push(dens.len() - 1)
+            continue
+        }
+        let .Some(nq) = rational_mod(u, modulus, nbound, dbound) else { return .None }
+        den = den.mul(nq.1)
+        if den > dbound { return .None }
+        dens.push(den.clone())
+        num.push(nq.0.clone())
+        over.push(dens.len() - 1)
+    }
+    for i in 0..num.len() {
+        if over[i] + 1 != dens.len() { num[i] = num[i].mul(big_div_rem(den, dens[over[i]]).0) }
+    }
+    .Some(RatSol { num, den })
+}
+
+/// `n / q` with `|n| <= nbound`, `0 < q <= dbound` and `n = q u (mod m)`, by Euclid's algorithm.
+priv fn rational_mod(u: std.bigint.BigInt, m: std.bigint.BigInt, nbound: std.bigint.BigInt, dbound: std.bigint.BigInt) -> Option<(std.bigint.BigInt, std.bigint.BigInt)> {
+    let r0 = m.clone()
+    let r1 = u.clone()
+    let t0 = std.bigint.BigInt.zero()
+    let t1 = std.bigint.BigInt.one()
+    while r1.abs() > nbound {
+        let (q, r2) = big_div_rem(r0, r1)
+        let t2 = t0.sub(q.mul(t1))
+        r0 = move r1
+        r1 = move r2
+        t0 = move t1
+        t1 = move t2
+        if t1.abs() > dbound { return .None }
+    }
+    if t1.is_zero() || t1.abs() > dbound { return .None }
+    if big_gcd(r1, t1) != std.bigint.BigInt.one() { return .None }
+    if t1.is_neg() { .Some((r1.neg(), t1.neg())) } else { .Some((r1, t1)) }
+}

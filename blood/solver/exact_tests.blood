@@ -1,0 +1,692 @@
+/// Tests of the exact LP solver, as in `tests/exact.rs`. Every result is checked here in plain
+/// rational arithmetic, apart from the solver's own checks. Its integer programs, interrupts
+/// and MPS batch runs have no counterpart here.
+namespace feasible.exact_tests
+
+const FREE_LO: f64 = std.f64.NEG_INFINITY
+
+/// A number of the model as the solve read it: as binary, or as the decimal it prints as.
+priv fn q(v: f64, dec: bool) -> feasible.Rational {
+    if !dec { return feasible.Rational.from_f64(v) }
+    let d = feasible.Decimal.of(v) catch { _ => { assert false; return feasible.Rational.zero() } }
+    d.to_rational()
+}
+
+priv fn frac(n: i64, d: i64) -> feasible.Rational { feasible.Rational.frac(n, d) }
+
+priv fn activities(p: feasible.Problem, x: [feasible.Rational], dec: bool) -> Vec<feasible.Rational> {
+    let act: Vec<feasible.Rational> = Vec.filled(p.rows.len(), feasible.Rational.zero())
+    for j in 0..p.cols.len() {
+        if x[j].is_zero() { continue }
+        for (i, a) in p.cols[j].coefs { act[i] = act[i].add(q(a, dec).mul(x[j])) }
+    }
+    act
+}
+
+priv fn within(v: feasible.Rational, l: f64, u: f64, dec: bool) -> bool {
+    (!l.is_finite() || q(l, dec).cmp(v) != .Greater) && (!u.is_finite() || v.cmp(q(u, dec)) != .Greater)
+}
+
+/// The bound that a multiplier of sign `s` must sit at, given the value there.
+priv fn active(s: i64, l: f64, u: f64, v: feasible.Rational, dec: bool) -> feasible.Rational {
+    if s == 0 { return feasible.Rational.zero() }
+    let b = if s > 0 { l } else { u }
+    assert b.is_finite() && q(b, dec) == v
+    q(b, dec)
+}
+
+pub fn check_optimal(p: feasible.Problem, s: feasible.ExactSolution, dec: bool) {
+    let x = s.values()
+    let y = s.duals()
+    let sign: i64 = if p.maximize { -1 } else { 1 }
+    let act = activities(p, x, dec)
+    let obj = q(p.obj_offset, dec)
+    let dual = obj.clone()
+    for i in 0..p.rows.len() {
+        let r = p.rows[i]
+        assert act[i] == s.activity(i) && within(act[i], r.lb, r.ub, dec)
+        dual = dual.add(y[i].mul(active(sign * y[i].signum(), r.lb, r.ub, act[i], dec)))
+    }
+    for j in 0..p.cols.len() {
+        let c = p.cols[j]
+        assert within(x[j], c.lb, c.ub, dec)
+        obj = obj.add(q(c.obj, dec).mul(x[j]))
+        let d = q(c.obj, dec)
+        for (i, a) in c.coefs { d = d.sub(q(a, dec).mul(y[i])) }
+        assert d == s.reduced_cost(j)
+        dual = dual.add(d.mul(active(sign * d.signum(), c.lb, c.ub, x[j], dec)))
+    }
+    assert obj == s.objective && dual == obj
+}
+
+pub fn check_farkas(p: feasible.Problem, y: [feasible.Rational], dec: bool) {
+    let lhs = feasible.Rational.zero()
+    for i in 0..p.rows.len() {
+        if y[i].is_zero() { continue }
+        let b = if y[i].signum() > 0 { p.rows[i].lb } else { p.rows[i].ub }
+        assert b.is_finite()
+        lhs = lhs.add(y[i].mul(q(b, dec)))
+    }
+    for c in p.cols {
+        let g = feasible.Rational.zero()
+        for (i, a) in c.coefs { g = g.add(q(a, dec).mul(y[i])) }
+        if g.is_zero() { continue }
+        let b = if g.signum() > 0 { c.ub } else { c.lb }
+        assert b.is_finite()
+        lhs = lhs.sub(g.mul(q(b, dec)))
+    }
+    assert lhs.signum() > 0
+}
+
+priv fn keeps(w: feasible.Rational, l: f64, u: f64) -> bool {
+    !(l.is_finite() && w.signum() < 0) && !(u.is_finite() && w.signum() > 0)
+}
+
+pub fn check_unbounded(p: feasible.Problem, point: [feasible.Rational], ray: [feasible.Rational], dec: bool) {
+    let act = activities(p, point, dec)
+    let along = activities(p, ray, dec)
+    for i in 0..p.rows.len() { assert within(act[i], p.rows[i].lb, p.rows[i].ub, dec) && keeps(along[i], p.rows[i].lb, p.rows[i].ub) }
+    let slope = feasible.Rational.zero()
+    for j in 0..p.cols.len() {
+        let c = p.cols[j]
+        assert within(point[j], c.lb, c.ub, dec) && keeps(ray[j], c.lb, c.ub)
+        slope = slope.add(q(c.obj, dec).mul(ray[j]))
+    }
+    assert slope.signum() == (if p.maximize { 1i64 } else { -1i64 })
+}
+
+/// Solves, checks whatever comes back and returns it.
+priv fn solved_with(p: feasible.Problem, o: feasible.Options) -> feasible.ExactOutcome needs { std.sys.Clock } fails { feasible.Error } {
+    let out = p.solve_exact(o)?
+    match out {
+        .Optimal { sol } => check_optimal(p, sol, o.exact_decimal)
+        .Infeasible { cert } => check_farkas(p, cert.farkas, o.exact_decimal)
+        .Unbounded { cert } => check_unbounded(p, cert.point, cert.ray, o.exact_decimal)
+        .Stopped { .. } => assert false
+    }
+    out
+}
+
+priv fn optimum_with(p: feasible.Problem, o: feasible.Options) -> feasible.ExactSolution needs { std.sys.Clock } fails { feasible.Error } {
+    let .Optimal { sol } = solved_with(p, o)? else { assert false; fail feasible.Error.Numerical { msg: "not optimal" } }
+    sol.clone()
+}
+
+priv fn optimum(p: feasible.Problem) -> feasible.ExactSolution needs { std.sys.Clock } fails { feasible.Error } { optimum_with(p, feasible.Options {})? }
+
+priv fn row(mut p: feasible.Problem, terms: [(u64, f64)], l: f64, u: f64) fails { feasible.Error } { let _ = p.add_constr(feasible.Expr.of(terms), l, u)? }
+
+/// The name of an outcome and an optimum's value.
+priv fn verdict(o: feasible.ExactOutcome) -> str {
+    match o {
+        .Optimal { sol } => "optimal ${sol.objective.text()}"
+        .Infeasible { .. } => "infeasible"
+        .Unbounded { .. } => "unbounded"
+        .Stopped { .. } => "stopped"
+    }
+}
+
+test "a textbook LP" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        for c in [10.0f64, 6.0, 4.0] { let _ = p.add_var(0.0, feasible.INF, c)? }
+        row(mut p, [(0, 1.0), (1, 1.0), (2, 1.0)], FREE_LO, 100.0)?
+        row(mut p, [(0, 10.0), (1, 4.0), (2, 5.0)], FREE_LO, 600.0)?
+        row(mut p, [(0, 2.0), (1, 2.0), (2, 6.0)], FREE_LO, 300.0)?
+        let s = optimum(p)?
+        assert s.objective == frac(2200, 3) && s.dual(0) == frac(10, 3)
+        assert s.values() == [frac(100, 3), frac(200, 3), frac(0, 1)]
+        assert s.stats.float_solves == 1 && s.stats.simplex_iterations > 0
+    }
+}
+
+test "an integral vertex" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        let _ = p.add_var(0.0, 3.0, 3.0)?
+        let _ = p.add_var(0.0, feasible.INF, 2.0)?
+        row(mut p, [(0, 1.0), (1, 1.0)], FREE_LO, 4.0)?
+        row(mut p, [(0, 1.0), (1, 3.0)], FREE_LO, 6.0)?
+        let s = optimum(p)?
+        assert s.objective == frac(11, 1) && s.values() == [frac(3, 1), frac(1, 1)]
+    }
+}
+
+test "binary data is taken exactly" {
+    provide { std.sys.Clock.Fixed } {
+        // The number nearest 1/3 is 6004799503160661 / 2^54.
+        let p = feasible.Problem.new(false)
+        let _ = p.add_var(0.0, feasible.INF, 1.0)?
+        row(mut p, [(0, 1.0 / 3.0)], 1.0, feasible.INF)?
+        assert optimum(p)?.value(0) == frac(1i64 << 54, 6004799503160661)
+        // x + y + z = 1, x = 0.1 + y, y = 0.2 + z, by hand on the binary values.
+        let r = feasible.Problem.new(false)
+        for c in [1.0f64, 1.0, 0.0] { let _ = r.add_var(FREE_LO, feasible.INF, c)? }
+        row(mut r, [(0, 1.0), (1, 1.0), (2, 1.0)], 1.0, 1.0)?
+        row(mut r, [(0, 1.0), (1, -1.0)], 0.1, 0.1)?
+        row(mut r, [(1, 1.0), (2, -1.0)], 0.2, 0.2)?
+        let a = q(0.1, false)
+        let b = q(0.2, false)
+        let z = frac(1, 1).sub(a).sub(b.mul(frac(2, 1))).div(frac(3, 1))
+        assert optimum(r)?.values() == [z.add(b).add(a), z.add(b), z]
+    }
+}
+
+test "degenerate vertices" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        for c in [-1.0f64, -1.0] { let _ = p.add_var(0.0, feasible.INF, c)? }
+        row(mut p, [(0, 1.0), (1, 1.0)], FREE_LO, 1.0)?
+        row(mut p, [(0, 1.0), (1, -1.0)], FREE_LO, 0.0)?
+        row(mut p, [(0, -1.0), (1, 1.0)], FREE_LO, 0.0)?
+        row(mut p, [(0, 2.0), (1, 2.0)], FREE_LO, 2.0)?
+        row(mut p, [(0, 3.0), (1, 1.0)], FREE_LO, 2.0)?
+        let s = optimum(p)?
+        assert s.objective == frac(-1, 1) && s.values() == [frac(1, 2), frac(1, 2)]
+        // Beale's example, which cycles with naive pivoting.
+        let r = feasible.Problem.new(false)
+        for c in [-0.75f64, 20.0, -0.5, 6.0] { let _ = r.add_var(0.0, feasible.INF, c)? }
+        row(mut r, [(0, 0.25), (1, -8.0), (2, -1.0), (3, 9.0)], FREE_LO, 0.0)?
+        row(mut r, [(0, 0.5), (1, -12.0), (2, -0.5), (3, 3.0)], FREE_LO, 0.0)?
+        row(mut r, [(2, 1.0)], FREE_LO, 1.0)?
+        assert optimum(r)?.objective == frac(-5, 4)
+    }
+}
+
+test "coefficients across sixteen orders of magnitude" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        let _ = p.add_var(0.0, feasible.INF, 1e8)?
+        let _ = p.add_var(0.0, feasible.INF, 1e-8)?
+        let _ = p.add_var(0.0, 1e6, 1.0)?
+        row(mut p, [(0, 1e-6), (1, 1e6)], FREE_LO, 1.0)?
+        row(mut p, [(0, 1e4), (1, 1e-4), (2, 1.0)], FREE_LO, 3e5)?
+        row(mut p, [(0, 1.0), (1, -1e7)], FREE_LO, 1e-3)?
+        let z = optimum(p)?.objective.to_f64()
+        let .Optimal { sol } = p.solve(feasible.Options {})? else { assert false; return }
+        assert (z - sol.objective).abs() <= 1e-6 * std.f64.max(sol.objective.abs(), 1.0)
+    }
+}
+
+test "ranged rows, free and fixed variables" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let _ = p.add_var(FREE_LO, feasible.INF, 1.0)?
+        let _ = p.add_var(-2.0, 5.0, -1.0)?
+        let _ = p.add_var(0.75, 0.75, 2.0)?
+        let _ = p.add_var(FREE_LO, 4.0, -0.5)?
+        row(mut p, [(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0)], 1.0, 3.0)?
+        row(mut p, [(0, 1.0), (1, -1.0)], -1.5, 10.0)?
+        row(mut p, [(0, 2.0), (3, 1.0)], 0.0, feasible.INF)?
+        assert optimum(p)?.value(2) == frac(3, 4)
+    }
+}
+
+/// x + y >= lb with x in 0..1 and y in 0..u.
+priv fn corner(lb: f64, u: f64) -> feasible.Problem fails { feasible.Error } {
+    let p = feasible.Problem.new(false)
+    let _ = p.add_var(0.0, 1.0, 1.0)?
+    let _ = p.add_var(0.0, u, 1.0)?
+    row(mut p, [(0, 1.0), (1, 1.0)], lb, feasible.INF)?
+    p
+}
+
+test "infeasible LPs, one by 2^-40 only" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        for c in [1.0f64, 1.0] { let _ = p.add_var(0.0, feasible.INF, c)? }
+        row(mut p, [(0, 1.0), (1, 1.0)], 3.0, feasible.INF)?
+        row(mut p, [(0, 1.0), (1, 2.0)], FREE_LO, 2.0)?
+        assert verdict(solved_with(p, feasible.Options {})?) == "infeasible"
+        let tiny = corner(2.0 + std.f64.exp2(-40.0), 1.0)?
+        assert verdict(solved_with(tiny, feasible.Options {})?) == "infeasible"
+        // A huge inactive bound must not mask the violation.
+        let z = tiny.add_var(0.0, 1e280, 0.0)?
+        row(mut tiny, [(z, 1.0)], FREE_LO, 10.0)?
+        assert verdict(solved_with(tiny, feasible.Options {})?) == "infeasible"
+    }
+}
+
+test "infeasible by the bounds or an empty row alone" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let _ = p.add_var(0.0, 1.0, 1.0)?
+        row(mut p, [], 1.0, feasible.INF)?
+        let .Infeasible { cert } = solved_with(p, feasible.Options {})? else { assert false; return }
+        assert cert.farkas.len() == 1 && cert.farkas[0].signum() > 0
+        // Without rows the optimum is at the bounds.
+        let e = feasible.Problem.new(true)
+        let _ = e.add_var(0.0, 2.5, 2.0)?
+        assert optimum(e)?.objective == frac(5, 1)
+        let _ = e.add_var(0.0, feasible.INF, 1.0)?
+        assert verdict(solved_with(e, feasible.Options {})?) == "unbounded"
+    }
+}
+
+test "feasible at a single point" {
+    provide { std.sys.Clock.Fixed } {
+        let t = std.f64.exp2(-45.0)
+        let s = optimum(corner(2.0 + t, 1.0 + t)?)?
+        assert s.value(0) == frac(1, 1) && s.value(1) == q(1.0 + t, false)
+    }
+}
+
+test "unbounded LPs" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        for c in [1.0f64, 1.0] { let _ = p.add_var(0.0, feasible.INF, c)? }
+        row(mut p, [(0, 1.0), (1, -1.0)], FREE_LO, 1.0)?
+        let first = p.clone()
+        // x - 3y >= 0.5 bounds x here.
+        row(mut first, [(0, -1.0), (1, 2.0)], FREE_LO, 4.0)?
+        row(mut first, [(0, 1.0), (1, -3.0)], 0.5, feasible.INF)?
+        // x <= 1 + y and x >= 0.5 + 3y meet at y = 1/4, x = 5/4.
+        assert verdict(solved_with(first, feasible.Options {})?) == "optimal 3/2"
+        row(mut p, [(0, 1.0), (1, 1.0)], 2.0, feasible.INF)?
+        assert verdict(solved_with(p, feasible.Options {})?) == "unbounded"
+        // A free variable with a tiny improving cost.
+        let r = feasible.Problem.new(false)
+        let _ = r.add_var(FREE_LO, feasible.INF, std.f64.exp2(-50.0))?
+        let _ = r.add_var(0.0, 1.0, 1.0)?
+        row(mut r, [(0, 1.0), (1, -1.0)], FREE_LO, 0.0)?
+        let .Unbounded { cert } = solved_with(r, feasible.Options {})? else { assert false; return }
+        assert cert.ray[0].signum() < 0
+    }
+}
+
+test "integer models are refused unless relaxed" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        let _ = p.add_int_var(0.0, 10.0, 1.0)?
+        row(mut p, [(0, 2.0)], FREE_LO, 7.0)?
+        assert try { let _ = p.solve_exact(feasible.Options {})?; false } catch { feasible.Error.Unsupported { .. } => true, _ => false }
+        assert optimum_with(p, feasible.Options { relax_integrality: true })?.value(0) == frac(7, 2)
+    }
+}
+
+test "a tie broken by 2^-42" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let _ = p.add_var(0.0, feasible.INF, -1.0)?
+        let _ = p.add_var(0.0, feasible.INF, -(1.0 + std.f64.exp2(-42.0)))?
+        row(mut p, [(0, 1.0), (1, 1.0)], FREE_LO, 1.0)?
+        assert optimum(p)?.values() == [frac(0, 1), frac(1, 1)]
+    }
+}
+
+test "Hilbert systems" {
+    provide { std.sys.Clock.Fixed } {
+        for n in 7..13u64 {
+            // H x = H 1 with free variables, against Gaussian elimination in rationals.
+            let p = feasible.Problem.new(false)
+            for j in 0..n { let _ = p.add_var(FREE_LO, feasible.INF, 1.0)? }
+            let a: Vec<Vec<feasible.Rational>> = []
+            for i in 0..n {
+                let e = feasible.Expr.new()
+                let r: Vec<feasible.Rational> = []
+                let rhs = 0.0
+                for j in 0..n {
+                    let h = 1.0 / (i + j + 1).to_f64()
+                    e.add_term(j, h)
+                    r.push(q(h, false))
+                    rhs += h
+                }
+                let _ = p.add_constr(e, rhs, rhs)?
+                r.push(q(rhs, false))
+                a.push(move r)
+            }
+            let s = optimum(p)?
+            // Positive definite up to rounding, so no pivot is zero.
+            for c in 0..n {
+                assert !a[c][c].is_zero()
+                for r in 0..n {
+                    if r == c { continue }
+                    let f = a[r][c].div(a[c][c])
+                    for k in c..n + 1 { a[r][k] = a[r][k].sub(f.mul(a[c][k])) }
+                }
+            }
+            for j in 0..n { assert s.value(j) == a[j][n].div(a[j][j]) }
+        }
+    }
+}
+
+test "a basis divisible by the first primes" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        for v in [2147483647.0f64, 2147483629.0, 2147483587.0] {
+            let j = p.add_var(0.0, feasible.INF, 1.0)?
+            row(mut p, [(j, v)], v, v)?
+        }
+        assert optimum(p)?.objective == frac(3, 1)
+    }
+}
+
+priv fn coef(mut r: feasible.ex_num_tests.Rng) -> f64 {
+    // Integers, simple fractions and arbitrary numbers.
+    let k = r.below(4)
+    if k == 0 { return r.below(19).to_f64() - 9.0 }
+    if k == 1 { return (r.below(41).to_f64() - 20.0) / 8.0 }
+    if k == 2 { return (r.below(1000).to_f64() - 500.0) / 7.0 }
+    (r.below(1u64 << 30).to_f64() / (1u64 << 30).to_f64() - 0.5) * 10.0
+}
+
+@overflow(wrap) priv fn mixed(seed: u64) -> u64 { (seed * 0x9E3779B97F4A7C15) | 1 }
+
+/// The random LPs of the Rust tests.
+pub fn random_lp(seed: u64) -> feasible.Problem fails { feasible.Error } {
+    let r = feasible.ex_num_tests.Rng { s: seed }
+    let rows = 2 + r.below(14)
+    let cols = 2 + r.below(14)
+    let p = feasible.Problem.new(r.below(2) != 0)
+    let x0: Vec<f64> = []
+    for j in 0..cols {
+        let c = coef(mut r)
+        let l = FREE_LO
+        let u = 3.0
+        let v = 1.0
+        match r.below(6) {
+            0 => {
+                u = feasible.INF
+                v = coef(mut r)
+            }
+            1 => {
+                l = 0.0
+                u = feasible.INF
+                v = r.below(5).to_f64()
+            }
+            2 => {
+                l = -r.below(5).to_f64()
+                u = r.below(5).to_f64() + 0.5
+                v = 0.0
+            }
+            3 => {
+                l = std.f64.min(coef(mut r), 0.0)
+                u = feasible.INF
+            }
+            4 => {
+                v = coef(mut r)
+                l = v
+                u = v
+            }
+            _ => {}
+        }
+        let _ = p.add_var(l, u, c)?
+        x0.push(std.f64.min(std.f64.max(v, l), u))
+    }
+    let bad = r.below(8) == 0
+    for i in 0..rows {
+        let e = feasible.Expr.new()
+        let act = 0.0
+        for j in 0..cols {
+            if r.below(3) == 0 {
+                let a = coef(mut r)
+                e.add_term(j, a)
+                act += a * x0[j]
+            }
+        }
+        let slack = r.below(4).to_f64()
+        let k = r.below(4)
+        let l = if k == 1 { FREE_LO } else { if k == 3 { act } else { act - slack } }
+        let u = if k == 0 { feasible.INF } else { if k == 1 { act + slack } else { if k == 2 { act + slack + 1.0 } else { act } } }
+        let _ = p.add_constr(e, l, u)?
+    }
+    if bad {
+        let e = feasible.Expr.new()
+        for j in 0..cols { e.add_term(j, 1.0) }
+        let _ = p.add_constr(e, 1.0, feasible.INF)?
+        let _ = p.add_constr(e, FREE_LO, 1.0 - std.f64.exp2(-30.0))?
+    }
+    p
+}
+
+test "random LPs, checked in rationals and against floating point" {
+    provide { std.sys.Clock.Fixed } {
+        let counts: Vec<u64> = [0, 0, 0]
+        for seed in 1..401u64 {
+            let p = random_lp(mixed(seed))?
+            match solved_with(p, feasible.Options {})? {
+                .Optimal { sol } => {
+                    counts[0] += 1
+                    if p.solve(feasible.Options {})? is .Optimal { sol: f } {
+                        assert (sol.objective.to_f64() - f.objective).abs() <= 1e-6 * (1.0 + f.objective.abs())
+                    }
+                }
+                .Infeasible { .. } => counts[1] += 1
+                .Unbounded { .. } => counts[2] += 1
+                .Stopped { .. } => assert false
+            }
+        }
+        for c in counts { assert c > 10 }
+    }
+}
+
+test "warm starts give the same answers, and an optimal basis costs no floating point" {
+    provide { std.sys.Clock.Fixed } {
+        let optimal: u64 = 0
+        let cheaper: u64 = 0
+        let changed_optimal: u64 = 0
+        let others: u64 = 0
+        for seed in 1..151u64 {
+            let p = random_lp(mixed(seed))?
+            let first = solved_with(p, feasible.Options {})?
+            if seed <= 80 {
+                // The slack basis is valid for any model and far from most optima.
+                let slack = feasible.Basis { constrs: Vec.filled(p.rows.len(), feasible.BasisStatus.Basic), vars: Vec.filled(p.cols.len(), feasible.BasisStatus.AtLower) }
+                assert verdict(solved_with(p, feasible.Options { warm_start: .Some(slack) })?) == verdict(first)
+            }
+            let .Optimal { sol: cold } = first else { continue }
+            optimal += 1
+            let basic: u64 = 0
+            for s in cold.basis.constrs {
+                if s == .Basic { basic += 1 }
+            }
+            for s in cold.basis.vars {
+                if s == .Basic { basic += 1 }
+            }
+            assert basic == p.rows.len()
+            let w = optimum_with(p, feasible.Options { warm_start: .Some(cold.basis.clone()) })?
+            assert w.objective == cold.objective && w.stats.float_solves == 0 && w.stats.simplex_iterations == 0 && w.stats.refinement_rounds == 1
+            // The basis of a model whose bounds and costs have since moved.
+            let r = feasible.ex_num_tests.Rng { s: seed ^ 0xABCDEF }
+            let c = p.clone()
+            for j in 0..p.cols.len() {
+                let l = p.cols[j].lb
+                let u = p.cols[j].ub
+                match r.below(5) {
+                    0 => c.cols[j].obj += coef(mut r)
+                    1 => c.set_bounds(j, l - 1.0, u)?
+                    2 => {
+                        if l.is_finite() { c.set_bounds(j, l, std.f64.max(l, u - 2.0))? }
+                    }
+                    _ => {}
+                }
+            }
+            let a = solved_with(c, feasible.Options {})?
+            let b = solved_with(c, feasible.Options { warm_start: .Some(cold.basis.clone()) })?
+            assert verdict(a) == verdict(b)
+            if a is .Optimal { sol: x } {
+                changed_optimal += 1
+                if b is .Optimal { sol: y } {
+                    if y.stats.float_solves < x.stats.float_solves { cheaper += 1 }
+                }
+            } else { others += 1 }
+        }
+        assert optimal > 50 && changed_optimal > 20 && others > 0 && cheaper > 0
+    }
+}
+
+test "a warm start of the wrong size is refused" {
+    provide { std.sys.Clock.Fixed } {
+        let p = corner(1.0, 1.0)?
+        let b = feasible.Basis { constrs: [], vars: [] }
+        assert try { let _ = p.solve_exact(feasible.Options { warm_start: .Some(b) })?; false } catch { feasible.Error.InvalidModel { .. } => true, _ => false }
+    }
+}
+
+test "decimal coefficients that cancel" {
+    provide { std.sys.Clock.Fixed } {
+        // 0.1 + 0.2 - 0.3 is 0 as written and 5.6e-17 as stored, which pins p at 0.
+        let p = feasible.Problem.new(true)
+        let _ = p.add_var(0.0, 10.0, 1.0)?
+        for k in 0..2u64 { let _ = p.add_var(-1000.0, 1000.0, 0.0)? }
+        row(mut p, [(0, 0.1), (1, -1.0)], 0.0, 0.0)?
+        row(mut p, [(0, 0.2), (1, 1.0), (2, -1.0)], 0.0, 0.0)?
+        row(mut p, [(0, -0.3), (2, 1.0)], 0.0, 0.0)?
+        assert optimum(p)?.objective.is_zero()
+        let s = optimum_with(p, feasible.Options { exact_decimal: true })?
+        assert s.objective == frac(10, 1) && s.values() == [frac(10, 1), frac(1, 1), frac(3, 1)]
+        // An integer column, relaxed, with a fractional bound and an offset.
+        let r = feasible.Problem.new(true)
+        let _ = r.add_int_var(0.0, 2.7, 0.1)?
+        r.obj_offset = 0.03
+        let t = optimum_with(r, feasible.Options { exact_decimal: true, relax_integrality: true })?
+        assert t.value(0) == frac(27, 10) && t.objective == frac(3, 10)
+    }
+}
+
+/// A random LP whose numbers are short decimals.
+priv fn random_decimal_lp(seed: u64) -> feasible.Problem fails { feasible.Error } {
+    let r = feasible.ex_num_tests.Rng { s: seed }
+    let rows = 2 + r.below(10)
+    let cols = 2 + r.below(10)
+    let p = feasible.Problem.new(r.below(2) != 0)
+    // A point in tenths to build feasible rows around.
+    let x0: Vec<i64> = []
+    for j in 0..cols {
+        let v = r.below(61).to_i64() - 30
+        let k = r.below(4)
+        let l = FREE_LO
+        let u = feasible.INF
+        if k == 1 || k == 2 { l = (v - r.below(20).to_i64()).to_f64() / 10.0 }
+        if k >= 2 { u = (v + r.below(20).to_i64()).to_f64() / 10.0 }
+        let _ = p.add_var(l, u, (r.below(41).to_f64() - 20.0) / 100.0)?
+        x0.push(v)
+    }
+    let bad = r.below(8) == 0
+    for i in 0..rows {
+        let e = feasible.Expr.new()
+        // In thousandths.
+        let act: i64 = 0
+        for j in 0..cols {
+            if r.below(3) == 0 {
+                let a = r.below(401).to_i64() - 200
+                if a != 0 {
+                    e.add_term(j, a.to_f64() / 100.0)
+                    act += a * x0[j]
+                }
+            }
+        }
+        let slack = r.below(4000).to_i64()
+        let k = r.below(4)
+        let l = if k == 1 { FREE_LO } else { (if k == 3 { act } else { act - slack }).to_f64() / 1000.0 }
+        let u = if k == 0 { feasible.INF } else { (if k == 3 { act } else { if k == 1 { act + slack } else { act + slack + 1 } }).to_f64() / 1000.0 }
+        let _ = p.add_constr(e, l, u)?
+    }
+    if bad {
+        let e = feasible.Expr.new()
+        for j in 0..cols { e.add_term(j, 0.1) }
+        let _ = p.add_constr(e, 0.3, feasible.INF)?
+        let _ = p.add_constr(e, FREE_LO, 0.299)?
+    }
+    p
+}
+
+test "random decimal LPs" {
+    provide { std.sys.Clock.Fixed } {
+        let counts: Vec<u64> = [0, 0, 0]
+        for seed in 1..301u64 {
+            let p = random_decimal_lp(mixed(seed))?
+            match solved_with(p, feasible.Options { exact_decimal: true })? {
+                .Optimal { sol } => {
+                    counts[0] += 1
+                    if p.solve(feasible.Options {})? is .Optimal { sol: f } {
+                        assert (sol.objective.to_f64() - f.objective).abs() <= 1e-6 * (1.0 + f.objective.abs())
+                    }
+                    if seed <= 40 {
+                        let w = optimum_with(p, feasible.Options { exact_decimal: true, warm_start: .Some(sol.basis.clone()) })?
+                        assert w.objective == sol.objective && w.stats.float_solves == 0
+                    }
+                }
+                .Infeasible { .. } => counts[1] += 1
+                .Unbounded { .. } => counts[2] += 1
+                .Stopped { .. } => assert false
+            }
+        }
+        for c in counts { assert c > 5 }
+    }
+}
+
+test "decimal and binary readings agree on halves" {
+    provide { std.sys.Clock.Fixed } {
+        for seed in 1..61u64 {
+            let r = feasible.ex_num_tests.Rng { s: mixed(seed) }
+            let p = feasible.Problem.new(true)
+            for j in 0..6u64 {
+                let u = r.below(20).to_f64() / 2.0
+                let _ = p.add_var(0.0, u, r.below(9).to_f64() - 4.0)?
+            }
+            for i in 0..5u64 {
+                let e = feasible.Expr.new()
+                for j in 0..6u64 { e.add_term(j, (r.below(13).to_f64() - 6.0) / 2.0) }
+                let _ = p.add_constr(e, FREE_LO, r.below(30).to_f64() / 4.0)?
+            }
+            assert optimum(p)?.objective == optimum_with(p, feasible.Options { exact_decimal: true })?.objective
+        }
+    }
+}
+
+test "decimals that need more than 2^53 are refused" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        for c in [1.0f64, 1.0] { let _ = p.add_var(0.0, 1.0, c)? }
+        row(mut p, [(0, 1e-12), (1, 1e9)], FREE_LO, 1.0)?
+        assert try { let _ = p.solve_exact(feasible.Options { exact_decimal: true })?; false } catch { feasible.Error.Unsupported { .. } => true, _ => false }
+        let _ = optimum(p)?
+    }
+}
+
+priv fn whole(a: i64) -> feasible.Dy { feasible.Dy.int(feasible.big(a)) }
+
+test "the verifiers refuse wrong claims" {
+    provide { std.sys.Clock.Fixed } {
+        // min x + y with x + y >= 1 in the unit box.
+        let lp = feasible.ExLp.new(corner(1.0, 1.0)?.to_lp())
+        let one = feasible.big(1)
+        assert feasible.ex_optimal(lp, [whole(1), whole(1), whole(0)], one, [whole(1)], one)
+        assert !feasible.ex_optimal(lp, [whole(1), whole(1), whole(0)], one, [whole(2)], one)
+        assert !feasible.ex_optimal(lp, [whole(1), whole(1), whole(0)], one, [whole(-1)], one)
+        assert !feasible.ex_optimal(lp, [whole(2), whole(1), whole(1)], one, [whole(1)], one)
+        assert !feasible.ex_optimal(lp, [whole(2), whole(1), whole(0)], one, [whole(1)], one)
+        assert !feasible.ex_optimal(lp, [whole(0), whole(0), whole(0)], one, [whole(0)], one)
+        assert !feasible.ex_farkas(lp, [whole(1)]) && !feasible.ex_farkas(lp, [whole(-1)]) && !feasible.ex_farkas(lp, [whole(0)])
+        let bad = feasible.ExLp.new(corner(3.0, 1.0)?.to_lp())
+        assert feasible.ex_farkas(bad, [whole(1)]) && !feasible.ex_farkas(bad, [whole(-1)])
+        assert !feasible.ex_ray(lp, [whole(-1), whole(-1), whole(0)])
+    }
+}
+
+test "recovery from a wrong solution" {
+    provide { std.sys.Clock.Fixed } {
+        let done: u64 = 0
+        for seed in 1..101u64 {
+            let p = random_lp(mixed(seed))?
+            let slack = feasible.Basis { constrs: Vec.filled(p.rows.len(), feasible.BasisStatus.Basic), vars: Vec.filled(p.cols.len(), feasible.BasisStatus.AtLower) }
+            let prev = feasible.Solution { objective: 0.0, x: [], activities: [], basis: .Some(slack) }
+            let exact = solved_with(p, feasible.Options {})?
+            match feasible.recover_lp(p, feasible.Options {}, prev)? {
+                .Optimal { sol } => {
+                    let .Optimal { sol: e } = exact else { assert false; return }
+                    done += 1
+                    assert sol.objective == e.objective.to_f64()
+                    let o = feasible.Rational.from_f64(sol.certified ?? 0.0).cmp(e.objective)
+                    assert o != (if p.maximize { Ordering.Less } else { Ordering.Greater })
+                    feasible.check_answer(p, sol, feasible.Options {}, true)?
+                }
+                .Infeasible => assert verdict(exact) == "infeasible"
+                .Unbounded => assert verdict(exact) == "unbounded"
+                .Stopped { .. } => assert false
+            }
+        }
+        assert done > 40
+    }
+}

@@ -1,0 +1,95 @@
+namespace feasible.sensitivity_tests
+
+const NO_LO: f64 = std.f64.NEG_INFINITY
+
+priv fn near(r: (f64, f64), lo: f64, hi: f64) -> bool {
+    (r.0 == lo || (r.0 - lo).abs() < 1e-8) && (r.1 == hi || (r.1 - hi).abs() < 1e-8)
+}
+
+test "ranges of a textbook LP" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        for c in [10.0f64, 6.0, 4.0] { let _ = p.add_var(0.0, feasible.INF, c)? }
+        let _ = p.add_constr(feasible.Expr.of([(0, 1.0), (1, 1.0), (2, 1.0)]), NO_LO, 100.0)?
+        let _ = p.add_constr(feasible.Expr.of([(0, 10.0), (1, 4.0), (2, 5.0)]), NO_LO, 600.0)?
+        let _ = p.add_constr(feasible.Expr.of([(0, 2.0), (1, 2.0), (2, 6.0)]), NO_LO, 300.0)?
+        let .Optimal { sol } = p.solve(feasible.Options {})? else { assert false; return }
+        let s = p.sensitivity(sol)?
+        assert near(s.obj_range[0], 6.0, 15.0) && near(s.obj_range[1], 4.0, 10.0) && near(s.obj_range[2], NO_LO, 20.0 / 3.0)
+        assert near(s.constr_range[0], 60.0, 150.0) && near(s.constr_range[1], 400.0, 1000.0) && near(s.constr_range[2], 200.0, feasible.INF)
+        // Inside the range the vertex stays optimal, outside it moves.
+        for c in [14.5f64, 15.5] {
+            let t = p.clone()
+            t.cols[0].obj = c
+            let .Optimal { sol: x } = t.solve(feasible.Options {})? else { assert false; return }
+            assert ((x.x[0] - sol.x[0]).abs() < 1e-7) == (c < 15.0)
+        }
+        let none = sol.clone()
+        none.basis = .None
+        assert try { let _ = p.sensitivity(none)?; false } catch { feasible.Error.Unsupported { .. } => true, _ => false }
+    }
+}
+
+/// Whether the basis is exactly optimal for the model: the exact solver accepts it as it is.
+priv fn stays(p: feasible.Problem, b: feasible.Basis) -> bool needs { std.sys.Clock } fails { feasible.Error } {
+    match p.solve_exact(feasible.Options { warm_start: .Some(b.clone()) })? {
+        .Optimal { sol } => sol.stats.refinement_rounds == 1 && sol.stats.float_solves == 0
+        _ => false
+    }
+}
+
+/// Points well inside and clearly outside the range `r` around `v`, with whether they are inside.
+priv fn probes(r: (f64, f64), v: f64) -> Vec<(f64, bool)> {
+    let out: Vec<(f64, bool)> = []
+    for e in [r.0, r.1] {
+        if !e.is_finite() {
+            out.push((if e > 0.0 { v + 1000.0 } else { v - 1000.0 }, true))
+            continue
+        }
+        if (e - v).abs() > 1e-6 { out.push((v + 0.99 * (e - v), true)) }
+        out.push((if e == r.1 { e + 1e-3 } else { e - 1e-3 }, false))
+    }
+    out
+}
+
+test "random ranges are exactly where the basis stops being optimal" {
+    provide { std.sys.Clock.Fixed } {
+        let inside: u64 = 0
+        let outside: u64 = 0
+        for seed in 1..121u64 {
+            let p = feasible.exact_tests.random_lp(seed * 1000003 + 17)?
+            let .Optimal { sol: e } = p.solve_exact(feasible.Options {})? else { continue }
+            let sol = feasible.Solution { objective: 0.0, x: [], activities: [], basis: .Some(e.basis.clone()) }
+            let s = p.sensitivity(sol)?
+            for j in 0..p.cols.len() {
+                for (v, ok) in probes(s.obj_range[j], p.cols[j].obj) {
+                    let t = p.clone()
+                    t.cols[j].obj = v
+                    assert stays(t, e.basis)? == ok
+                    if ok { inside += 1 } else { outside += 1 }
+                }
+            }
+            for i in 0..p.rows.len() {
+                let l = p.rows[i].lb
+                let u = p.rows[i].ub
+                let st = e.basis.constrs[i]
+                let upper = st == .AtUpper || (st == .Basic && u.is_finite())
+                for (v, ok) in probes(s.constr_range[i], if upper { u } else { l }) {
+                    let t = p.clone()
+                    // An equality and a ranged row in the basis shift as a whole.
+                    if st == .Fixed || (st == .Basic && l.is_finite() && u.is_finite()) {
+                        t.rows[i].lb = if st == .Fixed { v } else { l + (v - u) }
+                        t.rows[i].ub = v
+                    } else {
+                        if upper { t.rows[i].ub = v } else { t.rows[i].lb = v }
+                    }
+                    // The sides of a row may not cross.
+                    if t.rows[i].lb >= t.rows[i].ub && st != .Fixed { continue }
+                    assert stays(t, e.basis)? == ok
+                    if ok { inside += 1 } else { outside += 1 }
+                }
+            }
+        }
+        assert inside > 500 && outside > 500
+    }
+}

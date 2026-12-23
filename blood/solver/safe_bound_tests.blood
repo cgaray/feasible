@@ -1,0 +1,255 @@
+/// Tests of the certified bounds, as in `src/lp/certify.rs`, and against exact optima.
+namespace feasible.safe_bound_tests
+
+const NO_LO: f64 = std.f64.NEG_INFINITY
+
+priv fn q(v: f64) -> feasible.Rational { feasible.Rational.from_f64(v) }
+
+priv fn at_most(a: f64, b: feasible.Rational) -> bool { a == NO_LO || (a.is_finite() && q(a).cmp(b) != .Greater) }
+
+priv fn at_least(a: f64, b: feasible.Rational) -> bool { a == feasible.INF || (a.is_finite() && q(a).cmp(b) != .Less) }
+
+test "interval products enclose the exact corners" {
+    let values: Vec<f64> = [0.0, std.f64.from_bits(1), std.f64.from_bits(1u64 << 52), 0.1, 1.0, 2.0, 1e200, 1.7976931348623157e308]
+    for a in values {
+        for v in values {
+            for b in [v, -v] {
+                let exact = q(a).mul(q(b))
+                for iv in [feasible.Iv.point(a).mul_range(b, b), feasible.Iv.point(a).mul_point(b)] {
+                    assert at_most(iv.lo, exact) && at_least(iv.hi, exact)
+                }
+            }
+        }
+    }
+}
+
+test "neighbouring numbers" {
+    assert feasible.next_up(1.0) == 1.0 + std.f64.exp2(-52.0) && feasible.next_down(1.0) == 1.0 - std.f64.exp2(-53.0)
+    assert feasible.next_up(0.0) == std.f64.from_bits(1) && feasible.next_down(0.0) == -std.f64.from_bits(1)
+    assert feasible.next_up(-1.0) == -(1.0 - std.f64.exp2(-53.0)) && feasible.next_up(1.7976931348623157e308) == feasible.INF
+}
+
+/// A number in about -21.5..21.5 with many digits.
+@overflow(wrap) priv fn draw(mut seed: u64) -> f64 {
+    seed = seed * 6364136223846793005 + 1
+    ((seed >> 32).to_f64() - 2147483648.0) / 1e8
+}
+
+test "dual bounds are conservative in rational arithmetic, and tight" {
+    let seed: u64 = 42
+    for maximize in [false, true] {
+        let sign = if maximize { -1.0 } else { 1.0 }
+        for round in 0..256u64 {
+            let a = draw(mut seed)
+            let b = draw(mut seed)
+            let c = draw(mut seed)
+            let d = draw(mut seed)
+            let y = draw(mut seed)
+            let p = feasible.Problem.new(maximize)
+            let _ = p.add_var(-1.0, 3.0, c)?
+            let _ = p.add_var(-2.0, 4.0, d)?
+            let _ = p.add_constr(feasible.Expr.of([(0, a), (1, b)]), -5.0, 6.0)?
+            // The least value of the Lagrangian over a box is at a corner.
+            let least: Option<feasible.Rational> = .None
+            for x in [-1.0f64, 3.0] {
+                for z in [-2.0f64, 4.0] {
+                    let cost = q(c).mul(q(x)).add(q(d).mul(q(z))).mul(q(sign))
+                    let gap = q(if y >= 0.0 { -5.0 } else { 6.0 }).sub(q(a).mul(q(x))).sub(q(b).mul(q(z)))
+                    let v = cost.add(q(y).mul(gap))
+                    if least is .Some(t) {
+                        if v.cmp(t) == .Less { least = .Some(v) }
+                    } else { least = .Some(v) }
+                }
+            }
+            let .Some(exact) = least else { assert false; return }
+            let direct = sign * feasible.safe_dual_bound(p, [sign * y])
+            let (packed, rc) = feasible.safe_dual_bound_lp(p.to_lp(), [y], [-1.0, -2.0], [3.0, 4.0], true)
+            assert rc.len() == 2
+            for bound in [direct, packed] { assert at_most(bound, exact) && exact.sub(q(bound)).cmp(q(1e-9)) == .Less }
+        }
+    }
+}
+
+/// The model with its rows and columns multiplied by numbers from 1e-6 to 1e6. The products
+/// round, so this is another model, solved exactly in its own right.
+priv fn badly_scaled(p: feasible.Problem, mut r: feasible.ex_num_tests.Rng) -> feasible.Problem {
+    let s = p.clone()
+    let rows: Vec<f64> = []
+    for i in 0..p.rows.len() {
+        let t = std.f64.pow(10.0, r.below(13).to_f64() - 6.0)
+        rows.push(t)
+        s.rows[i].lb *= t
+        s.rows[i].ub *= t
+    }
+    for j in 0..p.cols.len() {
+        let t = std.f64.pow(10.0, r.below(13).to_f64() - 6.0)
+        s.cols[j].lb /= t
+        s.cols[j].ub /= t
+        s.cols[j].obj *= t
+        for e in 0..p.cols[j].coefs.len() { s.cols[j].coefs[e].1 *= t * rows[p.cols[j].coefs[e].0] }
+    }
+    s.obj_offset = 0.1
+    s
+}
+
+test "certified bounds never pass the exact optimum" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let r = feasible.ex_num_tests.Rng { s: seed * 7919 + 12345 }
+        let optimal: u64 = 0
+        let tight: u64 = 0
+        let certified: u64 = 0
+        let infeasible: u64 = 0
+        for round in 0..600u64 {
+            let p = feasible.exact_tests.random_lp(r.next() | 1)?
+            let bad = round % 2 == 1
+            if bad { p = badly_scaled(p, mut r) }
+            let m = p.rows.len()
+            let lb: Vec<f64> = Vec.from_fn(p.cols.len()) { j => p.cols[j].lb }
+            let ub: Vec<f64> = Vec.from_fn(p.cols.len()) { j => p.cols[j].ub }
+            match p.solve_exact(feasible.Options {})? {
+                .Optimal { sol } => {
+                    optimal += 1
+                    let z = sol.objective
+                    let sign = if p.maximize { -1.0 } else { 1.0 }
+                    let y: Vec<f64> = Vec.from_fn(m) { i => sol.dual(i).to_f64() }
+                    for kind in 0..4u64 {
+                        // Exact duals, perturbed by 1e-9 and by half, and random ones.
+                        let w = y.clone()
+                        for i in 0..m {
+                            let t = r.below(2001).to_f64() / 1000.0 - 1.0
+                            if kind == 1 { w[i] *= 1.0 + 1e-9 * t }
+                            if kind == 2 { w[i] *= 1.0 + 0.5 * t }
+                            if kind == 3 { w[i] = 10.0 * t }
+                        }
+                        let b = feasible.safe_dual_bound(p, w)
+                        assert if p.maximize { at_least(b, z) } else { at_most(b, z) }
+                        if kind == 0 && b.is_finite() && (b - z.to_f64()).abs() <= 1e-6 * (1.0 + z.to_f64().abs()) { tight += 1 }
+                        for i in 0..m { w[i] *= sign }
+                        let (least, _) = feasible.safe_dual_bound_lp(p.to_lp(), w, lb, ub, false)
+                        let target = z.sub(q(p.obj_offset))
+                        assert at_most(least, if p.maximize { target.neg() } else { target })
+                        // No multipliers may prove a feasible model infeasible.
+                        assert !feasible.safe_farkas_problem(p, lb, ub, w)
+                    }
+                    let out = try p.solve(feasible.Options {})
+                    if out is .Ok(.Optimal { sol: f }) {
+                        if f.certified is .Some(b) {
+                            certified += 1
+                            assert if p.maximize { at_least(b, z) } else { at_most(b, z) }
+                        }
+                    }
+                }
+                .Infeasible { .. } => infeasible += 1
+                _ => {}
+            }
+        }
+        // The bounds would hold trivially if they were all infinite. About a quarter are: a free
+        // column whose reduced cost doesn't round to 0 has no finite least value.
+        assert optimal > 200 && tight * 10 > optimal * 6 && certified * 10 > optimal * 6
+        assert infeasible > 50
+    }
+}
+
+test "Farkas multipliers that prove infeasibility" {
+    // x + y >= 3 with both at most 1.
+    let p = feasible.Problem.new(false)
+    for k in 0..2u64 { let _ = p.add_var(0.0, 1.0, 1.0)? }
+    let _ = p.add_constr(feasible.Expr.of([(0, 1.0), (1, 1.0)]), 3.0, feasible.INF)?
+    assert feasible.safe_farkas_problem(p, [0.0, 0.0], [1.0, 1.0], [1.0])
+    // Both signs are tried.
+    assert feasible.safe_farkas_problem(p, [0.0, 0.0], [1.0, 1.0], [-1.0])
+    assert !feasible.safe_farkas_problem(p, [0.0, 0.0], [2.0, 1.0], [1.0])
+    assert !feasible.safe_farkas_problem(p, [0.0, 0.0], [feasible.INF, 1.0], [1.0])
+}
+
+test "convex QP bounds hold and are tight at the optimum" (seed: u64) {
+    let r = feasible.ex_num_tests.Rng { s: seed * 104729 + 77 }
+    for round in 0..100u64 {
+        // Integer data with a known optimum: Q = L L', and c = A'y + z - Q x for a point x and
+        // multipliers of the right sign.
+        let n = 1 + r.below(5)
+        let small: Vec<f64> = Vec.filled(n * n, 0.0)
+        for k in 0..n * n { small[k] = r.below(5).to_f64() - 2.0 }
+        let x: Vec<f64> = []
+        for j in 0..n { x.push(r.below(7).to_f64() - 3.0) }
+        let y = r.below(4).to_f64()
+        let a: Vec<f64> = []
+        for j in 0..n { a.push(r.below(7).to_f64() - 3.0) }
+        let maximize = r.below(2) == 1
+        let sign = if maximize { -1.0 } else { 1.0 }
+        let p = feasible.Problem.new(maximize)
+        let act = 0.0
+        for j in 0..n {
+            let c = a[j] * y
+            for k in 0..n {
+                let h = 0.0
+                for t in 0..n { h += small[j * n + t] * small[k * n + t] }
+                c -= h * x[k]
+            }
+            act += a[j] * x[j]
+            // A reduced cost of either sign at the matching bound, or none inside.
+            let l = x[j] - 1.0
+            let u = x[j] + 2.0
+            let side = r.below(3)
+            if side == 1 {
+                l = x[j]
+                c += 2.0
+            }
+            if side == 2 {
+                u = x[j]
+                c -= 3.0
+            }
+            let _ = p.add_var(l, u, sign * c)?
+        }
+        for j in 0..n {
+            for k in 0..j + 1 {
+                let h = 0.0
+                for t in 0..n { h += small[j * n + t] * small[k * n + t] }
+                if h != 0.0 { p.add_quad_term(j, k, sign * (if j == k { 0.5 * h } else { h }))? }
+            }
+        }
+        let _ = p.add_constr(feasible.Expr.of(Vec.from_fn(n) { j => (j, a[j]) }), act, feasible.INF)?
+        p.obj_offset = 7.0
+        let best = sign * p.eval_objective(x)
+        let lb: Vec<f64> = Vec.from_fn(n) { j => p.cols[j].lb }
+        let ub: Vec<f64> = Vec.from_fn(n) { j => p.cols[j].ub }
+        let b = feasible.safe_qp_dual_bound_min(p, x, [sign * y], lb, ub)
+        assert b <= best && b >= best - 1e-6 * (1.0 + best.abs())
+        // Any point and multipliers give a valid bound.
+        for t in 0..5u64 {
+            let ref: Vec<f64> = []
+            for j in 0..n { ref.push(x[j] + r.below(100).to_f64() / 30.0 - 1.5) }
+            assert feasible.safe_qp_dual_bound_min(p, ref, [r.below(100).to_f64() / 9.0 - 5.0], lb, ub) <= best
+        }
+    }
+}
+
+test "bounds with a quadratic constraint and a cone" {
+    // min x + y with x^2 + y^2 <= 2: -2 at (-1, -1), with multiplier 1/2.
+    let p = feasible.Problem.new(false)
+    for k in 0..2u64 { let _ = p.add_var(-10.0, 10.0, 1.0)? }
+    p.add_quad_constr([(0, 0, 1.0), (1, 1, 1.0)], feasible.Expr.new(), 2.0)?
+    let lb: Vec<f64> = [-10.0, -10.0]
+    let ub: Vec<f64> = [10.0, 10.0]
+    let b = feasible.safe_convex_dual_bound_min(p, [-1.0, -1.0], [], [0.5], [], lb, ub)
+    assert b <= -2.0 && b >= -2.0 - 1e-6
+    for l in [0.0f64, 0.1, 0.5, 3.0] {
+        for t in [-3.0f64, -1.1, 0.0, 2.0] { assert feasible.safe_convex_dual_bound_min(p, [t, -1.0], [], [l], [], lb, ub) <= -2.0 }
+    }
+    assert feasible.safe_convex_dual_bound_min(p, [-1.0, -1.0], [], [-0.5], [], lb, ub) == NO_LO
+    // min t with |(x, y)| <= t, x = 3, y = 4: 5, with multiplier 1.
+    let c = feasible.Problem.new(false)
+    let _ = c.add_var(3.0, 3.0, 0.0)?
+    let _ = c.add_var(4.0, 4.0, 0.0)?
+    let _ = c.add_var(0.0, 100.0, 1.0)?
+    c.add_soc_constr([(0, 1.0), (1, 1.0)], 2, 1.0)?
+    let cl: Vec<f64> = [3.0, 4.0, 0.0]
+    let cu: Vec<f64> = [3.0, 4.0, 100.0]
+    let d = feasible.safe_convex_dual_bound_min(c, [3.0, 4.0, 5.0], [], [1.0], [], cl, cu)
+    assert d <= 5.0 && d >= 5.0 - 1e-5
+    // Directions, also ones too long, still give a valid bound or none.
+    let dirs: Vec<Vec<f64>> = [[0.6, 0.8], [1.0, 0.0], [0.0, 0.0], [3.0, 4.0]]
+    for dir in dirs {
+        assert feasible.safe_convex_dual_bound_min(c, [3.0, 4.0, 5.0], [], [1.0], [dir.clone()], cl, cu) <= 5.0
+    }
+}
