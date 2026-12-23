@@ -1,0 +1,720 @@
+/// An interior-point method for `min x'Px / 2 + q'x` with `A x + s = b`, `s` in a product of
+/// cones, as in `src/qp/conic.rs`: the homogeneous embedding with a quadratic objective (Goulart
+/// and Chen 2024), Nesterov-Todd scaling and Mehrotra's predictor-corrector. Infeasible and
+/// unbounded models end with a certificate, within tolerances.
+///
+/// The scaling of a second-order cone is a dense block. It is written as `eta^2 (I + uu' - vv')`
+/// with two more variables for each cone, so that long cones stay sparse.
+namespace feasible
+
+@derive(Copy, Eq)
+pub enum ConeKind {
+    /// `s = 0`
+    Zero
+    /// `s >= 0`
+    Nonneg
+    /// `s[0] >= |s[1..]|`
+    Soc
+}
+
+@derive(Copy)
+pub struct Cone { pub kind: ConeKind, pub dim: u64 }
+
+pub struct ConicData {
+    pub n: u64
+    /// The upper triangle of `P`, which must be positive semidefinite.
+    pub p: Vec<(u64, u64, f64)>
+    pub q: Vec<f64>
+    /// `A` as `(row, column, value)`.
+    pub a: Vec<(u64, u64, f64)>
+    pub b: Vec<f64>
+    /// The cones in the order of the rows, which they cover.
+    pub cones: Vec<Cone>
+}
+
+@derive(Copy, Eq)
+pub enum ConicState { Optimal, PrimalInfeasible, DualInfeasible, Time, Iterations, Numerical }
+
+pub struct ConicResult {
+    pub state: ConicState
+    pub x: Vec<f64>
+    /// The multipliers of the rows at an optimal point, each in the dual of its cone.
+    pub z: Vec<f64>
+    pub pobj: f64
+    /// The dual objective: a lower bound on the optimum up to the dual residual.
+    pub dobj: f64
+    pub iterations: u64
+}
+
+const CONIC_MAX_ITER: u64 = 200
+const CONIC_EPS: f64 = 1e-8
+/// What is accepted when rounding stops the method short of `CONIC_EPS`.
+const CONIC_EPS_REDUCED: f64 = 1e-6
+const CONIC_REG: f64 = 1e-8
+
+/// A sparse matrix by columns.
+priv struct ConicCsc { rows: u64, cp: Vec<u64>, ri: Vec<u64>, v: Vec<f64> }
+
+priv fn ConicCsc.new(rows: u64, cols: u64, t: Vec<(u64, u64, f64)>) -> ConicCsc {
+    let cp: Vec<u64> = Vec.filled(cols + 1, 0)
+    for (_, j, _) in t { cp[j + 1] += 1 }
+    for j in 0..cols { cp[j + 1] += cp[j] }
+    let next = cp.clone()
+    let ri: Vec<u64> = Vec.filled(t.len(), 0)
+    let v: Vec<f64> = Vec.filled(t.len(), 0.0)
+    for (i, j, a) in t {
+        ri[next[j]] = i
+        v[next[j]] = a
+        next[j] += 1
+    }
+    ConicCsc { rows, cp, ri, v }
+}
+
+/// `out = A x`.
+priv fn ConicCsc.mul(m: ConicCsc, x: Vec<f64>, mut out: Vec<f64>) {
+    std.slice.fill(mut out, 0.0)
+    for j in 0..m.cp.len() - 1 {
+        if x[j] == 0.0 { continue }
+        for k in m.cp[j]..m.cp[j + 1] { out[m.ri[k]] += m.v[k] * x[j] }
+    }
+}
+
+/// `out = A' z`.
+priv fn ConicCsc.mul_t(m: ConicCsc, z: Vec<f64>, mut out: Vec<f64>) {
+    for j in 0..m.cp.len() - 1 {
+        let s = 0.0
+        for k in m.cp[j]..m.cp[j + 1] { s += m.v[k] * z[m.ri[k]] }
+        out[j] = s
+    }
+}
+
+// The cone algebra. `o` is where the cone starts in the vectors and `d` its dimension.
+
+/// `u'v` over the cone without its first element.
+priv fn soc_tail(u: Vec<f64>, v: Vec<f64>, o: u64, d: u64) -> f64 { ipm_dot(u, o + 1, v, o + 1, d - 1) }
+
+/// The longest `t` with `u + t du` still in the cone.
+pub fn soc_step(u: Vec<f64>, du: Vec<f64>, o: u64, d: u64) -> f64 {
+    // f(t) = a t^2 + b t + c >= 0 along the line, and u[0] + t du[0] >= 0.
+    let a = du[o] * du[o] - soc_tail(du, du, o, d)
+    let b = 2.0 * (u[o] * du[o] - soc_tail(u, du, o, d))
+    let c = std.f64.max(u[o] * u[o] - soc_tail(u, u, o, d), 0.0)
+    let alpha = if du[o] < 0.0 { -u[o] / du[o] } else { INF }
+    let disc = b * b - 4.0 * a * c
+    if a.abs() <= 1e-300 {
+        if b < 0.0 { alpha = std.f64.min(alpha, -c / b) }
+    } else {
+        if disc >= 0.0 {
+            let t = -0.5 * (b + std.f64.copysign(disc.sqrt(), b))
+            let r = t / a
+            if r > 0.0 { alpha = std.f64.min(alpha, r) }
+            if t != 0.0 && c / t > 0.0 { alpha = std.f64.min(alpha, c / t) }
+        }
+    }
+    std.f64.max(alpha, 0.0)
+}
+
+/// The Jordan product of the cone.
+priv fn soc_prod(u: Vec<f64>, v: Vec<f64>, o: u64, d: u64, mut out: Vec<f64>) {
+    out[o] = ipm_dot(u, o, v, o, d)
+    for k in o + 1..o + d { out[k] = u[o] * v[k] + v[o] * u[k] }
+}
+
+/// `out` with `lam o out = v` in that product.
+priv fn soc_div(lam: Vec<f64>, v: Vec<f64>, o: u64, d: u64, mut out: Vec<f64>) {
+    let det = lam[o] * lam[o] - soc_tail(lam, lam, o, d)
+    let x0 = (lam[o] * v[o] - soc_tail(lam, v, o, d)) / det
+    out[o] = x0
+    for k in o + 1..o + d { out[k] = (v[k] - x0 * lam[k]) / lam[o] }
+}
+
+/// `out = W v`, or `W^-1 v`, for the scaling without its factor `eta`:
+/// `W = [w0 w1'; w1 I + w1 w1' / (1 + w0)]`.
+pub fn soc_wbar(w: Vec<f64>, v: Vec<f64>, o: u64, d: u64, inverse: bool, mut out: Vec<f64>) {
+    let sgn = if inverse { -1.0 } else { 1.0 }
+    let wv = soc_tail(w, v, o, d)
+    out[o] = w[o] * v[o] + sgn * wv
+    let c = sgn * v[o] + wv / (1.0 + w[o])
+    for k in o + 1..o + d { out[k] = v[k] + c * w[k] }
+}
+
+/// `u` and `v` with `W^2 = I + uu' - vv'` and `|v| < 1`, for a cone at the start of `w`.
+pub fn soc_expansion(w: Vec<f64>, o: u64, d: u64) -> (Vec<f64>, Vec<f64>) {
+    let u: Vec<f64> = Vec.filled(d, 0.0)
+    let v: Vec<f64> = Vec.filled(d, 0.0)
+    let rho = soc_tail(w, w, o, d).sqrt()
+    if rho > 0.0 {
+        // In the plane of e0 and w1, the eigenvalues of W^2 - I are 2 rho (rho + w0) and
+        // -2 rho / (rho + w0).
+        let cu = (rho * (w[o] + rho)).sqrt()
+        let cv = (rho / (w[o] + rho)).sqrt()
+        u[0] = cu
+        v[0] = cv
+        for k in 1..d {
+            u[k] = cu * w[o + k] / rho
+            v[k] = -cv * w[o + k] / rho
+        }
+    }
+    (u, v)
+}
+
+/// The Nesterov-Todd scaling at `(s, z)`: elementwise factors for the nonnegative rows, and
+/// `eta` and `w` for each second-order cone.
+pub struct ConeScaling { pub w: Vec<f64>, pub eta: Vec<f64> }
+
+priv fn soc_jnorm(u: Vec<f64>, o: u64, d: u64) -> f64 {
+    // As a product, which does not cancel near the boundary.
+    let r = soc_tail(u, u, o, d).sqrt()
+    std.f64.max(std.f64.max(u[o] - r, 0.0) * (u[o] + r), 2.2250738585072014e-308).sqrt()
+}
+
+/// Sets the scaling, and `lam = W z = W^-1 s`.
+pub fn ConeScaling.set(mut c: ConeScaling, cones: Vec<Cone>, s: Vec<f64>, z: Vec<f64>, mut lam: Vec<f64>) {
+    let o: u64 = 0
+    for k in 0..cones.len() {
+        let d = cones[k].dim
+        match cones[k].kind {
+            .Zero => { for i in o..o + d { lam[i] = 0.0 } }
+            .Nonneg => {
+                for i in o..o + d {
+                    lam[i] = (s[i] * z[i]).sqrt()
+                    c.w[i] = (s[i] / z[i]).sqrt()
+                }
+            }
+            .Soc => {
+                let ss = soc_jnorm(s, o, d)
+                let zs = soc_jnorm(z, o, d)
+                let gamma = ((1.0 + ipm_dot(s, o, z, o, d) / (ss * zs)) / 2.0).sqrt()
+                for i in o + 1..o + d { c.w[i] = (s[i] / ss - z[i] / zs) / (2.0 * gamma) }
+                // From w'Jw = 1, which rounding would lose otherwise.
+                c.w[o] = (1.0 + soc_tail(c.w, c.w, o, d)).sqrt()
+                c.eta[k] = (ss / zs).sqrt()
+                soc_wbar(c.w, z, o, d, false, mut lam)
+                for i in o..o + d { lam[i] *= c.eta[k] }
+            }
+        }
+        o += d
+    }
+}
+
+/// `out = W v`, or `W^-1 v`.
+priv fn ConeScaling.apply(c: ConeScaling, cones: Vec<Cone>, v: Vec<f64>, inverse: bool, mut out: Vec<f64>) {
+    let o: u64 = 0
+    for k in 0..cones.len() {
+        let d = cones[k].dim
+        match cones[k].kind {
+            .Zero => { for i in o..o + d { out[i] = 0.0 } }
+            .Nonneg => { for i in o..o + d { out[i] = if inverse { v[i] / c.w[i] } else { v[i] * c.w[i] } } }
+            .Soc => {
+                soc_wbar(c.w, v, o, d, inverse, mut out)
+                let f = if inverse { 1.0 / c.eta[k] } else { c.eta[k] }
+                for i in o..o + d { out[i] *= f }
+            }
+        }
+        o += d
+    }
+}
+
+priv fn cones_prod(cones: Vec<Cone>, u: Vec<f64>, v: Vec<f64>, mut out: Vec<f64>) {
+    let o: u64 = 0
+    for c in cones {
+        match c.kind {
+            .Zero => { for i in o..o + c.dim { out[i] = 0.0 } }
+            .Nonneg => { for i in o..o + c.dim { out[i] = u[i] * v[i] } }
+            .Soc => soc_prod(u, v, o, c.dim, mut out)
+        }
+        o += c.dim
+    }
+}
+
+priv fn cones_div(cones: Vec<Cone>, lam: Vec<f64>, v: Vec<f64>, mut out: Vec<f64>) {
+    let o: u64 = 0
+    for c in cones {
+        match c.kind {
+            .Zero => { for i in o..o + c.dim { out[i] = 0.0 } }
+            .Nonneg => { for i in o..o + c.dim { out[i] = v[i] / lam[i] } }
+            .Soc => soc_div(lam, v, o, c.dim, mut out)
+        }
+        o += c.dim
+    }
+}
+
+priv fn cones_step(cones: Vec<Cone>, u: Vec<f64>, du: Vec<f64>) -> f64 {
+    let alpha = INF
+    let o: u64 = 0
+    for c in cones {
+        match c.kind {
+            .Zero => {}
+            .Nonneg => {
+                for i in o..o + c.dim {
+                    if du[i] < 0.0 { alpha = std.f64.min(alpha, -u[i] / du[i]) }
+                }
+            }
+            .Soc => alpha = std.f64.min(alpha, soc_step(u, du, o, c.dim))
+        }
+        o += c.dim
+    }
+    alpha
+}
+
+/// Moves `v` to a distance of at least 1 inside each cone: from a point inside by a hair, the
+/// scaling overflows.
+priv fn cones_shift(cones: Vec<Cone>, mut v: Vec<f64>, clear_zero: bool) {
+    let o: u64 = 0
+    for c in cones {
+        match c.kind {
+            .Zero => {
+                if clear_zero { for i in o..o + c.dim { v[i] = 0.0 } }
+            }
+            .Nonneg => {
+                let margin = INF
+                for i in o..o + c.dim { margin = std.f64.min(margin, v[i]) }
+                if margin < 1.0 { for i in o..o + c.dim { v[i] += 1.0 - margin } }
+            }
+            .Soc => {
+                let margin = v[o] - soc_tail(v, v, o, c.dim).sqrt()
+                if margin < 1.0 { v[o] += 1.0 - margin }
+            }
+        }
+        o += c.dim
+    }
+}
+
+/// The factorized system, with the true values next to it for the refinement.
+priv struct ConicKkt {
+    ldl: QpLdl
+    pairs: Vec<(u64, u64)>
+    vals: Vec<f64>
+    slots: Vec<u64>
+    sign: Vec<f64>
+    /// Where the diagonal and the cones' `u` and `v` columns start in `pairs`.
+    diag0: u64
+    lift0: u64
+    n: u64
+    m: u64
+    rhs: Vec<f64>
+    sol: Vec<f64>
+    res: Vec<f64>
+    step: Vec<f64>
+}
+
+/// Loads the scaling and factorizes with `reg` on the diagonal.
+priv fn ConicKkt.factor(mut k: ConicKkt, cones: Vec<Cone>, c: ConeScaling, reg: f64) {
+    for e in k.diag0..k.vals.len() { k.vals[e] = 0.0 }
+    let o: u64 = 0
+    let at = k.lift0
+    let lifted = k.diag0 + k.n + k.m
+    for i in 0..cones.len() {
+        let d = cones[i].dim
+        if cones[i].kind == .Nonneg {
+            for r in o..o + d { k.vals[k.diag0 + k.n + r] = -c.w[r] * c.w[r] }
+        }
+        if cones[i].kind == .Soc {
+            let eta = c.eta[i]
+            let (u, v) = soc_expansion(c.w, o, d)
+            for r in 0..d {
+                k.vals[k.diag0 + k.n + o + r] = -eta * eta
+                k.vals[at] = eta * u[r]
+                k.vals[at + 1] = eta * v[r]
+                at += 2
+            }
+            k.vals[lifted] = 1.0
+            k.vals[lifted + 1] = -1.0
+            lifted += 2
+        }
+        o += d
+    }
+    k.ldl.clear_values()
+    for e in 0..k.vals.len() { k.ldl.add_at(k.slots[e], k.vals[e]) }
+    for i in 0..k.sign.len() { k.ldl.add_diag(i, k.sign[i] * reg) }
+    let _ = k.ldl.factorize(1e-13, 1e-8)
+}
+
+/// Solves for `rhs` with refinement against the true matrix. Returns the residual relative to
+/// `rhs`, infinite when the solve broke down.
+priv fn ConicKkt.solve(mut k: ConicKkt) -> f64 {
+    k.ldl.solve(k.rhs, mut k.sol)
+    let norm = std.f64.max(ipm_norm(k.rhs), 1e-300)
+    let err = INF
+    let last = INF
+    for round in 0..8u64 {
+        std.slice.fill(mut k.res, 0.0)
+        for e in 0..k.pairs.len() {
+            let (i, j) = k.pairs[e]
+            k.res[i] += k.vals[e] * k.sol[j]
+            if i != j { k.res[j] += k.vals[e] * k.sol[i] }
+        }
+        for i in 0..k.res.len() { k.res[i] = k.rhs[i] - k.res[i] }
+        last = ipm_norm(k.res)
+        if !(last < err) || last <= 1e-14 * norm { break }
+        err = last
+        k.ldl.solve(k.res, mut k.step)
+        for i in 0..k.sol.len() { k.sol[i] += k.step[i] }
+    }
+    if qp_all_finite(k.sol) { (if last < err { last } else { err }) / norm } else { INF }
+}
+
+priv struct ConicScales { d: Vec<f64>, e: Vec<f64>, c: f64 }
+
+priv fn conic_scale(v: f64) -> f64 { if v > 0.0 { 1.0 / v.sqrt() } else { 1.0 } }
+
+priv fn conic_col_norms(n: u64, p: Vec<(u64, u64, f64)>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    for (i, j, v) in p {
+        out[i] = std.f64.max(out[i], v.abs())
+        out[j] = std.f64.max(out[j], v.abs())
+    }
+    out
+}
+
+/// Ruiz equilibration of `[P A'; A 0]`, with one factor for all rows of a second-order cone, and
+/// a factor for the objective.
+priv fn ConicData.equilibrate(t: ConicData, mut p: Vec<(u64, u64, f64)>, mut a: Vec<(u64, u64, f64)>) -> ConicScales {
+    let m = t.b.len()
+    let s = ConicScales { d: Vec.filled(t.n, 1.0), e: Vec.filled(m, 1.0), c: 1.0 }
+    for pass in 0..10u64 {
+        let cn = conic_col_norms(t.n, p)
+        let rn: Vec<f64> = Vec.filled(m, 0.0)
+        for (i, j, v) in a {
+            cn[j] = std.f64.max(cn[j], v.abs())
+            rn[i] = std.f64.max(rn[i], v.abs())
+        }
+        for i in 0..m { rn[i] = conic_scale(rn[i]) }
+        let o: u64 = 0
+        for c in t.cones {
+            if c.kind == .Soc {
+                let g = INF
+                for i in o..o + c.dim { g = std.f64.min(g, rn[i]) }
+                for i in o..o + c.dim { rn[i] = g }
+            }
+            o += c.dim
+        }
+        let changed = false
+        for j in 0..t.n {
+            let v = std.f64.clamp(s.d[j] * conic_scale(cn[j]), 1e-4, 1e4)
+            if (v / s.d[j] - 1.0).abs() > 1e-3 { changed = true }
+            s.d[j] = v
+        }
+        for i in 0..m {
+            let v = std.f64.clamp(s.e[i] * rn[i], 1e-4, 1e4)
+            if (v / s.e[i] - 1.0).abs() > 1e-3 { changed = true }
+            s.e[i] = v
+        }
+        for k in 0..p.len() { p[k].2 = t.p[k].2 * s.d[p[k].0] * s.d[p[k].1] }
+        for k in 0..a.len() { a[k].2 = t.a[k].2 * s.e[a[k].0] * s.d[a[k].1] }
+        if !changed { break }
+    }
+    // Brings the larger of the mean column norm of P and the norm of q to about 1.
+    let mean = 0.0
+    for v in conic_col_norms(t.n, p) { mean += v }
+    if t.n > 0 { mean /= t.n.to_f64() }
+    let top = mean
+    for j in 0..t.n { top = std.f64.max(top, (t.q[j] * s.d[j]).abs()) }
+    if top > 0.0 { s.c = std.f64.clamp(1.0 / top, 1e-4, 1e4) }
+    for e in mut p { e.2 *= s.c }
+    s
+}
+
+/// One Newton direction.
+priv struct ConicStep { x: Vec<f64>, z: Vec<f64>, s: Vec<f64>, tau: f64, kappa: f64 }
+
+/// The scaled embedding: data, point and residuals.
+priv struct ConicPoint {
+    a: ConicCsc
+    b: Vec<f64>
+    x: Vec<f64>
+    z: Vec<f64>
+    s: Vec<f64>
+    tau: f64
+    kappa: f64
+    rx: Vec<f64>
+    rz: Vec<f64>
+    rtau: f64
+    lam: Vec<f64>
+    /// The solution for the constant right-hand side `(-q, b)`, and what divides `dtau`.
+    x1: Vec<f64>
+    z1: Vec<f64>
+    g: Vec<f64>
+    den: f64
+    xi: Vec<f64>
+    wxi: Vec<f64>
+    t1: Vec<f64>
+}
+
+/// The direction for the residuals times `-eta`, `ds_lam` for the cones and `dkappa`.
+priv fn ConicPoint.direction(mut t: ConicPoint, cones: Vec<Cone>, c: ConeScaling, mut k: ConicKkt, eta: f64, ds_lam: Vec<f64>, dkappa: f64, mut to: ConicStep) {
+    let n = t.x.len()
+    let m = t.b.len()
+    cones_div(cones, t.lam, ds_lam, mut t.xi)
+    c.apply(cones, t.xi, false, mut t.wxi)
+    std.slice.fill(mut k.rhs, 0.0)
+    for j in 0..n { k.rhs[j] = -eta * t.rx[j] }
+    for i in 0..m { k.rhs[n + i] = -eta * t.rz[i] - t.wxi[i] }
+    let _ = k.solve()
+    let dtau = (-eta * t.rtau - dkappa / t.tau - ipm_dot(t.g, 0, k.sol, 0, n) - ipm_dot(t.b, 0, k.sol, n, m)) / t.den
+    for j in 0..n { to.x[j] = k.sol[j] + dtau * t.x1[j] }
+    for i in 0..m { to.z[i] = k.sol[n + i] + dtau * t.z1[i] }
+    // From the linear rows rather than from the scaling, which near the boundary of a cone is so
+    // badly conditioned that the primal residual would be lost.
+    t.a.mul(to.x, mut t.t1)
+    let o: u64 = 0
+    for cone in cones {
+        for i in o..o + cone.dim { to.s[i] = if cone.kind == .Zero { 0.0 } else { -eta * t.rz[i] - t.t1[i] + t.b[i] * dtau } }
+        o += cone.dim
+    }
+    to.tau = dtau
+    to.kappa = (dkappa - t.kappa * dtau) / t.tau
+}
+
+/// How far the point can go along a direction.
+priv fn ConicPoint.max_step(t: ConicPoint, cones: Vec<Cone>, d: ConicStep) -> f64 {
+    let alpha = std.f64.min(cones_step(cones, t.s, d.s), cones_step(cones, t.z, d.z))
+    if d.tau < 0.0 { alpha = std.f64.min(alpha, -t.tau / d.tau) }
+    if d.kappa < 0.0 { alpha = std.f64.min(alpha, -t.kappa / d.kappa) }
+    alpha
+}
+
+/// The point in the model's units, times `tau`, and what the stopping tests look at.
+priv struct ConicTest {
+    x: Vec<f64>
+    z: Vec<f64>
+    s: Vec<f64>
+    px: Vec<f64>
+    atz: Vec<f64>
+    ax: Vec<f64>
+    pobj: f64
+    dobj: f64
+    pres: f64
+    dres: f64
+    p_scale: f64
+    d_scale: f64
+    ray: f64
+    qx: f64
+    bz: f64
+}
+
+/// The largest `|a + b + c * f|` over the elements.
+priv fn conic_residual(a: Vec<f64>, b: Vec<f64>, c: Vec<f64>, f: f64) -> f64 {
+    let r = 0.0
+    for i in 0..a.len() {
+        let v = (a[i] + b[i] + c[i] * f).abs()
+        r = if v > r || v.is_nan() { v } else { r }
+    }
+    r
+}
+
+/// What the point proves at accuracy `eps`.
+priv fn ConicTest.verdict(t: ConicTest, tau: f64, kappa: f64, eps: f64) -> Option<ConicState> {
+    let gap = (t.pobj - t.dobj).abs()
+    if t.pres <= eps * t.p_scale && t.dres <= eps * t.d_scale && gap <= eps * std.f64.max(1.0, std.f64.min(t.pobj.abs(), t.dobj.abs())) { return .Some(.Optimal) }
+    if tau < kappa && t.bz < 0.0 && ipm_norm(t.atz) <= eps * -t.bz { return .Some(.PrimalInfeasible) }
+    if tau < kappa && t.qx < 0.0 && ipm_norm(t.px) <= eps * -t.qx && t.ray <= eps * -t.qx { return .Some(.DualInfeasible) }
+    .None
+}
+
+pub fn ConicData.solve(data: ConicData, deadline: u64, iterations: Option<u64>) -> ConicResult needs { std.sys.Clock } {
+    let n = data.n
+    let m = data.b.len()
+    let cones = data.cones.clone()
+    let sp = data.p.clone()
+    let sa = data.a.clone()
+    let scale = data.equilibrate(mut sp, mut sa)
+    let q: Vec<f64> = Vec.from_fn(n) { j => scale.c * scale.d[j] * data.q[j] }
+    let a_orig = ConicCsc.new(m, n, data.a)
+
+    // The system: x, z, and u and v for each second-order cone.
+    let socs: u64 = 0
+    let degree = 1.0f64
+    for c in cones {
+        if c.kind == .Soc {
+            socs += 1
+            degree += 1.0
+        }
+        if c.kind == .Nonneg { degree += c.dim.to_f64() }
+    }
+    let dim = n + m + 2 * socs
+    let pairs: Vec<(u64, u64)> = []
+    let sign: Vec<f64> = Vec.from_fn(dim) { i => if i >= n && (i < n + m || (i - n - m) % 2 == 1) { -1.0 } else { 1.0 } }
+    for (i, j, _) in sp { pairs.push((i, j)) }
+    for (i, j, _) in sa { pairs.push((j, n + i)) }
+    let diag0 = pairs.len()
+    for i in 0..dim { pairs.push((i, i)) }
+    let lift0 = pairs.len()
+    let o: u64 = 0
+    let at = n + m
+    for c in cones {
+        if c.kind == .Soc {
+            for r in o..o + c.dim {
+                pairs.push((n + r, at))
+                pairs.push((n + r, at + 1))
+            }
+            at += 2
+        }
+        o += c.dim
+    }
+    let none = ConicResult { state: .Time, x: Vec.filled(n, 0.0), z: [], pobj: INF, dobj: NEG_INF, iterations: 0 }
+    let .Some(analyzed) = QpLdl.analyze(dim, pairs, sign, deadline) else { return none }
+    let (ldl, slots) = move analyzed
+    let vals: Vec<f64> = Vec.filled(pairs.len(), 0.0)
+    for e in 0..sp.len() { vals[e] = sp[e].2 }
+    for e in 0..sa.len() { vals[sp.len() + e] = sa[e].2 }
+    let k = ConicKkt {
+        ldl, pairs, vals, slots, sign, diag0, lift0, n, m
+        rhs: Vec.filled(dim, 0.0), sol: Vec.filled(dim, 0.0), res: Vec.filled(dim, 0.0), step: Vec.filled(dim, 0.0)
+    }
+
+    // The unit of the cones' product; as the scaling of the starting point it is the identity.
+    let unit: Vec<f64> = Vec.filled(m, 0.0)
+    o = 0
+    for c in cones {
+        if c.kind == .Nonneg { for i in o..o + c.dim { unit[i] = 1.0 } }
+        if c.kind == .Soc { unit[o] = 1.0 }
+        o += c.dim
+    }
+    let sc = ConeScaling { w: unit.clone(), eta: Vec.filled(cones.len(), 1.0) }
+    let t = ConicPoint {
+        a: ConicCsc.new(m, n, sa), b: Vec.from_fn(m) { i => scale.e[i] * data.b[i] }
+        x: Vec.filled(n, 0.0), z: Vec.filled(m, 0.0), s: Vec.filled(m, 0.0), tau: 1.0, kappa: 1.0
+        rx: Vec.filled(n, 0.0), rz: Vec.filled(m, 0.0), rtau: 0.0, lam: Vec.filled(m, 0.0)
+        x1: Vec.filled(n, 0.0), z1: Vec.filled(m, 0.0), g: Vec.filled(n, 0.0), den: 0.0
+        xi: Vec.filled(m, 0.0), wxi: Vec.filled(m, 0.0), t1: Vec.filled(m, 0.0)
+    }
+    k.factor(cones, sc, CONIC_REG)
+    for i in 0..m { k.rhs[n + i] = t.b[i] }
+    let _ = k.solve()
+    for j in 0..n { t.x[j] = k.sol[j] }
+    for i in 0..m { t.s[i] = -k.sol[n + i] }
+    for j in 0..n { k.rhs[j] = -q[j] }
+    for i in 0..m { k.rhs[n + i] = 0.0 }
+    let _ = k.solve()
+    for i in 0..m { t.z[i] = k.sol[n + i] }
+    if !qp_all_finite(t.x) || !qp_all_finite(t.s) || !qp_all_finite(t.z) {
+        none.state = .Numerical
+        return none
+    }
+    cones_shift(cones, mut t.s, true)
+    cones_shift(cones, mut t.z, false)
+
+    let u = ConicTest {
+        x: Vec.filled(n, 0.0), z: Vec.filled(m, 0.0), s: Vec.filled(m, 0.0)
+        px: Vec.filled(n, 0.0), atz: Vec.filled(n, 0.0), ax: Vec.filled(m, 0.0)
+        pobj: 0.0, dobj: 0.0, pres: 0.0, dres: 0.0, p_scale: 0.0, d_scale: 0.0, ray: 0.0, qx: 0.0, bz: 0.0
+    }
+    let px: Vec<f64> = Vec.filled(n, 0.0)
+    let atz: Vec<f64> = Vec.filled(n, 0.0)
+    let ax: Vec<f64> = Vec.filled(m, 0.0)
+    let aff = ConicStep { x: Vec.filled(n, 0.0), z: Vec.filled(m, 0.0), s: Vec.filled(m, 0.0), tau: 0.0, kappa: 0.0 }
+    let step = ConicStep { x: Vec.filled(n, 0.0), z: Vec.filled(m, 0.0), s: Vec.filled(m, 0.0), tau: 0.0, kappa: 0.0 }
+    let ds_lam: Vec<f64> = Vec.filled(m, 0.0)
+    let c1: Vec<f64> = Vec.filled(m, 0.0)
+    let c2: Vec<f64> = Vec.filled(m, 0.0)
+    let corr: Vec<f64> = Vec.filled(m, 0.0)
+    let q_norm = ipm_norm(data.q)
+    let b_norm = ipm_norm(data.b)
+    let it: u64 = 0
+    let stalled = false
+    let max_it = std.num.min(iterations ?? CONIC_MAX_ITER, CONIC_MAX_ITER)
+    loop {
+        // The point in the model's units, and the stopping tests.
+        for j in 0..n { u.x[j] = scale.d[j] * t.x[j] }
+        for i in 0..m {
+            u.z[i] = scale.e[i] * t.z[i] / scale.c
+            u.s[i] = t.s[i] / scale.e[i]
+        }
+        qp_mul_sym(data.p, n, u.x, mut u.px)
+        a_orig.mul_t(u.z, mut u.atz)
+        a_orig.mul(u.x, mut u.ax)
+        let tau = t.tau
+        let xpx = ipm_dot(u.x, 0, u.px, 0, n)
+        u.qx = ipm_dot(data.q, 0, u.x, 0, n)
+        u.bz = ipm_dot(data.b, 0, u.z, 0, m)
+        u.pres = conic_residual(u.ax, u.s, data.b, -tau) / tau
+        u.dres = conic_residual(u.px, u.atz, data.q, tau) / tau
+        u.pobj = (0.5 * xpx / tau + u.qx) / tau
+        u.dobj = (-0.5 * xpx / tau - u.bz) / tau
+        u.p_scale = 1.0 + std.f64.max(b_norm, std.f64.max(ipm_norm(u.ax), ipm_norm(u.s)) / tau)
+        u.d_scale = 1.0 + std.f64.max(q_norm, std.f64.max(ipm_norm(u.px), ipm_norm(u.atz)) / tau)
+        u.ray = conic_residual(u.ax, u.s, data.b, 0.0)
+        none.iterations = it
+        let ended = u.verdict(tau, t.kappa, CONIC_EPS)
+        let last = it >= max_it || stalled
+        if ended.is_none() && ipm_late(deadline) { return none }
+        if ended.is_none() && last { ended = u.verdict(tau, t.kappa, CONIC_EPS_REDUCED) }
+        if ended is .Some(state) {
+            if state == .Optimal {
+                return ConicResult { state, x: u.x.map { v => v / tau }, z: u.z.map { v => v / tau }, pobj: u.pobj, dobj: u.dobj, iterations: it }
+            }
+            none.state = state
+            return none
+        }
+        if last {
+            none.state = if !stalled && (iterations ?? NONE) <= it { .Iterations } else { .Numerical }
+            return none
+        }
+        it += 1
+
+        // The residuals of the scaled embedding.
+        qp_mul_sym(sp, n, t.x, mut px)
+        t.a.mul_t(t.z, mut atz)
+        t.a.mul(t.x, mut ax)
+        for j in 0..n { t.rx[j] = px[j] + atz[j] + q[j] * tau }
+        for i in 0..m { t.rz[i] = ax[i] + t.s[i] - t.b[i] * tau }
+        let xpx_s = ipm_dot(t.x, 0, px, 0, n)
+        t.rtau = ipm_dot(q, 0, t.x, 0, n) + ipm_dot(t.b, 0, t.z, 0, m) + xpx_s / tau + t.kappa
+        let mu = (ipm_dot(t.s, 0, t.z, 0, m) + tau * t.kappa) / degree
+        sc.set(cones, t.s, t.z, mut t.lam)
+
+        // With P = 0 only the regularization holds the x block, and rows close to dependent cancel
+        // at 1 / reg. When the solve is that far off, use more and leave the accuracy to the
+        // refinement; keep the one that came out best.
+        std.slice.fill(mut k.rhs, 0.0)
+        for j in 0..n { k.rhs[j] = -q[j] }
+        for i in 0..m { k.rhs[n + i] = t.b[i] }
+        let best = INF
+        let best_reg = CONIC_REG
+        for reg in [CONIC_REG, 1e-6, 1e-4] {
+            k.factor(cones, sc, reg)
+            let err = k.solve()
+            if err < best {
+                best = err
+                best_reg = reg
+            }
+            if err <= 1e-6 { break }
+        }
+        if best > 1e-6 && best_reg != 1e-4 {
+            k.factor(cones, sc, best_reg)
+            let _ = k.solve()
+        }
+        for j in 0..n {
+            t.x1[j] = k.sol[j]
+            t.g[j] = q[j] + 2.0 * px[j] / tau
+        }
+        for i in 0..m { t.z1[i] = k.sol[n + i] }
+        t.den = ipm_dot(t.g, 0, t.x1, 0, n) + ipm_dot(t.b, 0, t.z1, 0, m) - xpx_s / (tau * tau) - t.kappa / tau
+
+        // The predictor, then the corrector with what the predictor showed.
+        cones_prod(cones, t.lam, t.lam, mut ds_lam)
+        for i in 0..m { ds_lam[i] = -ds_lam[i] }
+        t.direction(cones, sc, mut k, 1.0, ds_lam, -tau * t.kappa, mut aff)
+        let a_aff = std.f64.min(t.max_step(cones, aff), 1.0)
+        let sigma = (1.0 - a_aff) * (1.0 - a_aff) * (1.0 - a_aff)
+        sigma = std.f64.clamp(sigma, 0.0, 1.0)
+        sc.apply(cones, aff.s, true, mut c1)
+        sc.apply(cones, aff.z, false, mut c2)
+        cones_prod(cones, c1, c2, mut corr)
+        for i in 0..m { ds_lam[i] = ds_lam[i] - corr[i] + sigma * mu * unit[i] }
+        t.direction(cones, sc, mut k, 1.0 - sigma, ds_lam, -tau * t.kappa - aff.tau * aff.kappa + sigma * mu, mut step)
+        let alpha = std.f64.min(0.99 * t.max_step(cones, step), 1.0)
+        if !alpha.is_finite() || alpha < 1e-10 || !step.tau.is_finite() || !qp_all_finite(step.x) || !qp_all_finite(step.z) || !qp_all_finite(step.s) {
+            stalled = true
+            continue
+        }
+        for j in 0..n { t.x[j] += alpha * step.x[j] }
+        for i in 0..m {
+            t.z[i] += alpha * step.z[i]
+            t.s[i] += alpha * step.s[i]
+        }
+        t.tau += alpha * step.tau
+        t.kappa += alpha * step.kappa
+    }
+}

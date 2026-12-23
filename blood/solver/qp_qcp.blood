@@ -1,0 +1,787 @@
+/// Models with convex quadratic or second-order cone constraints, indicators and ordered sets,
+/// as in `src/qp/qcp.rs`. The continuous ones become a conic program (`ConicData.solve`); the
+/// others a branch and bound over the binaries, sets and integer columns.
+namespace feasible
+
+/// Indicators get a big-M row only up to this size.
+const QCP_BIG_M: f64 = 1e5
+
+/// Solves a model with indicators, ordered sets or quadratic constraints. Fails for one that is
+/// not convex apart from its discrete parts. The caller still has to check the answer.
+pub fn Problem.solve_extended(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
+    let deadline = qp_deadline(opts.time_limit_ns)
+    let cons = qcp_canonical(p)?
+    if p.has_quadratic() && !qp_is_psd(p.cols.len(), qp_hessian(p, 1.0), if p.maximize { -1.0 } else { 1.0 }) { fail qp_not_convex() }
+    let lb = qp_lower(p)
+    let ub = qp_upper(p)
+    // Relaxing integrality drops the indicators and sets too.
+    if opts.relax_integrality || !(p.has_integers() || !p.indicators.is_empty() || !p.sos.is_empty()) {
+        if cons.is_empty() { return p.qcp_relaxed(lb, ub).solve(opts)? }
+        return p.solve_qcp(cons, lb, ub, [], deadline, opts.iteration_limit)?
+    }
+    if cons.is_empty() && p.sos.is_empty() {
+        if qcp_big_m_model(p, lb, ub)? is .Some(q) { return q.solve(opts)? }
+    }
+    p.qcp_search(cons, opts, deadline)?
+}
+
+/// The model without its discrete parts and quadratic constraints, on the box `lb..ub`.
+priv fn Problem.qcp_relaxed(p: Problem, lb: Vec<f64>, ub: Vec<f64>) -> Problem {
+    let q = p.clone()
+    q.indicators = []
+    q.sos = []
+    q.qconstrs = []
+    for j in 0..lb.len() {
+        q.cols[j].integer = false
+        q.cols[j].lb = lb[j]
+        q.cols[j].ub = ub[j]
+    }
+    q
+}
+
+/// Each quadratic constraint as a semidefinite form or as a cone; fails when one is neither.
+/// `sum a_j x_j^2 <= b x_t^2` is a cone when `x_t >= 0`.
+priv fn qcp_canonical(p: Problem) -> Vec<QuadConstr> needs { std.sys.Clock } fails { Error } {
+    let out: Vec<QuadConstr> = []
+    for c in p.qconstrs {
+        if c.soc_rhs.is_some() || qp_is_psd(p.cols.len(), c.q, 1.0) {
+            out.push(c.clone())
+            continue
+        }
+        let head = NONE
+        let size = 0.0
+        let negative: u64 = 0
+        let diagonal = true
+        let pos: Vec<(u64, u64, f64)> = []
+        for (i, j, v) in c.q {
+            if i != j { diagonal = false }
+            if v < 0.0 {
+                negative += 1
+                head = i
+                size = -v
+            }
+            if v > 0.0 { pos.push((i, j, v)) }
+        }
+        if !(diagonal && negative == 1 && c.lin.is_empty() && c.ub.abs() <= 1e-12 && p.cols[head].lb >= -1e-12) {
+            fail Error.Unsupported { msg: "quadratic constraint is not convex (Hessian is neither PSD nor a non-negative Lorentz cone)" }
+        }
+        out.push(QuadConstr { q: pos, lin: [], ub: 0.0, soc_rhs: .Some((head, (0.5 * size).sqrt())) })
+    }
+    out
+}
+
+/// The least and greatest of `terms` over the box, widened for the rounding of the sums, and by
+/// how much. None when one is infinite.
+priv fn qcp_activity(terms: Vec<(u64, f64)>, lb: Vec<f64>, ub: Vec<f64>) -> Option<(f64, f64, f64)> {
+    let lo = 0.0
+    let hi = 0.0
+    let mag = 0.0
+    for (j, a) in terms {
+        let l = if a > 0.0 { a * lb[j] } else { a * ub[j] }
+        let h = if a > 0.0 { a * ub[j] } else { a * lb[j] }
+        if !l.is_finite() || !h.is_finite() { return .None }
+        lo += l
+        hi += h
+        mag += l.abs() + h.abs()
+    }
+    let pad = 1e-11 * mag
+    .Some((lo - pad, hi + pad, pad))
+}
+
+/// Adds the big-M rows of an indicator that the box `lb..ub` allows. False when a side needs one
+/// and has none up to `QCP_BIG_M`.
+priv fn qcp_add_big_m(mut q: Problem, ind: Indicator, lb: Vec<f64>, ub: Vec<f64>) -> bool fails { Error } {
+    // Where the row applies its own binary has the active value, so that term is a constant. Left
+    // in, its coefficient would nearly cancel against the big-M one.
+    let shift = 0.0
+    let terms: Vec<(u64, f64)> = []
+    for (j, a) in ind.terms {
+        if j != ind.bin { terms.push((j, a)) } else {
+            if ind.active_val { shift += a }
+        }
+    }
+    let l = ind.lb - shift
+    let u = ind.ub - shift
+    let .Some(act) = qcp_activity(terms, lb, ub) else { return false }
+    let (lo, hi, pad) = act
+    let all = true
+    // A side that the bounds imply gets no row: its coefficient would be nothing but padding, and
+    // the scaling would blow it up.
+    if u.is_finite() && hi - pad > u {
+        let m = std.f64.max(hi - u, 0.0)
+        if m > QCP_BIG_M { all = false } else {
+            let e = Expr.of(terms)
+            e.add_term(ind.bin, if ind.active_val { m } else { -m })
+            let _ = q.add_constr(e, NEG_INF, if ind.active_val { u + m } else { u })?
+        }
+    }
+    if l.is_finite() && lo + pad < l {
+        let m = std.f64.max(l - lo, 0.0)
+        if m > QCP_BIG_M { all = false } else {
+            let e = Expr.of(terms)
+            e.add_term(ind.bin, if ind.active_val { -m } else { m })
+            let _ = q.add_constr(e, if ind.active_val { l - m } else { l }, INF)?
+        }
+    }
+    all
+}
+
+/// The model with big-M rows for its indicators, if small ones do for all.
+priv fn qcp_big_m_model(p: Problem, lb: Vec<f64>, ub: Vec<f64>) -> Option<Problem> fails { Error } {
+    let q = p.clone()
+    q.indicators = []
+    for ind in p.indicators {
+        if !qcp_add_big_m(mut q, ind, lb, ub)? { return .None }
+    }
+    .Some(q)
+}
+
+/// Rows of `F` with `F'F = Q` for a semidefinite `Q` given by its upper triangle: from the
+/// diagonal, or by pivoted Cholesky over the columns in `Q`.
+pub fn qcp_factor(q: Vec<(u64, u64, f64)>) -> Vec<Vec<(u64, f64)>> {
+    let out: Vec<Vec<(u64, f64)>> = []
+    if (q.view_of().all { t => t.0 == t.1 }) {
+        for (i, _, v) in q {
+            if v > 0.0 { out.push([(i, v.sqrt())]) }
+        }
+        return out
+    }
+    let vars: Vec<u64> = []
+    for (i, j, _) in q {
+        vars.push(i)
+        vars.push(j)
+    }
+    vars.sort_unstable()
+    vars.dedup()
+    let k = vars.len()
+    let s: Vec<f64> = Vec.filled(k * k, 0.0)
+    for (i, j, v) in q {
+        let a = vars.view_of().partition_point { x => x < i }
+        let b = vars.view_of().partition_point { x => x < j }
+        s[a * k + b] += v
+        if a != b { s[b * k + a] += v }
+    }
+    let diag: Vec<f64> = Vec.from_fn(k) { a => s[a * k + a] }
+    let top = 0.0
+    for v in diag { top = std.f64.max(top, v) }
+    let used: Vec<bool> = Vec.filled(k, false)
+    let cols: Vec<Vec<f64>> = []
+    for round in 0..k {
+        let p = NONE
+        for a in 0..k {
+            if !used[a] && (p == NONE || diag[a] >= diag[p]) { p = a }
+        }
+        if p == NONE || diag[p] <= 1e-12 * top { break }
+        used[p] = true
+        let l: Vec<f64> = Vec.filled(k, 0.0)
+        l[p] = diag[p].sqrt()
+        for a in 0..k {
+            if used[a] { continue }
+            let v = s[a * k + p]
+            for c in cols { v -= c[a] * c[p] }
+            l[a] = v / l[p]
+            diag[a] -= l[a] * l[a]
+        }
+        cols.push(l)
+    }
+    for c in cols {
+        let row: Vec<(u64, f64)> = []
+        for a in 0..k {
+            if c[a] != 0.0 { row.push((vars[a], c[a])) }
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// Writes `a` as `F'c + r` with `r` orthogonal to the rows of `F`. `work` holds a zero for each
+/// column, before and after.
+pub fn qcp_split(f: Vec<Vec<(u64, f64)>>, a: Vec<(u64, f64)>, mut work: Vec<f64>) -> (Vec<f64>, Vec<(u64, f64)>) {
+    let r = f.len()
+    let scale = 0.0
+    for (j, v) in a {
+        work[j] = v
+        scale = std.f64.max(scale, v.abs())
+    }
+    // F F' c = F a
+    let c: Vec<f64> = Vec.filled(r, 0.0)
+    for i in 0..r { for (j, v) in f[i] { c[i] += v * work[j] } }
+    let heads: Vec<u64> = []
+    for row in f {
+        if row.len() == 1 { heads.push(row[0].0) }
+    }
+    heads.sort_unstable()
+    heads.dedup()
+    if heads.len() == r {
+        for i in 0..r { c[i] /= f[i][0].1 * f[i][0].1 }
+    } else {
+        let g: Vec<f64> = Vec.filled(r * r, 0.0)
+        let w: Vec<f64> = Vec.filled(work.len(), 0.0)
+        for i in 0..r {
+            for (j, v) in f[i] { w[j] = v }
+            for k in i..r {
+                let s = 0.0
+                for (j, v) in f[k] { s += v * w[j] }
+                g[k * r + i] = s
+            }
+            for (j, _) in f[i] { w[j] = 0.0 }
+        }
+        // Cholesky of the Gram matrix, which is positive definite as F has full row rank.
+        for j in 0..r {
+            let d = std.f64.max(g[j * r + j] - ipm_dot(g, j * r, g, j * r, j), 2.2250738585072014e-308).sqrt()
+            g[j * r + j] = d
+            for i in j + 1..r { g[i * r + j] = (g[i * r + j] - ipm_dot(g, i * r, g, j * r, j)) / d }
+        }
+        for i in 0..r { c[i] = (c[i] - ipm_dot(g, i * r, c, 0, i)) / g[i * r + i] }
+        let i = r
+        while i > 0 {
+            i -= 1
+            for k in i + 1..r { c[i] -= g[k * r + i] * c[k] }
+            c[i] /= g[i * r + i]
+        }
+    }
+    let touched: Vec<u64> = a.map { t => t.0 }
+    for i in 0..r {
+        for (j, v) in f[i] {
+            work[j] -= c[i] * v
+            touched.push(j)
+        }
+    }
+    touched.sort_unstable()
+    touched.dedup()
+    let rest: Vec<(u64, f64)> = []
+    for j in touched {
+        if work[j].abs() > 1e-12 * scale { rest.push((j, work[j])) }
+        work[j] = 0.0
+    }
+    (c, rest)
+}
+
+/// How the first multiplier of a cone becomes the multiplier of its constraint.
+priv enum QcpScale {
+    Cone
+    /// `|Fx + c| <= r` for `|Fx + c|^2 / 2 <= r^2 / 2`: divide by `r`.
+    Ball { r: f64 }
+    /// `|(Fx + c, w - 1/2)| <= w + 1/2` for `w = u - rest'x`: divide by `w + 1/2` at the point.
+    Rotated { rest: Vec<(u64, f64)>, u: f64 }
+}
+
+/// The conic program of a model, and where its rows come from.
+priv struct QcpForm {
+    data: ConicData
+    /// The model row of each equation, or NONE.
+    zero_of: Vec<u64>
+    /// The model row of each inequality, or NONE, and whether it is the lower side.
+    ineq_of: Vec<(u64, bool)>
+    scales: Vec<QcpScale>
+    lens: Vec<u64>
+}
+
+/// Rows of a conic program before they are put in order.
+priv struct QcpRows { a: Vec<Vec<(u64, f64)>>, b: Vec<f64> }
+
+priv fn QcpRows.add(mut r: QcpRows, move a: Vec<(u64, f64)>, b: f64) {
+    r.a.push(move a)
+    r.b.push(b)
+}
+
+/// Adds `l <= a'x <= u`.
+priv fn QcpForm.range(mut f: QcpForm, mut zero: QcpRows, mut ineq: QcpRows, a: Vec<(u64, f64)>, l: f64, u: f64, row: u64) {
+    if l == u {
+        zero.add(a.clone(), l)
+        f.zero_of.push(row)
+        return
+    }
+    if u.is_finite() {
+        ineq.add(a.clone(), u)
+        f.ineq_of.push((row, false))
+    }
+    if l.is_finite() {
+        ineq.add(a.map { t => (t.0, -t.1) }, -l)
+        f.ineq_of.push((row, true))
+    }
+}
+
+priv fn ConicData.push_rows(mut d: ConicData, r: QcpRows, kind: ConeKind) {
+    if r.b.is_empty() { return }
+    for k in 0..r.b.len() {
+        for (j, v) in r.a[k] { d.a.push((d.b.len(), j, v)) }
+        d.b.push(r.b[k])
+    }
+    d.cones.push(Cone { kind, dim: r.b.len() })
+}
+
+/// Solves the continuous model with the constraints `cons`, the box `init_lb..init_ub` and the
+/// rows of the indicators `active`.
+///
+/// Infeasible and Unbounded rest on the conic method's certificates, which hold within its
+/// tolerances and not with outward rounding, as in Rust.
+priv fn Problem.solve_qcp(p: Problem, cons: Vec<QuadConstr>, init_lb: Vec<f64>, init_ub: Vec<f64>, active: Vec<u64>, deadline: u64, iterations: Option<u64>) -> Outcome needs { std.sys.Clock } fails { Error } {
+    let t0 = std.sys.Clock.now()
+    let n = p.cols.len()
+    let lb = init_lb.clone()
+    let ub = init_ub.clone()
+    for c in cons {
+        if c.soc_rhs is .Some(r) { lb[r.0] = std.f64.max(lb[r.0], 0.0) }
+    }
+    for j in 0..n {
+        if lb[j] > ub[j] { return .Infeasible }
+    }
+    let sgn = if p.maximize { -1.0 } else { 1.0 }
+    let f = QcpForm {
+        data: ConicData { n, p: qp_hessian(p, sgn), q: p.cols.map { c => sgn * c.obj }, a: [], b: [], cones: [] }
+        zero_of: [], ineq_of: [], scales: [], lens: []
+    }
+    let zero = QcpRows { a: [], b: [] }
+    let ineq = QcpRows { a: [], b: [] }
+    let rows = qp_rows(p)
+    for i in 0..rows.len() { f.range(mut zero, mut ineq, rows[i], p.rows[i].lb, p.rows[i].ub, i) }
+    for k in active { f.range(mut zero, mut ineq, p.indicators[k].terms, p.indicators[k].lb, p.indicators[k].ub, NONE) }
+    for j in 0..n { f.range(mut zero, mut ineq, [(j, 1.0)], lb[j], ub[j], NONE) }
+    f.data.push_rows(zero, .Zero)
+    f.data.push_rows(ineq, .Nonneg)
+    let work: Vec<f64> = Vec.filled(n, 0.0)
+    for c in cons {
+        let block = QcpRows { a: [], b: [] }
+        if c.soc_rhs is .Some(r) {
+            // |(sqrt(q_jj / 2) x_j)| <= beta x_t
+            block.add([(r.0, -r.1)], 0.0)
+            for (j, _, v) in c.q { block.add([(j, -(0.5 * v).sqrt())], 0.0) }
+            f.scales.push(.Cone)
+        } else {
+            // With Q = F'F and a = F'c + rest the constraint is |Fx + c|^2 / 2 + rest'x <= u. Completing
+            // the square keeps the data at the size of the ball: |x - a|^2 <= 4 over 20,000 columns has
+            // a right-hand side near -30,000 when expanded.
+            let fac = qcp_factor(c.q)
+            let (shift, rest) = qcp_split(fac, c.lin, mut work)
+            let half = 0.0
+            for v in shift { half += 0.5 * v * v }
+            let u = c.ub + half
+            if rest.is_empty() {
+                // Rust calls every negative radius infeasible. A constraint that leaves one point can
+                // come out below zero by rounding alone.
+                if u < -1e-9 * (1.0 + half) { return .Infeasible }
+                let r = (2.0 * std.f64.max(u, 0.0)).sqrt()
+                block.add([], r)
+                f.scales.push(.Ball { r })
+            } else {
+                block.add(rest.clone(), u + 0.5)
+            }
+            for k in 0..fac.len() { block.add(fac[k].clone(), -shift[k]) }
+            if !rest.is_empty() {
+                block.add(rest.clone(), u - 0.5)
+                f.scales.push(.Rotated { rest, u })
+            }
+        }
+        f.lens.push(block.b.len())
+        f.data.push_rows(block, .Soc)
+    }
+    let r = f.data.solve(deadline, iterations)
+    match r.state {
+        .PrimalInfeasible => return .Infeasible
+        .DualInfeasible => return .Unbounded
+        .Time => return .Stopped { limit: .Time, best: .None }
+        .Iterations => return .Stopped { limit: .Iterations, best: .None }
+        .Numerical => fail Error.Numerical { msg: "conic interior-point method stalled after ${r.iterations} iterations" }
+        .Optimal => {}
+    }
+    let x: Vec<f64> = Vec.from_fn(n) { j => std.f64.clamp(r.x[j], lb[j], ub[j]) }
+    let objective = p.eval_objective(x)
+    let bound = qp_to_min(p, objective) - std.f64.max(r.pobj - r.dobj, 0.0)
+    .Optimal { sol: Solution {
+        objective
+        activities: p.eval_activities(x)
+        certified: p.qcp_bound(f, x, r.z, lb, ub)
+        stats: Stats { iterations: r.iterations, solve_ns: std.sys.Clock.now() - t0, best_bound: if bound.is_finite() { qp_to_user(p, bound) } else { objective } }
+        pool: [(objective, x.clone())]
+        x
+    } }
+}
+
+/// A proven bound on the objective from the conic multipliers `z`, if they give one.
+priv fn Problem.qcp_bound(p: Problem, f: QcpForm, x: Vec<f64>, z: Vec<f64>, lb: Vec<f64>, ub: Vec<f64>) -> Option<f64> {
+    let sgn = if p.maximize { -1.0 } else { 1.0 }
+    // P x + q + A'z = 0 at the optimum, where a lower side has the negated row.
+    let duals: Vec<f64> = Vec.filled(p.rows.len(), 0.0)
+    for k in 0..f.zero_of.len() {
+        if f.zero_of[k] != NONE { duals[f.zero_of[k]] -= sgn * z[k] }
+    }
+    let at = f.zero_of.len()
+    for (i, lower) in f.ineq_of {
+        if i != NONE { duals[i] += if lower { sgn * z[at] } else { -sgn * z[at] } }
+        at += 1
+    }
+    let lambdas: Vec<f64> = Vec.filled(p.qconstrs.len(), 0.0)
+    let dirs: Vec<Vec<f64>> = Vec.filled(p.qconstrs.len(), [])
+    for k in 0..f.scales.len() {
+        let mu = std.f64.max(z[at], 0.0)
+        let cone = false
+        let lam = match f.scales[k] {
+            .Cone => {
+                cone = true
+                // The block is (beta t, -alpha x), so its multiplier (mu, -mu u) gives u.
+                if mu > 0.0 { dirs[k] = Vec.from_fn(f.lens[k] - 1) { i => -z[at + 1 + i] / mu } }
+                mu
+            }
+            .Ball { r } => mu / r
+            .Rotated { rest, u } => {
+                let w = u + 0.5
+                for (j, a) in rest { w -= a * x[j] }
+                mu / w
+            }
+        }
+        at += f.lens[k]
+        // Nothing for a constraint written in another form than it was solved in.
+        if p.qconstrs[k].soc_rhs.is_some() == cone && lam.is_finite() && lam > 0.0 { lambdas[k] = lam }
+    }
+    let b = safe_convex_dual_bound_min(p, x, duals, lambdas, dirs, lb, ub)
+    if b.is_finite() { .Some(sgn * b) } else { .None }
+}
+
+/// A node: the box, the indicators whose row holds in it, and a bound.
+priv struct QcpNode { lb: Vec<f64>, ub: Vec<f64>, active: Vec<u64>, bound: f64 }
+
+priv enum QcpBranch {
+    Indicator { k: u64 }
+    /// Zeros after member `at`, or before it.
+    Set { k: u64, at: u64 }
+    Integer { j: u64, at: f64 }
+}
+
+/// Relaxes a node. Indicators that are still open get a big-M row where a small one does; with
+/// quadratic constraints they are left out.
+priv fn Problem.qcp_node(p: Problem, cons: Vec<QuadConstr>, node: QcpNode, opts: Options, deadline: u64) -> Outcome needs { std.sys.Clock } fails { Error } {
+    if !cons.is_empty() { return p.solve_qcp(cons, node.lb, node.ub, node.active, deadline, opts.iteration_limit)? }
+    let q = p.qcp_relaxed(node.lb, node.ub)
+    for k in node.active { let _ = q.add_constr(Expr.of(p.indicators[k].terms), p.indicators[k].lb, p.indicators[k].ub)? }
+    for k in 0..p.indicators.len() {
+        let b = p.indicators[k].bin
+        if node.lb[b] < node.ub[b] && !node.active.contains(k) { let _ = qcp_add_big_m(mut q, p.indicators[k], node.lb, node.ub)? }
+    }
+    q.solve(qcp_sub_options(opts, deadline))?
+}
+
+/// The options for a relaxation.
+priv fn qcp_sub_options(opts: Options, deadline: u64) -> Options needs { std.sys.Clock } {
+    let sub = opts.clone()
+    sub.time_limit_ns = qp_time_left(deadline)
+    sub.relax_integrality = true
+    sub.objective_cutoff = .None
+    sub.mip_start = .None
+    sub.warm_start = .None
+    sub
+}
+
+/// The first choice that `x` leaves open: an indicator, an ordered set or an integer column.
+priv fn Problem.qcp_violation(p: Problem, node: QcpNode, x: Vec<f64>, opts: Options) -> Option<QcpBranch> {
+    for k in 0..p.indicators.len() {
+        let b = p.indicators[k].bin
+        if node.lb[b] >= node.ub[b] { continue }
+        let on = if p.indicators[k].active_val { x[b] >= 0.5 } else { x[b] <= 0.5 }
+        let a = 0.0
+        for (j, c) in p.indicators[k].terms { a += c * x[j] }
+        let tol = opts.primal_tol * (1.0 + a.abs())
+        if (x[b] - std.f64.round(x[b])).abs() > opts.int_tol || (on && (a < p.indicators[k].lb - tol || a > p.indicators[k].ub + tol)) { return .Some(.Indicator { k }) }
+    }
+    for k in 0..p.sos.len() {
+        if qcp_set_split(p.sos[k], x, opts.primal_tol) is .Some(at) { return .Some(.Set { k, at }) }
+    }
+    let best = NONE
+    let top = 0.0
+    for j in 0..p.cols.len() {
+        if !p.cols[j].integer || node.lb[j] >= node.ub[j] { continue }
+        let f = x[j] - std.f64.floor(x[j])
+        let dist = std.f64.min(f, 1.0 - f)
+        let score = dist * (1.0 + p.cols[j].obj.abs())
+        if dist > opts.int_tol && (best == NONE || score > top) {
+            best = j
+            top = score
+        }
+    }
+    if best == NONE { return .None }
+    let at = std.f64.max(std.f64.floor(x[best]), node.lb[best])
+    if at >= node.ub[best] { at = node.ub[best] - 1.0 }
+    .Some(.Integer { j: best, at })
+}
+
+/// Where to split a set that `x` violates: at the weighted mean of its nonzero members (Beale
+/// and Tomlin).
+priv fn qcp_set_split(s: Sos, x: Vec<f64>, tol: f64) -> Option<u64> {
+    let first = NONE
+    let last: u64 = 0
+    let w_sum = 0.0
+    let v_sum = 0.0
+    for k in 0..s.members.len() {
+        let v = x[s.members[k].0].abs()
+        if !(v > tol) { continue }
+        if first == NONE { first = k }
+        last = k
+        w_sum += v * s.members[k].1
+        v_sum += v
+    }
+    let gap: u64 = if s.kind == .Sos2 { 1 } else { 0 }
+    if first == NONE || last <= first + gap { return .None }
+    let mean = w_sum / v_sum
+    let at = s.members.view_of().partition_point { m => m.1 <= mean }
+    if at > 0 { at -= 1 }
+    .Some(std.num.min(std.num.max(at, first + gap), last - 1))
+}
+
+/// A choice that the node leaves open, whether `x` violates it or not.
+priv fn Problem.qcp_open_choice(p: Problem, node: QcpNode) -> Option<QcpBranch> {
+    for k in 0..p.indicators.len() {
+        if node.lb[p.indicators[k].bin] < node.ub[p.indicators[k].bin] { return .Some(.Indicator { k }) }
+    }
+    for k in 0..p.sos.len() {
+        let first = NONE
+        let last: u64 = 0
+        for i in 0..p.sos[k].members.len() {
+            let j = p.sos[k].members[i].0
+            if node.lb[j] == 0.0 && node.ub[j] == 0.0 { continue }
+            if first == NONE { first = i }
+            last = i
+        }
+        // Two members of an SOS2 with one fixed at zero between them are still a choice.
+        let gap: u64 = if p.sos[k].kind == .Sos2 { 1 } else { 0 }
+        if first == NONE || last <= first + gap { continue }
+        return .Some(.Set { k, at: std.num.min(std.num.max((first + last) / 2, first + gap), last - 1) })
+    }
+    for j in 0..p.cols.len() {
+        if !p.cols[j].integer || node.lb[j] >= node.ub[j] { continue }
+        let l = node.lb[j]
+        let u = node.ub[j]
+        if l.is_finite() && u.is_finite() { return .Some(.Integer { j, at: std.f64.floor((l + u) * 0.5) }) }
+        return .Some(.Integer { j, at: if l.is_finite() { l } else { if u.is_finite() { u - 1.0 } else { 0.0 } } })
+    }
+    .None
+}
+
+/// Fixes the members `from..to` of a set at zero. False when one can't be zero.
+priv fn QcpNode.zero(mut node: QcpNode, s: Sos, from: u64, to: u64, tol: f64) -> bool {
+    for k in from..to {
+        let j = s.members[k].0
+        if node.lb[j] > tol || node.ub[j] < -tol { return false }
+        node.lb[j] = 0.0
+        node.ub[j] = 0.0
+    }
+    true
+}
+
+priv fn QcpNode.activate(mut n: QcpNode, k: u64) {
+    if !n.active.contains(k) { n.active.push(k) }
+}
+
+/// The two children of a node. Together they hold every point of the node that meets the choice.
+priv fn Problem.qcp_children(p: Problem, node: QcpNode, br: QcpBranch, tol: f64) -> Vec<QcpNode> {
+    let out: Vec<QcpNode> = []
+    match br {
+        .Indicator { k } => {
+            let b = p.indicators[k].bin
+            for v in [0.0f64, 1.0] {
+                if node.lb[b] > v || node.ub[b] < v { continue }
+                let c = node.clone()
+                c.lb[b] = v
+                c.ub[b] = v
+                if p.indicators[k].active_val == (v == 1.0) { c.activate(k) }
+                out.push(c)
+            }
+        }
+        .Set { k, at } => {
+            let left = node.clone()
+            if left.zero(p.sos[k], at + 1, p.sos[k].members.len(), tol) { out.push(left) }
+            let right = node.clone()
+            if right.zero(p.sos[k], 0, if p.sos[k].kind == .Sos1 { at + 1 } else { at }, tol) { out.push(right) }
+        }
+        .Integer { j, at } => {
+            if at >= node.lb[j] {
+                let c = node.clone()
+                c.ub[j] = std.f64.min(c.ub[j], at)
+                out.push(c)
+            }
+            if at + 1.0 <= node.ub[j] {
+                let c = node.clone()
+                c.lb[j] = std.f64.max(c.lb[j], at + 1.0)
+                out.push(c)
+            }
+        }
+    }
+    out
+}
+
+/// Fixes the integer columns at the rounded `x` and turns on the indicators that follow.
+/// False when a value is outside of the node by more than `tol`.
+priv fn Problem.qcp_fix(p: Problem, mut node: QcpNode, x: Vec<f64>, tol: f64) -> bool {
+    for j in 0..p.cols.len() {
+        if !p.cols[j].integer { continue }
+        let v = std.f64.round(x[j])
+        if v < node.lb[j] - tol || v > node.ub[j] + tol { return false }
+        node.lb[j] = std.f64.clamp(v, node.lb[j], node.ub[j])
+        node.ub[j] = node.lb[j]
+    }
+    for k in 0..p.indicators.len() {
+        if (node.lb[p.indicators[k].bin] >= 0.5) == p.indicators[k].active_val { node.activate(k) }
+    }
+    true
+}
+
+/// The optimum of a node with its choices fixed, with exact integers, or None.
+priv fn Problem.qcp_fixed_point(p: Problem, cons: Vec<QuadConstr>, node: QcpNode, opts: Options, deadline: u64) -> Option<Vec<f64>> needs { std.sys.Clock } {
+    // Only a source of candidates, which are checked: a failure means there is none from here.
+    let out: Outcome = try { p.qcp_node(cons, node, opts, deadline)? } catch { Error.Io { .. } | Error.Parse { .. } | Error.Numerical { .. } | Error.Unsupported { .. } | Error.InvalidModel { .. } => .Infeasible }
+    if out is .Optimal { sol } { return .Some(qp_rounded(p, sol.x)) }
+    .None
+}
+
+/// `x` with the integer columns rounded.
+pub fn qp_rounded(p: Problem, x: Vec<f64>) -> Vec<f64> { Vec.from_fn(x.len()) { j => if p.cols[j].integer { std.f64.round(x[j]) } else { x[j] } } }
+
+/// The set members of largest value: one of an SOS1, or two neighbours of an SOS2. All others
+/// are fixed at zero where that is possible.
+priv fn Problem.qcp_keep_largest(p: Problem, mut node: QcpNode, x: Vec<f64>) {
+    for s in p.sos {
+        let width: u64 = if s.kind == .Sos1 { 1 } else { 2 }
+        if s.members.len() <= width { continue }
+        let best: u64 = 0
+        let top = NEG_INF
+        for k in 0..s.members.len() - width + 1 {
+            let v = 0.0
+            for i in k..k + width { v += x[s.members[i].0].abs() }
+            if v >= top {
+                best = k
+                top = v
+            }
+        }
+        for k in 0..s.members.len() {
+            let j = s.members[k].0
+            if (k < best || k >= best + width) && node.lb[j] <= 0.0 && node.ub[j] >= 0.0 {
+                node.lb[j] = 0.0
+                node.ub[j] = 0.0
+            }
+        }
+    }
+}
+
+/// The integer columns' bounds rounded inwards. False when that leaves nothing.
+pub fn qp_integer_box(p: Problem, mut lb: Vec<f64>, mut ub: Vec<f64>, tol: f64) -> bool {
+    for j in 0..p.cols.len() {
+        if p.cols[j].integer {
+            if lb[j].is_finite() { lb[j] = std.f64.ceil(lb[j] - tol) }
+            if ub[j].is_finite() { ub[j] = std.f64.floor(ub[j] + tol) }
+        }
+        if lb[j] > ub[j] { return false }
+    }
+    true
+}
+
+/// Best-bound branch and bound over the indicators, ordered sets and integer columns.
+///
+/// Unlike Rust, a node whose relaxation meets every choice but gives no point that holds in the
+/// model is searched further, and when nothing is left to branch on the search fails at the end
+/// rather than claim an answer without that node. A feasibility check of an unbounded node that
+/// hits a limit also ends the search instead of counting as infeasible.
+priv fn Problem.qcp_search(p: Problem, cons: Vec<QuadConstr>, opts: Options, deadline: u64) -> Outcome needs { std.sys.Clock } fails { Error } {
+    let lb = qp_lower(p)
+    let ub = qp_upper(p)
+    if !qp_integer_box(p, mut lb, mut ub, opts.int_tol) { return .Infeasible }
+    let s = QpSearch.new(p, opts, false)
+    let open: Vec<QcpNode> = [QcpNode { lb, ub, active: [], bound: NEG_INF }]
+    let queue = QpQueue {}
+    queue.push(NEG_INF, 0)
+    let lost = false
+    while queue.pop() is .Some(top) {
+        // The slot is empty from here on.
+        let node = QcpNode { lb: std.mem.take(mut open[top.id].lb), ub: std.mem.take(mut open[top.id].ub), active: std.mem.take(mut open[top.id].active), bound: top.bound }
+        if s.prune(node.bound) { continue }
+        if ipm_late(deadline) { return s.stopped(p, .Time, node.bound) }
+        if s.nodes >= (opts.node_limit ?? NONE) { return s.stopped(p, .Nodes, node.bound) }
+        s.nodes += 1
+        for k in 0..p.indicators.len() {
+            let b = p.indicators[k].bin
+            if node.lb[b] == node.ub[b] && (node.lb[b] >= 0.5) == p.indicators[k].active_val { node.activate(k) }
+        }
+        let br: Option<QcpBranch> = .None
+        match p.qcp_node(cons, node, opts, deadline)? {
+            .Infeasible => continue
+            .Stopped { limit, .. } => return s.stopped(p, limit, node.bound)
+            .Unbounded => {
+                br = p.qcp_open_choice(node)
+                if br is .Some(.Integer { .. }) && cons.is_empty() {
+                    // Splitting an unbounded integer column would never end. With rational data an
+                    // integer point and a direction of unbounded improvement are enough, which Rust uses
+                    // for models without indicators and sets only.
+                    let feas = p.qcp_relaxed(node.lb, node.ub)
+                    for k in node.active { let _ = feas.add_constr(Expr.of(p.indicators[k].terms), p.indicators[k].lb, p.indicators[k].ub)? }
+                    feas.quad = []
+                    feas.obj_offset = 0.0
+                    for j in 0..feas.cols.len() {
+                        feas.cols[j].integer = p.cols[j].integer
+                        feas.cols[j].obj = 0.0
+                    }
+                    let sub = qcp_sub_options(opts, deadline)
+                    sub.relax_integrality = false
+                    match feas.solve(sub)? {
+                        .Infeasible => continue
+                        .Stopped { limit, .. } => return s.stopped(p, limit, node.bound)
+                        _ => return .Unbounded
+                    }
+                }
+                if br.is_none() {
+                    // Every choice is made: unbounded if the node has a point at all.
+                    let feas = p.clone()
+                    feas.obj_offset = 0.0
+                    feas.quad = []
+                    for c in mut feas.cols { c.obj = 0.0 }
+                    match feas.qcp_node(cons, node, opts, deadline)? {
+                        .Optimal { .. } => return .Unbounded
+                        .Stopped { limit, .. } => return s.stopped(p, limit, node.bound)
+                        _ => continue
+                    }
+                }
+            }
+            .Optimal { sol } => {
+                s.iterations += sol.stats.iterations
+                let z = std.f64.min(qp_to_min(p, sol.stats.best_bound), qp_to_min(p, sol.objective))
+                node.bound = std.f64.max(z, node.bound)
+                if s.prune(node.bound) { continue }
+                br = p.qcp_violation(node, sol.x, opts)
+                if br.is_none() {
+                    let fixed = node.clone()
+                    let cand: Option<Vec<f64>> = .None
+                    if p.qcp_fix(mut fixed, sol.x, opts.int_tol) {
+                        for set in p.sos {
+                            for (j, _) in set.members {
+                                if sol.x[j].abs() <= opts.primal_tol && fixed.lb[j] <= 0.0 && fixed.ub[j] >= 0.0 {
+                                    fixed.lb[j] = 0.0
+                                    fixed.ub[j] = 0.0
+                                }
+                            }
+                        }
+                        cand = p.qcp_fixed_point(cons, fixed, opts, deadline)
+                    }
+                    let found = s.record(p, cand ?? qp_rounded(p, sol.x), opts)
+                    if !found || (s.pool_cap > 1 && !s.prune(node.bound)) {
+                        br = p.qcp_open_choice(node)
+                        if br.is_none() && !found { lost = true }
+                    }
+                } else {
+                    if s.nodes == 1 && s.x.is_none() {
+                        let fixed = node.clone()
+                        if p.qcp_fix(mut fixed, sol.x, INF) {
+                            p.qcp_keep_largest(mut fixed, sol.x)
+                            if p.qcp_fixed_point(cons, fixed, opts, deadline) is .Some(cand) { let _ = s.record(p, cand, opts) }
+                        }
+                    }
+                }
+            }
+        }
+        let .Some(b) = br else { continue }
+        let kids = p.qcp_children(node, b, opts.int_tol)
+        while !kids.is_empty() {
+            let c = kids.pop() catch { std.NotFound => break }
+            queue.push(c.bound, open.len())
+            open.push(move c)
+        }
+    }
+    if lost { fail Error.Numerical { msg: "a branch met every choice but gave no point that holds in the model" } }
+    s.finish(p)
+}

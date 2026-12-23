@@ -1,0 +1,546 @@
+/// Mehrotra's predictor-corrector interior-point method for `min c'x + x'Qx / 2` over
+/// `A x = b, l <= x <= u` with `Q` positive semidefinite, as in `src/qp/ipm.rs`. Each step
+/// solves the regularized quasi-definite system `[-(Q + D) A'; A rho I]` with `QpLdl`.
+namespace feasible
+
+pub struct QpForm {
+    pub m: u64
+    pub n: u64
+    /// The columns of `A`.
+    pub cs: Vec<u64>
+    pub ri: Vec<u64>
+    pub cv: Vec<f64>
+    pub b: Vec<f64>
+    pub c: Vec<f64>
+    /// The upper triangle of `Q`.
+    pub q: Vec<(u64, u64, f64)>
+    pub lb: Vec<f64>
+    pub ub: Vec<f64>
+    /// The factor the objective was scaled by, and its constant term in scaled units.
+    pub obj_scale: f64
+    pub obj_offset: f64
+}
+
+/// How the method ended. Nothing here is proven yet except `Infeasible`'s multipliers, which the
+/// caller checks again in the model's units.
+@derive(Copy, Eq)
+pub enum QpState { Optimal, Infeasible, Unbounded, Time, Iterations, Numerical }
+
+pub struct QpResult {
+    pub state: QpState
+    pub x: Vec<f64>
+    pub y: Vec<f64>
+    pub iterations: u64
+}
+
+const QP_MAX_ITER: u64 = 200
+const QP_TOL: f64 = 1e-8
+/// From this step on the second-order terms are left out and a step has to lower the
+/// complementarity gap. Mehrotra's method can cycle on small models, where Rust runs into the step
+/// limit; most models need fewer than 40 steps.
+const QP_CALM: u64 = 60
+
+/// `out = A v`.
+priv fn QpForm.mul_a(p: QpForm, v: [f64], mut out: Vec<f64>) {
+    for i in 0..p.m { out[i] = 0.0 }
+    for j in 0..p.n {
+        if v[j] == 0.0 { continue }
+        for e in p.cs[j]..p.cs[j + 1] { out[p.ri[e]] += p.cv[e] * v[j] }
+    }
+}
+
+/// `out = A' v`, with `v` from element `from` on.
+priv fn QpForm.mul_at(p: QpForm, v: [f64], from: u64, mut out: Vec<f64>) {
+    for j in 0..p.n {
+        let s = 0.0
+        for e in p.cs[j]..p.cs[j + 1] { s += p.cv[e] * v[from + p.ri[e]] }
+        out[j] = s
+    }
+}
+
+/// `out = Q v` for `Q` given by its upper triangle, over the first elements of `out`.
+pub fn qp_mul_sym(q: [(u64, u64, f64)], n: u64, v: [f64], mut out: Vec<f64>) {
+    for j in 0..n { out[j] = 0.0 }
+    for (i, j, a) in q {
+        out[i] += a * v[j]
+        if i != j { out[j] += a * v[i] }
+    }
+}
+
+pub fn qp_all_finite(v: [f64]) -> bool { v.all { x => x.is_finite() } }
+
+/// The factorization with the buffers of the refined solves.
+priv struct QpKkt {
+    ldl: QpLdl
+    q_slots: Vec<u64>
+    a_slots: Vec<u64>
+    /// The right-hand side and the solution, `x` first and then `y`.
+    rhs: Vec<f64>
+    sol: Vec<f64>
+    res: Vec<f64>
+    step: Vec<f64>
+    part: Vec<f64>
+}
+
+/// `res = rhs - [-(Q + D) A'; A 0] sol`.
+priv fn QpKkt.residual(mut k: QpKkt, p: QpForm, d: Vec<f64>) {
+    let n = p.n
+    qp_mul_sym(p.q, n, k.sol, mut k.res)
+    for j in 0..n {
+        let v = -(k.res[j] + d[j] * k.sol[j])
+        for e in p.cs[j]..p.cs[j + 1] { v += p.cv[e] * k.sol[n + p.ri[e]] }
+        k.res[j] = k.rhs[j] - v
+    }
+    p.mul_a(k.sol, mut k.part)
+    for i in 0..p.m { k.res[n + i] = k.rhs[n + i] - k.part[i] }
+}
+
+/// Solves for `rhs` with up to two refinement steps against the unregularized system. A step
+/// counts only when it brings the residual down. False when the solve broke down.
+priv fn QpKkt.solve(mut k: QpKkt, p: QpForm, d: Vec<f64>) -> bool {
+    k.ldl.solve(k.rhs, mut k.sol)
+    if !qp_all_finite(k.sol) { return false }
+    let norm = ipm_norm(k.rhs)
+    if norm == 0.0 { return true }
+    k.residual(p, d)
+    let err = ipm_norm(k.res)
+    if !err.is_finite() || err <= 1e-13 * norm { return err.is_finite() }
+    for round in 0..2u64 {
+        k.ldl.solve(k.res, mut k.step)
+        if !qp_all_finite(k.step) { break }
+        for i in 0..k.sol.len() { k.sol[i] += k.step[i] }
+        k.residual(p, d)
+        let now = ipm_norm(k.res)
+        if !now.is_finite() || now >= err {
+            for i in 0..k.sol.len() { k.sol[i] -= k.step[i] }
+            break
+        }
+        err = now
+        if err <= 1e-13 * norm { break }
+    }
+    true
+}
+
+/// Loads `[-(w Q + D) A'; A rho I]` into the factorization's matrix.
+priv fn QpKkt.load(mut k: QpKkt, p: QpForm, w: f64, d: Vec<f64>, rho: f64) {
+    k.ldl.clear_values()
+    if w != 0.0 {
+        for e in 0..p.q.len() { k.ldl.add_at(k.q_slots[e], -w * p.q[e].2) }
+    }
+    for e in 0..p.cv.len() { k.ldl.add_at(k.a_slots[e], p.cv[e]) }
+    for j in 0..p.n { k.ldl.add_diag(j, -d[j]) }
+    for i in 0..p.m { k.ldl.add_diag(p.n + i, rho) }
+}
+
+/// The longest step in `0..1` along `sign * ds` that keeps `s` nonnegative.
+priv fn qp_max_step(s: Vec<f64>, ds: Vec<f64>, has: Vec<bool>, sign: f64) -> f64 {
+    let alpha = 1.0
+    for j in 0..s.len() {
+        let d = sign * ds[j]
+        if has[j] && d < 0.0 { alpha = std.f64.min(alpha, -s[j] / d) }
+    }
+    std.f64.clamp(alpha, 0.0, 1.0)
+}
+
+/// The point: `x`, the row multipliers `y`, the bound multipliers, and the distances to the bounds.
+priv struct QpPoint {
+    x: Vec<f64>
+    y: Vec<f64>
+    zl: Vec<f64>
+    zu: Vec<f64>
+    sl: Vec<f64>
+    su: Vec<f64>
+    has_l: Vec<bool>
+    has_u: Vec<bool>
+}
+
+priv fn QpPoint.max_step(t: QpPoint, dx: Vec<f64>, dzl: Vec<f64>, dzu: Vec<f64>) -> f64 {
+    let a = std.f64.min(qp_max_step(t.sl, dx, t.has_l, 1.0), qp_max_step(t.su, dx, t.has_u, -1.0))
+    std.f64.min(a, std.f64.min(qp_max_step(t.zl, dzl, t.has_l, 1.0), qp_max_step(t.zu, dzu, t.has_u, 1.0)))
+}
+
+/// The mean complementarity product after a step, and the least one relative to it.
+priv fn QpPoint.products(t: QpPoint, dx: Vec<f64>, dzl: Vec<f64>, dzu: Vec<f64>, alpha: f64) -> (f64, f64) {
+    let sum = 0.0
+    let least = INF
+    let count = 0.0f64
+    for j in 0..t.x.len() {
+        if t.has_l[j] {
+            let v = (t.sl[j] + alpha * dx[j]) * (t.zl[j] + alpha * dzl[j])
+            sum += v
+            least = std.f64.min(least, v)
+            count += 1.0
+        }
+        if t.has_u[j] {
+            let v = (t.su[j] - alpha * dx[j]) * (t.zu[j] + alpha * dzu[j])
+            sum += v
+            least = std.f64.min(least, v)
+            count += 1.0
+        }
+    }
+    (sum / count, least / (sum / count))
+}
+
+/// Whether `y` proves with outward rounding, and by a clear margin, that no point meets the rows
+/// and bounds: `b'y + sum_j min over l_j..u_j of -(A'y)_j x_j > 0`.
+priv fn QpForm.farkas(p: QpForm, t: QpPoint, c_norm: f64, q_norm: f64, b_norm: f64) -> bool {
+    let size = std.f64.max(ipm_norm(t.y), std.f64.max(ipm_norm(t.zl), ipm_norm(t.zu)))
+    if size <= 1e6 * (1.0 + c_norm + q_norm) || !size.is_finite() { return false }
+    for s in [1.0f64, -1.0f64] {
+        let total = Iv.point(0.0)
+        for i in 0..p.m {
+            if t.y[i] != 0.0 { total = total.add(Iv.point(s * t.y[i]).mul_point(p.b[i])) }
+        }
+        let ok = for j in 0..p.n {
+            let g = Iv.point(0.0)
+            for e in p.cs[j]..p.cs[j + 1] {
+                let v = s * t.y[p.ri[e]]
+                if v != 0.0 { g = g.sub(Iv.point(v).mul_point(p.cv[e])) }
+            }
+            let low = min_product(g, p.lb[j], p.ub[j])
+            if !low.is_finite() {
+                break false
+            }
+            total = total.add(Iv.point(low))
+        } else { true }
+        if ok && total.lo > 1e-5 * size * (1.0 + b_norm) { return true }
+    }
+    false
+}
+
+/// Solves `p`. `iterations` caps the steps; without it 200 are the limit.
+pub fn QpForm.solve(p: QpForm, deadline: u64, iterations: Option<u64>) -> QpResult needs { std.sys.Clock } {
+    let m = p.m
+    let n = p.n
+    if n == 0 {
+        let bad = p.b.view_of().any { v => v.abs() > QP_TOL }
+        return QpResult { state: if bad { .Infeasible } else { .Optimal }, x: [], y: Vec.filled(m, 0.0), iterations: 0 }
+    }
+    let dim = n + m
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity(p.q.len() + p.ri.len())
+    for (i, j, _) in p.q { pairs.push((i, j)) }
+    for j in 0..n {
+        for e in p.cs[j]..p.cs[j + 1] { pairs.push((j, n + p.ri[e])) }
+    }
+    let sign: Vec<f64> = Vec.from_fn(dim) { k => if k < n { -1.0 } else { 1.0 } }
+    let .Some(analyzed) = QpLdl.analyze(dim, pairs, sign, deadline) else {
+        return QpResult { state: .Time, x: Vec.filled(n, 0.0), y: Vec.filled(m, 0.0), iterations: 0 }
+    }
+    let (ldl, slots) = move analyzed
+    let nq = p.q.len()
+    let k = QpKkt {
+        ldl
+        q_slots: slots.slice(0, nq), a_slots: slots.slice(nq, slots.len())
+        rhs: Vec.filled(dim, 0.0), sol: Vec.filled(dim, 0.0), res: Vec.filled(dim, 0.0), step: Vec.filled(dim, 0.0)
+        part: Vec.filled(m, 0.0)
+    }
+    let t = QpPoint {
+        x: Vec.filled(n, 0.0), y: Vec.filled(m, 0.0)
+        zl: Vec.filled(n, 0.0), zu: Vec.filled(n, 0.0), sl: Vec.filled(n, 0.0), su: Vec.filled(n, 0.0)
+        has_l: p.lb.map { v => v.is_finite() }, has_u: p.ub.map { v => v.is_finite() }
+    }
+    let bounds: u64 = 0
+    for j in 0..n {
+        if t.has_l[j] { bounds += 1 }
+        if t.has_u[j] { bounds += 1 }
+    }
+    let qx: Vec<f64> = Vec.filled(n, 0.0)
+    let aty: Vec<f64> = Vec.filled(n, 0.0)
+
+    // The starting point: with [-I A'; A rho I] factorized once, x of least norm with A x = b,
+    // and then y of least squares error in A'y = c + Q x. Two solves, so that a large b does not
+    // leak into y.
+    let ones: Vec<f64> = Vec.filled(n, 1.0)
+    k.load(p, 0.0, ones, 1e-6)
+    let _ = k.ldl.factorize(1e-12, 1e-8)
+    for i in 0..m { k.rhs[n + i] = p.b[i] }
+    k.ldl.solve(k.rhs, mut k.sol)
+    if qp_all_finite(k.sol.view_of()[0..n]) {
+        for j in 0..n { t.x[j] = k.sol[j] }
+    }
+    let out = 0.0
+    for j in 0..n {
+        if t.has_l[j] && !t.has_u[j] { out = std.f64.max(out, p.lb[j] - t.x[j]) }
+        if !t.has_l[j] && t.has_u[j] { out = std.f64.max(out, t.x[j] - p.ub[j]) }
+    }
+    let shift = std.f64.clamp(1.5 * out, 1.0, 1e4)
+    for j in 0..n {
+        let l = p.lb[j]
+        let u = p.ub[j]
+        if t.has_l[j] && t.has_u[j] {
+            let mid = 0.5 * l + 0.5 * u
+            let span = 0.25 * u - 0.25 * l
+            t.x[j] = std.f64.clamp(t.x[j], std.f64.min(l + span, mid), std.f64.max(u - span, mid))
+        } else {
+            if t.has_l[j] { t.x[j] = std.f64.max(t.x[j], l + shift) }
+            if t.has_u[j] { t.x[j] = std.f64.min(t.x[j], u - shift) }
+        }
+    }
+    qp_mul_sym(p.q, n, t.x, mut qx)
+    for j in 0..n { k.rhs[j] = p.c[j] + qx[j] }
+    for i in 0..m { k.rhs[n + i] = 0.0 }
+    k.ldl.solve(k.rhs, mut k.sol)
+    if qp_all_finite(k.sol.view_of()[n..dim]) {
+        for i in 0..m { t.y[i] = k.sol[n + i] }
+    }
+    p.mul_at(t.y, 0, mut aty)
+    for j in 0..n {
+        let g = p.c[j] + qx[j] - aty[j]
+        if t.has_l[j] { t.zl[j] = std.f64.max(g, 1.0) }
+        if t.has_u[j] { t.zu[j] = std.f64.max(-g, 1.0) }
+    }
+
+    let b_norm = ipm_norm(p.b)
+    let c_norm = ipm_norm(p.c)
+    let rb: Vec<f64> = Vec.filled(m, 0.0)
+    let rc: Vec<f64> = Vec.filled(n, 0.0)
+    let ax: Vec<f64> = Vec.filled(m, 0.0)
+    let theta_l: Vec<f64> = Vec.filled(n, 0.0)
+    let theta_u: Vec<f64> = Vec.filled(n, 0.0)
+    let d_reg: Vec<f64> = Vec.filled(n, 0.0)
+    let d_true: Vec<f64> = Vec.filled(n, 0.0)
+    // The affine step, the step taken, and a corrected step on trial.
+    let ax_x: Vec<f64> = Vec.filled(n, 0.0)
+    let ax_l: Vec<f64> = Vec.filled(n, 0.0)
+    let ax_u: Vec<f64> = Vec.filled(n, 0.0)
+    let dx: Vec<f64> = Vec.filled(n, 0.0)
+    let dy: Vec<f64> = Vec.filled(m, 0.0)
+    let dzl: Vec<f64> = Vec.filled(n, 0.0)
+    let dzu: Vec<f64> = Vec.filled(n, 0.0)
+    let tx: Vec<f64> = Vec.filled(n, 0.0)
+    let tl: Vec<f64> = Vec.filled(n, 0.0)
+    let tu: Vec<f64> = Vec.filled(n, 0.0)
+    let corr_l: Vec<f64> = Vec.filled(n, 0.0)
+    let corr_u: Vec<f64> = Vec.filled(n, 0.0)
+
+    let max_it = iterations ?? QP_MAX_ITER
+    let it: u64 = 0
+    let best_merit = INF
+    let prev_mu = INF
+    let prev_p = INF
+    let stall: u64 = 0
+    let boost = 1.0
+    let state: QpState = .Iterations
+    while it < max_it {
+        if ipm_late(deadline) {
+            state = .Time
+            break
+        }
+        // Residuals and the complementarity gap.
+        p.mul_a(t.x, mut ax)
+        for i in 0..m { rb[i] = p.b[i] - ax[i] }
+        qp_mul_sym(p.q, n, t.x, mut qx)
+        p.mul_at(t.y, 0, mut aty)
+        for j in 0..n {
+            rc[j] = aty[j] + t.zl[j] - t.zu[j] - p.c[j] - qx[j]
+            if t.has_l[j] { t.sl[j] = std.f64.max(t.x[j] - p.lb[j], 1e-30) }
+            if t.has_u[j] { t.su[j] = std.f64.max(p.ub[j] - t.x[j], 1e-30) }
+        }
+        let p_res = ipm_norm(rb)
+        let q_norm = ipm_norm(qx)
+        let x_norm = ipm_norm(t.x)
+        let xqx = 0.0
+        for j in 0..n { xqx += t.x[j] * qx[j] }
+        let pobj = ipm_dot(p.c, 0, t.x, 0, n) + 0.5 * xqx
+        let dobj = ipm_dot(p.b, 0, t.y, 0, m) - 0.5 * xqx
+        let mu = 0.0
+        for j in 0..n {
+            if t.has_l[j] {
+                dobj += p.lb[j] * t.zl[j]
+                mu += t.sl[j] * t.zl[j]
+            }
+            if t.has_u[j] {
+                dobj -= p.ub[j] * t.zu[j]
+                mu += t.su[j] * t.zu[j]
+            }
+        }
+        if bounds > 0 { mu /= bounds.to_f64() }
+        let p_rel = p_res / (1.0 + b_norm + x_norm)
+        let d_rel = ipm_norm(rc) / (1.0 + c_norm + q_norm + ipm_norm(t.y))
+        // The 1 in the relative gap is one unit of the unscaled objective.
+        let floor = std.f64.min(p.obj_scale, 1.0)
+        let gap_rel = (pobj - dobj).abs() / (floor + (pobj + p.obj_offset).abs() + (dobj + p.obj_offset).abs())
+        let mu_rel = mu / (floor + c_norm + q_norm)
+        if !p_rel.is_finite() || !d_rel.is_finite() || !gap_rel.is_finite() || !mu_rel.is_finite() {
+            state = .Numerical
+            break
+        }
+        if p_rel <= QP_TOL && d_rel <= QP_TOL && gap_rel <= QP_TOL && mu_rel <= QP_TOL {
+            state = .Optimal
+            break
+        }
+        if it >= 5 {
+            if x_norm > 1e9 * (1.0 + b_norm) && p_rel < 1e-4 && pobj < -1e8 * (1.0 + c_norm) * (1.0 + b_norm) {
+                state = .Unbounded
+                break
+            }
+            if p_res > 1e-6 * (1.0 + b_norm) && p.farkas(t, c_norm, q_norm, b_norm) {
+                state = .Infeasible
+                break
+            }
+        }
+        // Progress is a better merit, a clear drop of mu, or a better primal residual.
+        let merit = std.f64.max(std.f64.max(p_rel, d_rel), std.f64.max(gap_rel, mu_rel))
+        if merit < 0.99 * best_merit || mu < 0.95 * prev_mu || (p_rel > 1e-6 && p_rel < 0.98 * prev_p) {
+            best_merit = std.f64.min(best_merit, merit)
+            stall = 0
+        } else {
+            stall += 1
+            if stall >= 15 && p_rel <= 1e-4 && d_rel <= 1e-4 && mu_rel <= 1e-4 && (gap_rel <= 1e-4 || (p_rel <= 1e-6 && d_rel <= 1e-6 && mu_rel <= 1e-8)) {
+                state = .Optimal
+                break
+            }
+            if stall >= 35 {
+                state = if p_res > 1e-6 * (1.0 + b_norm) && p.farkas(t, c_norm, q_norm, b_norm) { .Infeasible } else { .Numerical }
+                break
+            }
+        }
+        prev_mu = mu
+        prev_p = p_rel
+
+        // The same capped ratios z / s go into the matrix, the right-hand sides and the bound
+        // multipliers, so the step stays consistent when s is tiny. Refinement is against the
+        // system without the regularization, which would otherwise hold A x = b back.
+        let reg_floor = if stall >= 5 { 1e-10 } else { 1e-12 }
+        let rho = std.f64.clamp(1e-10 * std.f64.max(mu, 1e-4) * boost, reg_floor, 1e-6)
+        for j in 0..n {
+            theta_l[j] = if t.has_l[j] { std.f64.min(t.zl[j] / t.sl[j], 1e16) } else { 0.0 }
+            theta_u[j] = if t.has_u[j] { std.f64.min(t.zu[j] / t.su[j], 1e16) } else { 0.0 }
+            d_true[j] = theta_l[j] + theta_u[j]
+            d_reg[j] = rho + theta_l[j] + theta_u[j]
+        }
+        k.load(p, 1.0, d_reg, rho)
+        let _ = k.ldl.factorize(1e-13, std.f64.min(1e-10 * boost, 1e-6))
+
+        // The affine step.
+        for j in 0..n {
+            let r = -rc[j]
+            if t.has_l[j] { r += t.sl[j] * theta_l[j] }
+            if t.has_u[j] { r -= t.su[j] * theta_u[j] }
+            k.rhs[j] = r
+        }
+        for i in 0..m { k.rhs[n + i] = rb[i] }
+        if !k.solve(p, d_true) {
+            boost = std.f64.min(boost * 100.0, 1e6)
+            stall += 1
+            it += 1
+            continue
+        }
+        for j in 0..n {
+            ax_x[j] = k.sol[j]
+            ax_l[j] = if t.has_l[j] { (-t.sl[j] - ax_x[j]) * theta_l[j] } else { 0.0 }
+            ax_u[j] = if t.has_u[j] { (-t.su[j] + ax_x[j]) * theta_u[j] } else { 0.0 }
+        }
+        if bounds == 0 {
+            // Without bounds the first Newton step is exact.
+            for j in 0..n { t.x[j] += ax_x[j] }
+            for i in 0..m { t.y[i] += k.sol[n + i] }
+            it += 1
+            continue
+        }
+        let a_aff = t.max_step(ax_x, ax_l, ax_u)
+        let mu_aff = 0.0
+        for j in 0..n {
+            if t.has_l[j] { mu_aff += std.f64.max(t.sl[j] + a_aff * ax_x[j], 0.0) * std.f64.max(t.zl[j] + a_aff * ax_l[j], 0.0) }
+            if t.has_u[j] { mu_aff += std.f64.max(t.su[j] - a_aff * ax_x[j], 0.0) * std.f64.max(t.zu[j] + a_aff * ax_u[j], 0.0) }
+        }
+        mu_aff /= bounds.to_f64()
+        let ratio = if mu > 0.0 { std.f64.clamp(mu_aff / mu, 0.0, 1.0) } else { 0.0 }
+        let target = if mu > 0.0 { mu * std.f64.clamp(ratio * ratio * ratio, if it < QP_CALM { 1e-4 } else { 0.3 }, 0.99) } else { 0.0 }
+
+        // The corrected, centred step. When the affine step is blocked at once its second-order
+        // term would pin the point to the boundary: leave it out.
+        let w = if a_aff >= 0.05 && it < QP_CALM { 1.0 } else { 0.0 }
+        for j in 0..n {
+            let r = -rc[j]
+            // Kept in the multiplier steps until the solution is known.
+            if t.has_l[j] {
+                dzl[j] = (target - t.sl[j] * t.zl[j] - w * ax_x[j] * ax_l[j]) / t.zl[j]
+                r -= dzl[j] * theta_l[j]
+            }
+            if t.has_u[j] {
+                dzu[j] = (target - t.su[j] * t.zu[j] + w * ax_x[j] * ax_u[j]) / t.zu[j]
+                r += dzu[j] * theta_u[j]
+            }
+            k.rhs[j] = r
+        }
+        for i in 0..m { k.rhs[n + i] = rb[i] }
+        if !k.solve(p, d_true) {
+            boost = std.f64.min(boost * 100.0, 1e6)
+            stall += 1
+            it += 1
+            continue
+        }
+        for j in 0..n {
+            dx[j] = k.sol[j]
+            dzl[j] = if t.has_l[j] { (dzl[j] - dx[j]) * theta_l[j] } else { 0.0 }
+            dzu[j] = if t.has_u[j] { (dzu[j] + dx[j]) * theta_u[j] } else { 0.0 }
+        }
+        for i in 0..m { dy[i] = k.sol[n + i] }
+        // One step length for x and the multipliers: Q couples their residuals.
+        let alpha = std.f64.min(0.995 * t.max_step(dx, dzl, dzu), 1.0)
+
+        // Gondzio's centrality correctors (1996), when outlying pairs block the step.
+        for round in 0..2u64 {
+            if alpha >= 0.99 || !(target > 0.0) || it >= QP_CALM { break }
+            let lo = 0.1 * target
+            let hi = 10.0 * target
+            let a_t = std.f64.min(alpha + 0.08, 1.0)
+            let any = false
+            for j in 0..n {
+                let r = 0.0
+                corr_l[j] = 0.0
+                corr_u[j] = 0.0
+                if t.has_l[j] {
+                    let v = (t.sl[j] + a_t * dx[j]) * (t.zl[j] + a_t * dzl[j])
+                    corr_l[j] = std.f64.clamp(std.f64.clamp(v, lo, hi) - v, -hi, hi)
+                    r -= corr_l[j] / t.zl[j] * theta_l[j]
+                }
+                if t.has_u[j] {
+                    let v = (t.su[j] - a_t * dx[j]) * (t.zu[j] + a_t * dzu[j])
+                    corr_u[j] = std.f64.clamp(std.f64.clamp(v, lo, hi) - v, -hi, hi)
+                    r += corr_u[j] / t.zu[j] * theta_u[j]
+                }
+                if corr_l[j] != 0.0 || corr_u[j] != 0.0 { any = true }
+                k.rhs[j] = r
+            }
+            if !any { break }
+            for i in 0..m { k.rhs[n + i] = 0.0 }
+            if !k.solve(p, d_true) { break }
+            for j in 0..n {
+                let c = k.sol[j]
+                tx[j] = dx[j] + c
+                tl[j] = if t.has_l[j] { dzl[j] + (corr_l[j] / t.zl[j] - c) * theta_l[j] } else { 0.0 }
+                tu[j] = if t.has_u[j] { dzu[j] + (corr_u[j] / t.zu[j] + c) * theta_u[j] } else { 0.0 }
+            }
+            let next = std.f64.min(0.995 * t.max_step(tx, tl, tu), 1.0)
+            if !(next > alpha + 0.02) { break }
+            for j in 0..n {
+                dx[j] = tx[j]
+                dzl[j] = tl[j]
+                dzu[j] = tu[j]
+            }
+            for i in 0..m { dy[i] += k.sol[n + i] }
+            alpha = next
+        }
+        if it >= QP_CALM {
+            let (_, even) = t.products(dx, dzl, dzu, 0.0)
+            for halving in 0..12u64 {
+                let (mean, least) = t.products(dx, dzl, dzu, alpha)
+                if mean <= (1.0 - 0.01 * alpha) * mu && least >= std.f64.min(even, 1e-2) { break }
+                alpha *= 0.5
+            }
+        }
+        if alpha > 0.1 { boost = std.f64.max(boost * 0.5, 1.0) } else {
+            if alpha < 1e-3 { boost = std.f64.min(boost * 10.0, 1e6) }
+        }
+        for j in 0..n {
+            t.x[j] += alpha * dx[j]
+            if t.has_l[j] { t.zl[j] = std.f64.max(t.zl[j] + alpha * dzl[j], 1e-30) }
+            if t.has_u[j] { t.zu[j] = std.f64.max(t.zu[j] + alpha * dzu[j], 1e-30) }
+        }
+        for i in 0..m { t.y[i] += alpha * dy[i] }
+        it += 1
+    }
+    QpResult { state, x: t.x.clone(), y: t.y.clone(), iterations: it }
+}

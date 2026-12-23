@@ -1,0 +1,87 @@
+namespace feasible.qp_conic_tests
+
+test "the scaling maps s and z to the same point" {
+    let s: Vec<f64> = [3.0, 1.0, -0.5, 2.0]
+    let z: Vec<f64> = [2.0, -0.3, 0.7, 0.4]
+    let c = feasible.ConeScaling { w: [0.0, 0.0, 0.0, 0.0], eta: [1.0] }
+    let lam: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    c.set([feasible.Cone { kind: .Soc, dim: 4 }], s, z, mut lam)
+    let back: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    feasible.soc_wbar(c.w, s, 0, 4, true, mut back)
+    for k in 0..4u64 { assert (lam[k] - back[k] / c.eta[0]).abs() < 1e-12 }
+    // W^2 = I + uu' - vv' with |v| < 1.
+    let (u, v) = feasible.soc_expansion(c.w, 0, 4)
+    assert v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3] < 1.0
+    for k in 0..4u64 {
+        let e: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+        e[k] = 1.0
+        feasible.soc_wbar(c.w, e, 0, 4, false, mut back)
+        feasible.soc_wbar(c.w, back, 0, 4, false, mut lam)
+        for r in 0..4u64 { assert (lam[r] - (e[r] + u[r] * u[k] - v[r] * v[k])).abs() < 1e-12 }
+    }
+}
+
+test "a step ends at the boundary of the cone" {
+    // (2 - t)^2 = (1 + t)^2 at t = 1/2.
+    assert (feasible.soc_step([2.0, 1.0, 0.0], [-1.0, 1.0, 0.0], 0, 3) - 0.5).abs() < 1e-12
+    assert feasible.soc_step([2.0, 1.0, 0.0], [1.0, 0.5, 0.0], 0, 3) == feasible.INF
+    // Straight down from (2, 1), and along the boundary direction.
+    assert (feasible.soc_step([2.0, 1.0], [-1.0, 0.0], 0, 2) - 1.0).abs() < 1e-12
+    assert (feasible.soc_step([2.0, 1.0], [-1.0, -1.0], 0, 2) - 1.5).abs() < 1e-12
+}
+
+test "a linear program and a ball in 200 dimensions" {
+    provide { std.sys.Clock.Fixed } {
+        // min -x - 2y with x + y <= 1 and x, y >= 0: (0, 1).
+        let d = feasible.ConicData {
+            n: 2, p: [], q: [-1.0, -2.0], a: [(0, 0, 1.0), (0, 1, 1.0), (1, 0, -1.0), (2, 1, -1.0)]
+            b: [1.0, 0.0, 0.0], cones: [feasible.Cone { kind: .Nonneg, dim: 3 }]
+        }
+        let r = d.solve(0, .None)
+        assert r.state == .Optimal && r.x[0].abs() < 1e-6 && (r.x[1] - 1.0).abs() < 1e-6
+        assert r.dobj <= -2.0 + 1e-6
+
+        // The least c'x over |x| <= 1 is -|c|.
+        let c: Vec<f64> = Vec.from_fn(200) { j => ((7 * j + 3) % 11).to_f64() - 5.0 }
+        let a: Vec<(u64, u64, f64)> = []
+        let norm = 0.0
+        for j in 0..200u64 {
+            a.push((1 + j, j, -1.0))
+            norm += c[j] * c[j]
+        }
+        norm = norm.sqrt()
+        let b: Vec<f64> = Vec.filled(201, 0.0)
+        b[0] = 1.0
+        let ball = feasible.ConicData { n: 200, p: [], q: c.clone(), a, b, cones: [feasible.Cone { kind: .Soc, dim: 201 }] }
+        r = ball.solve(0, .None)
+        assert r.state == .Optimal && (r.pobj + norm).abs() < 1e-6 * norm && r.iterations < 40
+        // The nearest point of the ball to 2c/|c|, as a quadratic objective: distance 1.
+        let near = feasible.ConicData { n: 200, p: Vec.from_fn(200) { j => (j, j, 1.0) }, q: c.map { v => -2.0 * v / norm }, a: ball.a.clone(), b: ball.b.clone(), cones: ball.cones.clone() }
+        r = near.solve(0, .None)
+        assert r.state == .Optimal && (r.pobj + 1.5).abs() < 1e-6
+        assert near.solve(0, .Some(1)).state == .Iterations
+    }
+}
+
+test "equations and an exact quadratic optimum" {
+    provide { std.sys.Clock.Fixed } {
+        // (x^2 + y^2) / 2 on x + y = 2
+        let d = feasible.ConicData {
+            n: 2, p: [(0, 0, 1.0), (1, 1, 1.0)], q: [0.0, 0.0], a: [(0, 0, 1.0), (0, 1, 1.0)]
+            b: [2.0], cones: [feasible.Cone { kind: .Zero, dim: 1 }]
+        }
+        let r = d.solve(0, .None)
+        assert r.state == .Optimal && (r.pobj - 1.0).abs() < 1e-7 && (r.z[0] + 1.0).abs() < 1e-6
+    }
+}
+
+test "certificates" {
+    provide { std.sys.Clock.Fixed } {
+        // x >= 1 and x <= 0
+        let d = feasible.ConicData { n: 1, p: [], q: [1.0], a: [(0, 0, -1.0), (1, 0, 1.0)], b: [-1.0, 0.0], cones: [feasible.Cone { kind: .Nonneg, dim: 2 }] }
+        assert d.solve(0, .None).state == .PrimalInfeasible
+        // min -x over x >= 0
+        let e = feasible.ConicData { n: 1, p: [], q: [-1.0], a: [(0, 0, -1.0)], b: [0.0], cones: [feasible.Cone { kind: .Nonneg, dim: 1 }] }
+        assert e.solve(0, .None).state == .DualInfeasible
+    }
+}
