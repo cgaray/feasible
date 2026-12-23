@@ -1,0 +1,93 @@
+/// Activity ranges of rows, summed once and kept up to date as terms leave, as in
+/// `src/presolve/activity.rs`.
+namespace feasible
+
+/// Whether the bounds `l <= x <= u` are implied by `best_l <= x <= best_u`.
+pub fn bounds_implied(l: f64, u: f64, best_l: f64, best_u: f64) -> bool {
+    let tol = 1e-9
+    (!l.is_finite() || (best_l.is_finite() && best_l >= l - tol * (1.0 + l.abs())))
+        && (!u.is_finite() || (best_u.is_finite() && best_u <= u + tol * (1.0 + u.abs())))
+}
+
+/// A sum kept with its rounding error, so adding and later removing a term leaves no trace
+/// beyond `eps^2` times the terms' size.
+@derive(Copy)
+pub struct ActSum { pub s: f64 = 0.0, pub err: f64 = 0.0 }
+
+pub fn ActSum.add(mut a: ActSum, x: f64) {
+    let t = a.s + x
+    let z = t - a.s
+    a.err += (a.s - (t - z)) + (x - z)
+    a.s = t
+}
+
+pub fn ActSum.value(a: ActSum) -> f64 { a.s + a.err }
+
+/// Activity range of a row: the sums of the finite term bounds, how many terms are unbounded
+/// below (`lo_inf`) and above (`hi_inf`), and the total size `mag` of the finite parts.
+@derive(Copy)
+pub struct RowSum {
+    lo: ActSum = ActSum {}
+    hi: ActSum = ActSum {}
+    mag: ActSum = ActSum {}
+    lo_inf: u64 = 0
+    hi_inf: u64 = 0
+    /// A term is bounded the wrong way (an empty domain): the sums are not used.
+    odd: bool = false
+}
+
+pub fn RowSum.add(mut r: RowSum, t: (f64, f64)) {
+    r.update(t, true)
+    if t.0 == INF || t.1 == std.f64.NEG_INFINITY || t.0.is_nan() || t.1.is_nan() { r.odd = true }
+}
+
+/// Takes out a term added before.
+pub fn RowSum.remove(mut r: RowSum, t: (f64, f64)) { r.update(t, false) }
+
+priv fn RowSum.update(mut r: RowSum, t: (f64, f64), enter: bool) {
+    let sign = if enter { 1.0 } else { -1.0 }
+    if t.0.is_finite() {
+        r.lo.add(sign * t.0)
+        r.mag.add(sign * t.0.abs())
+    } else if t.0 == std.f64.NEG_INFINITY {
+        r.lo_inf = if enter { r.lo_inf + 1 } else { r.lo_inf - 1 }
+    }
+    if t.1.is_finite() {
+        r.hi.add(sign * t.1)
+        r.mag.add(sign * t.1.abs())
+    } else if t.1 == INF {
+        r.hi_inf = if enter { r.hi_inf + 1 } else { r.hi_inf - 1 }
+    }
+}
+
+/// The range `(lo, hi, mag)` of the row without one of its terms, or `.None` when the sums
+/// cannot be used.
+pub fn RowSum.without(r: RowSum, t: (f64, f64)) -> Option<(f64, f64, f64)> {
+    if r.odd { return .None }
+    let s = r
+    s.remove(t)
+    let lo = if s.lo_inf > 0 { std.f64.NEG_INFINITY } else { s.lo.value() }
+    let hi = if s.hi_inf > 0 { INF } else { s.hi.value() }
+    .Some((lo, hi, std.f64.max(s.mag.value(), 0.0)))
+}
+
+/// The range of `a * x` for `x` in `l..u`.
+pub fn term_range(a: f64, l: f64, u: f64) -> (f64, f64) {
+    if a > 0.0 { (a * l, a * u) } else { (a * u, a * l) }
+}
+
+/// Minimum and maximum activity of a row over the column bounds, and the total size of its
+/// finite terms, which bounds the rounding error of the two.
+pub fn activity_range(row: [(u64, f64)], cl: [f64], cu: [f64]) -> (f64, f64, f64) {
+    let lo = 0.0
+    let hi = 0.0
+    let mag = 0.0
+    for (j, a) in row {
+        let t = term_range(a, cl[j], cu[j])
+        lo += t.0
+        hi += t.1
+        if t.0.is_finite() { mag += t.0.abs() }
+        if t.1.is_finite() { mag += t.1.abs() }
+    }
+    (lo, hi, mag)
+}

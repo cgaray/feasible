@@ -1,0 +1,373 @@
+/// Postsolve, as in `src/presolve/postsolve.rs`: restores primal values, duals, reduced costs
+/// and a basis from a solution of the presolved model.
+namespace feasible
+
+/// A solution in terms of the original model.
+pub struct Restored {
+    pub x: Vec<f64>
+    pub duals: Option<Vec<f64>>
+    pub reduced_costs: Option<Vec<f64>>
+    pub basis: Option<Basis>
+}
+
+/// The original model's solution as far as it is restored.
+priv struct PostState {
+    maximize: bool
+    sign: f64
+    // Whether duals or a basis are wanted.
+    full: bool
+    x: Vec<f64>
+    y: Vec<f64>
+    rstat: Vec<BasisStatus>
+    cstat: Vec<BasisStatus>
+}
+
+/// `(b - sum_k v_k x_k) / a`, with the sum exact.
+priv fn post_reconstruct(b: f64, rest: [(u64, f64)], x: [f64], a: f64) -> f64 {
+    let rhs = Sum.of(b)
+    for (k, v) in rest { rhs.product(-v, x[k]) }
+    rhs.value() / a
+}
+
+/// The status of an active side of the bounds `b`.
+priv fn post_side(b: (f64, f64), lower: bool) -> BasisStatus {
+    if b.0 == b.1 { .Fixed } else if lower { .AtLower } else { .AtUpper }
+}
+
+/// The status of a column with value `v` in the bounds `b`.
+priv fn post_stat_of(v: f64, b: (f64, f64)) -> BasisStatus {
+    let tol = PRE_FEAS_TOL * (1.0 + v.abs())
+    if b.0 == b.1 { return .Fixed }
+    if b.0.is_finite() && (v - b.0).abs() <= tol { return .AtLower }
+    if b.1.is_finite() && (v - b.1).abs() <= tol { return .AtUpper }
+    if !b.0.is_finite() && !b.1.is_finite() && v == 0.0 { .Free } else { .Basic }
+}
+
+priv fn post_viol(v: f64, b: (f64, f64)) -> f64 {
+    let lo = if b.0.is_finite() { std.f64.max(b.0 - v, 0.0) } else { 0.0 }
+    let hi = if b.1.is_finite() { std.f64.max(v - b.1, 0.0) } else { 0.0 }
+    std.f64.max(lo, hi)
+}
+
+/// Reduced cost of a column (model sense) without row `skip`.
+priv fn PostState.reduced_cost(s: PostState, col: ColSnap, skip: u64) -> f64 {
+    let d = Sum.of(s.sign * col.cost)
+    for (i, a) in col.entries {
+        if i != skip { d.product(-a, s.y[i]) }
+    }
+    d.value()
+}
+
+priv fn PostState.undo_singleton_row(mut s: PostState, i: u64, j: u64, a: f64, rl: f64, ru: f64, before: (f64, f64), after: (f64, f64), col: ColSnap) {
+    s.y[i] = 0.0
+    s.rstat[i] = .Basic
+    let st = s.cstat[j]
+    if !s.full || st == .Basic || st == .Free { return }
+    let lower = if st == .Fixed { s.sign * s.reduced_cost(col, i) >= 0.0 } else { st == .AtLower }
+    let from_row = if lower { after.0 > before.0 } else { after.1 < before.1 }
+    if !from_row {
+        // Fixed only because this row tightened the other side: the active side is an earlier bound.
+        if st == .Fixed && before.0 != before.1 { s.cstat[j] = if lower { .AtLower } else { .AtUpper } }
+        return
+    }
+    s.y[i] = s.reduced_cost(col, i) / a
+    s.cstat[j] = .Basic
+    s.rstat[i] = post_side((rl, ru), (a > 0.0) == lower)
+}
+
+/// Splits the merged value `x_j + lambda x_k` back into two columns, at most one of them basic.
+priv fn PostState.undo_dup_col(mut s: PostState, j: u64, k: u64, lambda: f64, bj: (f64, f64), bk: (f64, f64)) {
+    let v = s.x[j]
+    let st = s.cstat[j]
+    if s.full && st != .Basic {
+        let xj = 0.0
+        let xk = 0.0
+        let sj: BasisStatus = .Free
+        let sk: BasisStatus = .Free
+        if st != .Free {
+            let lower = st != .AtUpper
+            xj = if lower { bj.0 } else { bj.1 }
+            xk = if lower == (lambda > 0.0) { bk.0 } else { bk.1 }
+            sj = post_stat_of(xj, bj)
+            sk = post_stat_of(xk, bk)
+        }
+        let tol = 1e-7 * (1.0 + v.abs() + xj.abs() + (lambda * xk).abs())
+        if xj.is_finite() && xk.is_finite() && (xj + lambda * xk - v).abs() <= tol {
+            s.x[j] = xj
+            s.x[k] = xk
+            s.cstat[j] = sj
+            s.cstat[k] = sk
+            return
+        }
+    }
+    // Put x_k on a bound that leaves x_j feasible; x_j stays basic.
+    let ends: [f64; 2] = [bk.0, bk.1]
+    for xk in ends {
+        if !xk.is_finite() { continue }
+        let xj = v - lambda * xk
+        if post_viol(xj, bj) <= PRE_FEAS_TOL * (1.0 + xj.abs()) {
+            s.x[k] = xk
+            s.x[j] = xj
+            s.cstat[k] = post_stat_of(xk, bk)
+            s.cstat[j] = .Basic
+            return
+        }
+    }
+    // Neither bound fits, as the merged value is only within the solver's tolerance: take the
+    // finite bound of either column with the smallest violation of the other's bounds.
+    let found = false
+    let on_k = false
+    let least = INF
+    for xk in ends {
+        if !xk.is_finite() { continue }
+        let xj = v - lambda * xk
+        let e = post_viol(xj, bj)
+        if !found || e < least {
+            found = true
+            on_k = true
+            least = e
+            s.x[j] = xj
+            s.x[k] = xk
+        }
+    }
+    let ends_j: [f64; 2] = [bj.0, bj.1]
+    for xj in ends_j {
+        if !xj.is_finite() { continue }
+        let xk = (v - xj) / lambda
+        let e = post_viol(xk, bk)
+        if !found || e < least {
+            found = true
+            on_k = false
+            least = e
+            s.x[j] = xj
+            s.x[k] = xk
+        }
+    }
+    if !found {
+        s.x[j] = 0.0
+        s.x[k] = v / lambda
+        s.cstat[j] = .Free
+        s.cstat[k] = .Basic
+    } else if on_k {
+        s.cstat[k] = post_stat_of(s.x[k], bk)
+        s.cstat[j] = .Basic
+    } else {
+        s.cstat[j] = post_stat_of(s.x[j], bj)
+        s.cstat[k] = .Basic
+    }
+}
+
+priv fn PostState.undo_forcing_row(mut s: PostState, i: u64, at_upper: bool, rl: f64, ru: f64, cols: [ForcedCol]) {
+    for c in cols {
+        s.x[c.j] = c.v
+        s.cstat[c.j] = c.status
+    }
+    s.y[i] = 0.0
+    s.rstat[i] = .Basic
+    if !s.full { return }
+    // The dual must be large enough to give every fixed column the right sign.
+    let best = NONE
+    let lim = 0.0
+    for t in 0..cols.len() {
+        if cols[t].status == .Fixed { continue }
+        let v = s.sign * s.reduced_cost(cols[t].col, i) / cols[t].a
+        if if at_upper { v < lim } else { v > lim } {
+            best = t
+            lim = v
+        }
+    }
+    if best == NONE { return }
+    s.y[i] = s.sign * lim
+    s.cstat[cols[best].j] = .Basic
+    s.rstat[i] = post_side((rl, ru), !at_upper)
+}
+
+priv fn PostState.undo_doubleton(mut s: PostState, i: u64, j: u64, k: u64, a: f64, b: f64, c: f64, before: (f64, f64), after: (f64, f64), kb: (f64, f64), colj: ColSnap, colk: ColSnap) {
+    s.x[k] = (c - a * s.x[j]) / b
+    s.rstat[i] = .Fixed
+    if !s.full { return }
+    let st = s.cstat[j]
+    if st == .AtLower || st == .AtUpper || (st == .Fixed && before.0 != before.1) {
+        let lower = if st == .Fixed { s.sign * (s.reduced_cost(colj, i) - (a / b) * s.reduced_cost(colk, i)) >= 0.0 } else { st == .AtLower }
+        // Whether the active bound of x_j came from x_k.
+        if if lower { after.0 > before.0 } else { after.1 < before.1 } {
+            s.y[i] = s.reduced_cost(colj, i) / a
+            s.cstat[j] = .Basic
+            s.cstat[k] = post_side(kb, if (a > 0.0) == (b > 0.0) { !lower } else { lower })
+            return
+        }
+        if st == .Fixed { s.cstat[j] = if lower { .AtLower } else { .AtUpper } }
+    }
+    s.y[i] = s.reduced_cost(colk, i) / b
+    s.cstat[k] = .Basic
+}
+
+priv fn PostState.undo_parallel_row(mut s: PostState, i: u64, k: u64, lambda: f64, bi: (f64, f64), bk: (f64, f64)) {
+    s.y[k] = 0.0
+    s.rstat[k] = .Basic
+    let st = s.rstat[i]
+    if !s.full || st == .Basic { return }
+    let lower = if st == .AtLower { true } else if st == .AtUpper { false } else { s.sign * s.y[i] >= 0.0 }
+    let ml = if lambda > 0.0 { bk.0 / lambda } else { bk.1 / lambda }
+    let mu = if lambda > 0.0 { bk.1 / lambda } else { bk.0 / lambda }
+    if if lower { bi.0 >= ml } else { bi.1 <= mu } {
+        s.rstat[i] = post_side(bi, lower)
+        return
+    }
+    s.y[k] = s.y[i] / lambda
+    s.y[i] = 0.0
+    s.rstat[k] = post_side(bk, lower == (lambda > 0.0))
+    s.rstat[i] = .Basic
+}
+
+priv fn PostState.undo(mut s: PostState, op: PreOp) {
+    match op {
+        .Sparsify { q, r, s: k } => s.y[q] -= k * s.y[r]
+        .DropRow { i } | .DependentRow { i } => {
+            s.y[i] = 0.0
+            s.rstat[i] = .Basic
+        }
+        .FixCol { j, v, status } => {
+            s.x[j] = v
+            s.cstat[j] = status
+        }
+        .SingletonRow { i, j, a, rl, ru, before, after, col } => s.undo_singleton_row(i, j, a, rl, ru, before, after, col)
+        .FreeColSingleton { i, j, a, b, cj, rest, row_stat } => {
+            s.x[j] = post_reconstruct(b, rest, s.x, a)
+            s.y[i] = s.sign * cj / a
+            s.cstat[j] = .Basic
+            s.rstat[i] = row_stat
+        }
+        .Aggregate { i, j, a, b, rest, col } => {
+            s.x[j] = post_reconstruct(b, rest, s.x, a)
+            s.cstat[j] = .Basic
+            s.rstat[i] = .Fixed
+            s.y[i] = s.reduced_cost(col, i) / a
+        }
+        .DupCol { j, k, lambda, bj, bk } => s.undo_dup_col(j, k, lambda, bj, bk)
+        .ForcingRow { i, at_upper, rl, ru, cols } => s.undo_forcing_row(i, at_upper, rl, ru, cols)
+        .ParallelRow { i, k, lambda, bi, bk } => s.undo_parallel_row(i, k, lambda, bi, bk)
+        .Doubleton { i, j, k, a, b, c, before, after, kb, colj, colk } => s.undo_doubleton(i, j, k, a, b, c, before, after, kb, colj, colk)
+    }
+}
+
+/// Maps a solution of the reduced model back to `orig`, the model given to `presolve`. The duals
+/// and the basis are optional; without both only `x` is restored.
+pub fn Presolved.postsolve(p: Presolved, orig: Problem, x_red: [f64], y_red: Option<Vec<f64>>, basis_red: Option<Basis>) -> Restored {
+    let with_basis = basis_red.is_some()
+    let sign = if orig.maximize { -1.0 } else { 1.0 }
+    let s = PostState {
+        maximize: orig.maximize, sign, full: y_red.is_some() || with_basis
+        x: Vec.filled(p.n, 0.0), y: Vec.filled(p.m, 0.0)
+        rstat: Vec.filled(p.m, BasisStatus.Basic), cstat: Vec.filled(p.n, BasisStatus.Basic)
+    }
+    for k in 0..p.col_map.len() { s.x[p.col_map[k]] = x_red[k] }
+    if y_red is .Some(y) {
+        for k in 0..p.row_map.len() { s.y[p.row_map[k]] = y[k] }
+    }
+    if basis_red is .Some(b) {
+        for k in 0..p.row_map.len() { s.rstat[p.row_map[k]] = b.constrs[k] }
+        for k in 0..p.col_map.len() { s.cstat[p.col_map[k]] = b.vars[k] }
+    }
+    // Duals of substituted equality rows are constants (c_j / a). They are set first, so every
+    // reduced cost computed below includes them.
+    if s.full {
+        for op in p.ops {
+            if op is .FreeColSingleton { i, a, cj, .. } { s.y[i] = sign * cj / a }
+        }
+    }
+    let at = p.ops.len()
+    while at > 0 {
+        at -= 1
+        s.undo(p.ops[at])
+    }
+    let duals: Option<Vec<f64>> = .None
+    let reduced_costs: Option<Vec<f64>> = .None
+    if y_red.is_some() {
+        reduced_costs = .Some(orig.reduced_costs(s.y))
+        duals = .Some(s.y.clone())
+    }
+    let basis: Option<Basis> = if with_basis { .Some(Basis { constrs: s.rstat.clone(), vars: s.cstat.clone() }) } else { .None }
+    Restored { x: s.x.clone(), duals, reduced_costs, basis }
+}
+
+/// `c - A^T y`, each rounded once.
+pub fn Problem.reduced_costs(p: Problem, y: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(p.cols.len())
+    for c in p.cols {
+        let d = Sum.of(c.obj)
+        for (i, a) in c.coefs { d.product(-a, y[i]) }
+        out.push(d.value())
+    }
+    out
+}
+
+/// Makes exactly one variable per row basic. A surplus leaves the basis at a bound, columns
+/// before rows, because a basic row says only that its row was not tight; a shortfall is made up
+/// out of the rows, which is where the simplex method starts without a basis.
+pub fn Basis.repair(mut b: Basis) {
+    let want = b.constrs.len()
+    let basic: u64 = 0
+    for s in b.constrs { if s == .Basic { basic += 1 } }
+    for s in b.vars { if s == .Basic { basic += 1 } }
+    let k = b.vars.len()
+    while k > 0 && basic > want {
+        k -= 1
+        if b.vars[k] == .Basic {
+            b.vars[k] = .AtLower
+            basic -= 1
+        }
+    }
+    k = want
+    while k > 0 && basic > want {
+        k -= 1
+        if b.constrs[k] == .Basic {
+            b.constrs[k] = .AtLower
+            basic -= 1
+        }
+    }
+    for i in 0..want {
+        if basic >= want { break }
+        if b.constrs[i] != .Basic {
+            b.constrs[i] = .Basic
+            basic += 1
+        }
+    }
+}
+
+/// A basis of the original model projected onto the reduced one: what presolve kept keeps its
+/// status, and the count of basic variables is repaired. A starting point, not an optimal basis.
+/// `.None` if `b` is not a basis of the original model.
+pub fn Presolved.project_basis(p: Presolved, b: Basis) -> Option<Basis> {
+    if b.constrs.len() != p.m || b.vars.len() != p.n { return .None }
+    let out = Basis { constrs: [], vars: [] }
+    for i in p.row_map { out.constrs.push(b.constrs[i]) }
+    for j in p.col_map { out.vars.push(b.vars[j]) }
+    out.repair()
+    .Some(out)
+}
+
+/// A feasible point of the original model in the reduced model's columns, to test reductions
+/// with. `.None` if one of them chose other optimal solutions than `x_orig`.
+pub fn Presolved.project_point(p: Presolved, x_orig: [f64]) -> Option<Vec<f64>> {
+    if x_orig.len() != p.n { return .None }
+    let x = x_orig.to_vec()
+    for op in p.ops {
+        match op {
+            .DupCol { j, k, lambda, .. } => x[j] += lambda * x[k]
+            .FixCol { j, v, .. } => {
+                if (x[j] - v).abs() > 1e-5 * (1.0 + v.abs()) { return .None }
+                x[j] = v
+            }
+            .FreeColSingleton { j, a, b, rest, .. } => {
+                let want = post_reconstruct(b, rest, x, a)
+                if (x[j] - want).abs() > 1e-5 * (1.0 + want.abs()) { return .None }
+                x[j] = want
+            }
+            _ => {}
+        }
+    }
+    let out: Vec<f64> = Vec.with_capacity(p.col_map.len())
+    for j in p.col_map { out.push(x[j]) }
+    .Some(out)
+}
