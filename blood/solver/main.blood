@@ -106,7 +106,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
         for j in 0..p.n { p.integer[j] = false }
     }
     let t1 = std.sys.Clock.now()
-    let r = solve(p, Limits { time_ns: (a.time * 1e9).to_u64(), nodes: a.nodes, gap: a.gap })
+    let r = solve_core(p, Limits { time_ns: (a.time * 1e9).to_u64(), nodes: a.nodes, gap: a.gap })
     let t2 = std.sys.Clock.now()
     let out = "status: ${r.status.label()}\n"
     if r.has_point { out.push("objective: ${r.objective}\n") }

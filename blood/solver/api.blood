@@ -1,0 +1,189 @@
+/// Solving a `Problem` and the last check of the answer, as in `src/api/mod.rs`.
+namespace feasible
+
+/// Allowed relative violation of a bound or row, as a multiple of `primal_tol`.
+const CHECK_FEAS: f64 = 1e3
+/// Allowed distance to an integer, as a multiple of `int_tol`.
+const CHECK_INT: f64 = 1e2
+/// Allowed relative difference between the reported objective and the point's.
+const CHECK_OBJ: f64 = 1e-6
+
+/// Solves the model. Fails only when no trustworthy answer was found, or for a model kind that
+/// is not ported yet; infeasible and unbounded models and limits are outcomes.
+pub fn Problem.solve(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
+    if opts.warm_start is .Some(b) { b.check_dimensions(p.rows.len(), p.cols.len())? }
+    if p.has_extensions() { fail Error.Unsupported { msg: "indicators, ordered sets and quadratic constraints" } }
+    if p.has_quadratic() { fail Error.Unsupported { msg: "a quadratic objective" } }
+    let t0 = std.sys.Clock.now()
+    let lp = p.to_lp()
+    if opts.relax_integrality {
+        for j in 0..lp.n { lp.integer[j] = false }
+    }
+    let r = solve_core(lp, Limits { time_ns: opts.time_limit_ns ?? 0, nodes: opts.node_limit ?? 0, gap: opts.mip_gap })
+    let sol: Option<Solution> = .None
+    if r.has_point { sol = .Some(p.solution_of(r, std.sys.Clock.now() - t0)) }
+    let out: Outcome = match r.status {
+        .Infeasible => .Infeasible
+        .Unbounded => .Unbounded
+        .TimeLimit => .Stopped { limit: .Time, best: sol }
+        .NodeLimit => .Stopped { limit: .Nodes, best: sol }
+        .Unproven => fail Error.Numerical { msg: "the solver could not prove its answer" }
+        .Optimal => {
+            let .Some(s) = sol else { fail Error.Numerical { msg: "optimal without a point" } }
+            .Optimal { sol: s.clone() }
+        }
+    }
+    checked(p, opts, move out)?
+}
+
+/// The core's point with its activities, reduced costs and basis in the model's terms.
+priv fn Problem.solution_of(p: Problem, r: Answer, ns: u64) -> Solution {
+    let s = Solution {
+        objective: p.eval_objective(r.x)
+        x: r.x.clone()
+        activities: p.eval_activities(r.x)
+        stats: Stats { iterations: r.iterations, nodes: r.nodes, solve_ns: ns, best_bound: r.bound }
+    }
+    if r.stat.is_empty() { return s }
+    let red: Vec<f64> = Vec.with_capacity(p.cols.len())
+    for c in p.cols {
+        let d = Sum.of(c.obj)
+        for (i, a) in c.coefs { d.product(-a, r.y[i]) }
+        red.push(d.value())
+    }
+    let m = p.rows.len()
+    let b = Basis { constrs: [], vars: [] }
+    for i in 0..m { b.constrs.push(status_of(r.stat[i], p.rows[i].lb, p.rows[i].ub)) }
+    for j in 0..p.cols.len() { b.vars.push(status_of(r.stat[m + j], p.cols[j].lb, p.cols[j].ub)) }
+    s.duals = .Some(r.y.clone())
+    s.reduced_costs = .Some(red)
+    s.basis = .Some(b)
+    s
+}
+
+/// The public name of a simplex status in the bounds `l..u`.
+priv fn status_of(s: u8, l: f64, u: f64) -> BasisStatus {
+    if s == BASIC { return .Basic }
+    if l == u { return .Fixed }
+    if s == LOWER { .AtLower } else { if s == UPPER { .AtUpper } else { .Free } }
+}
+
+/// Allowed dual violation of an LP optimum. Shifting the objective cannot change it.
+pub fn dual_limit(p: Problem, sol: Solution, opts: Options) -> f64 {
+    100.0 * std.f64.max(opts.dual_tol, 1e-12) * (1.0 + (sol.objective - p.obj_offset).abs())
+}
+
+/// The last check before an answer leaves the library: an optimal point must hold in the
+/// model's own units, or the solve fails; a best point at a limit that does not is dropped.
+pub fn checked(p: Problem, opts: Options, move out: Outcome) -> Outcome fails { Error } {
+    match out {
+        .Optimal { sol } => check_answer(p, sol, opts, true)?
+        .Stopped { limit, best: .Some(sol) } => {
+            let ok = try { check_answer(p, sol, opts, false)?; true } catch { _ => false }
+            if !ok { return .Stopped { limit, best: .None } }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn check_answer(p: Problem, sol: Solution, opts: Options, optimal: bool) fails { Error } {
+    let r = Residuals.measure(p, sol, opts.relax_integrality)
+    let v = r.violations
+    let feas = CHECK_FEAS * std.f64.max(opts.primal_tol, 1e-12)
+    let score = std.f64.max(v.bound_rel / feas, v.constr_rel / feas)
+    if v.integrality is .Some(iv) { score = std.f64.max(score, iv / (CHECK_INT * std.f64.max(opts.int_tol, 1e-12))) }
+    let obj = p.eval_objective(sol.x)
+    let err = (obj - sol.objective).abs() / (1.0 + obj.abs())
+    if !(err <= CHECK_OBJ) || !(score <= 1.0) {
+        fail Error.Numerical { msg: "the solution found does not hold in the model's units (bound ${v.bound}, row ${v.constr}, integrality ${v.integrality ?? 0.0})" }
+    }
+    let lp = !p.has_quadratic() && !p.has_extensions() && (opts.relax_integrality || !p.has_integers())
+    if optimal && lp {
+        if v.dual is .Some(d) {
+            let limit = dual_limit(p, sol, opts)
+            if d > limit { fail Error.Numerical { msg: "LP dual violation $d after cleanup" } }
+            let tight = if sol.certified is .Some(b) { (b - sol.objective).abs() <= limit } else { false }
+            if r.dual_sign && !tight {
+                fail Error.Numerical { msg: "an improving reduced cost has no finite variable bound or tight objective certificate" }
+            }
+        }
+    }
+    if v.constr > 0.0 { check_implied_rows(p, r.sums, feas)? }
+}
+
+/// Two individually small residuals can hide a large violation after eliminating a variable.
+/// For each column, tries the largest required correction in either direction against every
+/// opposing row side. A linear-time screen, not a proof of feasibility.
+priv fn check_implied_rows(p: Problem, sums: [Sum], tol: f64) fails { Error } {
+    let m = p.rows.len()
+    let norm: Vec<f64> = Vec.filled(m, 0.0)
+    for c in p.cols {
+        for (i, a) in c.coefs { norm[i] = std.f64.max(norm[i], a.abs()) }
+    }
+    let diff: Vec<f64> = Vec.with_capacity(m)
+    let side: Vec<f64> = Vec.with_capacity(m)
+    for i in 0..m {
+        let d = p.rows[i].correction(sums[i])
+        let s = if d > 0.0 { p.rows[i].lb } else { p.rows[i].ub }
+        // The same tolerance for the row divided by its largest coefficient: a change of
+        // units cannot erase a restriction.
+        if d != 0.0 && d.abs() > tol * norm[i] + tol * s.abs() { fail Error.Numerical { msg: "row $i fails after normalization" } }
+        diff.push(d)
+        side.push(s)
+    }
+    for j in 0..p.cols.len() {
+        if p.cols[j].coefs.len() < 2 { continue }
+        for dir in 0..2u64 {
+            // The largest step this direction needs, and the row that needs it.
+            let step = 0.0
+            let i = NONE
+            let a = 0.0
+            for (r, v) in p.cols[j].coefs {
+                let t = diff[r] / v
+                if diff[r] != 0.0 && (t > 0.0) == (dir == 1) && (i == NONE || t.abs() > step) {
+                    step = t.abs()
+                    i = r
+                    a = v
+                }
+            }
+            if i == NONE { continue }
+            for (k, b) in p.cols[j].coefs {
+                if i == k || step * b.abs() <= tol { continue }
+                let upper = (b > 0.0) == (dir == 1)
+                let bound = if upper { p.rows[k].ub } else { p.rows[k].lb }
+                if !bound.is_finite() { continue }
+                // |a| times the implied row, without dividing by a.
+                let scale = -sign_of(a) * b
+                let rhs = Sum.zero()
+                rhs.product(a.abs(), bound)
+                rhs.product(scale, side[i])
+                let act = sums[k].clone()
+                act.scale(a.abs())
+                let other = sums[i].clone()
+                other.scale(scale)
+                act.merge(other)
+                // The difference of the scaled row norms is a lower bound on the norm of the
+                // combination; a huge multiplier alone need not mean the rows nearly cancel.
+                let allowed = Sum.zero()
+                allowed.product(a.abs(), norm[k])
+                allowed.product(-b.abs(), norm[i])
+                allowed.scale(sign_of(allowed.value()))
+                allowed.add(a.abs())
+                let magnitude = rhs.clone()
+                magnitude.scale(sign_of(rhs.value()))
+                allowed.merge(magnitude)
+                allowed.scale(-tol)
+                rhs.scale(-1.0)
+                act.merge(rhs)
+                if !upper { act.scale(-1.0) }
+                act.merge(allowed)
+                if act.value() > 0.0 {
+                    fail Error.Numerical { msg: "rows $i and $k imply a violated constraint after eliminating column $j" }
+                }
+            }
+        }
+    }
+}
+
+priv fn sign_of(v: f64) -> f64 { if v < 0.0 { -1.0 } else { 1.0 } }

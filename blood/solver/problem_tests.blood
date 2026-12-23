@@ -69,7 +69,7 @@ test "the packed form solves to the model's own objective" {
         p.obj_offset = 1.0
         let _ = p.add_constr(feasible.Expr.of([(x, 6.0), (y, 4.0)]), std.f64.NEG_INFINITY, 24.0)?
         let _ = p.add_constr(feasible.Expr.of([(x, 1.0), (y, 2.0)]), std.f64.NEG_INFINITY, 6.0)?
-        let r = feasible.solve(p.to_lp(), feasible.Limits {})
+        let r = feasible.solve_core(p.to_lp(), feasible.Limits {})
         assert r.status == .Optimal && r.objective == 21.0 && p.eval_objective(r.x) == 21.0
     }
 }

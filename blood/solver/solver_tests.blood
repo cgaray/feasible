@@ -1,6 +1,6 @@
 namespace feasible.tests
 
-priv fn answer(p: feasible.Lp) -> feasible.Solution needs { std.sys.Clock } { feasible.solve(p, feasible.Limits {}) }
+priv fn answer(p: feasible.Lp) -> feasible.Answer needs { std.sys.Clock } { feasible.solve_core(p, feasible.Limits {}) }
 
 priv fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-7 * (1.0 + b.abs()) }
 
@@ -59,7 +59,7 @@ test "infeasible and unbounded models" {
             u.set_row(0, rhs.to_f64(), rhs.to_f64())
             let _ = u.add_col(-1.0, -50.0, feasible.INF, true, [0], [2.0])
             let _ = u.add_col(0.0, -50.0, feasible.INF, true, [0], [-2.0])
-            let r = feasible.solve(u, feasible.Limits { nodes: 2000 })
+            let r = feasible.solve_core(u, feasible.Limits { nodes: 2000 })
             if rhs == 0 { assert r.status == .Unbounded } else { assert r.status != .Unbounded && r.status != .Optimal }
         }
     }

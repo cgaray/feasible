@@ -34,8 +34,8 @@ pub enum Status {
     Unproven
 }
 
-/// The result of a solve, in the model's own units and sense.
-pub struct Solution {
+/// The core's result for an `Lp`, in the model's own units and sense.
+pub struct Answer {
     pub status: Status
     /// Whether `x` and `objective` hold a feasible point.
     pub has_point: bool
@@ -44,6 +44,8 @@ pub struct Solution {
     pub bound: f64
     pub x: Vec<f64>
     pub y: Vec<f64>
+    /// Simplex statuses, rows first, for an optimal LP; empty otherwise.
+    pub stat: Vec<u8>
     pub iterations: u64
     pub nodes: u64
 }

@@ -31,25 +31,25 @@ priv struct Search {
 }
 
 /// Solves `p`: an LP by simplex, a model with integer columns by branch and bound.
-pub fn solve(p: Lp, limits: Limits) -> Solution needs { std.sys.Clock } {
+pub fn solve_core(p: Lp, limits: Limits) -> Answer needs { std.sys.Clock } {
     let deadline = if limits.time_ns == 0 { 0u64 } else { std.sys.Clock.now() + limits.time_ns }
     for i in 0..p.m {
-        if p.row_lb[i] > p.row_ub[i] { return Solution.none(.Infeasible, 0) }
+        if p.row_lb[i] > p.row_ub[i] { return Answer.none(.Infeasible, 0) }
     }
     for j in 0..p.n {
-        if p.col_lb[j] > p.col_ub[j] { return Solution.none(.Infeasible, 0) }
+        if p.col_lb[j] > p.col_ub[j] { return Answer.none(.Infeasible, 0) }
     }
     if p.num_int() == 0 { return solve_lp(p, deadline) }
     solve_mip(p, limits, deadline)
 }
 
-pub fn Solution.none(status: Status, iterations: u64) -> Solution {
-    Solution { status, has_point: false, objective: 0.0, bound: 0.0, x: [], y: [], iterations, nodes: 0 }
+pub fn Answer.none(status: Status, iterations: u64) -> Answer {
+    Answer { status, has_point: false, objective: 0.0, bound: 0.0, x: [], y: [], stat: [], iterations, nodes: 0 }
 }
 
 /// Solves the LP and checks the answer against the unscaled model. If a check fails with
 /// scaling, solves again without it.
-priv fn solve_lp(p: Lp, deadline: u64) -> Solution needs { std.sys.Clock } {
+priv fn solve_lp(p: Lp, deadline: u64) -> Answer needs { std.sys.Clock } {
     let sign = if p.maximize { -1.0 } else { 1.0 }
     let iters: u64 = 0
     for attempt in 0..2u64 {
@@ -58,9 +58,9 @@ priv fn solve_lp(p: Lp, deadline: u64) -> Solution needs { std.sys.Clock } {
         let st = s.run(p, NONE / 4)
         iters += s.iters
         match st {
-            .Infeasible => return Solution.none(.Infeasible, iters)
-            .Unbounded => return Solution.none(.Unbounded, iters)
-            .Limit => return Solution.none(.TimeLimit, iters)
+            .Infeasible => return Answer.none(.Infeasible, iters)
+            .Unbounded => return Answer.none(.Unbounded, iters)
+            .Limit => return Answer.none(.TimeLimit, iters)
             .Cutoff | .Failed => {}
             .Optimal => {
                 let x = s.solution()
@@ -76,12 +76,12 @@ priv fn solve_lp(p: Lp, deadline: u64) -> Solution needs { std.sys.Clock } {
                     if p.maximize {
                         for i in 0..p.m { y[i] = 0.0 - y[i] }
                     }
-                    return Solution { status: .Optimal, has_point: true, objective: z, bound: z, x: x, y: y, iterations: iters, nodes: 0 }
+                    return Answer { status: .Optimal, has_point: true, objective: z, bound: z, x: x, y: y, stat: s.stat.clone(), iterations: iters, nodes: 0 }
                 }
             }
         }
     }
-    Solution.none(.Unproven, iters)
+    Answer.none(.Unproven, iters)
 }
 
 /// `v`, moved onto a bound it is within rounding of.
@@ -270,7 +270,7 @@ priv fn probe(p: Lp, mut s: Simplex, k: u64, l: f64, u: f64, stat: Vec<u8>, base
     z
 }
 
-priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Solution needs { std.sys.Clock } {
+priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Answer needs { std.sys.Clock } {
     let sign = if p.maximize { -1.0 } else { 1.0 }
     let s = Simplex.new(p, true)
     s.deadline = deadline
@@ -282,10 +282,10 @@ priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Solution needs { std.
             ints.push(j)
             lb[j] = std.f64.ceil(lb[j] - INT_TOL)
             ub[j] = std.f64.floor(ub[j] + INT_TOL)
-            if lb[j] > ub[j] { return Solution.none(.Infeasible, 0) }
+            if lb[j] > ub[j] { return Answer.none(.Infeasible, 0) }
         }
     }
-    if !propagate(p, s, mut lb, mut ub) { return Solution.none(.Infeasible, 0) }
+    if !propagate(p, s, mut lb, mut ub) { return Answer.none(.Infeasible, 0) }
     let ni = ints.len()
     let t = Search {
         ints: ints, open: [], best: INF, best_x: [], has_best: false
@@ -407,7 +407,7 @@ priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Solution needs { std.
         let settled = t.lost >= t.target()
         status = if settled { if t.has_best { .Optimal } else { .Infeasible } } else { .Unproven }
     }
-    let r = Solution.none(status, s.iters)
+    let r = Answer.none(status, s.iters)
     r.nodes = t.nodes
     r.bound = p.offset + sign * low
     if t.has_best {

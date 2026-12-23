@@ -1,0 +1,85 @@
+namespace feasible.api_tests
+
+priv fn point(p: feasible.Problem, x: Vec<f64>) -> feasible.Solution {
+    feasible.Solution { objective: p.eval_objective(x), x: x.clone(), activities: p.eval_activities(x) }
+}
+
+priv fn accepts(p: feasible.Problem, s: feasible.Solution, optimal: bool) -> bool {
+    try { feasible.check_answer(p, s, feasible.Options {}, optimal)?; true } catch { _ => false }
+}
+
+test "an LP comes back with a basis, duals and reduced costs that check out" {
+    provide { std.sys.Clock.Fixed } {
+        // maximize 3x + 2y; x + y <= 4, x + 3y <= 6, x <= 3: (3, 1) with value 11.
+        let p = feasible.Problem.new(true)
+        let x = p.add_var(0.0, 3.0, 3.0)?
+        let y = p.add_var(0.0, feasible.INF, 2.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), std.f64.NEG_INFINITY, 4.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0), (y, 3.0)]), std.f64.NEG_INFINITY, 6.0)?
+        let out = p.solve(feasible.Options {})?
+        let .Optimal { sol } = out else { assert false; return }
+        assert sol.objective == 11.0 && sol.activities == [4.0, 6.0]
+        let v = feasible.Residuals.measure(p, sol, false).violations
+        assert v.max_primal() <= 1e-9 && (v.dual ?? 1.0) <= 1e-9 && v.integrality.is_none()
+        let .Some(b) = sol.basis else { assert false; return }
+        assert b.vars.len() == 2 && b.constrs.len() == 2
+    }
+}
+
+test "wrong answers are refused" {
+    let p = feasible.Problem.new(false)
+    let x = p.add_int_var(0.0, 10.0, 1.0)?
+    let _ = p.add_constr(feasible.Expr.of([(x, 2.0)]), 3.0, feasible.INF)?
+    assert accepts(p, point(p, [2.0]), true)
+    assert !accepts(p, point(p, [1.5]), true)
+    assert !accepts(p, point(p, [1.0]), true)
+    assert !accepts(p, point(p, [11.0]), true)
+    let s = point(p, [2.0])
+    s.objective = 2.1
+    assert !accepts(p, s, true)
+}
+
+test "a dual with the wrong sign is refused" {
+    let p = feasible.Problem.new(false)
+    let x = p.add_var(0.0, 10.0, 1.0)?
+    let _ = p.add_constr(feasible.Expr.of([(x, 1.0)]), 2.0, feasible.INF)?
+    let s = point(p, [2.0])
+    s.duals = .Some([1.0])
+    assert accepts(p, s, true)
+    s.duals = .Some([-1.0])
+    assert !accepts(p, s, true)
+}
+
+test "small residuals that hide an infeasible pair of rows are refused" {
+    // x + y = 0 contradicts 1000x + 1000y >= 0.03, but (0, 4e-5) misses the first row by only
+    // 4e-5 and meets the second.
+    for lb in [0.03f64, -0.03f64] {
+        let p = feasible.Problem.new(false)
+        let x = p.add_var(-1.0, 1.0, 0.0)?
+        let y = p.add_var(-1.0, 1.0, 0.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), 0.0, 0.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1000.0), (y, 1000.0)]), lb, feasible.INF)?
+        assert accepts(p, point(p, [0.0, 4e-5]), false) == (lb < 0.0)
+    }
+}
+
+test "ordered sets and indicators count towards the violation" {
+    let p = feasible.Problem.new(false)
+    let x = p.add_var(0.0, 9.0, 0.0)?
+    let y = p.add_var(0.0, 9.0, 0.0)?
+    let z = p.add_var(0.0, 9.0, 0.0)?
+    let b = p.add_bin_var(0.0)?
+    p.add_sos(.Sos2, [(x, 1.0), (y, 2.0), (z, 3.0)])?
+    p.add_indicator(b, true, feasible.Expr.of([(y, 1.0)]), 0.0, 2.0)?
+    assert accepts(p, point(p, [0.0, 3.0, 4.0, 0.0]), false)
+    assert !accepts(p, point(p, [0.0, 3.0, 4.0, 1.0]), false)
+    assert !accepts(p, point(p, [1.0, 0.0, 4.0, 0.0]), false)
+}
+
+test "a warm start of the wrong size is an error" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let o = feasible.Options { warm_start: .Some(feasible.Basis { constrs: [.Basic], vars: [] }) }
+        assert try { let _ = p.solve(o)?; false } catch { feasible.Error.InvalidModel { .. } => true, _ => false }
+    }
+}
