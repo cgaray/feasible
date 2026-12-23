@@ -325,6 +325,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
     // `int_tol` that carries a large constraint coefficient can otherwise
     // violate linear constraints or change the objective.
     let h_cap = opts.iteration_limit.map(|l| l.saturating_sub(total_iters).min(100)).or(Some(100));
+    let mut root_completed = false;
     if let Some((x_h, iters)) = try_rounding_heuristic(
         prob,
         &rows,
@@ -339,6 +340,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
         opts.interrupt.as_ref(),
         opts.threads,
     ) {
+        root_completed = true;
         total_iters += iters;
         let z_min = sign * prob.eval_objective(&x_h);
         if z_min < best_inc_min {
@@ -416,6 +418,8 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
         let mut current: Option<Node> = None;
         let mut stop_limit: Option<Limit> = None;
         let mut min_pruned_bound = f64::INFINITY;
+        // Some leaf had a relaxation solution, but no point within the tolerances was found.
+        let mut unresolved = false;
         let mut last_heartbeat = Instant::now();
 
         loop {
@@ -482,13 +486,13 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
                     assert!(dbg_in_node.is_none(), "DEBUG SOLUTION IN SUBTREE PRUNED AS QP INFEASIBLE");
                     continue;
                 }
-                Ok(Outcome::Unbounded) => continue,
                 Ok(Outcome::Stopped { limit, .. }) => {
                     stop_limit = Some(limit);
                     break;
                 }
-                Err(_) => {
-                    // Numerical issue on a child relaxation: do not falsely prune.
+                Ok(Outcome::Unbounded) | Err(_) => {
+                    // Numerical issue on a child relaxation (the root is bounded): do not
+                    // falsely prune.
                     stop_limit = Some(Limit::Iterations);
                     break;
                 }
@@ -530,6 +534,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
                 // All integer variables are within `int_tol`: solve/verify the exact
                 // rounded completion rather than trusting unrounded continuous values.
                 let h_cap = opts.iteration_limit.map(|l| l.saturating_sub(total_iters).min(100)).or(Some(100));
+                let mut completed = false;
                 if let Some((x_h, iters)) = try_rounding_heuristic(
                     prob,
                     &rows,
@@ -544,6 +549,7 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
                     opts.interrupt.as_ref(),
                     opts.threads,
                 ) {
+                    completed = true;
                     total_iters += iters;
                     let z_min = sign * prob.eval_objective(&x_h);
                     if z_min < best_inc_min {
@@ -571,6 +577,10 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
                     .filter(|&j| n_lb[j] < n_ub[j])
                     .max_by(|&a, &b| (sol.x[a] - sol.x[a].round()).abs().total_cmp(&(sol.x[b] - sol.x[b].round()).abs()))
                     .map(|j| (j, sol.x[j]));
+                if node_branch.is_none() && !completed {
+                    unresolved = true;
+                    min_pruned_bound = min_pruned_bound.min(node_obj_min);
+                }
             }
 
             if let Some((cj, cval)) = node_branch {
@@ -656,8 +666,13 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
                     .map_or(f64::INFINITY, |n| n.bound_min)
                     .min(current.as_ref().map_or(f64::INFINITY, |n| n.bound_min));
                 let bnd = open_min.min(min_pruned_bound).min(best_inc_min);
+                if unresolved && rel_gap(best_inc_min, bnd) > opts.mip_gap {
+                    let best = Some(build_solution(prob, x, total_iters, nodes_done, start, bnd, sign));
+                    return Ok(Outcome::Stopped { limit: Limit::Iterations, best });
+                }
                 Ok(Outcome::Optimal(build_solution(prob, x, total_iters, nodes_done, start, bnd, sign)))
             }
+            None if unresolved => Ok(Outcome::Stopped { limit: Limit::Iterations, best: None }),
             None => Ok(Outcome::Infeasible),
         }
     } else {
@@ -667,7 +682,10 @@ pub(crate) fn solve_miqp(prob: &Problem, opts: &Options, mip_solver: MipSolver<'
                 let bnd = root_obj_min.min(best_inc_min);
                 Ok(Outcome::Optimal(build_solution(prob, x, total_iters, nodes_done, start, bnd, sign)))
             }
-            None => Ok(Outcome::Infeasible),
+            // The only point is no better than the objective cutoff.
+            None if root_completed || root_obj_min >= cutoff_min(best_inc_min, opts.mip_gap) => Ok(Outcome::Infeasible),
+            // The relaxation has a solution, but none was found within the tolerances.
+            None => Ok(Outcome::Stopped { limit: Limit::Iterations, best: None }),
         }
     }
 }
@@ -1373,7 +1391,15 @@ fn try_outer_approximation(
         master_opts.internal.debug_x = Some(xp);
     }
 
-    let mres = mip_solver(&master, &master_opts)?;
+    let mres = match mip_solver(&master, &master_opts) {
+        Ok(m) => m,
+        // The master could not settle a leaf: leave it to QP branch-and-bound.
+        Err(Error::Numerical(_)) => {
+            *total_iters += cb_qp_iters.load(AO::Relaxed);
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
     *total_iters += cb_qp_iters.load(AO::Relaxed);
     let slot_bnd = f64::from_bits(bound_slot.load(AO::SeqCst));
 
@@ -1443,12 +1469,16 @@ fn try_outer_approximation(
             if lb.is_finite() {
                 *global_bound_min = global_bound_min.max(lb);
             }
+            // The point has to be worth what the master claims for it.
+            if rel_gap(*best_inc_min, lb) > opts.mip_gap.max(1e-6) {
+                return Ok(None);
+            }
             let bnd = (*global_bound_min).min(*best_inc_min);
             match best_x.take() {
                 Some(x_best) => {
                     Ok(Some(Outcome::Optimal(build_solution(prob, x_best, *total_iters, *nodes_done, start, bnd, sign))))
                 }
-                None => Ok(Some(Outcome::Infeasible)),
+                None => Ok(None),
             }
         }
         Outcome::Stopped { limit, best } => {
