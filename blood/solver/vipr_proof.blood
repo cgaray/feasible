@@ -1,0 +1,524 @@
+/// The state of a VIPR certificate under construction, as in `src/exact/vipr/mod.rs`: the lines
+/// written so far, the working model in exact numbers, and the derivation of bounds from row
+/// multipliers.
+///
+/// Any multipliers give a valid line: what they leave of the wanted left-hand side is covered by
+/// bounds of the columns, exactly. Only the strength of the line depends on them, so they come
+/// from floating point where that is enough. Every number is read as its shortest decimal.
+namespace feasible
+
+/// What the proof took.
+@derive(Copy)
+pub struct CertificateStats {
+    /// Nodes of the search that proves the result.
+    pub nodes: u64 = 0
+    /// LPs that had to be solved exactly.
+    pub exact_lps: u64 = 0
+    /// Derived constraints in the certificate.
+    pub derivations: u64 = 0
+}
+
+/// A constraint of the certificate.
+struct ViprLine {
+    name: str
+    /// `G`, `L` or `E`.
+    sense: str
+    rhs: Rational
+    /// The coefficients as written, or `OBJ`.
+    lhs: str
+    /// Empty for a constraint of the model.
+    reason: str
+    /// The lines it refers to.
+    refs: Vec<u64>
+}
+
+/// Row multipliers `num / den`.
+struct ViprMult { at: Vec<(u64, std.bigint.BigInt)>, den: std.bigint.BigInt }
+
+/// `sum (num / den) * line` gives a wanted left-hand side `>= beta`.
+struct ViprSum { pairs: Vec<(u64, std.bigint.BigInt)>, den: std.bigint.BigInt, beta: Rational }
+
+/// The result of a floating-point LP: only advice.
+struct ViprLp { status: LpStatus, obj: f64, x: Vec<f64>, y: Vec<f64>, stat: Vec<u8> }
+
+struct Certifier {
+    /// The model, its integrality as asked for.
+    p: Lp
+    opts: Options
+    deadline: u64
+    /// The working model: to be minimized without the offset, its bounds and rows no tighter than
+    /// the lines behind them.
+    w: Lp
+    /// The rows of `w`, and the same times `scale`, which makes them and the costs integers.
+    rows: Vec<Vec<(u64, f64)>>
+    rows_i: Vec<Vec<(u64, std.bigint.BigInt)>>
+    cost_i: Vec<std.bigint.BigInt>
+    scale: std.bigint.BigInt
+    /// The lines that bound each column now, or NONE.
+    lo: Vec<u64>
+    up: Vec<u64>
+    /// The lines of each row's sides, or NONE; the same one for an equation.
+    ge: Vec<u64>
+    le: Vec<u64>
+    eq: Vec<bool>
+    con: Vec<ViprLine>
+    con_bounds: u64
+    der: Vec<ViprLine>
+    /// A derived contradiction that needs no assumption.
+    absurd: u64
+    /// What to prove: that the working objective is at least this, or infeasibility.
+    target: Option<Rational>
+    target_f: f64
+    /// The simplex solver that the search keeps on `w`; stale once `w` changes.
+    eng: Simplex
+    eng_ok: bool
+    /// Objective gains per unit of change, down and up, with their counts.
+    gain_sum: Vec<(f64, f64)>
+    gain_cnt: Vec<(u64, u64)>
+    stats: CertificateStats
+}
+
+/// The number as written in decimal.
+fn vipr_read(v: f64) -> Rational {
+    let d = Decimal.of(v)
+    d.to_rational()
+}
+
+fn vipr_lcm(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    if big_div_rem(a, b).1.is_zero() { return a.clone() }
+    a.mul(big_div_rem(b, big_gcd(a, b)).0)
+}
+
+/// `v * scale`, which must be an integer.
+fn vipr_times(v: Rational, scale: std.bigint.BigInt) -> std.bigint.BigInt {
+    let (q, r) = big_div_rem(scale, v.den)
+    assert r.is_zero()
+    v.num.mul(q)
+}
+
+fn vipr_unit(j: u64) -> str { "1 $j 1" }
+
+/// A left-hand side as the format writes it.
+fn vipr_sparse(c: [(u64, f64)]) -> str {
+    let s = "${c.len()}"
+    for (j, v) in c {
+        let q = vipr_read(v)
+        s.push(" $j ${q.text()}")
+    }
+    s
+}
+
+fn Certifier.new(p: Lp, opts: Options, deadline: u64, original: Map<u64, Decimal>) -> Certifier {
+    let w = p.clone()
+    w.maximize = false
+    w.offset = 0.0
+    if p.maximize {
+        for j in 0..w.n { w.obj[j] = -w.obj[j] }
+    }
+    let rows: Vec<Vec<(u64, f64)>> = Vec.from_fn(p.m) { _ => [] }
+    for j in 0..p.n {
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            if p.vals[e] != 0.0 { rows[p.row_idx[e]].push((j, p.vals[e])) }
+        }
+    }
+    let eng = Simplex.new(w, true)
+    let c = Certifier {
+        p: p.clone(), opts: opts.clone(), deadline, w, rows, rows_i: [], cost_i: [], scale: std.bigint.BigInt.one()
+        lo: Vec.filled(p.n, NONE), up: Vec.filled(p.n, NONE), ge: Vec.filled(p.m, NONE), le: Vec.filled(p.m, NONE), eq: Vec.filled(p.m, false)
+        con: [], con_bounds: 0, der: [], absurd: NONE, target: .None, target_f: 0.0, eng, eng_ok: false
+        gain_sum: Vec.filled(p.n, (0.0, 0.0)), gain_cnt: Vec.filled(p.n, (0, 0)), stats: CertificateStats {}
+    }
+    for j in 0..p.n {
+        if p.col_lb[j].is_finite() { c.lo[j] = c.given("lb$j", "G", p.col_lb[j], vipr_unit(j)) }
+        if p.col_ub[j].is_finite() { c.up[j] = c.given("ub$j", "L", p.col_ub[j], vipr_unit(j)) }
+    }
+    c.con_bounds = c.con.len()
+    for i in 0..p.m {
+        let lhs = vipr_sparse(c.rows[i])
+        if p.row_lb[i] == p.row_ub[i] {
+            c.eq[i] = true
+            c.ge[i] = c.given("r$i", "E", p.row_lb[i], lhs)
+            c.le[i] = c.ge[i]
+            continue
+        }
+        if p.row_lb[i].is_finite() { c.ge[i] = c.given("r${i}g", "G", p.row_lb[i], lhs) }
+        if p.row_ub[i].is_finite() { c.le[i] = c.given("r${i}l", "L", p.row_ub[i], lhs) }
+    }
+    // A row tightened on reading enters the proof as written, and is tightened there.
+    for i in 0..p.m {
+        let .Some(d) = original.get_view(i) else { continue }
+        let below = p.row_lb[i].is_finite()
+        let at = if below { c.ge[i] } else { c.le[i] }
+        let tight = c.con[at].rhs.clone()
+        let sense = c.con[at].sense.clone()
+        let lhs = c.con[at].lhs.clone()
+        c.con[at].rhs = d.to_rational()
+        let k = c.derived("tight$i", sense, tight, lhs, "rnd 1 $at 1", [at])
+        if below { c.ge[i] = k } else { c.le[i] = k }
+    }
+    c.rescale()
+    c
+}
+
+priv fn Certifier.given(mut c: Certifier, name: str, sense: str, rhs: f64, lhs: str) -> u64 {
+    c.con.push(ViprLine { name: name.clone(), sense: sense.clone(), rhs: vipr_read(rhs), lhs: lhs.clone(), reason: "", refs: [] })
+    c.con.len() - 1
+}
+
+/// Adds a derived line and returns its number.
+fn Certifier.derived(mut c: Certifier, name: str, sense: str, rhs: Rational, lhs: str, reason: str, refs: [u64]) -> u64 {
+    c.der.push(ViprLine { name: name.clone(), sense: sense.clone(), rhs: rhs.clone(), lhs: lhs.clone(), reason: reason.clone(), refs: refs.to_vec() })
+    c.next() - 1
+}
+
+/// The number the next derived line will get.
+fn Certifier.next(c: Certifier) -> u64 { c.con.len() + c.der.len() }
+
+fn Certifier.rhs(c: Certifier, line: u64) -> view Rational from { c } {
+    if line < c.con.len() { c.con[line].rhs } else { c.der[line - c.con.len()].rhs }
+}
+
+/// Recomputes `scale` and the integer copies of the rows and costs.
+fn Certifier.rescale(mut c: Certifier) {
+    let s = std.bigint.BigInt.one()
+    let cost: Vec<Rational> = Vec.from_fn(c.w.n) { j => vipr_read(c.w.obj[j]) }
+    for v in cost { s = vipr_lcm(s, v.den) }
+    let q: Vec<Vec<(u64, Rational)>> = []
+    for r in c.rows {
+        let t: Vec<(u64, Rational)> = Vec.from_fn(r.len()) { k => (r[k].0, vipr_read(r[k].1)) }
+        for k in 0..t.len() { s = vipr_lcm(s, t[k].1.den) }
+        q.push(move t)
+    }
+    c.cost_i = Vec.from_fn(cost.len()) { j => vipr_times(cost[j], s) }
+    c.rows_i.clear()
+    for r in q { c.rows_i.push(Vec.from_fn(r.len()) { k => (r[k].0, vipr_times(r[k].1, s)) }) }
+    c.scale = s
+}
+
+/// Coefficients times `scale`, by column, after making the scale fit them.
+fn Certifier.scaled(mut c: Certifier, coefs: [(u64, f64)]) -> Vec<std.bigint.BigInt> {
+    let s = c.scale.clone()
+    for (_, a) in coefs { s = vipr_lcm(s, vipr_read(a).den) }
+    if s != c.scale {
+        let k = big_div_rem(s, c.scale).0
+        for j in 0..c.cost_i.len() { c.cost_i[j] = c.cost_i[j].mul(k) }
+        for i in 0..c.rows_i.len() {
+            for e in 0..c.rows_i[i].len() { c.rows_i[i][e].1 = c.rows_i[i][e].1.mul(k) }
+        }
+        c.scale = s.clone()
+    }
+    let t: Vec<std.bigint.BigInt> = Vec.filled(c.w.n, std.bigint.BigInt.zero())
+    for (j, a) in coefs { t[j] = t[j].add(vipr_times(vipr_read(a), s)) }
+    t
+}
+
+/// Rebuilds the matrix of the working model from its rows.
+fn Certifier.rebuild(mut c: Certifier) {
+    let m = c.rows.len()
+    c.w.m = m
+    let count: Vec<u64> = Vec.filled(c.w.n + 1, 0)
+    for r in c.rows {
+        for (j, _) in r { count[j + 1] += 1 }
+    }
+    for j in 0..c.w.n { count[j + 1] += count[j] }
+    let at = count.clone()
+    let idx: Vec<u64> = Vec.filled(count[c.w.n], 0)
+    let vals: Vec<f64> = Vec.filled(count[c.w.n], 0.0)
+    for i in 0..m {
+        for (j, a) in c.rows[i] {
+            idx[at[j]] = i
+            vals[at[j]] = a
+            at[j] += 1
+        }
+    }
+    c.w.col_start = count
+    c.w.row_idx = idx
+    c.w.vals = vals
+    c.eng_ok = false
+}
+
+/// Adds a row to the working model whose sides are the lines `ge` and `le`. `rebuild` must follow.
+fn Certifier.push_row(mut c: Certifier, coefs: [(u64, f64)], l: f64, u: f64, ge: u64, le: u64) {
+    let t = c.scaled(coefs)
+    c.rows.push(coefs.to_vec())
+    c.rows_i.push(Vec.from_fn(coefs.len()) { k => (coefs[k].0, t[coefs[k].0].clone()) })
+    c.w.row_lb.push(l)
+    c.w.row_ub.push(u)
+    c.ge.push(ge)
+    c.le.push(le)
+    c.eq.push(false)
+}
+
+/// Removes the last row of the working model. `rebuild` must follow.
+fn Certifier.pop_row(mut c: Certifier) {
+    let m = c.rows.len() - 1
+    c.rows.truncate(m)
+    c.rows_i.truncate(m)
+    c.w.row_lb.truncate(m)
+    c.w.row_ub.truncate(m)
+    c.ge.truncate(m)
+    c.le.truncate(m)
+    c.eq.truncate(m)
+}
+
+/// Floating-point multipliers rounded to multiples of `2^-bits`, which keeps the numbers short.
+fn vipr_mult(y: [f64], sign: f64, bits: u64) -> ViprMult {
+    let f = (1u64 << bits).to_f64()
+    let r = ViprMult { at: [], den: std.bigint.BigInt.from_u64(1u64 << bits) }
+    for i in 0..y.len() {
+        let k = std.f64.round(sign * y[i] * f)
+        if k != 0.0 && k.is_finite() { r.at.push((i, Dy.from_f64(k).to_int_scaled(0))) }
+    }
+    r
+}
+
+/// `t x >= beta` from row multipliers, with `t` times `scale`. A multiplier whose row has no such
+/// side is left out. `.None` when a column needs a bound it doesn't have.
+fn Certifier.derive(c: Certifier, t: [std.bigint.BigInt], y: ViprMult) -> Option<ViprSum> {
+    let g: Vec<std.bigint.BigInt> = Vec.from_fn(t.len()) { j => if t[j].is_zero() { t[j].clone() } else { t[j].mul(y.den) } }
+    let r = ViprSum { pairs: [], den: c.scale.mul(y.den), beta: Rational.zero() }
+    let num = std.bigint.BigInt.zero()
+    let den = std.bigint.BigInt.one()
+    for (i, v) in y.at {
+        let line = if v.is_neg() { c.le[i] } else { c.ge[i] }
+        if line == NONE || v.is_zero() { continue }
+        for (j, a) in c.rows_i[i] { g[j] = g[j].sub(v.mul(a)) }
+        r.pairs.push((line, v.mul(c.scale)))
+    }
+    for j in 0..g.len() {
+        if g[j].is_zero() { continue }
+        let line = if g[j].is_neg() { c.up[j] } else { c.lo[j] }
+        if line == NONE { return .None }
+        r.pairs.push((line, g[j].clone()))
+    }
+    for (line, v) in r.pairs {
+        let b = c.rhs(line)
+        if b.num.is_zero() { continue }
+        if b.den != den {
+            let l = vipr_lcm(den, b.den)
+            num = num.mul(big_div_rem(l, den).0)
+            den = l
+        }
+        num = num.add(v.mul(b.num).mul(big_div_rem(den, b.den).0))
+    }
+    r.beta = Rational.new(num, den.mul(r.den))
+    .Some(r)
+}
+
+/// Adds the line `lhs >= beta`, or `lhs <= -beta` for the negated left-hand side if `flip`.
+/// `rhs` replaces the bound by a weaker one.
+fn Certifier.combine(mut c: Certifier, name: str, s: ViprSum, flip: bool, lhs: str, rhs: Rational) -> u64 {
+    let reason = "lin ${s.pairs.len()}"
+    let refs: Vec<u64> = []
+    for (line, v) in s.pairs {
+        let q = Rational.new(if flip { v.neg() } else { v.clone() }, s.den)
+        reason.push(" $line ${q.text()}")
+        refs.push(line)
+    }
+    c.derived("$name${c.next()}", if flip { "L" } else { "G" }, if flip { rhs.neg() } else { rhs.clone() }, lhs, reason, refs)
+}
+
+/// Whether row `i` has the side that a multiplier `v` needs.
+priv fn Certifier.usable(c: Certifier, i: u64, v: Rational) -> bool {
+    v.is_zero() || (if v.signum() > 0 { c.ge[i] != NONE } else { c.le[i] != NONE })
+}
+
+/// Multipliers changed so that no column needs a bound it doesn't have: a row through such a
+/// column takes over its remainder. The proof gets a little weaker instead of impossible.
+fn Certifier.repair(c: Certifier, t: [std.bigint.BigInt], y0: ViprMult) -> ViprMult {
+    let n = c.w.n
+    let y: Vec<Rational> = Vec.filled(c.rows.len(), Rational.zero())
+    for (i, v) in y0.at {
+        let q = Rational.new(v, y0.den)
+        if c.usable(i, q) { y[i] = q }
+    }
+    let by_col: Vec<Vec<(u64, u64)>> = Vec.from_fn(n) { _ => [] }
+    for i in 0..c.rows.len() {
+        for k in 0..c.rows[i].len() { by_col[c.rows[i][k].0].push((i, k)) }
+    }
+    for _ in 0..10u64 {
+        // All times `scale`.
+        let g: Vec<Rational> = Vec.from_fn(n) { j => Rational.int(t[j]) }
+        for i in 0..y.len() {
+            if y[i].is_zero() { continue }
+            for (j, a) in c.rows_i[i] { g[j] = g[j].sub(y[i].mul(Rational.int(a))) }
+        }
+        let changed = false
+        for j in 0..n {
+            if g[j].is_zero() || (if g[j].signum() < 0 { c.up[j] } else { c.lo[j] }) != NONE { continue }
+            // An equation if possible, else the largest entry.
+            let pick = NONE
+            let size = 0.0
+            let next = Rational.zero()
+            for (i, k) in by_col[j] {
+                let a = c.rows[i][k].1.abs()
+                if pick != NONE && ((c.eq[pick] && !c.eq[i]) || (c.eq[pick] == c.eq[i] && a <= size)) { continue }
+                let v = y[i].add(g[j].div(Rational.int(c.rows_i[i][k].1)))
+                if !c.usable(i, v) { continue }
+                pick = i
+                size = a
+                next = v
+            }
+            if pick != NONE {
+                y[pick] = next
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    let den = std.bigint.BigInt.one()
+    for v in y { den = vipr_lcm(den, v.den) }
+    let r = ViprMult { at: [], den: den.clone() }
+    for i in 0..y.len() {
+        if !y[i].is_zero() { r.at.push((i, vipr_times(y[i], den))) }
+    }
+    r
+}
+
+/// The columns of the working model times `scale`.
+fn Certifier.columns(c: Certifier) -> Vec<Vec<(u64, std.bigint.BigInt)>> {
+    let cols: Vec<Vec<(u64, std.bigint.BigInt)>> = Vec.from_fn(c.w.n) { _ => [] }
+    for i in 0..c.rows_i.len() {
+        for (j, a) in c.rows_i[i] { cols[j].push((i, a.clone())) }
+    }
+    cols
+}
+
+/// The rows without a basic activity against the basic columns: the numbering of those rows, the
+/// basic columns, and the factored matrix. `.None` if that isn't a regular square matrix.
+priv fn vipr_kernel(m: u64, stat: [u8], cols: [Vec<(u64, std.bigint.BigInt)>]) -> Option<(Vec<u64>, Vec<u64>, Factored)> {
+    let at: Vec<u64> = Vec.filled(m, NONE)
+    let k: u64 = 0
+    for i in 0..m {
+        if stat[i] != BASIC {
+            at[i] = k
+            k += 1
+        }
+    }
+    let basic: Vec<u64> = []
+    let sub: Vec<Vec<(u64, std.bigint.BigInt)>> = []
+    for j in 0..cols.len() {
+        if stat[m + j] != BASIC { continue }
+        basic.push(j)
+        let col: Vec<(u64, std.bigint.BigInt)> = []
+        for (i, a) in cols[j] {
+            if at[i] != NONE { col.push((at[i], a.clone())) }
+        }
+        sub.push(move col)
+    }
+    if basic.len() != k || k == 0 { return .None }
+    match ex_factorize(IntMat.new(k, sub)) {
+        .Ok { f } => .Some((at, basic, f.clone()))
+        .Singular { .. } => .None
+    }
+}
+
+/// The exact row multipliers of a basis, with columns and costs times the same number.
+fn vipr_exact_duals(m: u64, stat: [u8], cols: [Vec<(u64, std.bigint.BigInt)>], cost: [std.bigint.BigInt]) -> Option<ViprMult> {
+    let r = ViprMult { at: [], den: std.bigint.BigInt.one() }
+    if ex_count_basic(stat[0..m]) == m { return .Some(r) }
+    let .Some(k) = vipr_kernel(m, stat, cols) else { return .None }
+    let b: Vec<std.bigint.BigInt> = Vec.from_fn(k.1.len()) { q => cost[k.1[q]].clone() }
+    let s: RatSol = k.2.solve(b, true) catch { _ => return .None }
+    r.den = s.den.clone()
+    for i in 0..m {
+        if k.0[i] != NONE && !s.num[k.0[i]].is_zero() { r.at.push((i, s.num[k.0[i]].clone())) }
+    }
+    .Some(r)
+}
+
+/// The value of a nonbasic variable.
+priv fn vipr_rest(s: u8, l: f64, u: f64) -> Rational {
+    if s == UPPER && u.is_finite() { return vipr_read(u) }
+    if l.is_finite() { vipr_read(l) } else { if u.is_finite() { vipr_read(u) } else { Rational.zero() } }
+}
+
+priv fn vipr_within(v: Rational, l: f64, u: f64) -> bool {
+    (!l.is_finite() || vipr_read(l).cmp(v) != .Greater) && (!u.is_finite() || v.cmp(vipr_read(u)) != .Greater)
+}
+
+/// The exact solution of a basis of the working model with the column bounds `lb..ub`.
+fn Certifier.exact_primal(c: Certifier, stat: [u8], lb: [f64], ub: [f64]) -> Option<Vec<Rational>> {
+    let m = c.rows.len()
+    let x: Vec<Rational> = Vec.from_fn(c.w.n) { j => if stat[m + j] == BASIC { Rational.zero() } else { vipr_rest(stat[m + j], lb[j], ub[j]) } }
+    if ex_count_basic(stat[0..m]) == m { return .Some(x) }
+    let .Some(k) = vipr_kernel(m, stat, c.columns()) else { return .None }
+    // What the nonbasic columns leave of each row, times `scale`.
+    let b: Vec<Rational> = Vec.filled(k.1.len(), Rational.zero())
+    let den = std.bigint.BigInt.one()
+    for i in 0..m {
+        if k.0[i] == NONE { continue }
+        let v = vipr_rest(stat[i], c.w.row_lb[i], c.w.row_ub[i]).mul(Rational.int(c.scale))
+        for (j, a) in c.rows_i[i] {
+            if !x[j].is_zero() { v = v.sub(x[j].mul(Rational.int(a))) }
+        }
+        den = vipr_lcm(den, v.den)
+        b[k.0[i]] = v
+    }
+    let ints: Vec<std.bigint.BigInt> = Vec.from_fn(b.len()) { q => vipr_times(b[q], den) }
+    let s: RatSol = k.2.solve(ints, false) catch { _ => return .None }
+    for q in 0..k.1.len() { x[k.1[q]] = Rational.new(s.num[q], s.den.mul(den)) }
+    .Some(x)
+}
+
+/// Whether `x` satisfies the model exactly.
+fn Certifier.holds(c: Certifier, x: [Rational]) -> bool {
+    let p = c.p
+    for j in 0..p.n {
+        if p.integer[j] && !x[j].is_integer() { return false }
+        if !vipr_within(x[j], p.col_lb[j], p.col_ub[j]) { return false }
+    }
+    let act: Vec<Rational> = Vec.filled(p.m, Rational.zero())
+    for j in 0..p.n {
+        if x[j].is_zero() { continue }
+        for e in p.col_start[j]..p.col_start[j + 1] { act[p.row_idx[e]] = act[p.row_idx[e]].add(x[j].mul(vipr_read(p.vals[e]))) }
+    }
+    for i in 0..p.m {
+        if !vipr_within(act[i], p.row_lb[i], p.row_ub[i]) { return false }
+    }
+    true
+}
+
+/// The certificate with the claim `rtp` and the solution, if there is one.
+fn Certifier.render(mut c: Certifier, rtp: str, x: [Rational]) -> str {
+    c.stats.derivations = c.der.len()
+    let n = c.p.n
+    let s = "% VIPR certificate written by feasible\nVER 1.0\nVAR $n\n"
+    for j in 0..n { s.push("x$j\n") }
+    s.push("INT ${c.p.num_int()}\n")
+    let first = true
+    for j in 0..n {
+        if !c.p.integer[j] { continue }
+        s.push(if first { "$j" } else { " $j" })
+        first = false
+    }
+    let cost: Vec<(u64, f64)> = []
+    for j in 0..n {
+        if c.p.obj[j] != 0.0 { cost.push((j, c.p.obj[j])) }
+    }
+    s.push("\nOBJ ${if c.p.maximize { "max" } else { "min" }}\n${vipr_sparse(cost)}\nCON ${c.con.len()} ${c.con_bounds}\n")
+    for l in c.con { s.push("${l.name} ${l.sense} ${l.rhs.text()} ${l.lhs}\n") }
+    s.push("RTP $rtp\n")
+    if x.is_empty() && c.target.is_none() { s.push("SOL 0\n") } else {
+        let k: u64 = 0
+        let t = ""
+        for j in 0..n {
+            if x[j].is_zero() { continue }
+            k += 1
+            t.push(" $j ${x[j].text()}")
+        }
+        s.push("SOL 1\nbest $k$t\n")
+    }
+    // A checker may forget a line after its last use.
+    let last: Vec<u64> = Vec.filled(c.next(), NONE)
+    for k in 0..c.der.len() {
+        for r in c.der[k].refs { last[r] = c.con.len() + k }
+    }
+    s.push("DER ${c.der.len()}\n")
+    for k in 0..c.der.len() {
+        let l = c.der[k]
+        s.push("${l.name} ${l.sense} ${l.rhs.text()} ${l.lhs} { ${l.reason} } ")
+        s.push(if last[c.con.len() + k] == NONE { "-1\n" } else { "${last[c.con.len() + k]}\n" })
+    }
+    s
+}

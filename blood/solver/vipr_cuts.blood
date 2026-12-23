@@ -1,0 +1,6 @@
+/// Strengthening of the working model before the search of a certificate, as in
+/// `src/exact/vipr/cuts.rs`.
+namespace feasible
+
+/// Without cuts the search has to do all the work.
+fn Certifier.strengthen(mut c: Certifier) needs { std.sys.Clock } fails { Error } {}
