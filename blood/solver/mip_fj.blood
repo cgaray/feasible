@@ -1,0 +1,180 @@
+/// Feasibility Jump, a local search for a feasible point without LPs (Luteberget and Sartor,
+/// Mathematical Programming Computation 15, 2023), as `src/mip/fj.rs`.
+///
+/// A move sets one column to the value that minimizes the weighted violation of its rows with the
+/// others where they are. When no move helps, the violated rows get heavier.
+namespace feasible
+
+/// Columns tried from a violated row.
+const JUMP_TRIES: u64 = 24
+/// Moves between looks at the clock.
+const JUMP_CLOCK: u64 = 256
+
+priv struct Jumps {
+    p: Lp
+    rows: RowCopy
+    lb: Vec<f64>
+    ub: Vec<f64>
+    /// The costs, minimizing, with a weight that only settles ties between feasible points.
+    cost: Vec<f64>
+    x: Vec<f64>
+    act: Vec<f64>
+    weight: Vec<f64>
+    /// The violated rows, and the place of each row among them (NONE: satisfied).
+    bad: Vec<u64>
+    place: Vec<u64>
+    seed: u64
+}
+
+priv fn Jumps.random(mut f: Jumps, n: u64) -> u64 {
+    f.seed = f.seed ^ (f.seed << 13)
+    f.seed = f.seed ^ (f.seed >> 7)
+    f.seed = f.seed ^ (f.seed << 17)
+    f.seed % n
+}
+
+priv fn Jumps.violation(f: Jumps, i: u64, act: f64) -> f64 { std.f64.max(std.f64.max(f.p.row_lb[i] - act, act - f.p.row_ub[i]), 0.0) }
+
+/// Files row `i` under violated or not, by its activity.
+priv fn Jumps.file(mut f: Jumps, i: u64) {
+    let on = f.violation(i, f.act[i]) > 1e-6
+    let k = f.place[i]
+    if on == (k != NONE) { return }
+    if on {
+        f.place[i] = f.bad.len()
+        f.bad.push(i)
+        return
+    }
+    let last = f.bad[f.bad.len() - 1]
+    f.bad[k] = last
+    f.place[last] = k
+    f.place[i] = NONE
+    f.bad.truncate(f.bad.len() - 1)
+}
+
+/// The weighted violation of column `j`'s rows, and a little of its cost, with `x_j = v`.
+priv fn Jumps.cost_at(f: Jumps, j: u64, v: f64) -> f64 {
+    let sum = f.cost[j] * v
+    let d = v - f.x[j]
+    for e in f.p.col_start[j]..f.p.col_start[j + 1] {
+        let i = f.p.row_idx[e]
+        sum += f.weight[i] * f.violation(i, f.act[i] + f.p.vals[e] * d)
+    }
+    sum
+}
+
+/// The value of column `j` with the least cost: the weighted median of the ends of the intervals in
+/// which each row is satisfied.
+priv fn Jumps.jump(f: Jumps, j: u64, mut ends: Vec<(f64, f64)>) -> f64 {
+    ends.clear()
+    let slope = f.cost[j]
+    for e in f.p.col_start[j]..f.p.col_start[j + 1] {
+        let i = f.p.row_idx[e]
+        let a = f.p.vals[e]
+        let rest = f.act[i] - a * f.x[j]
+        let l = (f.p.row_lb[i] - rest) / a
+        let u = (f.p.row_ub[i] - rest) / a
+        if a < 0.0 { std.mem.swap(mut l, mut u) }
+        let w = f.weight[i] * a.abs()
+        if l.is_finite() {
+            ends.push((l, w))
+            slope -= w
+        }
+        if u.is_finite() { ends.push((u, w)) }
+    }
+    ends.sort_by { a, b => if a.0 < b.0 { .Less } else { if a.0 > b.0 { .Greater } else { .Equal } } }
+    // Without a lower bound, from where it is, or down to the first end if nothing holds it below.
+    let v = f.lb[j]
+    if !v.is_finite() { v = if slope >= 0.0 && !ends.is_empty() { std.f64.min(f.x[j], ends[0].0) } else { f.x[j] } }
+    for (at, w) in ends {
+        if slope >= 0.0 { break }
+        slope += w
+        v = at
+    }
+    std.f64.clamp(v, f.lb[j], f.ub[j])
+}
+
+/// Looks for a point of `p` until `deadline` (0: none), or until the moves have read `work` entries.
+/// The values are integral where they have to be, and hold the rows to 1e-6.
+fn feasibility_jump(p: Lp, deadline: u64, work: u64, seed: u64) -> Option<Vec<f64>> needs { std.sys.Clock } {
+    if p.n == 0 { return .None }
+    let top = 0.0
+    for c in p.obj { top = std.f64.max(top, c.abs()) }
+    let scale = if top > 0.0 { (if p.maximize { -1e-4 } else { 1e-4 }) / top } else { 0.0 }
+    let f = Jumps {
+        p: p.clone(), rows: p.by_rows()
+        lb: Vec.from_fn(p.n) { j => if p.integer[j] { std.f64.ceil(p.col_lb[j] - 1e-9) } else { p.col_lb[j] } }
+        ub: Vec.from_fn(p.n) { j => if p.integer[j] { std.f64.floor(p.col_ub[j] + 1e-9) } else { p.col_ub[j] } }
+        cost: Vec.from_fn(p.n) { j => scale * p.obj[j] }, x: [], act: Vec.filled(p.m, 0.0), weight: Vec.filled(p.m, 1.0)
+        bad: [], place: Vec.filled(p.m, NONE), seed: seed | 1
+    }
+    for j in 0..p.n {
+        if f.lb[j] > f.ub[j] { return .None }
+        // From the bound closest to zero.
+        f.x.push(std.f64.clamp(0.0, f.lb[j], f.ub[j]))
+        for e in p.col_start[j]..p.col_start[j + 1] { f.act[p.row_idx[e]] += p.vals[e] * f.x[j] }
+    }
+    for i in 0..p.m { f.file(i) }
+    let heaviest = 1.0
+    let ends: Vec<(f64, f64)> = []
+    let read: u64 = 0
+    let moves: u64 = 0
+    while !f.bad.is_empty() {
+        if read > work || (moves % JUMP_CLOCK == 0 && deadline != 0 && std.sys.Clock.now() >= deadline) { return .None }
+        moves += 1
+        let pick = f.random(f.bad.len())
+        let i = f.bad[pick]
+        let from = f.rows.start[i]
+        let len = f.rows.start[i + 1] - from
+        let best = NONE
+        let best_v = 0.0
+        let most = 1e-12
+        for t in 0..std.num.min(len, JUMP_TRIES) {
+            let at = t
+            if len > JUMP_TRIES { at = f.random(len) }
+            let j = f.rows.col[from + at]
+            if f.lb[j] == f.ub[j] { continue }
+            read += 3 * (p.col_start[j + 1] - p.col_start[j])
+            let v = f.jump(j, mut ends)
+            let now = f.cost_at(j, f.x[j])
+            for up in [false, true] {
+                let c = v
+                if p.integer[j] {
+                    c = if up { std.f64.min(std.f64.ceil(v), f.ub[j]) } else { std.f64.max(std.f64.floor(v), f.lb[j]) }
+                    if up && c == std.f64.max(std.f64.floor(v), f.lb[j]) { continue }
+                } else {
+                    if up { continue }
+                }
+                if !c.is_finite() || (c - f.x[j]).abs() < 1e-12 { continue }
+                let gain = now - f.cost_at(j, c)
+                if gain > most {
+                    most = gain
+                    best = j
+                    best_v = c
+                }
+            }
+        }
+        read += len + 8
+        if best != NONE {
+            let d = best_v - f.x[best]
+            f.x[best] = best_v
+            for e in p.col_start[best]..p.col_start[best + 1] {
+                f.act[p.row_idx[e]] += p.vals[e] * d
+                f.file(p.row_idx[e])
+            }
+            continue
+        }
+        for k in f.bad {
+            f.weight[k] += 1.0
+            heaviest = std.f64.max(heaviest, f.weight[k])
+        }
+        if heaviest > 1e6 {
+            for k in 0..p.m { f.weight[k] = std.f64.max(0.5 * f.weight[k], 1.0) }
+            heaviest *= 0.5
+        }
+    }
+    for v in f.x {
+        if !v.is_finite() { return .None }
+    }
+    .Some(f.x.clone())
+}

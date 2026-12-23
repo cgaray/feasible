@@ -142,10 +142,10 @@ pub fn SolveArgs.parse(args: [str]) -> SolveArgs fails { CliError } {
 pub fn cli_unsupported(p: Problem, o: Options, seeded: bool) -> Option<Error> {
     let search = p.has_integers() && !o.relax_integrality && !p.has_extensions() && !p.has_quadratic()
     let msg = ""
-    if seeded { msg = "a seed (this build makes no random choices)" }
+    if seeded && !search { msg = "a seed for this class of model (nothing in its solve is random)" }
     if search && (o.method == .Barrier || o.method == .Pdlp) { msg = "the ${if o.method == .Barrier { "barrier" } else { "pdlp" }} method for a model with integer variables" }
     if search && o.node_limit == .Some(0) { msg = "a node limit of 0 for a linear model with integer variables" }
-    if o.mip_start.is_some() && (search || !p.indicators.is_empty() || !p.sos.is_empty()) { msg = "a start for this class of model" }
+    if o.mip_start.is_some() && (!p.indicators.is_empty() || !p.sos.is_empty()) { msg = "a start for this class of model" }
     if msg.is_empty() { .None } else { .Some(Error.Unsupported { msg }) }
 }
 

@@ -161,6 +161,8 @@ fn CutRows.variable_bounds(w: CutRows, nrows: u64, x: [f64], lb: [f64], ub: [f64
 /// The structures separation builds once at the root and reuses.
 pub struct SepData {
     pub cliques: CliqueTable
+    /// Pairs of literals that exclude each other, as probing found them.
+    conflicts: Vec<(u64, u64)>
     implications: Vec<CutImplication>
     flow: Option<FlowNetwork>
     multi: Option<MultiNetwork>
@@ -168,14 +170,14 @@ pub struct SepData {
 
 /// Finds nothing, for a search without cuts.
 fn SepData.empty() -> SepData {
-    SepData { cliques: CliqueTable { cliques: [], of: [], size: 0 }, implications: [], flow: .None, multi: .None }
+    SepData { cliques: CliqueTable { cliques: [], of: [], size: 0 }, conflicts: [], implications: [], flow: .None, multi: .None }
 }
 
 /// `w` holds the model's own rows. Probing stops at `deadline` (0: never).
 pub fn SepData.new(w: CutRows, lb: [f64], ub: [f64], deadline: u64) -> SepData needs { std.sys.Clock } {
     let found = cut_probe(w, lb, ub, deadline)
     let cliques = CliqueTable.from_rows(w, lb, ub, found.conflicts)
-    SepData { cliques, implications: found.implications.clone(), flow: FlowNetwork.detect(w, lb, ub), multi: MultiNetwork.detect(w, lb) }
+    SepData { cliques, conflicts: found.conflicts.clone(), implications: found.implications.clone(), flow: FlowNetwork.detect(w, lb, ub), multi: MultiNetwork.detect(w, lb) }
 }
 
 /// Implied bound cuts. Probing found that `z = v` gives `x <= b` or `x >= b` for a binary `z`;

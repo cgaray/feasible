@@ -29,8 +29,8 @@ priv fn root_round_up(z: f64, step: f64) -> f64 {
 /// Separates at the root of `q`, whose integer columns have integral bounds. `w` holds its rows
 /// and leaves with the kept cuts added. `like` is a simplex solver of `q`, for its scaling, and
 /// `grid` the spacing of objective values (0 unknown). Any trouble ends the rounds with the cuts
-/// of the last LP solved.
-fn root_cuts(q: Lp, like: Simplex, mut w: CutRows, grid: f64, time_ns: u64, deadline: u64) -> RootCuts needs { std.sys.Clock } {
+/// of the last LP solved. With `sym` also cuts that hold for the points it keeps.
+fn root_cuts(q: Lp, like: Simplex, mut w: CutRows, grid: f64, time_ns: u64, deadline: u64, sym: Option<Symmetry>) -> RootCuts needs { std.sys.Clock } {
     let m0 = q.m
     let n = q.n
     let out = RootCuts { kept: [], spare: [], stat: [], sep: SepData.empty(), iters: 0 }
@@ -89,6 +89,7 @@ fn root_cuts(q: Lp, like: Simplex, mut w: CutRows, grid: f64, time_ns: u64, dead
         }
         let new = s.gmi_cuts(s.lb0, s.ub0, w.integer, x, 100)
         new.append_move(move out.sep.separate(round, w, m0, x, q.col_lb, q.col_ub))
+        if sym is .Some(y) { new.append_move(move y.cuts(x)) }
         if round == 0 { avg = x.clone() } else {
             // Where the vertices make no progress, also separate a point further inside the
             // optimal face (Ben-Ameur and Neto).

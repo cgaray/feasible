@@ -84,9 +84,21 @@ test "a certificate is written and holds until it is changed" {
     }
 }
 
+test "a seed, a start and a cutoff reach the search" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs() } {
+            assert objective(run(["-", "--seed", "3", "-f", "json"], MIP)) == 40.0
+            std.sys.write_text("s.sol", "x 0\ny 5\n") catch { _ => { assert false } }
+            assert objective(run(["-", "--start", "s.sol", "-f", "json"], MIP)) == 40.0
+            assert objective(run(["-", "--cutoff", "39", "-f", "json"], MIP)) == 40.0
+            assert status(run(["-", "--cutoff", "41", "-f", "json"], MIP)) == "infeasible"
+        }
+    }
+}
+
 test "what is not ported says so and does not answer" {
     provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
-        let cases: Vec<Vec<str>> = [["--seed", "3"], ["--barrier"], ["--node-limit", "0"], ["--cutoff", "3"]]
+        let cases: Vec<Vec<str>> = [["--pdlp"], ["--barrier"], ["--node-limit", "0"], ["--relax", "--seed", "3"]]
         for more in cases {
             let args: Vec<str> = ["-", "-f", "json"]
             for a in more { args.push(a.clone()) }
@@ -262,7 +274,7 @@ test "solution files are written and read back" {
         assert run(["m.lp", "--start", "gone.sol"], "").err == "error: gone.sol: No such file or directory (os error 2)\n"
         // Used as a relaxation the model takes no start, as in Rust.
         assert run(["m.lp", "--start", "m.sol", "--relax"], "").code == 0
-        assert run(["m.lp", "--start", "m.sol"], "").code == 1
+        assert run(["m.lp", "--start", "m.sol"], "").code == 0
         assert run(["gone.lp"], "").out == "status: error\nmessage: gone.lp: No such file or directory (os error 2)\n"
     }
 }

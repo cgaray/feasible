@@ -1,0 +1,430 @@
+/// Automorphisms of a model: permutations of its columns and rows that leave it as it is, as
+/// `src/mip/symmetry/automorphism.rs`.
+///
+/// They are those of a coloured graph with a vertex for each column and row and an edge for each
+/// coefficient. The search refines colours to an equitable partition and goes down one path that
+/// singles out vertices until all differ. From the deepest level up it then looks for an automorphism
+/// that maps the vertex chosen there to another of its cell (McKay and Piperno 2014; Darga, Sakallah
+/// and Markov 2008). Each one found is checked, so a search that runs out of work still gives a group.
+namespace feasible
+
+/// Vertices of the partitions kept along the path.
+const MAX_KEPT: u64 = 6000000
+
+priv fn mix(h: u64, x: u64) -> u64 {
+    // The finalizer of splitmix64.
+    let z = h ^ x.wrapping_add(0x9E3779B97F4A7C15).wrapping_add(h << 6).wrapping_add(h >> 2)
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+/// What one edge of colour `e` adds to the hash of a vertex.
+priv fn edge_hash(e: u64) -> u64 { mix(0x5851F42D4C957F2D, e) | 1 }
+
+/// The bits of a number, with one zero.
+priv fn plain_bits(x: f64) -> u64 { if x == 0.0 { 0 } else { x.to_bits() } }
+
+/// The coloured graph of a model: vertices `0..n` are its columns, the others its rows.
+struct SymGraph {
+    n: u64
+    nv: u64
+    start: Vec<u64>
+    /// Neighbour and edge colour, by neighbour.
+    adj: Vec<(u64, u64)>
+    color: Vec<u64>
+}
+
+/// The rank of each key among the different ones.
+priv fn ranks(keys: Vec<((u64, u64), (u64, u64))>) -> Vec<u64> {
+    let order: Vec<u64> = Vec.from_fn(keys.len()) { v => v }
+    order.sort_by_key { v => keys[v] }
+    let out: Vec<u64> = Vec.filled(keys.len(), 0)
+    let rank: u64 = 0
+    for k in 1..order.len() {
+        if keys[order[k]] != keys[order[k - 1]] { rank += 1 }
+        out[order[k]] = rank
+    }
+    out
+}
+
+fn SymGraph.new(p: Lp) -> SymGraph {
+    // A row with only a lower side counts negated: `a x >= l` is `-a x <= -l`.
+    let flip: Vec<bool> = Vec.from_fn(p.m) { i => p.row_ub[i] == INF && p.row_lb[i] > NEG_INF }
+    let entries: Vec<(u64, u64, u64)> = []
+    let vals: Vec<((u64, u64), (u64, u64))> = []
+    for j in 0..p.n {
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            let i = p.row_idx[e]
+            if p.vals[e] == 0.0 { continue }
+            entries.push((p.n + i, j, 0))
+            vals.push(((plain_bits(if flip[i] { -p.vals[e] } else { p.vals[e] }), 0), (0, 0)))
+        }
+    }
+    let colors = ranks(vals)
+    let nv = p.n + p.m
+    let start: Vec<u64> = Vec.filled(nv + 1, 0)
+    for k in 0..entries.len() {
+        entries[k].2 = colors[k]
+        start[entries[k].0 + 1] += 1
+        start[entries[k].1 + 1] += 1
+    }
+    for v in 0..nv { start[v + 1] += start[v] }
+    let next = start.clone()
+    let adj: Vec<(u64, u64)> = Vec.filled(start[nv], (0, 0))
+    // Sorted by row, so the entries of each column come in the order of the rows, and those of a row
+    // in the order of the columns.
+    entries.sort_by_key { e => (e.0, e.1) }
+    for (r, j, e) in entries {
+        adj[next[j]] = (r, e)
+        next[j] += 1
+        adj[next[r]] = (j, e)
+        next[r] += 1
+    }
+    let keys: Vec<((u64, u64), (u64, u64))> = []
+    for j in 0..p.n { keys.push(((if p.integer[j] { 1 } else { 0 }, plain_bits(p.col_lb[j])), (plain_bits(p.col_ub[j]), plain_bits(p.obj[j])))) }
+    for i in 0..p.m {
+        keys.push(if flip[i] { ((2, plain_bits(-p.row_ub[i])), (plain_bits(-p.row_lb[i]), 0)) } else { ((2, plain_bits(p.row_lb[i])), (plain_bits(p.row_ub[i]), 0)) })
+    }
+    SymGraph { n: p.n, nv, start, adj, color: ranks(keys) }
+}
+
+/// The colour of the edge between `v` and `u`, or NONE.
+priv fn SymGraph.edge(g: SymGraph, v: u64, u: u64) -> u64 {
+    let lo = g.start[v]
+    let hi = g.start[v + 1]
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if g.adj[mid].0 < u { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < g.start[v + 1] && g.adj[lo].0 == u { g.adj[lo].1 } else { NONE }
+}
+
+/// Whether the permutation `to` keeps the colours of all vertices and edges.
+priv fn SymGraph.kept_by(g: SymGraph, to: Vec<u64>) -> bool {
+    for v in 0..g.nv {
+        if g.color[v] != g.color[to[v]] { return false }
+    }
+    for c in 0..g.n {
+        if g.start[c + 1] - g.start[c] != g.start[to[c] + 1] - g.start[to[c]] { return false }
+        for k in g.start[c]..g.start[c + 1] {
+            let (r, e) = g.adj[k]
+            if to[c] == c && to[r] == r { continue }
+            if g.edge(to[c], to[r]) != e { return false }
+        }
+    }
+    true
+}
+
+/// An ordered partition of the vertices. A cell is a range of `at` and goes by its start.
+priv struct Cells {
+    at: Vec<u64>
+    pos: Vec<u64>
+    /// The cell of each vertex, and the size of the cell at each start.
+    cell: Vec<u64>
+    size: Vec<u64>
+    count: u64
+}
+
+/// The cells of the graph's own colours, and their starts.
+priv fn Cells.new(g: SymGraph) -> (Cells, Vec<u64>) {
+    let at: Vec<u64> = Vec.from_fn(g.nv) { v => v }
+    at.sort_by_key { v => (g.color[v], v) }
+    let p = Cells { at, pos: Vec.filled(g.nv, 0), cell: Vec.filled(g.nv, 0), size: Vec.filled(g.nv, 0), count: 0 }
+    let starts: Vec<u64> = []
+    for q in 0..g.nv {
+        let v = p.at[q]
+        p.pos[v] = q
+        if q == 0 || g.color[v] != g.color[p.at[q - 1]] { starts.push(q) }
+        let s = starts[starts.len() - 1]
+        p.cell[v] = s
+        p.size[s] += 1
+    }
+    p.count = starts.len()
+    (p, starts)
+}
+
+/// Swaps vertex `v` to place `to` of its cell.
+priv fn Cells.move_to(mut p: Cells, v: u64, to: u64) {
+    let from = p.pos[v]
+    let other = p.at[to]
+    p.at[from] = other
+    p.at[to] = v
+    p.pos[other] = from
+    p.pos[v] = to
+}
+
+priv struct Colors {
+    sum: Vec<u64>
+    touched: Vec<u64>
+    seen: Vec<bool>
+    waiting: Vec<bool>
+    queue: Vec<u64>
+    work: u64
+}
+
+priv fn Colors.new(nv: u64) -> Colors { Colors { sum: Vec.filled(nv, 0), touched: [], seen: Vec.filled(nv, false), waiting: Vec.filled(nv, false), queue: [], work: 0 } }
+
+priv fn Colors.enqueue(mut c: Colors, s: u64) {
+    if c.waiting[s] { return }
+    c.waiting[s] = true
+    c.queue.push(s)
+}
+
+/// Refines `p` until the vertices of a cell have equal numbers of edges of each colour into every
+/// cell, starting with the cells `from`. Returns a hash of the splits, which is the same for the image
+/// of `p` under an automorphism.
+priv fn Colors.refine(mut c: Colors, g: SymGraph, mut p: Cells, from: [u64]) -> u64 {
+    let trace: u64 = 0
+    for s in from { c.enqueue(s) }
+    let head: u64 = 0
+    let parts: Vec<(u64, u64)> = []
+    while head < c.queue.len() {
+        let s = c.queue[head]
+        head += 1
+        c.waiting[s] = false
+        c.touched.clear()
+        for k in s..s + p.size[s] {
+            let v = p.at[k]
+            c.work += g.start[v + 1] - g.start[v] + 1
+            for e in g.start[v]..g.start[v + 1] {
+                let (u, color) = g.adj[e]
+                if !c.seen[u] {
+                    c.seen[u] = true
+                    c.sum[u] = 0
+                    c.touched.push(u)
+                }
+                c.sum[u] = c.sum[u].wrapping_add(edge_hash(color))
+            }
+        }
+        let hit = std.mem.take(mut c.touched)
+        for u in hit { c.seen[u] = false }
+        hit.sort_by_key { v => (p.cell[v], c.sum[v]) }
+        c.work += hit.len()
+        trace = mix(trace, s)
+        let i: u64 = 0
+        while i < hit.len() {
+            let cell = p.cell[hit[i]]
+            let end = i
+            while end < hit.len() && p.cell[hit[end]] == cell { end += 1 }
+            let first = i
+            i = end
+            let t = end - first
+            let size = p.size[cell]
+            let low = c.sum[hit[first]]
+            trace = mix(trace, (cell << 32) ^ t)
+            if size == 1 || (t == size && low == c.sum[hit[end - 1]]) {
+                trace = mix(trace, low)
+                continue
+            }
+            // The vertices with edges go to the end of the cell, in the order of their sums.
+            let base = cell + size - t
+            for k in 0..t { p.move_to(hit[first + k], base + k) }
+            parts.clear()
+            if t < size { parts.push((cell, size - t)) }
+            let k: u64 = 0
+            while k < t {
+                let key = c.sum[hit[first + k]]
+                let l = k
+                while l < t && c.sum[hit[first + l]] == key { l += 1 }
+                parts.push((base + k, l - k))
+                trace = mix(trace, key ^ ((l - k) << 40))
+                k = l
+            }
+            for q in 1..parts.len() {
+                let (ps, pl) = parts[q]
+                for a in ps..ps + pl { p.cell[p.at[a]] = ps }
+                p.size[ps] = pl
+            }
+            p.size[cell] = parts[0].1
+            p.count += parts.len() - 1
+            c.work += size
+            // The other cells were split by the whole cell already, unless that still waits: then the
+            // largest part has nothing new (Hopcroft).
+            let skip = NONE
+            if !c.waiting[cell] {
+                skip = 0
+                for q in 1..parts.len() {
+                    if parts[q].1 > parts[skip].1 { skip = q }
+                }
+            }
+            for q in 0..parts.len() {
+                if q != skip { c.enqueue(parts[q].0) }
+            }
+        }
+        c.touched = hit
+        if head == c.queue.len() {
+            c.queue.clear()
+            head = 0
+        }
+    }
+    trace
+}
+
+/// Gives `v` a cell of its own at the start of its old one, and refines.
+priv fn Colors.single_out(mut c: Colors, g: SymGraph, mut p: Cells, v: u64) -> u64 {
+    let s = p.cell[v]
+    let size = p.size[s]
+    if size == 1 { return 0 }
+    p.move_to(v, s)
+    p.size[s] = 1
+    p.size[s + 1] = size - 1
+    for q in s + 1..s + size { p.cell[p.at[q]] = s + 1 }
+    p.count += 1
+    c.work += size
+    c.refine(g, mut p, [s])
+}
+
+/// Disjoint sets.
+struct Groups { up: Vec<u64> }
+
+fn Groups.new(n: u64) -> Groups { Groups { up: Vec.from_fn(n) { v => v } } }
+
+fn Groups.find(mut u: Groups, x: u64) -> u64 {
+    let v = x
+    while u.up[v] != v {
+        u.up[v] = u.up[u.up[v]]
+        v = u.up[v]
+    }
+    v
+}
+
+/// Joins two sets, under the smaller of their names.
+fn Groups.join(mut u: Groups, a: u64, b: u64) {
+    let x = u.find(a)
+    let y = u.find(b)
+    if x < y { u.up[y] = x } else { u.up[x] = y }
+}
+
+/// The path of partitions down to one with all vertices apart, or as deep as it was kept.
+priv struct SymSearch {
+    g: SymGraph
+    c: Colors
+    path: Vec<Cells>
+    /// The cell and the vertex taken from it at each level, and the hash of the refinement.
+    from: Vec<u64>
+    taken: Vec<u64>
+    traces: Vec<u64>
+    deadline: u64
+    work: u64
+    stopped: bool
+}
+
+priv fn SymSearch.spent(mut s: SymSearch) -> bool needs { std.sys.Clock } {
+    if s.c.work > s.work || (s.deadline != 0 && std.sys.Clock.now() >= s.deadline) { s.stopped = true }
+    s.stopped
+}
+
+/// The map from `path[k]` to `r` that takes single vertices to the ones at the same place and leaves
+/// the others, if the other cells are equal and it is an automorphism.
+priv fn SymSearch.shortcut(mut s: SymSearch, k: u64, r: Cells) -> Option<Vec<u64>> {
+    let to: Vec<u64> = Vec.filled(s.g.nv, 0)
+    let i: u64 = 0
+    while i < s.g.nv {
+        let size = s.path[k].size[i]
+        if r.size[i] != size { return .None }
+        if size == 1 { to[s.path[k].at[i]] = r.at[i] } else {
+            for q in i..i + size {
+                let v = s.path[k].at[q]
+                if r.cell[v] != i { return .None }
+                to[v] = v
+            }
+        }
+        i += size
+    }
+    s.c.work += s.g.adj.len() / 2 + s.g.nv
+    if s.g.kept_by(to) { .Some(to) } else { .None }
+}
+
+priv struct SymFrame { k: u64, cells: Cells, cand: Vec<u64>, next: u64 }
+
+priv fn SymSearch.frame(s: SymSearch, k: u64, r: Cells) -> SymFrame {
+    let t = s.from[k]
+    let cand: Vec<u64> = r.at.slice(t, t + r.size[t])
+    // The vertex of the path first: the map often leaves it.
+    for p in 0..cand.len() {
+        if cand[p] == s.taken[k] {
+            cand.swap(0, p)
+            break
+        }
+    }
+    SymFrame { k, cells: r.clone(), cand, next: 0 }
+}
+
+/// An automorphism that maps `path[k]` to `r`, by depth-first search.
+priv fn SymSearch.find(mut s: SymSearch, k: u64, r: Cells) -> Option<Vec<u64>> needs { std.sys.Clock } {
+    if s.shortcut(k, r) is .Some(to) { return .Some(to.clone()) }
+    if k == s.from.len() { return .None }
+    let stack: Vec<SymFrame> = [s.frame(k, r)]
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        if stack[top].next == stack[top].cand.len() {
+            stack.truncate(top)
+            continue
+        }
+        if s.spent() { return .None }
+        let u = stack[top].cand[stack[top].next]
+        stack[top].next += 1
+        let at = stack[top].k
+        let cells = stack[top].cells.clone()
+        let trace = s.c.single_out(s.g, mut cells, u)
+        if trace != s.traces[at] || cells.count != s.path[at + 1].count { continue }
+        if s.shortcut(at + 1, cells) is .Some(to) { return .Some(to.clone()) }
+        if at + 1 < s.from.len() { stack.push(s.frame(at + 1, cells)) }
+    }
+    .None
+}
+
+/// Generators of the automorphisms of the graph, or of a subgroup if the work or the time runs out.
+fn SymGraph.generators(g: SymGraph, deadline: u64, work: u64) -> Vec<Vec<u64>> needs { std.sys.Clock } {
+    let c = Colors.new(g.nv)
+    let (p, starts) = Cells.new(g)
+    c.refine(g, mut p, starts)
+    let some = false
+    for j in 0..g.n {
+        if p.size[p.cell[j]] > 1 { some = true }
+    }
+    if !some { return [] }
+    let s = SymSearch { g: g.clone(), c: move c, path: [p], from: [], taken: [], traces: [], deadline, work, stopped: false }
+    while !s.spent() {
+        let last = s.path[s.path.len() - 1].clone()
+        if last.count == g.nv || (s.path.len() + 1) * g.nv > MAX_KEPT { break }
+        let t: u64 = 0
+        while last.size[t] == 1 { t += 1 }
+        let v = last.at[t]
+        s.traces.push(s.c.single_out(s.g, mut last, v))
+        s.from.push(t)
+        s.taken.push(v)
+        s.path.push(last)
+    }
+    let orbits = Groups.new(g.nv)
+    let out: Vec<Vec<u64>> = []
+    for back in 0..s.from.len() {
+        let l = s.from.len() - 1 - back
+        let v = s.taken[l]
+        let t = s.from[l]
+        let cell: Vec<u64> = s.path[l].at.slice(t, t + s.path[l].size[t])
+        // Vertices of orbits in which one had no automorphism.
+        let failed: Vec<u64> = []
+        for u in cell {
+            let of = orbits.find(u)
+            if of == orbits.find(v) { continue }
+            let known = false
+            for f in failed {
+                if orbits.find(f) == of { known = true }
+            }
+            if known { continue }
+            if s.spent() { return out }
+            let r = s.path[l].clone()
+            let trace = s.c.single_out(s.g, mut r, u)
+            let found: Option<Vec<u64>> = if trace == s.traces[l] && r.count == s.path[l + 1].count { s.find(l + 1, r) } else { .None }
+            if found is .Some(to) {
+                for x in 0..g.nv {
+                    if to[x] != x { orbits.join(x, to[x]) }
+                }
+                out.push(to.clone())
+            } else { failed.push(u) }
+        }
+    }
+    out
+}

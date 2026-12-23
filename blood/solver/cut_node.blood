@@ -28,6 +28,44 @@ struct CutLp {
     active: Vec<u64>
     /// Node LPs in a row that left each active cut slack.
     age: Vec<u64>
+    /// The last node's cuts, basis and steepest-edge weights by column, which probes and dives
+    /// start from again and again. Without the weights each of those LPs takes far more steps.
+    kept: (Vec<u64>, Vec<u8>, Vec<f64>)
+}
+
+/// The dual steepest-edge weights by column, 1 outside the basis.
+priv fn Simplex.weights(s: Simplex) -> Vec<f64> {
+    let v: Vec<f64> = Vec.filled(s.nt, 1.0)
+    if s.dse_ok {
+        for i in 0..s.m { v[s.head[i]] = s.dse[i] }
+    }
+    v
+}
+
+/// Goes to the basis `stat` with the steepest-edge weights `weights`.
+priv fn Simplex.go_to(mut s: Simplex, stat: Vec<u8>, weights: Vec<f64>) {
+    s.set_basis(stat)
+    for i in 0..s.m { s.dse[i] = weights[s.head[i]] }
+}
+
+/// Remembers the basis of the node's LP and its weights.
+fn CutLp.keep(mut l: CutLp) { l.kept = (l.active.clone(), l.s.stat.clone(), l.s.weights()) }
+
+/// Goes to the basis `stat` of the LP in place, with its weights where they are known.
+fn CutLp.start(mut l: CutLp, stat: Vec<u8>) {
+    let same = true
+    for k in 0..l.s.nt {
+        if (l.s.stat[k] == BASIC) != (stat[k] == BASIC) { same = false }
+    }
+    if same {
+        let v = l.s.weights()
+        l.s.go_to(stat, v)
+    } else {
+        if l.kept.0 == l.active && l.kept.1 == stat {
+            let v = l.kept.2.clone()
+            l.s.go_to(stat, v)
+        } else { l.s.set_basis(stat) }
+    }
 }
 
 /// Makes the LP the base rows with the cuts `ids`. The caller sets bounds and basis.
@@ -63,25 +101,39 @@ priv fn CutLp.remap(l: CutLp, stat: Vec<u8>, keep: Vec<u64>, added: u64) -> Vec<
     b
 }
 
+/// The weights that go with `remap`.
+priv fn CutLp.remap_weights(l: CutLp, v: Vec<f64>, keep: Vec<u64>, added: u64) -> Vec<f64> {
+    let b: Vec<f64> = v.slice(0, l.base.m)
+    for k in keep { b.push(v[l.base.m + k]) }
+    for _ in 0..added { b.push(1.0) }
+    b.append_copy(v.slice(l.s.m, v.len()))
+    b
+}
+
 /// Goes to a node with cuts `ids` and basis `stat`. When that takes a new LP anyway, the cuts
 /// that were slack at the node's parent stay out of it.
 fn CutLp.enter(mut l: CutLp, store: CutStore, ids: Vec<u64>, stat: Vec<u8>) {
     if l.active == ids {
-        l.s.set_basis(stat)
+        l.start(stat)
         return
     }
     let m = l.base.m
     let some: Vec<u64> = []
     let b: Vec<u8> = stat.slice(0, m)
+    // Weights stay the same when a row with a basic slack leaves.
+    let known = l.kept.0 == ids && l.kept.1 == stat
+    let v: Vec<f64> = if known { l.kept.2.slice(0, m) } else { [] }
     for k in 0..ids.len() {
         if stat[m + k] != BASIC {
             some.push(ids[k])
             b.push(stat[m + k])
+            if known { v.push(l.kept.2[m + k]) }
         }
     }
     b.append_copy(stat.slice(m + ids.len(), stat.len()))
+    if known { v.append_copy(l.kept.2.slice(m + ids.len(), stat.len())) }
     l.set_active(store, some)
-    l.s.set_basis(b)
+    if known { l.s.go_to(b, v) } else { l.s.set_basis(b) }
 }
 
 /// The objective of the current basis, or the bound its duals prove when that is lower: the
@@ -136,6 +188,7 @@ fn CutLp.age_cuts(mut l: CutLp, store: CutStore, stat: Vec<u8>) -> Vec<u8> {
     }
     if old == 0 || old < std.num.min(NODE_CUT_DROP, l.active.len() / 4 + 1) { return stat.clone() }
     let b = l.remap(stat, keep, 0)
+    if l.kept.0 == l.active && l.kept.1 == stat { l.kept = (ids.clone(), b.clone(), l.remap_weights(l.kept.2, keep, 0)) }
     l.set_active(store, ids)
     l.age = ages
     b
@@ -204,7 +257,7 @@ priv fn CutStore.offer(mut store: CutStore, new: [Cut], local: bool, x: [f64], a
 /// Rounds of cuts at a node whose LP `l` was just solved to `z`. Violated cuts of the pool and
 /// new ones enter, slack ones leave. `best` is the best point known, empty without one. Returns
 /// the status and bound of the last LP, which `l` holds.
-fn NodeCuts.run(mut c: NodeCuts, mut l: CutLp, mut store: CutStore, best: Vec<f64>, z0: f64, target: f64) -> (LpStatus, f64) needs { std.sys.Clock } {
+fn NodeCuts.run(mut c: NodeCuts, mut l: CutLp, mut store: CutStore, best: Vec<f64>, z0: f64, target: f64, sym: Option<Symmetry>) -> (LpStatus, f64) needs { std.sys.Clock } {
     let t0 = std.sys.Clock.now()
     let r: (LpStatus, f64) = (.Optimal, z0)
     for _ in 0..NODE_CUT_ROUNDS {
@@ -213,6 +266,7 @@ fn NodeCuts.run(mut c: NodeCuts, mut l: CutLp, mut store: CutStore, best: Vec<f6
         let cands = store.violated(x, l.active, NODE_CUT_MIN)
         node_sort(mut cands)
         let new = c.sep.separate(c.round, c.rows, c.m0, x, c.lb, c.ub)
+        if sym is .Some(y) { new.append_move(move y.cuts(x)) }
         c.round += 1
         // Tableau cuts with the bounds of the whole tree hold everywhere, unless a cut of this
         // subtree is among the rows. Those with the node's bounds hold only below it, and are
@@ -263,9 +317,10 @@ fn NodeCuts.run(mut c: NodeCuts, mut l: CutLp, mut store: CutStore, best: Vec<f6
         let was_ages = l.age.clone()
         let was_stat = l.s.stat.clone()
         let b = l.remap(was_stat, keep, added)
+        let v = l.remap_weights(l.s.weights(), keep, added)
         l.set_active(store, ids)
         l.age = ages
-        l.s.set_basis(b)
+        l.s.go_to(b, v)
         let next = l.solve(target)
         if next.0 == .Failed {
             // Back to the LP that worked.
