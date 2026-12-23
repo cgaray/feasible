@@ -68,8 +68,9 @@ fn Problem.solve_integer(p: Problem, opts: Options) -> Outcome needs { std.sys.C
     let work = units ?? p.clone()
     let limit = opts.time_limit_ns ?? 0
     let end = mpre_after(start, limit)
-    if opts.presolve {
-        // Presolve gets a tenth of the time.
+    // Presolve keeps an optimum but may drop other points a pool should hold.
+    if opts.presolve && opts.pool_limit <= 1 {
+        // It gets a tenth of the time.
         match presolve_mip(work, if limit == 0 { 0 } else { mpre_after(start, limit / 10) }) {
             .Infeasible => return .Infeasible
             .Unchanged => {}
@@ -96,7 +97,7 @@ priv fn Problem.search(p: Problem, opts: Options, end: u64) -> Answer needs { st
         let now = std.sys.Clock.now()
         left = if now < end { end - now } else { 1 }
     }
-    solve_core(p.to_lp(), Limits { time_ns: left, nodes: opts.node_limit ?? 0, gap: opts.mip_gap })
+    solve_core(p.to_lp(), Limits { time_ns: left, nodes: opts.node_limit ?? 0, gap: opts.mip_gap, cuts: opts.cuts, pool_limit: opts.pool_limit })
 }
 
 /// The core's answer `r` with the point `x`, in the terms of `p`.
@@ -108,6 +109,7 @@ priv fn Problem.outcome(p: Problem, r: Answer, x: [f64], start: u64) -> Outcome 
             x: x.to_vec()
             activities: p.eval_activities(x)
             stats: Stats { iterations: r.iterations, nodes: r.nodes, solve_ns: std.sys.Clock.now() - start, best_bound: r.bound }
+            pool: Vec.from_fn(r.pool.len()) { k => (p.eval_objective(r.pool[k].1), r.pool[k].1.clone()) }
         })
     }
     match r.status {

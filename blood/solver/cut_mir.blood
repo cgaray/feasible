@@ -1,0 +1,609 @@
+/// Complemented mixed-integer rounding (c-MIR) and zero-half cuts, as in `src/mip/cuts/mir.rs`.
+namespace feasible
+
+/// Cuts from other divisors kept per row, besides the best one.
+const MIR_EXTRA: u64 = 2
+/// Largest fractional part of the right-hand side.
+const MIR_F0_MAX: f64 = 0.999
+
+/// A vector over the columns with the list of the columns it holds.
+struct CutSum {
+    a: Vec<f64>
+    mark: Vec<bool>
+    list: Vec<u64>
+}
+
+fn CutSum.new(n: u64) -> CutSum { CutSum { a: Vec.filled(n, 0.0), mark: Vec.filled(n, false), list: [] } }
+
+fn CutSum.add(mut s: CutSum, j: u64, v: f64) {
+    if !s.mark[j] {
+        s.mark[j] = true
+        s.list.push(j)
+    }
+    s.a[j] += v
+}
+
+fn CutSum.clear(mut s: CutSum) {
+    for j in s.list {
+        s.a[j] = 0.0
+        s.mark[j] = false
+    }
+    s.list.clear()
+}
+
+/// What c-MIR reads: the separated point, the bounds and the variable bounds.
+struct MirPoint {
+    x: Vec<f64>
+    lb: Vec<f64>
+    ub: Vec<f64>
+    integer: Vec<bool>
+    vb: VBounds
+}
+
+/// Distance of a continuous column to its nearest simple or variable bound.
+fn MirPoint.bound_distance(p: MirPoint, j: u64) -> f64 {
+    let d = std.f64.min(p.x[j] - p.lb[j], p.ub[j] - p.x[j])
+    if p.vb.lo[j] is .Some(v) { d = std.f64.min(d, p.x[j] - v.at(p.x)) }
+    if p.vb.up[j] is .Some(v) { d = std.f64.min(d, v.at(p.x) - p.x[j]) }
+    d
+}
+
+/// Adds `mult * row i` to the "<=" inequality, from the row's upper side for a positive
+/// multiplier and the lower one for a negative. Returns the change of the right-hand side.
+priv fn mir_add_row(mut agg: CutSum, w: CutRows, i: u64, mult: f64) -> f64 {
+    for (j, a) in w.rows[i] { agg.add(j, mult * a) }
+    if mult > 0.0 { mult * w.ub[i] } else { mult * w.lb[i] }
+}
+
+/// Which sides of row `i` are tight, as the signs a "<=" multiplier may take: 0 both, 2 neither.
+priv fn mir_tight(w: CutRows, i: u64, act: f64) -> i64 {
+    let tol = 1e-6 * (1.0 + act.abs())
+    let up = w.ub[i].is_finite() && (act - w.ub[i]).abs() <= tol
+    let lo = w.lb[i].is_finite() && (act - w.lb[i]).abs() <= tol
+    if lo && up { return 0 }
+    if up { return 1 }
+    if lo { -1 } else { 2 }
+}
+
+/// c-MIR cuts (Marchand and Wolsey 2001) from rows tight at `x`, aggregated with further tight
+/// rows to eliminate continuous columns strictly between their bounds. Continuous columns are
+/// replaced by their distance to the closest simple or variable bound, which gives cuts like flow
+/// covers on fixed-charge models.
+pub fn mir_cuts(w: CutRows, x: [f64], lb: [f64], ub: [f64], max: u64) -> Vec<Cut> {
+    let m = w.rows.len()
+    let act: Vec<f64> = Vec.from_fn(m) { i => cut_dot(w.rows[i], x) }
+    let tight: Vec<i64> = Vec.from_fn(m) { i => mir_tight(w, i, act[i]) }
+    let pt = MirPoint { x: x.to_vec(), lb: lb.to_vec(), ub: ub.to_vec(), integer: w.integer.clone(), vb: w.variable_bounds(m, x, lb, ub) }
+    let cuts: Vec<Cut> = []
+    let agg = CutSum.new(w.n)
+    let ints = CutSum.new(w.n)
+    let used: Vec<u64> = []
+    let primary: u64 = 0
+    for start in 0..m {
+        if primary >= 4 * max { break }
+        if tight[start] == 2 { continue }
+        let useful = false
+        for (j, _) in w.rows[start] {
+            if w.integer[j] || pt.vb.lo[j].is_some() || pt.vb.up[j].is_some() { useful = true }
+        }
+        if !useful { continue }
+        for sign in [1.0f64, -1.0] {
+            // An equality row is tried in both directions.
+            if tight[start] != 0 && tight[start].to_f64() != sign { continue }
+            agg.clear()
+            used.clear()
+            let rhs = mir_add_row(mut agg, w, start, sign)
+            used.push(start)
+            for round in 0..6u64 {
+                if pt.mir_from(agg, rhs, mut ints, mut cuts) {
+                    primary += 1
+                    break
+                }
+                let (j, i, lambda) = pt.next_row(w, tight, agg, used, round) ?? (NONE, NONE, 0.0)
+                if j == NONE { break }
+                rhs += mir_add_row(mut agg, w, i, lambda)
+                agg.a[j] = 0.0
+                used.push(i)
+            }
+        }
+    }
+    cut_best(mut cuts, max)
+    cuts
+}
+
+/// The next column to eliminate, the row to do it with and its multiplier. Takes the continuous
+/// columns farthest from their bounds or, without any, fractional integer columns of a short row,
+/// and among the tight rows the one with the least fill and the roundest multiplier.
+priv fn MirPoint.next_row(p: MirPoint, w: CutRows, tight: [i64], agg: CutSum, used: Vec<u64>, round: u64) -> Option<(u64, u64, f64)> {
+    let cands: Vec<(u64, f64)> = []
+    for j in agg.list {
+        if w.integer[j] || agg.a[j] == 0.0 { continue }
+        let d = p.bound_distance(j)
+        if d > 1e-6 { cands.push((j, d)) }
+    }
+    let by_int = cands.is_empty()
+    if by_int {
+        if round >= 3 || agg.list.len() > 200 { return .None }
+        for j in agg.list {
+            if !w.integer[j] || agg.a[j] == 0.0 { continue }
+            let f = p.x[j] - std.f64.floor(p.x[j])
+            let frac = std.f64.min(f, 1.0 - f)
+            if frac > 1e-4 { cands.push((j, frac)) }
+        }
+    }
+    cands.sort_by { a, b => cut_descending(a.1, b.1) }
+    for k in 0..std.num.min(cands.len(), 3) {
+        let j = cands[k].0
+        let best = INF
+        let pick: Option<(u64, u64, f64)> = .None
+        for (i, a) in w.cols[j] {
+            if tight[i] == 2 || used.contains(i) || (by_int && w.rows[i].len() > 200) { continue }
+            let lambda = -agg.a[j] / a
+            let la = lambda.abs()
+            if by_int && !(la >= 1e-4 && la <= 1e4) { continue }
+            if (tight[i] == 1 && !(lambda > 0.0)) || (tight[i] == -1 && !(lambda < 0.0)) { continue }
+            let fill: u64 = 0
+            for (c, _) in w.rows[i] {
+                if !agg.mark[c] { fill += 1 }
+            }
+            let score = fill.to_f64() + 2.0 * ((la - std.f64.round(la)).abs() + 1e-3 * std.f64.ln(la).abs())
+            if score < best {
+                best = score
+                pick = .Some((j, i, lambda))
+            }
+        }
+        if pick.is_some() { return pick }
+    }
+    .None
+}
+
+/// A continuous column replaced by a distance `s >= 0`, with coefficient `a` on `s`:
+/// kind 0 is `x = l + s`, 1 `x = u - s`, 2 `x = d + e y + s` and 3 `x = d + e y - s`.
+@derive(Copy)
+priv struct MirCont { j: u64, a: f64, kind: u64, vb: VBound }
+
+/// An integer column as `x = l + x'` or, complemented, `x = u - x'`; `a` is the coefficient of `x'`.
+@derive(Copy)
+priv struct MirInt { j: u64, a: f64, comp: bool }
+
+priv struct MirRow { its: Vec<MirInt>, cts: Vec<MirCont>, b: f64 }
+
+/// Tries c-MIR on `sum agg * x <= rhs` and pushes the most violated cut over a few divisors, then
+/// up to `MIR_EXTRA` others at half their efficacy. `ints` is scratch, empty before and after.
+fn MirPoint.mir_from(p: MirPoint, agg: CutSum, rhs: f64, mut ints: CutSum, mut out: Vec<Cut>) -> bool {
+    if !rhs.is_finite() { return false }
+    let row = p.mir_row(agg, rhs, mut ints)
+    ints.clear()
+    if row is .Some(r) { p.mir_search(r.clone(), mut out) } else { false }
+}
+
+/// The row with every column replaced by its distance to a bound.
+priv fn MirPoint.mir_row(p: MirPoint, agg: CutSum, rhs: f64, mut ints: CutSum) -> Option<MirRow> {
+    let r = MirRow { its: [], cts: [], b: rhs }
+    let no = VBound { y: 0, d: 0.0, e: 0.0 }
+    for j in agg.list {
+        let a = agg.a[j]
+        if a == 0.0 { continue }
+        if p.integer[j] {
+            ints.add(j, a)
+            continue
+        }
+        let kind: u64 = 4
+        let dist = INF
+        let vb = no
+        if p.lb[j].is_finite() {
+            dist = p.x[j] - p.lb[j]
+            kind = 0
+        }
+        if p.ub[j].is_finite() && (kind == 4 || p.ub[j] - p.x[j] < dist) {
+            dist = p.ub[j] - p.x[j]
+            kind = 1
+        }
+        if p.vb.lo[j] is .Some(v) {
+            let s = p.x[j] - v.at(p.x)
+            if kind == 4 || s <= dist + 1e-9 {
+                dist = s
+                kind = 2
+                vb = v
+            }
+        }
+        if p.vb.up[j] is .Some(v) {
+            let s = v.at(p.x) - p.x[j]
+            if kind == 4 || s <= dist + 1e-9 {
+                kind = 3
+                vb = v
+            }
+        }
+        if kind == 4 { return .None }
+        if kind == 0 { r.b -= a * p.lb[j] }
+        if kind == 1 { r.b -= a * p.ub[j] }
+        if kind >= 2 {
+            r.b -= a * vb.d
+            ints.add(vb.y, a * vb.e)
+        }
+        r.cts.push(MirCont { j, a: if kind == 0 || kind == 2 { a } else { -a }, kind, vb })
+    }
+    for j in ints.list {
+        let a = ints.a[j]
+        let l = p.lb[j]
+        let u = p.ub[j]
+        if a.abs() < 1e-9 {
+            // A negligible term gives way to its smallest value.
+            if a != 0.0 {
+                let least = if a > 0.0 { a * l } else { a * u }
+                if !least.is_finite() { return .None }
+                r.b -= least
+            }
+            continue
+        }
+        if !l.is_finite() && !u.is_finite() { return .None }
+        let comp = u.is_finite() && (!l.is_finite() || u - p.x[j] < p.x[j] - l)
+        let bound = if comp { u } else { l }
+        if !cut_whole(bound) { return .None }
+        r.b -= a * bound
+        r.its.push(MirInt { j, a: if comp { -a } else { a }, comp })
+    }
+    if r.its.is_empty() || !r.b.is_finite() { return .None }
+    .Some(move r)
+}
+
+priv fn MirPoint.mir_search(p: MirPoint, move r: MirRow, mut out: Vec<Cut>) -> bool {
+    let sizes: Vec<f64> = []
+    for t in r.its {
+        let d = if t.comp { p.ub[t.j] - p.x[t.j] } else { p.x[t.j] - p.lb[t.j] }
+        if d > 1e-6 && t.a.abs() > 1e-6 { sizes.push(t.a.abs()) }
+    }
+    sizes.sort_by { a, b => cut_descending(a, b) }
+    let deltas: Vec<f64> = []
+    for s in sizes {
+        if deltas.len() == 8 { break }
+        if deltas.is_empty() || (s - deltas[deltas.len() - 1]).abs() > 1e-9 * deltas[deltas.len() - 1].abs() { deltas.push(s) }
+    }
+    for k in 0..std.num.min(deltas.len(), 3) {
+        let d = deltas[k]
+        deltas.push(d / 2.0)
+        deltas.push(d / 4.0)
+        deltas.push(d / 8.0)
+    }
+    deltas.push(1.0)
+    let found: Vec<(Cut, f64)> = []
+    for d in deltas {
+        if p.mir_try(r, d) is .Some(c) { found.push((c.clone(), d)) }
+    }
+    if found.is_empty() { return false }
+    found.sort_by { a, b => cut_descending(a.0.efficacy, b.0.efficacy) }
+    let best = found[0].0.clone()
+    let delta = found[0].1
+    // Complement the integer columns closest to the middle of their domains while that helps.
+    let order: Vec<(u64, f64)> = []
+    for k in 0..r.its.len() {
+        let j = r.its[k].j
+        if p.lb[j].is_finite() && p.ub[j].is_finite() && p.x[j] > p.lb[j] + 1e-6 && p.x[j] < p.ub[j] - 1e-6 {
+            order.push((k, (p.x[j] - 0.5 * (p.lb[j] + p.ub[j])).abs()))
+        }
+    }
+    order.sort_by { a, b => cut_ascending(a.1, b.1) }
+    for q in 0..std.num.min(order.len(), 10) {
+        let k = order[q].0
+        let t = r.its[k]
+        let a = if t.comp { -t.a } else { t.a }
+        let old = if t.comp { p.ub[t.j] } else { p.lb[t.j] }
+        let new = if t.comp { p.lb[t.j] } else { p.ub[t.j] }
+        if !cut_whole(new) { continue }
+        let b = r.b
+        r.b = b + a * old - a * new
+        r.its[k] = MirInt { j: t.j, a: -t.a, comp: !t.comp }
+        let better = false
+        if p.mir_try(r, delta) is .Some(c) && c.efficacy > best.efficacy + 1e-9 {
+            best = c.clone()
+            better = true
+        }
+        if !better {
+            r.b = b
+            r.its[k] = t
+        }
+    }
+    let hit = best.efficacy > 1e-4
+    // The other cuts are ranked below the best ones, and kept only with one, as in Rust.
+    if hit {
+        out.push(move best)
+        let extra: u64 = 0
+        for k in 1..found.len() {
+            if extra == MIR_EXTRA || !(found[k].0.efficacy > 2e-4) { break }
+            let c = found[k].0.clone()
+            c.efficacy *= 0.5
+            out.push(move c)
+            extra += 1
+        }
+    }
+    hit
+}
+
+/// The c-MIR inequality for divisor `delta`, over the model's columns. On the distances it is
+/// `sum F(a / delta) x' + sum min(0, c / delta) / (1 - f0) s <= floor(b / delta)`.
+priv fn MirPoint.mir_try(p: MirPoint, r: MirRow, delta: f64) -> Option<Cut> {
+    let beta = r.b / delta
+    let f0 = beta - std.f64.floor(beta)
+    if !(f0 >= 1e-4 && f0 <= MIR_F0_MAX) || beta.abs() > 1e9 { return .None }
+    let rhs = std.f64.floor(beta)
+    let pi: Vec<(u64, f64)> = Vec.with_capacity(r.its.len() + 2 * r.cts.len())
+    for t in r.its {
+        let ap = t.a / delta
+        let down = std.f64.floor(ap)
+        let g = down + std.f64.max(ap - down - f0, 0.0) / (1.0 - f0)
+        if g == 0.0 { continue }
+        if t.comp {
+            pi.push((t.j, -g))
+            rhs -= g * p.ub[t.j]
+        } else {
+            pi.push((t.j, g))
+            rhs += g * p.lb[t.j]
+        }
+    }
+    let repeats = false
+    for t in r.cts {
+        if t.kind >= 2 { repeats = true }
+        let g = std.f64.min(t.a / delta, 0.0) / (1.0 - f0)
+        if g == 0.0 { continue }
+        if t.kind == 0 {
+            pi.push((t.j, g))
+            rhs += g * p.lb[t.j]
+        }
+        if t.kind == 1 {
+            pi.push((t.j, -g))
+            rhs -= g * p.ub[t.j]
+        }
+        if t.kind == 2 {
+            pi.push((t.j, g))
+            pi.push((t.vb.y, -g * t.vb.e))
+            rhs += g * t.vb.d
+        }
+        if t.kind == 3 {
+            pi.push((t.j, -g))
+            pi.push((t.vb.y, g * t.vb.e))
+            rhs -= g * t.vb.d
+        }
+    }
+    // Only the columns of variable bounds can come up twice.
+    if repeats { pi = cut_merge(move pi) }
+    let hi = 0.0
+    for (_, c) in pi { hi = std.f64.max(hi, c.abs()) }
+    if hi == 0.0 { return .None }
+    // Negligible coefficients give way to the term's smallest value.
+    let coefs: Vec<(u64, f64)> = Vec.with_capacity(pi.len())
+    let lo = INF
+    for (j, c) in pi {
+        if c.abs() > 1e-9 * hi {
+            coefs.push((j, -c))
+            lo = std.f64.min(lo, c.abs())
+            continue
+        }
+        if c == 0.0 { continue }
+        let least = if c > 0.0 { c * p.lb[j] } else { c * p.ub[j] }
+        if !least.is_finite() { return .None }
+        rhs -= least
+    }
+    if coefs.is_empty() || hi / lo > 1e6 { return .None }
+    let efficacy = (-rhs - cut_dot(coefs, p.x)) / cut_norm(coefs)
+    .Some(Cut { coefs, rhs: -rhs, efficacy })
+}
+
+/// A row, or a sum of rows, over GF(2): the odd columns, the parity of the right-hand side and
+/// the total slack. `rows` are candidate indices, sorted.
+priv struct ZeroHalfRow { bits: Vec<u64>, odd: bool, slack: f64, rows: Vec<u64> }
+
+/// A row as "<=" over its integer columns: row, sign, right-hand side, slack.
+@derive(Copy)
+priv struct ZeroHalfCand { i: u64, sign: f64, b: f64, slack: f64 }
+
+/// Distance to the closer bound by column (infinite: not usable), and whether that bound is odd.
+priv struct ZeroHalfCols { dist: Vec<f64>, odd: Vec<bool>, cols: Vec<u64>, at: Vec<u64> }
+
+/// The cost of making every column of the row even, and the parity of the right-hand side then.
+priv fn ZeroHalfCols.price(z: ZeroHalfCols, r: ZeroHalfRow) -> (f64, bool) {
+    let c = r.slack
+    let odd = r.odd
+    for w in 0..r.bits.len() {
+        let b = r.bits[w]
+        while b != 0 {
+            let j = z.cols[w * 64 + b.trailing_zeros()]
+            c += z.dist[j]
+            if z.odd[j] { odd = !odd }
+            b = b & (b - 1)
+        }
+    }
+    (c, odd)
+}
+
+priv fn zerohalf_weight(r: ZeroHalfRow) -> f64 {
+    let k: u64 = 0
+    for w in r.bits { k += w.popcount() }
+    r.slack + 1e-4 * k.to_f64()
+}
+
+/// The elements in exactly one of two sorted lists.
+priv fn zerohalf_xor(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(a.len() + b.len())
+    let s: u64 = 0
+    let t: u64 = 0
+    while s < a.len() || t < b.len() {
+        if t == b.len() || (s < a.len() && a[s] < b[t]) {
+            out.push(a[s])
+            s += 1
+            continue
+        }
+        if s == a.len() || b[t] < a[s] {
+            out.push(b[t])
+            t += 1
+            continue
+        }
+        s += 1
+        t += 1
+    }
+    out
+}
+
+priv fn zerohalf_integral(v: f64) -> bool { v.is_finite() && v.abs() < 1e15 && (v - std.f64.round(v)).abs() <= 1e-12 }
+
+/// {0, 1/2} Chvátal-Gomory cuts (Caprara and Fischetti 1996), found by elimination over GF(2)
+/// (Koster, Zymolka and Kutschka 2009). Integral rows with slack below one are summed with
+/// multipliers 1/2 so that every coefficient becomes even, odd ones with the closer bound, and
+/// the right-hand side odd. Continuous terms are relaxed to their bounds first.
+pub fn zerohalf_cuts(w: CutRows, nrows: u64, x: [f64], lb: [f64], ub: [f64], max: u64) -> Vec<Cut> {
+    let n = w.n
+    let z = ZeroHalfCols { dist: Vec.filled(n, INF), odd: Vec.filled(n, false), cols: [], at: Vec.filled(n, NONE) }
+    for j in 0..n {
+        if !w.integer[j] || (lb[j].is_finite() && !zerohalf_integral(lb[j])) || (ub[j].is_finite() && !zerohalf_integral(ub[j])) { continue }
+        let dl = x[j] - lb[j]
+        let du = ub[j] - x[j]
+        let d = std.f64.min(dl, du)
+        if d.is_finite() {
+            z.dist[j] = std.f64.max(d, 0.0)
+            z.odd[j] = cut_odd(if du <= dl { ub[j] } else { lb[j] })
+        }
+    }
+    let cand: Vec<ZeroHalfCand> = []
+    for i in 0..nrows {
+        for k in 0..2u64 {
+            let (sign, raw) = w.side(i, k)
+            if !raw.is_finite() || (k == 1 && w.lb[i] == w.ub[i]) { continue }
+            let act = 0.0
+            let shift = 0.0
+            let ints: u64 = 0
+            let ok = true
+            for (j, a0) in w.rows[i] {
+                let a = sign * a0
+                if w.integer[j] {
+                    if !zerohalf_integral(a) || !z.dist[j].is_finite() {
+                        ok = false
+                        break
+                    }
+                    act += std.f64.round(a) * x[j]
+                    ints += 1
+                    continue
+                }
+                if a == 0.0 { continue }
+                let bound = if a > 0.0 { lb[j] } else { ub[j] }
+                if !bound.is_finite() {
+                    ok = false
+                    break
+                }
+                shift += a * bound
+            }
+            if !ok || ints == 0 { continue }
+            let b = raw - shift
+            if !b.is_finite() || b.abs() >= 1e15 { continue }
+            let whole = std.f64.floor(b + 1e-9 * (1.0 + std.f64.min(b.abs(), 1e3)))
+            let slack = std.f64.max(whole - act, 0.0)
+            if slack < 1.0 - 1e-3 { cand.push(ZeroHalfCand { i, sign, b: whole, slack }) }
+        }
+    }
+    if cand.len() > 2000 {
+        cand.sort_by { a, b => cut_ascending(a.slack, b.slack) }
+        cand.truncate(2000)
+    }
+    // Columns away from their bounds take part in the elimination. Those at a bound are made even
+    // for nothing, and only the bound's parity counts.
+    for c in cand {
+        for (j, a) in w.rows[c.i] {
+            if w.integer[j] && cut_odd(a) && z.dist[j] > 1e-6 && z.at[j] == NONE {
+                z.at[j] = z.cols.len()
+                z.cols.push(j)
+            }
+        }
+    }
+    let words = z.cols.len() / 64 + 1
+    let rows: Vec<ZeroHalfRow> = []
+    for k in 0..cand.len() {
+        let bits: Vec<u64> = Vec.filled(words, 0)
+        let odd = cut_odd(cand[k].b)
+        for (j, a) in w.rows[cand[k].i] {
+            if !w.integer[j] || !cut_odd(a) { continue }
+            let at = z.at[j]
+            if at != NONE { bits[at / 64] = bits[at / 64] ^ (1u64 << (at % 64)) } else {
+                if z.odd[j] { odd = !odd }
+            }
+        }
+        rows.push(ZeroHalfRow { bits, odd, slack: cand[k].slack, rows: [k] })
+    }
+    let found: Vec<Vec<u64>> = []
+    let seen: Set<Vec<u64>> = Set.new()
+    for r in rows { z.offer(r, mut seen, mut found) }
+    // The columns farthest from their bounds first, each with the tightest, sparsest pivot row.
+    let order: Vec<u64> = Vec.from_fn(z.cols.len()) { k => k }
+    order.sort_by { a, b => cut_descending(z.dist[z.cols[a]], z.dist[z.cols[b]]) }
+    let alive: Vec<bool> = Vec.filled(rows.len(), true)
+    for step in 0..order.len() {
+        if found.len() >= 4 * max || step > 2000 { break }
+        let word = order[step] / 64
+        let bit = 1u64 << (order[step] % 64)
+        let p = NONE
+        let least = INF
+        for k in 0..rows.len() {
+            if !alive[k] || rows[k].bits[word] & bit == 0 { continue }
+            let s = zerohalf_weight(rows[k])
+            if p == NONE || s < least {
+                p = k
+                least = s
+            }
+        }
+        if p == NONE { continue }
+        alive[p] = false
+        let pivot = rows[p].clone()
+        for k in 0..rows.len() {
+            if !alive[k] || rows[k].bits[word] & bit == 0 { continue }
+            for q in 0..words { rows[k].bits[q] = rows[k].bits[q] ^ pivot.bits[q] }
+            rows[k].odd = rows[k].odd != pivot.odd
+            rows[k].slack += pivot.slack
+            rows[k].rows = zerohalf_xor(rows[k].rows, pivot.rows)
+            if rows[k].slack >= 1.0 { alive[k] = false } else { z.offer(rows[k], mut seen, mut found) }
+        }
+    }
+    let cuts: Vec<Cut> = []
+    let sum = CutSum.new(n)
+    for set in found {
+        if zerohalf_cut(w, cand, set, x, lb, ub, mut sum) is .Some(c) { cuts.push(c.clone()) }
+        sum.clear()
+    }
+    cut_best(mut cuts, max)
+    cuts
+}
+
+/// Keeps the row set when its cut is violated.
+priv fn ZeroHalfCols.offer(z: ZeroHalfCols, r: ZeroHalfRow, mut seen: Set<Vec<u64>>, mut found: Vec<Vec<u64>>) {
+    if r.slack >= 1.0 - 1e-3 { return }
+    let (c, odd) = z.price(r)
+    if !odd || c >= 1.0 - 1e-3 || seen.contains(r.rows) { return }
+    seen.insert(r.rows.clone())
+    found.push(r.rows.clone())
+}
+
+/// The cut from half the sum of the rows in `set`, worked out again from the rows themselves.
+priv fn zerohalf_cut(w: CutRows, cand: [ZeroHalfCand], set: [u64], x: [f64], lb: [f64], ub: [f64], mut sum: CutSum) -> Option<Cut> {
+    let rhs = 0.0
+    for k in set {
+        for (j, a) in w.rows[cand[k].i] {
+            if w.integer[j] { sum.add(j, cand[k].sign * std.f64.round(a)) }
+        }
+        rhs += cand[k].b
+    }
+    let coefs: Vec<(u64, f64)> = []
+    for j in sum.list {
+        let c = sum.a[j]
+        if !c.is_finite() || c.abs() >= 1e15 || !rhs.is_finite() || rhs.abs() >= 1e15 { return .None }
+        if cut_odd(c) {
+            if ub[j] - x[j] <= x[j] - lb[j] {
+                c += 1.0
+                rhs += ub[j]
+            } else {
+                c -= 1.0
+                rhs -= lb[j]
+            }
+        }
+        if c != 0.0 { coefs.push((j, -c / 2.0)) }
+    }
+    if coefs.is_empty() || !rhs.is_finite() || rhs.abs() >= 1e15 || !cut_odd(rhs) { return .None }
+    let r = std.f64.round((rhs - 1.0) / 2.0)
+    let efficacy = (-r - cut_dot(coefs, x)) / cut_norm(coefs)
+    if efficacy > 1e-4 { .Some(Cut { coefs, rhs: -r, efficacy }) } else { .None }
+}

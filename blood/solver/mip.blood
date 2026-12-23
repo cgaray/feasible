@@ -10,6 +10,9 @@ priv struct Node {
     lb: Vec<f64>
     ub: Vec<f64>
     stat: Vec<u8>
+    /// The cuts in the LP that `stat` belongs to.
+    cuts: Vec<u64>
+    depth: u64
 }
 
 /// Branch and bound over the integer columns.
@@ -28,6 +31,9 @@ priv struct Search {
     // The lowest bound of a subproblem dropped without a proof.
     lost: f64
     nodes: u64
+    // The best distinct points, best first, when more than one is wanted.
+    pool: Vec<(f64, Vec<f64>)>
+    pool_limit: u64
 }
 
 /// Solves `p`: an LP by simplex, a model with integer columns by branch and bound.
@@ -118,10 +124,67 @@ priv fn objective_grid(p: Lp) -> f64 {
 /// The objective value a subproblem must stay below to be worth exploring.
 priv fn Search.target(t: Search) -> f64 {
     if !t.has_best { return INF }
-    let slack = std.f64.max(1e-9, t.gap * t.best.abs())
+    let best = t.best
+    if t.pool_limit > 1 {
+        // Every point counts until the pool is full, then those better than its last.
+        if t.pool.len() < t.pool_limit { return INF }
+        best = t.pool[t.pool.len() - 1].0
+    }
+    let slack = std.f64.max(1e-9, t.gap * best.abs())
     // The grid step less a margin for the tolerance of the LP bound.
-    if t.grid > 0.0 { slack = std.f64.max(slack, t.grid - 1e-4 * t.grid - 1e-9 * t.best.abs()) }
-    t.best - slack
+    if t.grid > 0.0 { slack = std.f64.max(slack, t.grid - 1e-4 * t.grid - 1e-9 * best.abs()) }
+    best - slack
+}
+
+/// Keeps a feasible point with objective `z`.
+priv fn Search.offer(mut t: Search, z: f64, x: Vec<f64>) {
+    if t.pool_limit > 1 && (t.pool.len() < t.pool_limit || z < t.pool[t.pool.len() - 1].0) && !t.has_point(x) {
+        let i: u64 = 0
+        while i < t.pool.len() && t.pool[i].0 <= z { i += 1 }
+        t.pool.push((z, x.clone()))
+        let k = t.pool.len() - 1
+        while k > i {
+            t.pool.swap(k - 1, k)
+            k -= 1
+        }
+        if t.pool.len() > t.pool_limit { t.pool.truncate(t.pool_limit) }
+    }
+    if z < t.best {
+        t.best = z
+        t.best_x = x.clone()
+        t.has_best = true
+    }
+}
+
+/// Whether the pool has `x`, up to small differences of the continuous columns.
+priv fn Search.has_point(t: Search, x: Vec<f64>) -> bool {
+    for e in t.pool {
+        let same = true
+        for j in t.ints {
+            if (x[j] - e.1[j]).abs() > 1e-5 { same = false }
+        }
+        for j in 0..x.len() {
+            if (x[j] - e.1[j]).abs() > 1e-4 * (1.0 + e.1[j].abs()) { same = false }
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// The average gain of a branching, from the gains per unit in both directions.
+priv fn Search.branch_gain(t: Search) -> Option<f64> {
+    let sum = 0.0
+    for side in 0..2u64 {
+        let g = 0.0
+        let c = 0.0
+        for i in 0..t.ints.len() {
+            g += t.gain[2 * i + side]
+            c += t.count[2 * i + side]
+        }
+        if c == 0.0 { return .None }
+        sum += g / c
+    }
+    .Some(0.25 * sum)
 }
 
 /// Tightens integer bounds from row activities. False proves the box holds no solution.
@@ -199,34 +262,36 @@ priv fn Simplex.set_int_bounds(mut s: Simplex, ints: Vec<u64>, lb: Vec<f64>, ub:
     }
 }
 
-/// Fixes the integer columns at their rounded values, solves for the rest, and keeps the
-/// point if it meets the unscaled model. Returns its objective, or infinity.
-priv fn try_round(p: Lp, mut s: Simplex, mut t: Search, sign: f64) -> f64 needs { std.sys.Clock } {
+/// Fixes the integer columns at the rounded values of the node LP `s`, solves for the rest, and
+/// keeps the point if it meets the unscaled model. Returns its objective, or infinity.
+///
+/// `fix` holds the model `p` without cuts. At a vertex on a cut the continuous columns would be off
+/// by what the cut's right-hand side was relaxed.
+priv fn try_round(p: Lp, s: Simplex, mut fix: Simplex, mut t: Search, sign: f64) -> f64 needs { std.sys.Clock } {
     let v: Vec<f64> = Vec.from_fn(t.ints.len()) { i =>
         let k = s.m + t.ints[i]
         std.f64.clamp(std.f64.round(s.x[k]), s.lb0[k], s.ub0[k])
     }
-    let stat = s.stat.clone()
-    let cutoff = s.cutoff
-    s.set_int_bounds(t.ints, v, v)
-    s.cutoff = INF
-    let st = s.run(p, 20000)
-    s.cutoff = cutoff
+    // The node's basis serves when every cut is slack, and else the last one here.
+    let stat: Vec<u8> = s.stat.slice(0, p.m)
+    stat.append_copy(s.stat.slice(s.m, s.nt))
+    let basic: u64 = 0
+    for k in stat {
+        if k == BASIC { basic += 1 }
+    }
+    if basic == p.m { fix.set_basis(stat) }
+    fix.set_int_bounds(t.ints, v, v)
+    let st = fix.run(p, 20000)
     let z = INF
     if st == .Optimal {
-        let x = s.solution()
+        let x = fix.solution()
         for j in 0..p.n { x[j] = snap(x[j], p.col_lb[j], p.col_ub[j]) }
         for i in 0..t.ints.len() { x[t.ints[i]] = v[i] }
         if violation(p, x, true) <= FEAS_TOL {
             z = sign * (p.objective(x) - p.offset)
-            if z < t.best {
-                t.best = z
-                t.best_x = x
-                t.has_best = true
-            }
+            t.offer(z, x)
         }
     }
-    s.set_basis(stat)
     z
 }
 
@@ -269,8 +334,8 @@ priv fn probe(p: Lp, mut s: Simplex, k: u64, l: f64, u: f64, stat: Vec<u8>, base
     s.set_basis(stat)
     let st = s.run(p, 60)
     let z = base
-    if st == .Optimal || (st == .Limit && !s.shifted) { z = std.f64.max(base, s.obj()) }
-    if st == .Infeasible || st == .Cutoff { z = INF }
+    if st == .Optimal || st == .Cutoff || (st == .Limit && !s.shifted) { z = std.f64.max(base, s.proven_obj(p)) }
+    if st == .Infeasible || (st == .Cutoff && z >= s.cutoff) { z = INF }
     s.lb0[k] = l0
     s.ub0[k] = u0
     z
@@ -278,31 +343,73 @@ priv fn probe(p: Lp, mut s: Simplex, k: u64, l: f64, u: f64, stat: Vec<u8>, base
 
 priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Answer needs { std.sys.Clock } {
     let sign = if p.maximize { -1.0 } else { 1.0 }
-    let s = Simplex.new(p, true)
-    s.deadline = deadline
+    let start = std.sys.Clock.now()
     let ints: Vec<u64> = []
-    let lb = p.col_lb.clone()
-    let ub = p.col_ub.clone()
+    // The model the LPs come from: `p` with the root's bounds, and the root's cuts further on.
+    let q = p.clone()
     for j in 0..p.n {
         if p.integer[j] {
             ints.push(j)
-            lb[j] = std.f64.ceil(lb[j] - INT_TOL)
-            ub[j] = std.f64.floor(ub[j] + INT_TOL)
-            if lb[j] > ub[j] { return Answer.none(.Infeasible, 0) }
+            q.col_lb[j] = std.f64.ceil(p.col_lb[j] - INT_TOL)
+            q.col_ub[j] = std.f64.floor(p.col_ub[j] + INT_TOL)
+            if q.col_lb[j] > q.col_ub[j] { return Answer.none(.Infeasible, 0) }
         }
     }
-    if !propagate(p, s, mut lb, mut ub) { return Answer.none(.Infeasible, 0) }
+    let lb = q.col_lb.clone()
+    let ub = q.col_ub.clone()
+    let s = Simplex.new(p, true)
+    if !propagate(q, s, mut lb, mut ub) { return Answer.none(.Infeasible, 0) }
+    q.col_lb = lb.clone()
+    q.col_ub = ub.clone()
     let ni = ints.len()
     let t = Search {
         ints: ints, open: [], best: INF, best_x: [], has_best: false
         gain: Vec.filled(2 * ni, 0.0), count: Vec.filled(2 * ni, 0.0)
         grid: objective_grid(p), gap: limits.gap, lost: INF, nodes: 0
+        pool: [], pool_limit: limits.pool_limit
+    }
+    let rows = CutRows.from_lp(q)
+    let sep = SepData.empty()
+    let stat = s.stat.clone()
+    let iters: u64 = 0
+    let spare: Vec<Cut> = []
+    if limits.cuts {
+        // Columns integral by implication are integer to the cuts and get unit scale, but are
+        // not branched on. When several points are wanted only what holds at all of them counts.
+        if rows.mark_implied(lb, ub, limits.pool_limit <= 1) > 0 {
+            for j in 0..q.n {
+                if !rows.integer[j] || q.integer[j] { continue }
+                q.integer[j] = true
+                q.col_lb[j] = std.f64.ceil(lb[j] - INT_TOL)
+                q.col_ub[j] = std.f64.floor(ub[j] + INT_TOL)
+            }
+        }
+        s = Simplex.new(q, true)
+        let r = root_cuts(q, s, mut rows, t.grid, limits.time_ns, deadline)
+        iters = r.iters
+        stat = if r.stat.is_empty() { s.stat.clone() } else { r.stat.clone() }
+        q = q.with_cuts(r.kept)
+        spare = r.spare.clone()
+        sep = r.sep
+    }
+    let fix = Simplex.new(p, true)
+    fix.deadline = deadline
+    let scale = s.rscale.clone()
+    while scale.len() < q.m { scale.push(1.0) }
+    let store = CutStore.new(s.cscale)
+    for c in spare { store.add(c, false) }
+    let l = CutLp { lp: q.clone(), s: Simplex.scaled(q, scale, s.cscale), base: q.clone(), rscale: scale, active: [], age: [] }
+    l.s.deadline = deadline
+    l.s.iters = iters
+    let sepr = NodeCuts {
+        on: limits.cuts, sep: move sep, m0: p.m, lb: q.col_lb.clone(), ub: q.col_ub.clone(), round: 0, calls: 0, gain: 0.0, skipped: 0
+        choice: CutChoice { n: p.n, nnz: rows.num_nonzeros(), max: NODE_CUT_ADD, max_cos: 0.95 }, start, spent: 0, rows: move rows
     }
     let cur = Node {
         bound: std.f64.NEG_INFINITY
-        lb: Vec.from_fn(ni) { i => lb[t.ints[i]] }
-        ub: Vec.from_fn(ni) { i => ub[t.ints[i]] }
-        stat: s.stat.clone()
+        lb: Vec.from_fn(ni) { i => q.col_lb[t.ints[i]] }
+        ub: Vec.from_fn(ni) { i => q.col_ub[t.ints[i]] }
+        stat: stat, cuts: [], depth: 0
     }
     let live = true
     let stop: Status = .Optimal
@@ -325,25 +432,42 @@ priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Answer needs { std.sy
             break
         }
         t.nodes += 1
-        s.cutoff = t.target()
-        s.set_int_bounds(t.ints, cur.lb, cur.ub)
-        s.set_basis(cur.stat)
-        let st = s.run(p, NONE / 4)
+        l.enter(store, cur.cuts, cur.stat)
+        l.s.set_int_bounds(t.ints, cur.lb, cur.ub)
+        let r = l.solve(t.target())
+        if r.0 == .Failed && !l.active.is_empty() {
+            // Once more without the cuts, from the start.
+            l.set_active(store, [])
+            l.s.slack_basis()
+            r = l.solve(t.target())
+        }
+        if r.0 == .Optimal && r.1 < t.target() && l.fractional(t.ints) > 0 && sepr.wanted(cur.depth, t.nodes, t.branch_gain()) {
+            if store.stored() >= store.sweep_at { t.sweep(mut store, cur, l.active) }
+            let before = std.f64.max(cur.bound, r.1)
+            r = sepr.run(mut l, mut store, t.best_x, r.1, t.target())
+            let gain = 0.0
+            if r.0 == .Optimal { gain = std.f64.max(r.1 - before, 0.0) }
+            // A pruned node counts for the whole distance to the best point.
+            if r.0 == .Infeasible || r.0 == .Cutoff { gain = std.f64.clamp(t.target() - before, 0.0, 1e3 * (1.0 + before.abs())) }
+            sepr.record(gain)
+        }
         live = false
-        match st {
+        match r.0 {
             .Infeasible | .Cutoff => continue
             .Unbounded => {
                 // The data is rational, so a ray of the relaxation has an integer multiple:
                 // the model is unbounded if it has any integer point, and infeasible if not.
-                let q = p.clone()
-                for j in 0..q.n { q.obj[j] = 0.0 }
-                let r = solve_mip(q, limits, deadline)
-                r.iterations += s.iters
-                r.nodes += t.nodes
-                r.has_point = false
-                if r.status == .Optimal { r.status = .Unbounded }
-                r.bound = p.offset - sign * INF
-                return r
+                let zero = p.clone()
+                for j in 0..zero.n { zero.obj[j] = 0.0 }
+                let one = limits
+                one.pool_limit = 1
+                let a = solve_mip(zero, one, deadline)
+                a.iterations += l.s.iters
+                a.nodes += t.nodes
+                a.has_point = false
+                if a.status == .Optimal { a.status = .Unbounded }
+                a.bound = p.offset - sign * INF
+                return a
             }
             .Limit => {
                 t.push(cur)
@@ -351,47 +475,79 @@ priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Answer needs { std.sy
                 break
             }
             .Failed => {
-                t.lost = std.f64.min(t.lost, cur.bound)
+                // Nothing is known of this box, but its halves may have LPs that can be solved.
+                l.set_active(store, [])
+                let i = l.split_column(t.ints, cur)
+                if i == NONE {
+                    t.lost = std.f64.min(t.lost, cur.bound)
+                    continue
+                }
+                let v = std.f64.clamp(std.f64.floor(l.s.x[l.s.m + t.ints[i]]), cur.lb[i], cur.ub[i] - 1.0)
+                l.s.slack_basis()
+                for side in [false, true] {
+                    let half = Node { bound: cur.bound, lb: cur.lb.clone(), ub: cur.ub.clone(), stat: l.s.stat.clone(), cuts: [], depth: cur.depth + 1 }
+                    if side { half.lb[i] = v + 1.0 } else { half.ub[i] = v }
+                    if t.shrink(l.base, l.s, mut lb, mut ub, mut half) { t.push(half) }
+                }
                 continue
             }
             .Optimal => {}
         }
-        let z = std.f64.max(cur.bound, s.obj())
+        let z = std.f64.max(cur.bound, r.1)
         if z >= t.target() { continue }
         cur.bound = z
-        cur.stat = s.stat.clone()
-        // Fractional columns, by pseudocost score.
-        let nfrac: u64 = 0
-        let worst = 0.0
+        cur.stat = l.s.stat.clone()
+        cur.cuts = l.active.clone()
+        let nfrac = l.fractional(t.ints)
+        let obj = std.f64.max(z, l.s.obj())
+        let x: Vec<f64> = Vec.from_fn(ni) { i => l.s.x[l.s.m + t.ints[i]] }
+        // A column that isn't fixed, for a split at an integral point.
+        let loose = NONE
         for i in 0..ni {
-            let v = s.x[s.m + t.ints[i]]
-            let f = (v - std.f64.round(v)).abs()
-            worst = std.f64.max(worst, f)
-            if f > INT_TOL { nfrac += 1 }
+            if cur.lb[i] < cur.ub[i] { loose = i }
         }
-        let x: Vec<f64> = Vec.from_fn(ni) { i => s.x[s.m + t.ints[i]] }
+        let pick = Pick { col: NONE, down: std.f64.NEG_INFINITY, up: std.f64.NEG_INFINITY }
         if nfrac == 0 || t.nodes == 1 || t.nodes % 50 == 0 {
-            let got = try_round(p, mut s, mut t, sign)
-            s.cutoff = t.target()
-            s.set_int_bounds(t.ints, cur.lb, cur.ub)
+            let got = try_round(p, l.s, mut fix, mut t, sign)
+            l.s.cutoff = t.target()
             if z >= t.target() { continue }
-            if nfrac == 0 && got <= z + 1e-9 * (1.0 + z.abs()) { continue }
+            if nfrac == 0 {
+                // With every integer column fixed, `got` is the optimum of the box.
+                if loose == NONE && got < INF { continue }
+                if got <= obj + 1e-9 * (1.0 + obj.abs()) {
+                    if t.pool_limit <= 1 { continue }
+                    // Other points of this box are wanted too: split it at this one.
+                    pick.col = loose
+                }
+            }
         }
-        let pick = pick_branch(p, mut s, mut t, cur, x, if nfrac == 0 { 1e-12 } else { INT_TOL })
+        let at_point = pick.col != NONE
+        if !at_point {
+            pick = pick_branch(l.lp, mut l.s, mut t, cur, x, if nfrac == 0 { 1e-12 } else { INT_TOL })
+            if pick.col == NONE {
+                pick.col = loose
+                at_point = true
+            }
+        }
         if pick.col == NONE {
-            // Integral, but rounding it off didn't give a feasible point as good as the bound.
+            // One integer point is left, and rounding to it didn't give a feasible one.
             t.lost = std.f64.min(t.lost, z)
             continue
         }
         if z >= t.target() { continue }
         let i = pick.col
-        let down = Node { bound: std.f64.max(z, pick.down), lb: cur.lb.clone(), ub: cur.ub.clone(), stat: cur.stat.clone() }
-        let up = Node { bound: std.f64.max(z, pick.up), lb: cur.lb.clone(), ub: cur.ub.clone(), stat: cur.stat.clone() }
-        down.ub[i] = std.f64.floor(x[i])
-        up.lb[i] = std.f64.floor(x[i]) + 1.0
-        let f = x[i] - std.f64.floor(x[i])
-        let ok_down = t.shrink(p, s, mut lb, mut ub, mut down)
-        let ok_up = t.shrink(p, s, mut lb, mut ub, mut up)
+        cur.stat = l.age_cuts(store, cur.stat)
+        cur.cuts = l.active.clone()
+        let down = Node { bound: std.f64.max(z, pick.down), lb: cur.lb.clone(), ub: cur.ub.clone(), stat: cur.stat.clone(), cuts: cur.cuts.clone(), depth: cur.depth + 1 }
+        let up = Node { bound: std.f64.max(z, pick.up), lb: cur.lb.clone(), ub: cur.ub.clone(), stat: cur.stat.clone(), cuts: cur.cuts.clone(), depth: cur.depth + 1 }
+        // Both sides must be smaller boxes, or the search need not end.
+        let split = std.f64.floor(x[i])
+        if at_point { split = std.f64.min(std.f64.clamp(std.f64.round(x[i]), cur.lb[i], cur.ub[i]), cur.ub[i] - 1.0) }
+        down.ub[i] = split
+        up.lb[i] = split + 1.0
+        let f = x[i] - split
+        let ok_down = t.shrink(l.base, l.s, mut lb, mut ub, mut down)
+        let ok_up = t.shrink(l.base, l.s, mut lb, mut ub, mut up)
         // Dive towards the nearer integer; the other side waits.
         if ok_down && (f <= 0.5 || !ok_up) {
             cur = down
@@ -413,7 +569,7 @@ priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Answer needs { std.sy
         let settled = t.lost >= t.target()
         status = if settled { if t.has_best { .Optimal } else { .Infeasible } } else { .Unproven }
     }
-    let r = Answer.none(status, s.iters)
+    let r = Answer.none(status, l.s.iters + fix.iters)
     r.nodes = t.nodes
     r.bound = p.offset + sign * low
     if t.has_best {
@@ -421,12 +577,58 @@ priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Answer needs { std.sy
         r.objective = p.objective(t.best_x)
         r.x = t.best_x.clone()
     }
+    for e in t.pool { r.pool.push((p.objective(e.1), e.1.clone())) }
     r
+}
+
+/// The column that isn't fixed in `cur` with the most fractional value at the LP's last point,
+/// NONE if all are fixed or a value is not a number.
+priv fn CutLp.split_column(l: CutLp, ints: Vec<u64>, cur: Node) -> u64 {
+    let best = NONE
+    let most = -1.0
+    for i in 0..ints.len() {
+        if cur.lb[i] >= cur.ub[i] { continue }
+        let v = l.s.x[l.s.m + ints[i]]
+        if !v.is_finite() { return NONE }
+        let f = (v - std.f64.round(v)).abs()
+        if f > most {
+            most = f
+            best = i
+        }
+    }
+    best
+}
+
+/// How many of the integer columns are not integral at the LP's point.
+priv fn CutLp.fractional(l: CutLp, ints: Vec<u64>) -> u64 {
+    let k: u64 = 0
+    for j in ints {
+        let v = l.s.x[l.s.m + j]
+        if (v - std.f64.round(v)).abs() > INT_TOL { k += 1 }
+    }
+    k
+}
+
+/// Clears the stored cuts that neither the pool, nor an open node, nor the current one uses.
+priv fn Search.sweep(t: Search, mut store: CutStore, cur: Node, active: Vec<u64>) {
+    let used: Vec<bool> = Vec.filled(store.cuts.len(), false)
+    for node in t.open {
+        for id in node.cuts { used[id] = true }
+    }
+    for id in cur.cuts { used[id] = true }
+    for id in active { used[id] = true }
+    store.sweep(used)
 }
 
 /// Propagates a child's bounds. False means it can be dropped.
 priv fn Search.shrink(t: Search, p: Lp, s: Simplex, mut lb: Vec<f64>, mut ub: Vec<f64>, mut node: Node) -> bool {
     if node.bound >= t.target() { return false }
+    // `propagate` also tightens columns that are integral by implication. What it found in
+    // another subtree doesn't hold here.
+    for j in 0..p.n {
+        lb[j] = p.col_lb[j]
+        ub[j] = p.col_ub[j]
+    }
     for i in 0..t.ints.len() {
         lb[t.ints[i]] = node.lb[i]
         ub[t.ints[i]] = node.ub[i]
@@ -465,6 +667,8 @@ priv fn pick_branch(p: Lp, mut s: Simplex, mut t: Search, cur: Node, x: Vec<f64>
     for i in 0..ni {
         let f = x[i] - std.f64.floor(x[i])
         if std.f64.min(f, 1.0 - f) <= tol { continue }
+        // Slightly outside its bounds: a split there would leave the box as it is.
+        if std.f64.floor(x[i]) < cur.lb[i] || std.f64.floor(x[i]) >= cur.ub[i] { continue }
         let d = if t.count[2 * i] > 0.0 { t.gain[2 * i] / t.count[2 * i] } else { avg[0] }
         let u = if t.count[2 * i + 1] > 0.0 { t.gain[2 * i + 1] / t.count[2 * i + 1] } else { avg[1] }
         cand.push((std.f64.max(d * f, 1e-6) * std.f64.max(u * (1.0 - f), 1e-6), i))

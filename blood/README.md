@@ -26,7 +26,8 @@ lines as the Rust command line. `build/feasible --help` lists the options.
   sensitivity ranges.
 - **Exact LP** (`exact.blood`, `--exact`): rational optima, Farkas proofs and rays, with the file's
   numbers read as decimals.
-- **MIP** (`mip.blood`): branch and bound with bound propagation, pseudocosts and probing, on the
+- **MIP** (`mip.blood`): branch and cut with bound propagation, pseudocosts and probing, and clique,
+  cover, flow cover, mixed-integer rounding and Gomory cuts (`cut*.blood`), on the
   model reduced by `mip_presolve*.blood`: bound and coefficient tightening, dual fixing, probing,
   set rows and cliques, in rounds with the LP presolve. An answer that fails its check in the
   original model is found again without presolve.
@@ -39,13 +40,12 @@ lines as the Rust command line. `build/feasible --help` lists the options.
   that fails its check is an error, not an answer. For conic models `infeasible` and `unbounded` rest
   on certificates that hold to a tolerance, as in Rust.
 
-Not ported yet: cuts, symmetry, conflict learning and most MIP heuristics; exact
+Not ported yet: symmetry, conflict learning and most MIP heuristics; exact
 MIPs and VIPR certificates; IIS, threads, the MCP server, and the Python and WebAssembly bindings.
 What isn't supported is refused, never answered as something else.
 
-On the Netlib LPs it agrees with the Rust solver. MIPs are much weaker without cuts: of the 20
-MIPLIB instances in the `mip` set, it finishes 7 in 20 seconds, with or without presolve, against 15
-for the Rust solver on one thread.
+On the Netlib LPs it agrees with the Rust solver. Of the 20 MIPLIB instances in the `mip` set it
+finishes 12 in 20 seconds, against 14 or 15 for the Rust solver on one thread.
 
 `compare.py` checks it against the Rust binary, on model files or on random small models:
 

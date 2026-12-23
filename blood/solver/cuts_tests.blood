@@ -1,0 +1,807 @@
+/// The cuts and the search with them against enumeration of all integer points.
+namespace feasible.cuts_tests
+
+const INF: f64 = feasible.INF
+const NEG: f64 = std.f64.NEG_INFINITY
+
+/// xorshift64*
+struct Rng { z: u64 }
+
+fn Rng.new(seed: u64) -> Rng { Rng { z: (seed + 1).wrapping_mul(11400714819323198485) ^ 88172645463325252 } }
+
+fn Rng.next(mut r: Rng) -> u64 {
+    r.z = r.z ^ (r.z << 13)
+    r.z = r.z ^ (r.z >> 7)
+    r.z = r.z ^ (r.z << 17)
+    r.z.wrapping_mul(2685821657736338717) >> 11
+}
+
+/// An integer in `lo..=hi`.
+fn Rng.int(mut r: Rng, lo: i64, hi: i64) -> f64 { (lo + (r.next() % (hi - lo + 1).to_u64()).to_i64()).to_f64() }
+
+fn Rng.count(mut r: Rng, lo: u64, hi: u64) -> u64 { lo + r.next() % (hi - lo + 1) }
+
+fn Rng.chance(mut r: Rng, percent: u64) -> bool { r.next() % 100 < percent }
+
+/// A model built by rows.
+struct Build {
+    cols: Vec<(f64, f64, f64, bool)>
+    rows: Vec<(Vec<(u64, f64)>, f64, f64)>
+}
+
+fn Build.col(mut b: Build, obj: f64, lb: f64, ub: f64, integer: bool) -> u64 {
+    b.cols.push((obj, lb, ub, integer))
+    b.cols.len() - 1
+}
+
+fn Build.bin(mut b: Build, obj: f64) -> u64 { b.col(obj, 0.0, 1.0, true) }
+
+fn Build.row(mut b: Build, terms: Vec<(u64, f64)>, lo: f64, hi: f64) { b.rows.push((terms.clone(), lo, hi)) }
+
+/// `terms <= hi`, or the same row negated.
+fn Build.at_most(mut b: Build, terms: Vec<(u64, f64)>, hi: f64, flip: bool) {
+    if flip { b.row(Vec.from_fn(terms.len()) { k => (terms[k].0, -terms[k].1) }, -hi, INF) } else { b.row(terms, NEG, hi) }
+}
+
+fn Build.lp(b: Build, maximize: bool) -> feasible.Lp {
+    let p = feasible.Lp.new(b.rows.len())
+    p.maximize = maximize
+    for i in 0..b.rows.len() { p.set_row(i, b.rows[i].1, b.rows[i].2) }
+    for j in 0..b.cols.len() {
+        let rows: Vec<u64> = []
+        let vals: Vec<f64> = []
+        for i in 0..b.rows.len() {
+            let v = 0.0
+            for (k, a) in b.rows[i].0 {
+                if k == j { v += a }
+            }
+            if v != 0.0 {
+                rows.push(i)
+                vals.push(v)
+            }
+        }
+        let c = b.cols[j]
+        let _ = p.add_col(c.0, c.1, c.2, c.3, rows, vals)
+    }
+    p
+}
+
+/// Small models by kind: knapsacks (0), fixed charges (1), set partitioning (2), parity (3), a
+/// fixed-charge network (4), multi-commodity network loading (5), assignment with soft
+/// capacities (6),
+/// general integers with bounds of any sign (7), packing on an odd cycle with chords (8), and
+/// continuous columns that are integral because a row defines them (9).
+fn structured(mut r: Rng, kind: u64) -> feasible.Lp {
+    let b = Build { cols: [], rows: [] }
+    let maximize = r.chance(50)
+    if kind == 0 {
+        for _ in 0..r.count(3, 8) { let _ = b.bin(r.int(-9, 9)) }
+        if r.chance(50) { let _ = b.col(r.int(-5, 5), 0.0, r.int(1, 3), true) }
+        if r.chance(50) { let _ = b.col(r.int(-5, 5), 0.0, r.int(1, 4), false) }
+        for _ in 0..r.count(1, 3) {
+            let e: Vec<(u64, f64)> = []
+            let tot = 0.0
+            for j in 0..b.cols.len() {
+                if !r.chance(80) { continue }
+                let a = if r.chance(20) { -r.int(1, 9) } else { r.int(1, 19) }
+                if r.chance(30) { a += 0.5 }
+                e.push((j, a))
+                tot += a.abs()
+            }
+            let hi = std.f64.round(tot * r.int(0, 70) / 100.0)
+            b.at_most(e, hi, r.chance(20))
+        }
+    }
+    if kind == 1 {
+        let e: Vec<(u64, f64)> = []
+        let tot = 0.0
+        for _ in 0..r.count(2, 6) {
+            let u = r.int(1, 9)
+            let x = b.col(r.int(-3, 6), 0.0, INF, false)
+            let y = b.bin(r.int(0, 15))
+            b.at_most([(x, 1.0), (y, -u)], 0.0, r.chance(50))
+            e.push((x, 1.0))
+            tot += u
+        }
+        let d = std.f64.round(tot * r.int(20, 80) / 100.0) + 0.5 * r.int(0, 1)
+        b.row(e, d, if r.chance(50) { INF } else { d })
+        if e.len() >= 3 && r.chance(50) { b.row([e[0], e[1]], NEG, r.int(1, 8)) }
+    }
+    if kind == 2 {
+        let nb = r.count(4, 9)
+        for _ in 0..nb { let _ = b.bin(r.int(-9, 9)) }
+        for _ in 0..r.count(2, 5) {
+            let e: Vec<(u64, f64)> = []
+            for j in 0..nb {
+                if r.chance(40) { e.push((j, 1.0)) }
+            }
+            if e.is_empty() { continue }
+            let k = r.count(0, 2)
+            b.row(e, if k == 1 { NEG } else { 1.0 }, if k == 2 { INF } else { 1.0 })
+        }
+    }
+    if kind == 3 {
+        let nb = r.count(4, 8)
+        for _ in 0..nb { let _ = b.bin(r.int(-5, 9)) }
+        for _ in 0..r.count(2, 4) {
+            let e: Vec<(u64, f64)> = []
+            for j in 0..nb {
+                if r.chance(50) { e.push((j, if r.chance(20) { 3.0 } else { 1.0 })) }
+            }
+            let z = b.col(0.0, 0.0, (e.len() / 2 + 1).to_f64(), true)
+            e.push((z, -2.0))
+            let d = r.int(0, 1)
+            b.row(e, if r.chance(70) { d } else { NEG }, d)
+        }
+        let c = std.num.min(nb, 5)
+        for k in 0..c {
+            if r.chance(60) { b.row([(k, 1.0), ((k + 1) % c, 1.0)], NEG, 1.0) }
+        }
+    }
+    if kind == 4 {
+        let nodes = r.count(2, 4)
+        let rows: Vec<Vec<(u64, f64)>> = Vec.from_fn(nodes) { _ => [] }
+        let nbin: u64 = 0
+        for a in 0..r.count(nodes, 8) {
+            // `nodes` stands for outside.
+            let tail = if a == 0 || r.chance(15) { nodes } else { r.count(0, nodes - 1) }
+            let head = if r.chance(15) { nodes } else { r.count(0, nodes - 1) }
+            if head == tail { head = if tail == nodes { 0 } else { (tail + 1) % nodes } }
+            let u = r.int(1, 9) + (if r.chance(20) { 0.5 } else { 0.0 })
+            let x: u64 = 0
+            if nbin < 7 && r.chance(65) {
+                nbin += 1
+                x = b.col(r.int(0, 3), 0.0, r.int(3, 12), false)
+                let y = b.bin(r.int(1, 9))
+                b.at_most([(x, 1.0), (y, -u)], 0.0, r.chance(50))
+            } else { x = b.col(r.int(0, 3), 0.0, u, false) }
+            if head < nodes { rows[head].push((x, 1.0)) }
+            if tail < nodes { rows[tail].push((x, -1.0)) }
+        }
+        for e in rows {
+            let d = r.int(-6, 6)
+            let k = r.count(0, 2)
+            b.row(e, if k == 2 { NEG } else { d }, if k == 1 { INF } else { d })
+        }
+        maximize = false
+    }
+    if kind == 5 {
+        let ncom = r.count(1, 3)
+        let rows: Vec<Vec<(u64, f64)>> = Vec.from_fn(3 * ncom) { _ => [] }
+        let nint: u64 = 0
+        for _ in 0..r.count(2, 4) {
+            let t = r.count(0, 2)
+            let h = (t + r.count(1, 2)) % 3
+            let cap = r.chance(15)
+            let e: Vec<(u64, f64)> = []
+            for k in 0..ncom {
+                let x = b.col(r.int(0, 2), 0.0, if cap { r.int(1, 5) } else { INF }, false)
+                rows[3 * k + h].push((x, 1.0))
+                rows[3 * k + t].push((x, -1.0))
+                e.push((x, 1.0))
+            }
+            if cap { continue }
+            if r.chance(30) {
+                let s = b.col(0.0, 0.0, INF, false)
+                let g = e.clone()
+                g.push((s, -1.0))
+                b.row(g, 0.0, 0.0)
+            }
+            for _ in 0..r.count(1, 2) {
+                if nint >= 5 { break }
+                nint += 1
+                let c = r.int(1, 7) + (if r.chance(20) { 0.5 } else { 0.0 })
+                let y = b.col(r.int(1, 9), 0.0, r.int(1, 2), true)
+                e.push((y, -c))
+            }
+            b.at_most(e, if r.chance(20) { 1.0 } else { 0.0 }, r.chance(50))
+        }
+        for k in 0..ncom {
+            let src = r.count(0, 2)
+            let dst = r.count(0, 2)
+            let q = r.int(1, 6)
+            for v in 0..3u64 {
+                let d = 0.0
+                if src != dst && v == dst { d = q }
+                if src != dst && v == src { d = -q }
+                let c = r.count(0, 3)
+                b.row(rows[3 * k + v], if c == 1 && d < 0.0 { NEG } else { d }, if c == 0 && d > 0.0 { INF } else { d })
+            }
+        }
+        maximize = false
+    }
+    if kind == 6 {
+        let items = r.count(3, 4)
+        for i in 0..items {
+            let x = b.bin(r.int(0, 2))
+            let y = b.bin(r.int(0, 2))
+            b.row([(x, 1.0), (y, 1.0)], 1.0, 1.0)
+        }
+        for side in 0..2u64 {
+            for _ in 0..r.count(1, 2) {
+                let s = b.col(r.int(1, 3), r.int(0, 1), if r.chance(30) { 20.0 } else { INF }, false)
+                let e: Vec<(u64, f64)> = []
+                for i in 0..items { e.push((2 * i + side, r.int(1, 9) + (if r.chance(30) { 0.3 } else { 0.0 }))) }
+                e.push((s, -r.int(1, 2)))
+                b.row(e, NEG, r.int(2, 12) + 0.5)
+            }
+        }
+        maximize = false
+    }
+    if kind == 7 {
+        for _ in 0..r.count(2, 4) {
+            let l = r.int(-4, 2)
+            let _ = b.col(r.int(-9, 9), l, l + r.int(1, 5), true)
+        }
+        for _ in 0..r.count(0, 2) {
+            let l = r.int(-4, 2)
+            let _ = b.col(r.int(-5, 5), l, l + 0.5 * r.int(1, 9), false)
+        }
+        for _ in 0..r.count(1, 4) {
+            let e: Vec<(u64, f64)> = []
+            for j in 0..b.cols.len() {
+                if r.chance(75) { e.push((j, if b.cols[j].3 { r.int(-7, 7) } else { r.int(-1, 1) })) }
+            }
+            let d = r.int(-9, 12)
+            let k = r.count(0, 4)
+            b.row(e, if k < 2 { NEG } else { d }, if k == 0 || k == 1 || k == 4 { d + (if k == 4 { 4.0 } else { 0.0 }) } else { if k == 2 { INF } else { d } })
+        }
+    }
+    if kind == 8 {
+        let c = if r.chance(70) { 5 } else { 7 }
+        for _ in 0..c + r.count(0, 2) { let _ = b.bin(r.int(1, 5)) }
+        for k in 0..c { b.row([(k, 1.0), ((k + 1) % c, 1.0)], NEG, 1.0) }
+        for _ in 0..r.count(0, 3) {
+            let u = r.count(0, b.cols.len() - 1)
+            let v = r.count(0, b.cols.len() - 1)
+            if u != v { b.row([(u, 1.0), (v, 1.0)], NEG, 1.0) }
+        }
+        maximize = true
+    }
+    if kind == 9 {
+        let ni = r.count(3, 5)
+        for _ in 0..ni { let _ = b.col(r.int(-9, 9), 0.0, r.int(1, 3), true) }
+        let nx = r.count(1, 3)
+        for k in 0..nx {
+            let x = b.col(r.int(-5, 5), -20.0, 20.0, false)
+            let e: Vec<(u64, f64)> = [(x, 1.0)]
+            for j in 0..x {
+                if r.chance(70) { e.push((j, r.int(-3, 3))) }
+            }
+            let d = r.int(-3, 3)
+            b.row(e, d, d)
+        }
+        for _ in 0..r.count(1, 3) {
+            let e: Vec<(u64, f64)> = []
+            for j in 0..ni + nx { e.push((j, r.int(-7, 7))) }
+            b.at_most(e, r.int(-2, 14), r.chance(50))
+        }
+    }
+    b.lp(maximize)
+}
+
+/// `p` without integrality.
+fn relaxed(p: feasible.Lp) -> feasible.Lp {
+    let q = p.clone()
+    for j in 0..q.n { q.integer[j] = false }
+    q
+}
+
+/// The next integer point of the box in `x`, whose other entries stay. False after the last.
+fn step(p: feasible.Lp, mut x: Vec<f64>) -> bool {
+    for j in 0..p.n {
+        if !p.integer[j] { continue }
+        if x[j] < p.col_ub[j] {
+            x[j] += 1.0
+            return true
+        }
+        x[j] = p.col_lb[j]
+    }
+    false
+}
+
+/// Whether the rows without continuous columns hold at `x`.
+fn integer_rows_hold(p: feasible.Lp, x: Vec<f64>) -> bool {
+    let act: Vec<f64> = Vec.filled(p.m, 0.0)
+    let mixed: Vec<bool> = Vec.filled(p.m, false)
+    for j in 0..p.n {
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            if p.integer[j] { act[p.row_idx[e]] += p.vals[e] * x[j] } else { mixed[p.row_idx[e]] = true }
+        }
+    }
+    for i in 0..p.m {
+        if !mixed[i] && (act[i] < p.row_lb[i] - 1e-9 || act[i] > p.row_ub[i] + 1e-9) { return false }
+    }
+    true
+}
+
+fn is_pure(p: feasible.Lp) -> bool {
+    for b in p.integer {
+        if !b { return false }
+    }
+    true
+}
+
+fn start_point(p: feasible.Lp) -> Vec<f64> { Vec.from_fn(p.n) { j => if p.integer[j] { p.col_lb[j] } else { 0.0 } } }
+
+/// Fixes the integer columns of the relaxation `q` at `x`.
+fn fix(p: feasible.Lp, mut q: feasible.Lp, x: Vec<f64>) {
+    for j in 0..p.n {
+        if p.integer[j] {
+            q.col_lb[j] = x[j]
+            q.col_ub[j] = x[j]
+        }
+    }
+}
+
+/// Every feasible point of `p` against the cuts: the integer columns enumerated, the least
+/// left-hand side over the others from an LP. Returns the first violation, or "".
+fn violated(p: feasible.Lp, cuts: [(feasible.Cut, str)]) -> str needs { std.sys.Clock } {
+    if cuts.is_empty() { return "" }
+    let x = start_point(p)
+    let q = relaxed(p)
+    q.maximize = false
+    q.offset = 0.0
+    let pure = is_pure(p)
+    while true {
+        if integer_rows_hold(p, x) {
+            fix(p, mut q, x)
+            let any = pure
+            if !pure {
+                for j in 0..p.n { q.obj[j] = 0.0 }
+                any = feasible.solve_core(q, feasible.Limits {}).status == .Optimal
+            }
+            if any {
+                for (c, what) in cuts {
+                    let lhs = 0.0
+                    let mixed = false
+                    for j in 0..p.n { q.obj[j] = 0.0 }
+                    for (j, a) in c.coefs {
+                        lhs += a * x[j]
+                        q.obj[j] = a
+                        if !p.integer[j] { mixed = true }
+                    }
+                    if mixed {
+                        let r = feasible.solve_core(q, feasible.Limits {})
+                        if r.status == .Unbounded { lhs = NEG } else { lhs = r.objective }
+                    }
+                    if !(lhs >= c.rhs - 1e-6 * (1.0 + c.rhs.abs())) { return "$what: ${c.coefs} >= ${c.rhs} has $lhs at $x" }
+                }
+            }
+        }
+        if !step(p, mut x) { return "" }
+    }
+    ""
+}
+
+/// The objectives of the integer points, each with the best continuous columns, best first.
+/// `.None` for an unbounded one.
+fn values(p: feasible.Lp) -> Option<Vec<f64>> needs { std.sys.Clock } {
+    let out: Vec<f64> = []
+    let x = start_point(p)
+    let q = relaxed(p)
+    let pure = is_pure(p)
+    while true {
+        if integer_rows_hold(p, x) {
+            if pure { out.push(p.objective(x)) } else {
+                fix(p, mut q, x)
+                let r = feasible.solve_core(q, feasible.Limits {})
+                if r.status == .Unbounded { return .None }
+                if r.status == .Optimal { out.push(r.objective) }
+            }
+        }
+        if !step(p, mut x) { break }
+    }
+    out.sort_by { a, b => if a < b { Ordering.Less } else { if a > b { Ordering.Greater } else { Ordering.Equal } } }
+    if p.maximize { out = Vec.from_fn(out.len()) { k => out[out.len() - 1 - k] } }
+    .Some(out)
+}
+
+/// Vertices to separate: optima of the relaxation for random objectives.
+fn vertices(p: feasible.Lp, mut r: Rng) -> Vec<Vec<f64>> needs { std.sys.Clock } {
+    let out: Vec<Vec<f64>> = []
+    let q = relaxed(p)
+    for k in 0..3u64 {
+        // The first with costs of one sign.
+        for j in 0..p.n { q.obj[j] = if k == 0 { r.int(4, 7) } else { r.int(-9, 9) } }
+        let a = feasible.solve_core(q, feasible.Limits {})
+        if a.status == .Optimal { out.push(a.x.clone()) }
+    }
+    out
+}
+
+test "no separator cuts off a feasible point" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let r = Rng.new(seed)
+        let names: [str; 10] = ["cover", "mir", "clique", "odd hole", "zero-half", "mixed cover", "flow cover", "implied bound", "cutset", "dicut"]
+        let count: Vec<u64> = Vec.filled(10, 0)
+        for trial in 0..300u64 {
+            let p = structured(mut r, trial % 10)
+            let w = feasible.CutRows.from_lp(p)
+            let lb = p.col_lb
+            let ub = p.col_ub
+            let probed = feasible.cut_probe(w, lb, ub, 0)
+            let cliques = feasible.CliqueTable.from_rows(w, lb, ub, probed.conflicts)
+            let net = feasible.FlowNetwork.detect(w, lb, ub)
+            let multi = feasible.MultiNetwork.detect(w, lb)
+            let cuts: Vec<(feasible.Cut, str)> = []
+            for x in vertices(p, mut r) {
+                let sets: Vec<Vec<feasible.Cut>> = [
+                    feasible.knapsack_cover_cuts(w, w.rows.len(), x, lb, ub, 50), feasible.mir_cuts(w, x, lb, ub, 50)
+                    cliques.clique_cuts(x, 50), cliques.odd_hole_cuts(x, 50), feasible.zerohalf_cuts(w, w.rows.len(), x, lb, ub, 50)
+                    feasible.mixed_cover_cuts(w, w.rows.len(), x, lb, ub, 50), feasible.flow_cover_cuts(w, w.rows.len(), probed.implications, x, lb, ub, 50)
+                    feasible.implied_bound_cuts(probed.implications, x, lb, ub, 50)
+                ]
+                sets.push(if multi is .Some(g) { g.cutset_mir_cuts(p.integer, x, lb, ub, 8) } else { [] })
+                sets.push([])
+                if net is .Some(g) {
+                    for round in 0..2u64 { sets[9].append_move(move g.dicut_cuts(x, round, 50)) }
+                }
+                for f in 0..10u64 {
+                    count[f] += sets[f].len()
+                    for c in sets[f] {
+                        assert feasible.cut_dot(c.coefs, x) < c.rhs
+                        cuts.push((c.clone(), "${names[f]}, trial $trial"))
+                    }
+                }
+            }
+            assert violated(p, cuts) == ""
+        }
+        // Every family has to be exercised, though not by any one seed.
+        for f in 0..10u64 {
+            if count[f] == 0 && seed < 8 { assert "no ${names[f]} cuts, counts $count" == "" }
+        }
+    }
+}
+
+/// `p` with random costs.
+fn with_costs(p: feasible.Lp, mut r: Rng) -> feasible.Lp {
+    let q = p.clone()
+    for j in 0..q.n { q.obj[j] = r.int(-9, 9) }
+    q
+}
+
+/// Bounds for the tableau cuts, on scaled columns: the rows' from `s`, the columns' in the
+/// model's units from `cols`.
+fn scaled_bounds(s: feasible.Simplex, rows: [f64], cols: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.from_fn(s.m) { i => rows[i] }
+    for j in 0..s.n { out.push(cols[j] / s.cscale[j]) }
+    out
+}
+
+test "tableau cuts of a node hold in the whole tree" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let r = Rng.new(seed + 1000)
+        let count: [u64; 2] = [0, 0]
+        for trial in 0..180u64 {
+            let p = with_costs(structured(mut r, trial % 10), mut r)
+            let cuts: Vec<(feasible.Cut, str)> = []
+            for _ in 0..3 {
+                // The bounds of a node: some integer columns restricted.
+                let s = feasible.Simplex.new(p, true)
+                for j in 0..p.n {
+                    if !p.integer[j] || !r.chance(25) { continue }
+                    let v = r.int(p.col_lb[j].to_i64(), p.col_ub[j].to_i64())
+                    if r.chance(50) { s.ub0[s.m + j] = v } else { s.lb0[s.m + j] = v }
+                }
+                if s.run(p, 100000) != .Optimal { continue }
+                let x = s.solution()
+                let lb = scaled_bounds(s, s.lb0, p.col_lb)
+                let ub = scaled_bounds(s, s.ub0, p.col_ub)
+                for c in s.gmi_cuts(lb, ub, p.integer, x, 20) {
+                    cuts.push((c.clone(), "Gomory, trial $trial"))
+                    count[0] += 1
+                }
+                for c in s.tableau_mir_cuts(lb, ub, p.integer, x, 20) {
+                    cuts.push((c.clone(), "tableau MIR, trial $trial"))
+                    count[1] += 1
+                }
+            }
+            assert violated(p, cuts) == ""
+        }
+        assert count[0] >= 50 && count[1] >= 20
+    }
+}
+
+test "cuts from rounds of cuts hold for the model" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let r = Rng.new(seed + 2000)
+        let later: u64 = 0
+        for trial in 0..150u64 {
+            let p = with_costs(structured(mut r, trial % 10), mut r)
+            let w = feasible.CutRows.from_lp(p)
+            let _ = w.mark_implied(p.col_lb, p.col_ub, false)
+            let q = p.clone()
+            q.integer = w.integer.clone()
+            let sep = feasible.SepData.new(w, p.col_lb, p.col_ub, 0)
+            let rows: Vec<feasible.Cut> = []
+            let all: Vec<(feasible.Cut, str)> = []
+            for round in 0..5u64 {
+                // New costs each time, or most of these small models would be done after one.
+                for j in 0..q.n { q.obj[j] = r.int(-9, 9) }
+                let lp = q.with_cuts(rows)
+                let s = feasible.Simplex.new(lp, true)
+                if s.run(lp, 100000) != .Optimal { continue }
+                let x = s.solution()
+                let new = s.gmi_cuts(s.lb0.clone(), s.ub0.clone(), w.integer, x, 20)
+                new.append_move(move s.tableau_mir_cuts(s.lb0.clone(), s.ub0.clone(), w.integer, x, 20))
+                new.append_move(move sep.separate(round, w, p.m, x, p.col_lb, p.col_ub))
+                let choice = feasible.CutChoice { n: p.n, nnz: p.vals.len(), max: 15, max_cos: 0.95 }
+                for c in feasible.select_cuts(move new, choice, p.obj, w.integer, []) {
+                    all.push((c.clone(), "round $round of trial $trial"))
+                    rows.push(c.clone())
+                    w.push_cut(c)
+                    if round > 0 { later += 1 }
+                }
+            }
+            assert violated(p, all) == ""
+        }
+        assert later >= 100
+    }
+}
+
+test "what probing finds holds at every feasible point" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let r = Rng.new(seed + 3000)
+        let found: u64 = 0
+        let marks: u64 = 0
+        for trial in 0..270u64 {
+            let p = structured(mut r, trial % 10)
+            let w = feasible.CutRows.from_lp(p)
+            let probed = feasible.cut_probe(w, p.col_lb, p.col_ub, 0)
+            // Each statement as an inequality `sum a x >= rhs`.
+            let all: Vec<(feasible.Cut, str)> = []
+            let table = feasible.CliqueTable.from_rows(w, p.col_lb, p.col_ub, probed.conflicts)
+            for k in 0..table.cliques.len() {
+                // At most one of the literals `2 j` (x = 1) and `2 j + 1` (x = 0).
+                let coefs: Vec<(u64, f64)> = []
+                let rhs: f64 = -1.0
+                for l in table.cliques[k] {
+                    coefs.push((l / 2, if l % 2 == 0 { -1.0 } else { 1.0 }))
+                    if l % 2 == 1 { rhs += 1.0 }
+                }
+                all.push((feasible.Cut { coefs, rhs, efficacy: 0.0 }, "clique, trial $trial"))
+            }
+            for im in probed.implications {
+                found += 1
+                // On the points where the binary has the value, the bound holds.
+                let q = p.clone()
+                q.col_lb[im.bin] = if im.val { 1.0 } else { 0.0 }
+                q.col_ub[im.bin] = q.col_lb[im.bin]
+                let c = if im.upper { feasible.Cut { coefs: [(im.col, -1.0)], rhs: -im.bound, efficacy: 0.0 } } else { feasible.Cut { coefs: [(im.col, 1.0)], rhs: im.bound, efficacy: 0.0 } }
+                assert violated(q, [(c, "implication, trial $trial")]) == ""
+            }
+            assert violated(p, all) == ""
+            // Marked columns: the least and the greatest value agree with the nearest integer.
+            let v = feasible.CutRows.from_lp(p)
+            if v.mark_implied(p.col_lb, p.col_ub, false) == 0 { continue }
+            let x = start_point(p)
+            let q = relaxed(p)
+            q.maximize = false
+            while true {
+                if integer_rows_hold(p, x) {
+                    fix(p, mut q, x)
+                    for j in 0..p.n {
+                        if p.integer[j] || !v.integer[j] { continue }
+                        for i in 0..p.n { q.obj[i] = 0.0 }
+                        q.obj[j] = 1.0
+                        let a = feasible.solve_core(q, feasible.Limits {})
+                        if a.status == .Infeasible { break }
+                        assert a.status == .Optimal
+                        assert (a.x[j] - std.f64.round(a.x[j])).abs() <= 1e-6
+                        q.obj[j] = -1.0
+                        let b = feasible.solve_core(q, feasible.Limits {})
+                        assert b.status == .Optimal && (a.x[j] - b.x[j]).abs() <= 1e-6
+                        marks += 1
+                    }
+                }
+                if !step(p, mut x) { break }
+            }
+        }
+        assert found >= 20 && marks >= 5
+    }
+}
+
+/// Small models with a known answer by hand, as (costs, bounds, integrality) and rows.
+fn hand(costs: [f64], ub: [f64], integer: [bool], rows: [(Vec<(u64, f64)>, f64, f64)]) -> feasible.Lp {
+    let b = Build { cols: [], rows: [] }
+    for j in 0..costs.len { let _ = b.col(costs[j], 0.0, ub[j], integer[j]) }
+    for (e, lo, hi) in rows { b.row(e, lo, hi) }
+    b.lp(false)
+}
+
+test "Gomory cuts complement a column fixed after the LP" {
+    provide { std.sys.Clock.Fixed } {
+        // The LP optimum has x1 = 1 and x0 = 1/2. Then x1 = 0 becomes known for the whole tree.
+        let p = hand([1.0, -10.0, 1.0], [10.0, 1.0, 1.0], [true, true, true], [([(0, 2.0), (1, 1.0), (2, 3.0)], 2.0, INF)])
+        let s = feasible.Simplex.new(p, true)
+        assert s.run(p, 1000) == .Optimal
+        let q = p.clone()
+        q.col_ub[1] = 0.0
+        let cuts: Vec<(feasible.Cut, str)> = []
+        let lb = scaled_bounds(s, s.lb0, q.col_lb)
+        let ub = scaled_bounds(s, s.ub0, q.col_ub)
+        for c in s.gmi_cuts(lb, ub, p.integer, s.solution(), 10) { cuts.push((c.clone(), "fixed later")) }
+        assert violated(q, cuts) == ""
+    }
+}
+
+test "Gomory cuts use that the slacks of integer rows are integral" {
+    provide { std.sys.Clock.Fixed } {
+        // The optimum is (4/5, 4/5). With integral slacks the cut is 0.75 s0 + 0.75 s1 >= 1,
+        // that is x0 + x1 <= 4/3. With continuous ones its coefficients would differ.
+        let p = hand([-1.0, -1.0], [10.0, 10.0], [true, true], [([(0, 3.0), (1, 2.0)], NEG, 4.0), ([(0, 2.0), (1, 3.0)], NEG, 4.0)])
+        let s = feasible.Simplex.new(p, true)
+        assert s.run(p, 1000) == .Optimal
+        let cuts = s.gmi_cuts(s.lb0.clone(), s.ub0.clone(), p.integer, s.solution(), 10)
+        assert !cuts.is_empty()
+        for c in cuts {
+            assert violated(p, [(c.clone(), "slack")]) == ""
+            assert c.coefs.len() == 2 && (c.coefs[0].1 - c.coefs[1].1).abs() < 1e-9
+        }
+    }
+}
+
+test "zero-half cuts use odd bounds and relax continuous columns" {
+    provide { std.sys.Clock.Fixed } {
+        // The three rows and x0 <= 1 add up to x0 + x1 + x2 + x3 <= 5/2.
+        let p = hand([-1.0, -1.0, -1.0, -1.0], [1.0, 1.0, 1.0, 1.0], [true, true, true, true],
+            [([(0, 1.0), (1, 1.0), (2, 1.0)], NEG, 2.0), ([(1, 1.0), (3, 1.0)], NEG, 1.0), ([(2, 1.0), (3, 1.0)], NEG, 1.0)])
+        let q = hand([-1.0, -1.0, -1.0, 0.0], [1.0, 1.0, 1.0, INF], [true, true, true, false],
+            [([(0, 1.0), (1, 1.0), (3, 1.0)], NEG, 1.0), ([(1, 1.0), (2, 1.0)], NEG, 1.0), ([(0, 1.0), (2, 1.0)], NEG, 1.0)])
+        for (m, x) in [(p, [1.0f64, 0.5, 0.5, 0.5]), (q, [0.5f64, 0.5, 0.5, 0.0])] {
+            let cuts = feasible.zerohalf_cuts(feasible.CutRows.from_lp(m), 3, x, m.col_lb, m.col_ub, 10)
+            assert !cuts.is_empty()
+            for c in cuts { assert violated(m, [(c.clone(), "zero-half")]) == "" }
+        }
+    }
+}
+
+/// Whether two objectives agree.
+fn near(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-6 * (1.0 + b.abs()) }
+
+/// Solves with these limits and compares with the sorted objectives of the integer points.
+fn wrong_answer(p: feasible.Lp, want: Vec<f64>, limits: feasible.Limits) -> str needs { std.sys.Clock } {
+    let a = feasible.solve_core(p, limits)
+    let who = "cuts ${limits.cuts}, pool ${limits.pool_limit}"
+    if want.is_empty() { return if a.status == .Infeasible { "" } else { "$who: not infeasible" } }
+    if a.status != .Optimal { return "$who: not optimal but ${want[0]}" }
+    // The bound may lag behind where the objective only takes spaced values.
+    let gap = if p.maximize { a.bound - want[0] } else { want[0] - a.bound }
+    if !near(a.objective, want[0]) || gap < -1e-6 * (1.0 + want[0].abs()) { return "$who: ${a.objective} bound ${a.bound}, not ${want[0]}" }
+    if feasible.violation(p, a.x, true) > 1e-6 || !near(p.objective(a.x), a.objective) { return "$who: a bad point" }
+    ""
+}
+
+test "answers with and without cuts match enumeration" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let r = Rng.new(seed + 4000)
+        for trial in 0..300u64 {
+            let p = structured(mut r, trial % 10)
+            if trial % 2 == 1 { p = with_costs(p, mut r) }
+            if values(p) is .Some(want) {
+                for cuts in [true, false] {
+                    let bad = wrong_answer(p, want, feasible.Limits { cuts })
+                    if bad != "" { assert "trial $trial: $bad" == "" }
+                }
+            }
+        }
+    }
+}
+
+/// A model that takes a tree: equality knapsacks, where points are rare, over sums that
+/// continuous columns stand for. The second model has the sums written out, so that its integer
+/// points can be enumerated without LPs.
+fn tree_model(mut r: Rng) -> (feasible.Lp, feasible.Lp) {
+    let ni = r.count(12, 14)
+    let b = Build { cols: [], rows: [] }
+    let c = Build { cols: [], rows: [] }
+    let y: Vec<f64> = []
+    for _ in 0..ni {
+        let cost = r.int(-9, 9)
+        let _ = b.bin(cost)
+        let _ = c.bin(cost)
+        y.push(r.int(0, 1))
+    }
+    let sums: Vec<Vec<f64>> = []
+    for k in 0..2u64 {
+        let a: Vec<f64> = Vec.from_fn(ni) { _ => if r.chance(60) { r.int(-6, 9) } else { 0.0 } }
+        let x = b.col(0.0, -60.0, 60.0, false)
+        let e: Vec<(u64, f64)> = [(x, -1.0)]
+        for j in 0..ni { e.push((j, a[j])) }
+        b.row(e, 0.0, 0.0)
+        sums.push(a)
+    }
+    for i in 0..r.count(2, 3) {
+        let e: Vec<(u64, f64)> = []
+        let full: Vec<f64> = Vec.filled(ni, 0.0)
+        for j in 0..ni {
+            if r.chance(60) {
+                full[j] = r.int(-40, 60)
+                e.push((j, full[j]))
+            }
+        }
+        for k in 0..2u64 {
+            let v = r.int(-3, 3)
+            e.push((ni + k, v))
+            for j in 0..ni { full[j] += v * sums[k][j] }
+        }
+        let d = 0.0
+        for j in 0..ni { d += full[j] * y[j] }
+        if r.chance(20) { d += r.int(-9, 9) }
+        let lo = if i < 1 { d } else { d - 3.0 }
+        b.row(e, lo, d)
+        c.row(Vec.from_fn(ni) { j => (j, full[j]) }, lo, d)
+    }
+    (b.lp(false), c.lp(false))
+}
+
+test "answers from deeper trees match enumeration" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let r = Rng.new(seed + 6000)
+        let nodes: u64 = 0
+        for trial in 0..20u64 {
+            let (p, sums) = tree_model(mut r)
+            let want = values(sums) ?? []
+            for cuts in [true, false] {
+                let bad = wrong_answer(p, want, feasible.Limits { cuts })
+                if bad != "" { assert "trial $trial: $bad" == "" }
+            }
+            nodes += feasible.solve_core(p, feasible.Limits {}).nodes
+        }
+        assert nodes >= 40
+    }
+}
+
+test "the solution pool holds the best points" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let r = Rng.new(seed + 5000)
+        for trial in 0..120u64 {
+            // Without continuous columns the points of the box are all there is.
+            let p = structured(mut r, [0u64, 2, 3, 7, 8][trial % 5])
+            if !is_pure(p) { continue }
+            let want = values(p) ?? []
+            let k = 2 + trial % 7
+            for cuts in [true, false] {
+                let bad = wrong_answer(p, want, feasible.Limits { cuts, pool_limit: k })
+                if bad != "" { assert "trial $trial: $bad" == "" }
+                let a = feasible.solve_core(p, feasible.Limits { cuts, pool_limit: k })
+                assert a.pool.len() == std.num.min(k, want.len())
+                for i in 0..a.pool.len() {
+                    assert near(a.pool[i].0, want[i]) && near(p.objective(a.pool[i].1), want[i])
+                    assert feasible.violation(p, a.pool[i].1, true) <= 1e-6
+                    for h in 0..i {
+                        let far = false
+                        for j in 0..p.n {
+                            if (a.pool[i].1[j] - a.pool[h].1[j]).abs() > 0.5 { far = true }
+                        }
+                        assert far
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the cut store finds, ages and reuses cuts" {
+    let store = feasible.CutStore.new([1.0, 1.0])
+    let a = feasible.Cut { coefs: [(0, 4.0), (1, 4.0)], rhs: 4.0, efficacy: 1.0 }
+    let first = store.add(a, false) ?? 99
+    // The same cut again, also at another scale, is not stored twice.
+    assert first == 0 && store.add(a, false).is_none()
+    assert store.add(feasible.Cut { coefs: [(1, 1.0), (0, 1.0)], rhs: 1.0, efficacy: 1.0 }, false).is_none()
+    // Coefficients too far apart, or an infinite side.
+    assert store.add(feasible.Cut { coefs: [(0, 1.0), (1, 1e-9)], rhs: 1.0, efficacy: 1.0 }, false).is_none()
+    assert store.add(feasible.Cut { coefs: [(0, 1.0)], rhs: INF, efficacy: 1.0 }, false).is_none()
+    // A local cut is stored but not offered to other nodes.
+    let local = store.add(feasible.Cut { coefs: [(0, 1.0)], rhs: 1.0, efficacy: 1.0 }, true) ?? 99
+    let hit = store.violated([0.0, 0.0], [], 1e-3)
+    assert local == 1 && hit.len() == 1 && hit[0].1 == first && (hit[0].0 - 0.5f64.sqrt()).abs() < 1e-12
+    assert store.violated([0.0, 0.0], [first], 1e-3).is_empty() && store.violated([1.0, 0.0], [], 1e-3).is_empty()
+    store.sweep([false, true])
+    assert store.stored() == 2
+    store.sweep([false, false])
+    assert store.stored() == 1
+    let again = store.add(feasible.Cut { coefs: [(1, 1.0)], rhs: 1.0, efficacy: 1.0 }, false) ?? 99
+    assert again == local && store.stored() == 2
+}

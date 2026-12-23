@@ -170,3 +170,19 @@ test "a corrupted optimum is settled exactly, within the original limits" {
         assert try { let _ = feasible.checked(p, feasible.Options {}, .Optimal { sol: bad })?; false } catch { feasible.Error.Numerical { .. } => true, _ => false }
     }
 }
+
+test "the cut and pool options reach the search" {
+    provide { std.sys.Clock.Fixed } {
+        // maximize 5a + 4b + 3c with 2a + 3b + c <= 4 over binaries: 8 (a, c), 7 (b, c), 5 (a).
+        let p = feasible.Problem.new(true)
+        let v = [p.add_int_var(0.0, 1.0, 5.0)?, p.add_int_var(0.0, 1.0, 4.0)?, p.add_int_var(0.0, 1.0, 3.0)?]
+        let _ = p.add_constr(feasible.Expr.of([(v[0], 2.0), (v[1], 3.0), (v[2], 1.0)]), std.f64.NEG_INFINITY, 4.0)?
+        for cuts in [true, false] {
+            let out = p.solve(feasible.Options { cuts, pool_limit: 3 })?
+            let .Optimal { sol } = out else { assert false; return }
+            assert sol.objective == 8.0 && sol.pool.len() == 3
+            assert sol.pool[0].0 == 8.0 && sol.pool[1].0 == 7.0 && sol.pool[2].0 == 5.0
+            assert sol.pool[1].1 == [0.0, 1.0, 1.0]
+        }
+    }
+}

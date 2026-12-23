@@ -1,0 +1,157 @@
+/// Rounds of cuts at the root of the search, as `root_cuts` in `src/mip/mod.rs`.
+namespace feasible
+
+/// Cuts per round at the root, and the largest cosine between two of them.
+const ROOT_MAX_CUTS: u64 = 300
+const ROOT_MAX_COS: f64 = 0.90
+const ROOT_ROUNDS: u64 = 60
+/// Rounds in a row with little gain that end separation.
+const CUT_STALL_ROUNDS: u64 = 4
+
+/// What the root rounds leave: the cuts tight at the last LP, which become rows of the model,
+/// the others, which start the pool, and the basis of the LP with the first (empty without an
+/// LP optimum).
+struct RootCuts {
+    kept: Vec<Cut>
+    spare: Vec<Cut>
+    stat: Vec<u8>
+    sep: SepData
+    iters: u64
+}
+
+/// The next multiple of `step` at or above `z`, but for rounding.
+priv fn root_round_up(z: f64, step: f64) -> f64 {
+    if step == 0.0 { return z }
+    let q = z / step
+    std.f64.ceil(q - 1e-6 * (1.0 + q.abs())) * step
+}
+
+/// Separates at the root of `q`, whose integer columns have integral bounds. `w` holds its rows
+/// and leaves with the kept cuts added. `like` is a simplex solver of `q`, for its scaling, and
+/// `grid` the spacing of objective values (0 unknown). Any trouble ends the rounds with the cuts
+/// of the last LP solved.
+fn root_cuts(q: Lp, like: Simplex, mut w: CutRows, grid: f64, time_ns: u64, deadline: u64) -> RootCuts needs { std.sys.Clock } {
+    let m0 = q.m
+    let n = q.n
+    let out = RootCuts { kept: [], spare: [], stat: [], sep: SepData.empty(), iters: 0 }
+    let choice = CutChoice { n, nnz: q.vals.len(), max: ROOT_MAX_CUTS, max_cos: ROOT_MAX_COS }
+    let start = std.sys.Clock.now()
+    let budget: u64 = 0
+    let zero_obj = cut_length(q.obj) == 0.0
+    // The cuts in the LP with the number of LPs in a row that left each one slack, and the
+    // statuses at the last LP solved with how many of the cuts it had.
+    let cuts: Vec<Cut> = []
+    let ages: Vec<u64> = []
+    let basis: Vec<u8> = []
+    let solved: u64 = 0
+    let first = 0.0
+    let last = NEG_INF
+    let last_up = NEG_INF
+    let weak_run: u64 = 0
+    let avg: Vec<f64> = []
+    for round in 0..ROOT_ROUNDS {
+        let now = std.sys.Clock.now()
+        if (deadline != 0 && now >= deadline) || (round >= 2 && now - start >= budget) { break }
+        let lp = q.with_cuts(cuts)
+        let scale = like.rscale.clone()
+        for _ in 0..cuts.len() { scale.push(1.0) }
+        let s = Simplex.scaled(lp, scale, like.cscale)
+        s.deadline = deadline
+        if round >= 2 { s.deadline = if deadline == 0 { start + budget } else { std.num.min(deadline, start + budget) } }
+        if !basis.is_empty() { s.set_basis(basis) }
+        let st = s.run(lp, NONE / 4)
+        out.iters += s.iters
+        if st != .Optimal { break }
+        out.stat = s.stat.clone()
+        solved = cuts.len()
+        let obj = s.obj()
+        if round == 0 { first = obj }
+        let gain = obj - last
+        let total = obj - first
+        // Stop when the last rounds added little, with more patience before any progress.
+        let up = root_round_up(obj, grid)
+        let same_step = grid > 0.0 && up <= last_up + 1e-9 * grid && gain < 0.02 * grid
+        let weak = gain <= 0.003 * std.f64.max(total, 1e-5 * (1.0 + obj.abs())) || same_step
+        let patience: u64 = if zero_obj { 4 } else { 10 }
+        let stuck = total <= 1e-9 * (1.0 + obj.abs())
+        weak_run = if weak { weak_run + 1 } else { 0 }
+        if round >= 2 && weak_run >= CUT_STALL_ROUNDS && (!stuck || round >= patience) { break }
+        if zero_obj && round >= patience { break }
+        last = obj
+        last_up = up
+        let x = s.solution()
+        if round == 0 {
+            out.sep = SepData.new(w, q.col_lb, q.col_ub, deadline)
+            // Fifty times the first LP, within 1.5 and 15 seconds and a fifth of the time limit.
+            budget = std.num.clamp(50 * (std.sys.Clock.now() - now), 1500000000, 15000000000)
+            if time_ns != 0 { budget = std.num.min(budget, std.num.max(time_ns / 5, 200000000)) }
+        }
+        let new = s.gmi_cuts(s.lb0, s.ub0, w.integer, x, 100)
+        new.append_move(move out.sep.separate(round, w, m0, x, q.col_lb, q.col_ub))
+        if round == 0 { avg = x.clone() } else {
+            // Where the vertices make no progress, also separate a point further inside the
+            // optimal face (Ben-Ameur and Neto).
+            if zero_obj || (weak_run >= 2 && stuck) {
+                let inner: Vec<f64> = Vec.from_fn(n) { j => 0.2 * avg[j] + 0.8 * x[j] }
+                for c in out.sep.separate(round, w, m0, inner, q.col_lb, q.col_ub) {
+                    let eff = (c.rhs - cut_dot(c.coefs, x)) / cut_norm(c.coefs)
+                    if eff > 1e-4 { new.push(Cut { coefs: c.coefs.clone(), rhs: c.rhs, efficacy: eff }) }
+                }
+            }
+            for j in 0..n { avg[j] = 0.5 * avg[j] + 0.5 * x[j] }
+        }
+        let added: Vec<Cut> = []
+        for c in select_cuts(move new, choice, q.obj, w.integer, []) {
+            if c.normalized(like.cscale) is .Some(u) { added.push(u.clone()) }
+        }
+        if added.is_empty() { break }
+        // Cuts slack in three LPs in a row leave.
+        let kept: Vec<Cut> = []
+        let kept_ages: Vec<u64> = []
+        let rows: Vec<u8> = s.stat.slice(0, m0)
+        for k in 0..cuts.len() {
+            let age = if s.stat[m0 + k] == BASIC { ages[k] + 1 } else { 0 }
+            if age >= 3 {
+                out.spare.push(cuts[k].clone())
+                continue
+            }
+            kept.push(cuts[k].clone())
+            kept_ages.push(age)
+            rows.push(s.stat[m0 + k])
+        }
+        let cols = s.stat.slice(s.m, s.nt)
+        if kept.len() < cuts.len() {
+            w.truncate_rows(m0)
+            for c in kept { w.push_cut(c) }
+            solved = kept.len()
+            out.stat = rows.clone()
+            out.stat.append_copy(cols)
+        }
+        for c in added {
+            w.push_cut(c)
+            rows.push(BASIC)
+            kept_ages.push(0)
+        }
+        rows.append_copy(cols)
+        basis = rows
+        kept.append_move(move added)
+        cuts = kept
+        ages = kept_ages
+    }
+    // Only the tight cuts stay as rows. A slack one is basic, so the basis stays one without it.
+    w.truncate_rows(m0)
+    if out.stat.is_empty() { return out }
+    let rows: Vec<u8> = out.stat.slice(0, m0)
+    for k in 0..solved {
+        if out.stat[m0 + k] == BASIC {
+            out.spare.push(cuts[k].clone())
+            continue
+        }
+        w.push_cut(cuts[k])
+        rows.push(out.stat[m0 + k])
+        out.kept.push(cuts[k].clone())
+    }
+    rows.append_copy(out.stat.slice(m0 + solved, out.stat.len()))
+    out.stat = rows
+    out
+}

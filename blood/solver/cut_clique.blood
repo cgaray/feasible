@@ -1,0 +1,271 @@
+/// Clique and odd-hole cuts from the conflict graph, as in `src/mip/cuts/clique.rs`.
+namespace feasible
+
+/// Cliques of literals, where `2j` is `x[j] = 1` and `2j + 1` is `x[j] = 0`: at most one literal
+/// of a clique is true (Atamtürk, Nemhauser and Savelsbergh 2000).
+pub struct CliqueTable {
+    pub cliques: Vec<Vec<u64>>
+    /// The cliques that hold each literal.
+    of: Vec<Vec<u64>>
+    size: u64
+}
+
+/// Entries in the table at most.
+const CLIQUE_ENTRY_LIMIT: u64 = 4000000
+
+priv fn lit_value(x: [f64], l: u64) -> f64 { if l % 2 == 0 { x[l / 2] } else { 1.0 - x[l / 2] } }
+
+pub fn CliqueTable.add(mut t: CliqueTable, move lits: Vec<u64>) {
+    if lits.len() < 2 || t.size + lits.len() > CLIQUE_ENTRY_LIMIT { return }
+    for l in lits { t.of[l].push(t.cliques.len()) }
+    t.size += lits.len()
+    t.cliques.push(move lits)
+}
+
+/// The conflicts single rows imply, relaxed to knapsacks, and the pairs from probing, sorted.
+pub fn CliqueTable.from_rows(w: CutRows, lb: [f64], ub: [f64], conflicts: [(u64, u64)]) -> CliqueTable {
+    let t = CliqueTable { cliques: [], of: Vec.from_fn(2 * w.n) { _ => [] }, size: 0 }
+    for i in 0..w.rows.len() {
+        for side in 0..2u64 {
+            if w.knapsack(i, side, lb, ub) is .Some(k) { t.add_knapsack(k) }
+        }
+    }
+    // Pairs that no clique has yet.
+    let stamp: Vec<u64> = Vec.filled(2 * w.n, NONE)
+    let last = NONE
+    for (p, q) in conflicts {
+        if p != last {
+            last = p
+            for c in t.of[p] {
+                for l in t.cliques[c] { stamp[l] = p }
+            }
+        }
+        if stamp[q] != p && p / 2 != q / 2 { t.add([p, q]) }
+    }
+    t
+}
+
+/// Two literals conflict when their weights together exceed the capacity.
+priv fn CliqueTable.add_knapsack(mut t: CliqueTable, k: Knapsack) {
+    let top = k.b + 1e-7 * (1.0 + k.b.abs())
+    // An item heavier than the capacity is zero in any case.
+    let items: Vec<KnapItem> = []
+    for it in k.items {
+        if it.w <= top { items.push(it) }
+    }
+    if items.len() < 2 { return }
+    items.sort_by { a, b => cut_descending(a.w, b.w) }
+    if items[0].w + items[1].w <= top { return }
+    // Items up to `last` all conflict with each other, and every later one with the first of them.
+    let last: u64 = 1
+    while last + 1 < items.len() && items[last].w + items[last + 1].w > top { last += 1 }
+    let lits: Vec<u64> = Vec.from_fn(items.len()) { q => 2 * items[q].j + (if items[q].comp { 1 } else { 0 }) }
+    t.add(lits.slice(0, last + 1))
+    let len = last + 1
+    for i in last + 1..items.len() {
+        while len > 0 && items[len - 1].w + items[i].w <= top { len -= 1 }
+        if len == 0 { break }
+        let c = lits.slice(0, len)
+        c.push(lits[i])
+        t.add(move c)
+    }
+}
+
+/// Marks with a stamp per use, so that clearing costs nothing.
+priv struct CliqueStamp { at: Vec<u64>, now: u64 }
+
+/// The literals in conflict with `l`.
+priv fn CliqueTable.neighbors(t: CliqueTable, l: u64, mut s: CliqueStamp, mut out: Vec<u64>) {
+    s.now += 1
+    s.at[l] = s.now
+    out.clear()
+    for c in t.of[l] {
+        for k in t.cliques[c] {
+            if s.at[k] != s.now {
+                s.at[k] = s.now
+                out.push(k)
+            }
+        }
+    }
+}
+
+/// `sum of literals <= k` as a cut over the columns.
+priv fn literal_cut(lits: Vec<u64>, k: f64, total: f64) -> Cut {
+    let rhs = -k
+    let coefs: Vec<(u64, f64)> = Vec.with_capacity(lits.len())
+    for l in lits {
+        if l % 2 == 1 { rhs += 1.0 }
+        coefs.push((l / 2, if l % 2 == 0 { -1.0 } else { 1.0 }))
+    }
+    Cut { coefs, rhs, efficacy: (total - k) / lits.len().to_f64().sqrt() }
+}
+
+/// Violated clique inequalities, grown greedily from fractional literals and then extended with
+/// literals at zero.
+pub fn CliqueTable.clique_cuts(t: CliqueTable, x: [f64], max: u64) -> Vec<Cut> {
+    let nl = t.of.len()
+    let val: Vec<f64> = Vec.from_fn(nl) { l => lit_value(x, l) }
+    let seeds: Vec<u64> = []
+    for l in 0..nl {
+        if !t.of[l].is_empty() && val[l] >= 1e-6 && val[l] <= 1.0 - 1e-6 { seeds.push(l) }
+    }
+    seeds.sort_by { a, b => cut_descending(val[a], val[b]) }
+    let stamp = CliqueStamp { at: Vec.filled(nl, 0), now: 0 }
+    // How many members of the clique each neighbour of the seed conflicts with.
+    let count: Vec<u64> = Vec.filled(nl, 0)
+    let used: Vec<bool> = Vec.filled(nl / 2, false)
+    let near: Vec<u64> = []
+    let next: Vec<u64> = []
+    let seen: Set<Vec<u64>> = Set.new()
+    let cuts: Vec<Cut> = []
+    for q in 0..std.num.min(seeds.len(), 2000) {
+        t.neighbors(seeds[q], mut stamp, mut near)
+        for k in near { count[k] = 1 }
+        let clique: Vec<u64> = [seeds[q]]
+        used[seeds[q] / 2] = true
+        let cand: Vec<u64> = near.filter { k => val[k] > 1e-9 }
+        cand.sort_by { a, b => cut_descending(val[a], val[b]) }
+        for k in near {
+            if val[k] <= 1e-9 { cand.push(k) }
+        }
+        for c in cand {
+            if count[c] != clique.len() || used[c / 2] { continue }
+            clique.push(c)
+            used[c / 2] = true
+            t.neighbors(c, mut stamp, mut next)
+            for k in next {
+                if count[k] > 0 { count[k] += 1 }
+            }
+        }
+        for k in near { count[k] = 0 }
+        let total = 0.0
+        for l in clique {
+            used[l / 2] = false
+            total += val[l]
+        }
+        if total <= 1.0 + 1e-6 { continue }
+        clique.sort()
+        if seen.contains(clique) { continue }
+        seen.insert(clique.clone())
+        cuts.push(literal_cut(clique, 1.0, total))
+    }
+    cut_best(mut cuts, max)
+    cuts
+}
+
+/// Odd-hole inequalities `sum over C <= (|C| - 1) / 2`, from shortest odd cycles through each
+/// fractional literal (Padberg 1973; Hoffman and Padberg 1993).
+pub fn CliqueTable.odd_hole_cuts(t: CliqueTable, x: [f64], max: u64) -> Vec<Cut> {
+    let cuts: Vec<Cut> = []
+    let nl = t.of.len()
+    let active: Vec<u64> = []
+    for l in 0..nl {
+        if !t.of[l].is_empty() && lit_value(x, l) >= 0.01 && lit_value(x, l) <= 0.99 { active.push(l) }
+    }
+    if active.len() < 5 || max == 0 { return cuts }
+    active.sort_by { a, b => cut_descending(lit_value(x, a), lit_value(x, b)) }
+    if active.len() > 300 { active.truncate(300) }
+    let nv = active.len()
+    let at: Vec<u64> = Vec.filled(nl, NONE)
+    for v in 0..nv { at[active[v]] = v }
+    let adj: Vec<Vec<u64>> = []
+    let stamp = CliqueStamp { at: Vec.filled(nl, 0), now: 0 }
+    let near: Vec<u64> = []
+    let wide: u64 = 0
+    for v in 0..nv {
+        t.neighbors(active[v], mut stamp, mut near)
+        let a: Vec<u64> = []
+        for l in near {
+            if at[l] != NONE && l / 2 != active[v] / 2 { a.push(at[l]) }
+        }
+        if a.len() >= 2 { wide += 1 }
+        adj.push(move a)
+    }
+    if wide < 5 { return cuts }
+    let seen: Set<Vec<u64>> = Set.new()
+    for s in 0..nv {
+        if adj[s].len() < 2 { continue }
+        let cyc = odd_cycle(adj, active, x, s)
+        shorten_cycle(adj, mut cyc)
+        if cyc.len() < 5 || cyc.len() % 2 == 0 { continue }
+        let lits: Vec<u64> = Vec.from_fn(cyc.len()) { k => active[cyc[k]] }
+        lits.sort()
+        let repeated = false
+        let total = 0.0
+        for k in 0..lits.len() {
+            if k > 0 && lits[k] / 2 == lits[k - 1] / 2 { repeated = true }
+            total += lit_value(x, lits[k])
+        }
+        let k = ((lits.len() - 1) / 2).to_f64()
+        if repeated || total <= k + 1e-5 || seen.contains(lits) { continue }
+        seen.insert(lits.clone())
+        let c = literal_cut(lits, k, total)
+        if c.efficacy > 1e-4 { cuts.push(move c) }
+    }
+    cut_best(mut cuts, max)
+    cuts
+}
+
+/// A shortest closed walk of odd length through `s`, by Dijkstra's method on the graph with every
+/// vertex doubled by parity. Edges cost `1 - x - y`, so length below 1 means a violated cut.
+/// Empty when there is none.
+priv fn odd_cycle(adj: Vec<Vec<u64>>, active: Vec<u64>, x: [f64], s: u64) -> Vec<u64> {
+    let dist: Vec<f64> = Vec.filled(2 * adj.len(), INF)
+    let prev: Vec<u64> = Vec.filled(2 * adj.len(), NONE)
+    // The heap has the largest entry on top, so the distances' bits are turned around.
+    let heap: std.BinaryHeap<(u64, u64)> = std.BinaryHeap.new()
+    dist[2 * s] = 0.0
+    heap.push((NONE, 2 * s))
+    while heap.pop() is .Some(top) {
+        let state = top.1
+        let d = std.f64.from_bits(NONE - top.0)
+        if d > dist[state] { continue }
+        if state == 2 * s + 1 { break }
+        let u = state / 2
+        let vu = lit_value(x, active[u])
+        for v in adj[u] {
+            let to = 2 * v + (1 - state % 2)
+            let nd = d + std.f64.max(1.0 - vu - lit_value(x, active[v]), 0.0) + 1e-6
+            if nd < dist[to] && nd < 1.0 - 1e-4 {
+                dist[to] = nd
+                prev[to] = state
+                heap.push((NONE - nd.to_bits(), to))
+            }
+        }
+    }
+    let cyc: Vec<u64> = []
+    let state = prev[2 * s + 1]
+    while state != NONE {
+        cyc.push(state / 2)
+        state = prev[state]
+    }
+    cyc
+}
+
+/// Cuts a cycle along its chords, keeping the odd part, until it has none or is a triangle.
+priv fn shorten_cycle(adj: Vec<Vec<u64>>, mut cyc: Vec<u64>) {
+    let i: u64 = 0
+    while cyc.len() >= 5 && i < cyc.len() {
+        let len = cyc.len()
+        let hit = NONE
+        for j in i + 2..len {
+            if !(i == 0 && j == len - 1) && adj[cyc[i]].contains(cyc[j]) {
+                hit = j
+                break
+            }
+        }
+        if hit == NONE {
+            i += 1
+            continue
+        }
+        let part: Vec<u64> = []
+        if (hit - i + 1) % 2 == 1 {
+            for k in i..hit + 1 { part.push(cyc[k]) }
+        } else {
+            for k in hit..len { part.push(cyc[k]) }
+            for k in 0..i + 1 { part.push(cyc[k]) }
+        }
+        cyc = part
+        i = 0
+    }
+}

@@ -1,0 +1,296 @@
+/// Cuts from the simplex tableau: Gomory mixed-integer (GMI) cuts, and c-MIR on tableau rows, as
+/// in `src/mip/cuts/tableau.rs`.
+///
+/// A tableau row is only a guide: whatever the row multipliers are, `sum rho_i (r_i - a_i x) = 0`
+/// holds exactly, and every step from there is rounded outwards, so a cut is valid for the
+/// model as given however inaccurate the factorization was (Cook, Dash, Fukasawa and Goycoolea
+/// 2009).
+namespace feasible
+
+/// `a / s` for a power of two `s`, widened only when the division is not exact.
+priv fn tab_unscale(a: Iv, s: f64) -> Iv {
+    if s == 1.0 { return a }
+    let lo = a.lo / s
+    let hi = a.hi / s
+    Iv { lo: if lo * s == a.lo { lo } else { next_down(lo) }, hi: if hi * s == a.hi { hi } else { next_up(hi) } }
+}
+
+/// An upper bound of `num / den` for `num >= 0` and `den > 0`.
+priv fn tab_div_up(num: f64, den: f64) -> f64 { if num <= 0.0 { 0.0 } else { next_up(num / den) } }
+
+/// A number `c` and a penalty `e >= 0` with `c x + e >= t x` for every `t` in `a` and `x` in
+/// `l..u`. None when `a` is not a point and `x` has no finite bound.
+priv fn tab_collapse(a: Iv, l: f64, u: f64) -> Option<(f64, f64)> {
+    if !a.lo.is_finite() || !a.hi.is_finite() { return .None }
+    if a.lo == a.hi { return .Some((a.lo, 0.0)) }
+    let c = a.lo
+    let e = 0.0
+    if l.is_finite() && u.is_finite() {
+        c = a.midpoint()
+        e = Iv { lo: next_down(a.lo - c), hi: next_up(a.hi - c) }.mul_range(l, u).hi
+    } else {
+        let w = next_up(a.hi - a.lo)
+        if l.is_finite() {
+            // `(t - hi) (x - l) <= 0` from the lower bound up.
+            c = a.hi
+            e = Iv { lo: -w, hi: 0.0 }.mul_point(l).hi
+        } else {
+            if !u.is_finite() { return .None }
+            e = Iv { lo: 0.0, hi: w }.mul_point(u).hi
+        }
+    }
+    if e.is_finite() { .Some((c, std.f64.max(e, 0.0))) } else { .None }
+}
+
+/// Row activities replaced by their rows, on interval coefficients over the scaled columns.
+priv fn Simplex.expand_row(s: Simplex, i: u64, c: Iv, mut pi: Vec<Iv>) {
+    for e in s.rs[i]..s.rs[i + 1] { pi[s.ci[e]] = pi[s.ci[e]].add(c.mul_point(s.rv[e])) }
+}
+
+/// The cut `sum pi x >= rhs` over the scaled columns as a cut on the model's: every interval
+/// becomes a number and negligible coefficients go, both at the cost of a lower right-hand side.
+priv fn Simplex.finish_cut(s: Simplex, pi: Vec<Iv>, rhs0: f64, lb: Vec<f64>, ub: Vec<f64>, x: [f64]) -> Option<Cut> {
+    let rhs = rhs0
+    if !rhs.is_finite() { return .None }
+    let all: Vec<(u64, f64)> = []
+    let hi = 0.0
+    for j in 0..s.n {
+        if pi[j].lo == 0.0 && pi[j].hi == 0.0 { continue }
+        let f = s.cscale[j]
+        match tab_collapse(tab_unscale(pi[j], f), lb[s.m + j] * f, ub[s.m + j] * f) {
+            .None => return .None
+            .Some(r) => {
+                if r.1 > 0.0 { rhs = next_down(rhs - r.1) }
+                if r.0 != 0.0 {
+                    all.push((j, r.0))
+                    hi = std.f64.max(hi, r.0.abs())
+                }
+            }
+        }
+    }
+    if hi == 0.0 || !rhs.is_finite() { return .None }
+    let coefs: Vec<(u64, f64)> = Vec.with_capacity(all.len())
+    let lo = INF
+    for (j, c) in all {
+        if c.abs() > 1e-9 * hi {
+            coefs.push((j, c))
+            lo = std.f64.min(lo, c.abs())
+            continue
+        }
+        let most = Iv.point(c).mul_range(lb[s.m + j] * s.cscale[j], ub[s.m + j] * s.cscale[j]).hi
+        // Without a bound to relax it the entry has to stay, however small.
+        if most.is_finite() { rhs = next_down(rhs - most) } else { coefs.push((j, c)) }
+    }
+    if !lo.is_finite() || hi / lo > 1e6 || !rhs.is_finite() { return .None }
+    let efficacy = (rhs - cut_dot(coefs, x)) / cut_norm(coefs)
+    if efficacy > 1e-4 { .Some(Cut { coefs, rhs, efficacy }) } else { .None }
+}
+
+/// The tableau row of a basic variable `b`: `x_b + sum over list of g x = err x_b`, with `g` over
+/// the row activities and columns.
+priv struct TabRow { g: Vec<Iv>, mark: Vec<bool>, list: Vec<u64>, err: Iv }
+
+priv fn TabRow.touch(mut t: TabRow, k: u64) {
+    if !t.mark[k] {
+        t.mark[k] = true
+        t.list.push(k)
+    }
+}
+
+/// Loads the row of the variable at basis position `p`. False when the coefficient of the
+/// variable itself is too far from one to use.
+priv fn Simplex.load_row(mut s: Simplex, p: u64, mut t: TabRow) -> bool {
+    for k in t.list {
+        t.g[k] = Iv.point(0.0)
+        t.mark[k] = false
+    }
+    t.list.clear()
+    let b = s.head[p]
+    t.touch(b)
+    s.unit_row(p)
+    for i in 0..s.m {
+        // A basic row activity gets no multiplier, so that its missing bounds don't matter.
+        if s.rho[i] == 0.0 || s.stat[i] == BASIC { continue }
+        // The basis holds the columns with their own sign: the multipliers are `-rho`.
+        t.touch(i)
+        t.g[i] = Iv.point(-s.rho[i])
+        for e in s.rs[i]..s.rs[i + 1] {
+            let k = s.m + s.ci[e]
+            t.touch(k)
+            t.g[k] = t.g[k].add(Iv.point(s.rho[i]).mul_point(s.rv[e]))
+        }
+    }
+    t.err = Iv.point(1.0).sub(t.g[b])
+    std.f64.max(t.err.lo.abs(), t.err.hi.abs()) <= 1e-5
+}
+
+/// Basis positions of the fractional integer columns, the most fractional first.
+priv fn Simplex.fractional_rows(s: Simplex, integer: [bool]) -> Vec<u64> {
+    let found: Vec<(f64, u64)> = []
+    for p in 0..s.m {
+        let k = s.head[p]
+        if k < s.m || !integer[k - s.m] || s.cscale[k - s.m] != 1.0 { continue }
+        let f = s.x[k] - std.f64.floor(s.x[k])
+        if f > 0.01 && f < 0.99 { found.push(((f - 0.5).abs(), p)) }
+    }
+    found.sort_by { a, b => if a.0 == b.0 { s.head[a.1].cmp(s.head[b.1]) } else { cut_ascending(a.0, b.0) } }
+    Vec.from_fn(found.len()) { q => found[q].1 }
+}
+
+/// A nonbasic variable as `bound + dir * s` with `s >= 0`, and its coefficient on `s`.
+@derive(Copy)
+priv struct TabTerm { k: u64, a: Iv, dir: f64, bound: f64 }
+
+/// The least coefficient a split gives a variable at an integral bound with coefficient `a`,
+/// rounded up: `a - p` over `f0` or `p - a` over `1 - f0`, for the better integer `p`. Negative
+/// when `a` is too large to round.
+priv fn tab_split_coef(a: Iv, f0: f64, f1: f64) -> f64 {
+    let mid = a.midpoint()
+    let down = std.f64.floor(mid)
+    let p = if mid - down <= 0.5 * (f0 + (1.0 - f1)) { down } else { std.f64.ceil(mid) }
+    if !p.is_finite() || p.abs() > 9e15 { return -1.0 }
+    let over = Iv.point(a.hi).sub(Iv.point(p)).hi
+    let under = Iv.point(p).sub(Iv.point(a.lo)).hi
+    std.f64.max(tab_div_up(over, f0), tab_div_up(under, f1))
+}
+
+/// Whether the activity of row `i`, in the model's units, is integral at every integer point.
+priv fn Simplex.row_integral(s: Simplex, i: u64, integer: [bool]) -> bool {
+    for e in s.rs[i]..s.rs[i + 1] {
+        let a = s.rv[e] / s.rscale[i]
+        if !integer[s.ci[e]] || s.cscale[s.ci[e]] != 1.0 || !cut_whole(a) || a.abs() >= 1e9 { return false }
+    }
+    s.rs[i] < s.rs[i + 1]
+}
+
+/// GMI cuts from the current basis. The nonbasic variables are measured from the bounds
+/// `lb..ub` (scaled, rows first) and not from those of the LP just solved: with the global bounds
+/// the cuts of any node's tableau hold everywhere. `x` is the LP point in the model's units.
+pub fn Simplex.gmi_cuts(mut s: Simplex, lb: Vec<f64>, ub: Vec<f64>, integer: [bool], x: [f64], max: u64) -> Vec<Cut> {
+    let cuts: Vec<Cut> = []
+    let t = TabRow { g: Vec.filled(s.nt, Iv.point(0.0)), mark: Vec.filled(s.nt, false), list: [], err: Iv.point(0.0) }
+    // Whether a row's activity is integral, as far as known: 0 unknown, 1 no, 2 yes.
+    let known: Vec<u8> = Vec.filled(s.m, 0)
+    let rows = s.fractional_rows(integer)
+    for q in 0..std.num.min(rows.len(), 4 * max) {
+        if s.load_row(rows[q], mut t) && s.gmi_cut(t, s.head[rows[q]], lb, ub, integer, x, mut known) is .Some(c) { cuts.push(c.clone()) }
+    }
+    cut_best(mut cuts, max)
+    cuts
+}
+
+priv fn Simplex.gmi_cut(s: Simplex, t: TabRow, b: u64, lb: Vec<f64>, ub: Vec<f64>, integer: [bool], x: [f64], mut known: Vec<u8>) -> Option<Cut> {
+    let beta = if t.err.lo == 0.0 && t.err.hi == 0.0 { Iv.point(0.0) } else { t.err.mul_range(lb[b], ub[b]) }
+    let terms: Vec<TabTerm> = []
+    for k in t.list {
+        if !beta.lo.is_finite() || !beta.hi.is_finite() { return .None }
+        let g = t.g[k]
+        if k == b || (g.lo == 0.0 && g.hi == 0.0) { continue }
+        if std.f64.max(g.lo.abs(), g.hi.abs()) > 1e7 { return .None }
+        let l = lb[k]
+        let u = ub[k]
+        if s.stat[k] == BASIC || l == u {
+            // Rounding left on a basic column: its whole range goes to the right-hand side.
+            let c = g.neg().mul_range(l, u)
+            if c.lo.is_finite() && c.hi.is_finite() {
+                beta = beta.add(c)
+                continue
+            }
+        }
+        let upper = s.stat[k] == UPPER
+        if s.stat[k] == BASIC { upper = !l.is_finite() || (u.is_finite() && (u - s.x[k]).abs() < (s.x[k] - l).abs()) }
+        if s.stat[k] == FREE { upper = (u - s.x[k]).abs() < (s.x[k] - l).abs() }
+        // The other bound serves when this one is missing.
+        if upper && !u.is_finite() { upper = false } else {
+            if !upper && !l.is_finite() { upper = true }
+        }
+        let bound = if upper { u } else { l }
+        if !bound.is_finite() { return .None }
+        beta = beta.add(g.neg().mul_point(bound))
+        terms.push(TabTerm { k, a: if upper { g.neg() } else { g }, dir: if upper { -1.0 } else { 1.0 }, bound })
+    }
+    if !beta.lo.is_finite() || !beta.hi.is_finite() || beta.hi - beta.lo > 1e-3 { return .None }
+    let down = std.f64.floor(beta.lo)
+    if down != std.f64.floor(beta.hi) { return .None }
+    // The fractional part and its complement, both rounded down.
+    let f0 = Iv.point(beta.lo).sub(Iv.point(down)).lo
+    let f1 = Iv.point(down + 1.0).sub(Iv.point(beta.hi)).lo
+    if !(f0 >= 0.01 && f1 >= 0.01) { return .None }
+    let pi: Vec<Iv> = Vec.filled(s.n, Iv.point(0.0))
+    let rhs = Iv.point(1.0)
+    for v in terms {
+        let k = v.k
+        let c = 0.0
+        if k >= s.m && integer[k - s.m] && s.cscale[k - s.m] == 1.0 && cut_whole(v.bound) && v.bound.abs() < 9e15 {
+            c = tab_split_coef(v.a, f0, f1)
+        } else {
+            if k < s.m && known[k] == 0 { known[k] = if s.row_integral(k, integer) { 2 } else { 1 } }
+            let whole = k < s.m && known[k] == 2 && cut_whole(v.bound / s.rscale[k]) && (v.bound / s.rscale[k]).abs() < 1e9
+            if whole {
+                // The slack is integral in the model's units.
+                c = tab_split_coef(v.a.mul_point(s.rscale[k]), f0, f1)
+                if c > 0.0 { c = tab_div_up(c, s.rscale[k]) }
+            } else {
+                c = std.f64.max(tab_div_up(v.a.hi, f0), tab_div_up(-v.a.lo, f1))
+            }
+        }
+        if !(c >= 0.0) || !c.is_finite() { return .None }
+        if c == 0.0 { continue }
+        let d = Iv.point(c * v.dir)
+        rhs = rhs.add(d.mul_point(v.bound))
+        if k >= s.m { pi[k - s.m] = pi[k - s.m].add(d) } else { s.expand_row(k, d, mut pi) }
+    }
+    s.finish_cut(pi, rhs.lo, lb, ub, x)
+}
+
+/// c-MIR on tableau rows (Marchand and Wolsey 2001), over the columns and the row activities,
+/// which are then replaced by their rows. As in Rust the search does not use these: the cuts are
+/// denser and the LPs slower for what they gain.
+pub fn Simplex.tableau_mir_cuts(mut s: Simplex, lb: Vec<f64>, ub: Vec<f64>, integer: [bool], x: [f64], max: u64) -> Vec<Cut> {
+    let cuts: Vec<Cut> = []
+    let t = TabRow { g: Vec.filled(s.nt, Iv.point(0.0)), mark: Vec.filled(s.nt, false), list: [], err: Iv.point(0.0) }
+    let pt = MirPoint { x: s.x.clone(), lb: lb.clone(), ub: ub.clone(), integer: Vec.from_fn(s.nt) { k => k >= s.m && integer[k - s.m] && s.cscale[k - s.m] == 1.0 }, vb: VBounds.none(s.nt) }
+    let agg = CutSum.new(s.nt)
+    let ints = CutSum.new(s.nt)
+    let rows = s.fractional_rows(integer)
+    for q in 0..std.num.min(rows.len(), 2 * max) {
+        let b = s.head[rows[q]]
+        if !s.load_row(rows[q], mut t) { continue }
+        for sign in [1.0f64, -1.0] {
+            // `sum agg x <= rhs`, with the intervals collapsed against the bounds.
+            agg.clear()
+            agg.add(b, sign)
+            let rhs = if t.err.lo == 0.0 && t.err.hi == 0.0 { Iv.point(0.0) } else { t.err.mul_point(sign).mul_range(lb[b], ub[b]) }
+            let ok = rhs.lo.is_finite() && rhs.hi.is_finite()
+            for k in t.list {
+                if !ok { break }
+                let g = t.g[k].mul_point(sign).neg()
+                if k == b || (g.lo == 0.0 && g.hi == 0.0) { continue }
+                if s.stat[k] == BASIC {
+                    let c = g.mul_range(lb[k], ub[k])
+                    if c.hi.is_finite() {
+                        rhs = rhs.add(Iv.point(c.hi))
+                        continue
+                    }
+                }
+                match tab_collapse(g, lb[k], ub[k]) {
+                    .None => { ok = false }
+                    .Some(r) => {
+                        agg.add(k, -r.0)
+                        if r.1 > 0.0 { rhs = rhs.add(Iv.point(r.1)) }
+                    }
+                }
+            }
+            if !ok || !rhs.hi.is_finite() { continue }
+            let found: Vec<Cut> = []
+            if !pt.mir_from(agg, rhs.hi, mut ints, mut found) { continue }
+            let pi: Vec<Iv> = Vec.filled(s.n, Iv.point(0.0))
+            for (k, c) in found[0].coefs {
+                if k >= s.m { pi[k - s.m] = pi[k - s.m].add(Iv.point(c)) } else { s.expand_row(k, Iv.point(c), mut pi) }
+            }
+            if s.finish_cut(pi, found[0].rhs, lb, ub, x) is .Some(c) { cuts.push(c.clone()) }
+        }
+    }
+    cut_best(mut cuts, max)
+    cuts
+}

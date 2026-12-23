@@ -1,0 +1,290 @@
+/// The LP of a tree node with its cuts, and separation there, as `node_cuts` and its helpers in
+/// `src/mip/search.rs`.
+namespace feasible
+
+/// Separate at nodes up to this depth, and at every `NODE_CUT_FREQ`-th node below.
+const NODE_CUT_DEPTH: u64 = 10
+const NODE_CUT_FREQ: u64 = 4
+const NODE_CUT_ROUNDS: u64 = 3
+/// Cuts added in a round.
+const NODE_CUT_ADD: u64 = 30
+/// Node LPs a cut may stay slack before it leaves, and how many such cuts are worth a new LP.
+const NODE_CUT_AGE: u64 = 5
+const NODE_CUT_DROP: u64 = 10
+/// The share of the time that separation may take.
+const NODE_CUT_TIME: f64 = 0.2
+/// Cuts in a node's LP: at most this many, or a fifth of the rows.
+const NODE_CUT_ACTIVE: u64 = 30
+/// Least relative violation of a cut that enters a node's LP.
+const NODE_CUT_MIN: f64 = 1e-3
+
+/// The LP of the current node: the model with the root's cuts, then the cuts in `active`.
+struct CutLp {
+    base: Lp
+    lp: Lp
+    s: Simplex
+    /// Scale factors of the base rows.
+    rscale: Vec<f64>
+    active: Vec<u64>
+    /// Node LPs in a row that left each active cut slack.
+    age: Vec<u64>
+}
+
+/// Makes the LP the base rows with the cuts `ids`. The caller sets bounds and basis.
+fn CutLp.set_active(mut l: CutLp, store: CutStore, ids: Vec<u64>) {
+    if l.active == ids { return }
+    let cuts: Vec<Cut> = Vec.with_capacity(ids.len())
+    let scale = l.rscale.clone()
+    for id in ids {
+        cuts.push(store.cuts[id].cut.clone())
+        scale.push(1.0)
+    }
+    l.lp = l.base.with_cuts(cuts)
+    let s = Simplex.scaled(l.lp, scale, l.s.cscale)
+    s.deadline = l.s.deadline
+    s.cutoff = l.s.cutoff
+    s.iters = l.s.iters
+    for j in 0..s.n {
+        s.lb0[s.m + j] = l.s.lb0[l.s.m + j]
+        s.ub0[s.m + j] = l.s.ub0[l.s.m + j]
+    }
+    l.s = s
+    l.active = ids.clone()
+    l.age = Vec.filled(ids.len(), 0)
+}
+
+/// `stat` for the LP with only the active cuts at places `keep` and `added` new ones. The rows
+/// left out must be basic there, which leaves a basis.
+priv fn CutLp.remap(l: CutLp, stat: Vec<u8>, keep: Vec<u64>, added: u64) -> Vec<u8> {
+    let b: Vec<u8> = stat.slice(0, l.base.m)
+    for k in keep { b.push(stat[l.base.m + k]) }
+    for _ in 0..added { b.push(BASIC) }
+    b.append_copy(stat.slice(l.s.m, stat.len()))
+    b
+}
+
+/// Goes to a node with cuts `ids` and basis `stat`. When that takes a new LP anyway, the cuts
+/// that were slack at the node's parent stay out of it.
+fn CutLp.enter(mut l: CutLp, store: CutStore, ids: Vec<u64>, stat: Vec<u8>) {
+    if l.active == ids {
+        l.s.set_basis(stat)
+        return
+    }
+    let m = l.base.m
+    let some: Vec<u64> = []
+    let b: Vec<u8> = stat.slice(0, m)
+    for k in 0..ids.len() {
+        if stat[m + k] != BASIC {
+            some.push(ids[k])
+            b.push(stat[m + k])
+        }
+    }
+    b.append_copy(stat.slice(m + ids.len(), stat.len()))
+    l.set_active(store, some)
+    l.s.set_basis(b)
+}
+
+/// The objective of the current basis, or the bound its duals prove when that is lower: the
+/// tolerance on reduced costs lets a basis pass whose objective is above the optimum.
+fn Simplex.proven_obj(mut s: Simplex, p: Lp) -> f64 {
+    let lb = p.row_lb.clone()
+    let ub = p.row_ub.clone()
+    for j in 0..s.n {
+        lb.push(s.lb0[s.m + j] * s.cscale[j])
+        ub.push(s.ub0[s.m + j] * s.cscale[j])
+    }
+    let z = dual_bound(p, lb, ub, s.duals(), 1e-6)
+    let obj = s.obj()
+    if z.is_finite() { std.f64.min(z, obj) } else { obj }
+}
+
+/// Solves the node's LP. An objective beyond `target` ends it early, once proven. Returns the
+/// bound with the status.
+fn CutLp.solve(mut l: CutLp, target: f64) -> (LpStatus, f64) needs { std.sys.Clock } {
+    l.s.cutoff = target
+    let st = l.s.run(l.lp, NONE / 4)
+    let z = NEG_INF
+    if st == .Cutoff {
+        z = l.s.proven_obj(l.lp)
+        if z < target {
+            l.s.cutoff = INF
+            st = l.s.run(l.lp, NONE / 4)
+            l.s.cutoff = target
+        }
+    }
+    if st == .Optimal { z = l.s.proven_obj(l.lp) }
+    (st, z)
+}
+
+/// Drops cuts that stayed slack for long, when there are enough of them. Returns the basis for
+/// the LP then in place, given the last LP's in `stat`.
+fn CutLp.age_cuts(mut l: CutLp, store: CutStore, stat: Vec<u8>) -> Vec<u8> {
+    let m = l.base.m
+    let old: u64 = 0
+    let keep: Vec<u64> = []
+    let ids: Vec<u64> = []
+    let ages: Vec<u64> = []
+    for k in 0..l.active.len() {
+        l.age[k] = if stat[m + k] == BASIC { l.age[k] + 1 } else { 0 }
+        if l.age[k] >= NODE_CUT_AGE {
+            old += 1
+            continue
+        }
+        keep.push(k)
+        ids.push(l.active[k])
+        ages.push(l.age[k])
+    }
+    if old == 0 || old < std.num.min(NODE_CUT_DROP, l.active.len() / 4 + 1) { return stat.clone() }
+    let b = l.remap(stat, keep, 0)
+    l.set_active(store, ids)
+    l.age = ages
+    b
+}
+
+/// Separation in the tree: what it needs of the model, and whether it has paid off.
+struct NodeCuts {
+    on: bool
+    sep: SepData
+    /// The model's rows and the root's cuts. The first `m0` are the model's own.
+    rows: CutRows
+    m0: u64
+    choice: CutChoice
+    /// Bounds that hold in the whole tree, in the model's units.
+    lb: Vec<f64>
+    ub: Vec<f64>
+    round: u64
+    calls: u64
+    gain: f64
+    skipped: u64
+    start: u64
+    spent: u64
+}
+
+/// Whether to separate at a node. `branch_gain` is the average gain of a branching, if known:
+/// after ten passes separation goes on only while it gains as much, but for a try now and then.
+fn NodeCuts.wanted(mut c: NodeCuts, depth: u64, nodes: u64, branch_gain: Option<f64>) -> bool needs { std.sys.Clock } {
+    if !c.on || depth == 0 || (depth > NODE_CUT_DEPTH && nodes % NODE_CUT_FREQ != 0) { return false }
+    if c.spent.to_f64() > NODE_CUT_TIME * (std.sys.Clock.now() - c.start).to_f64() { return false }
+    if c.calls >= 10 && branch_gain is .Some(b) && (c.gain < b || c.gain <= 0.0) {
+        c.skipped += 1
+        return c.skipped % 64 == 0
+    }
+    true
+}
+
+/// Records the bound gained by a pass, in a running average.
+fn NodeCuts.record(mut c: NodeCuts, gain: f64) {
+    c.calls += 1
+    c.gain += (gain - c.gain) / std.num.min(c.calls, 20).to_f64()
+}
+
+priv fn node_sort(mut cands: Vec<(f64, u64)>) {
+    cands.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { cut_descending(a.0, b.0) } }
+    if cands.len() > NODE_CUT_ADD { cands.truncate(NODE_CUT_ADD) }
+}
+
+/// Adds the new cuts to the store and those violated enough to the candidates.
+priv fn CutStore.offer(mut store: CutStore, new: [Cut], local: bool, x: [f64], active: Vec<u64>, mut cands: Vec<(f64, u64)>) {
+    let worst = if cands.len() >= NODE_CUT_ADD { cands[cands.len() - 1].0 } else { 0.0 }
+    let known: Set<u64> = Set.new()
+    if local {
+        for id in active { known.insert(store.cuts[id].digest) }
+        for (_, id) in cands { known.insert(store.cuts[id].digest) }
+    }
+    for c in new {
+        if c.efficacy <= worst { continue }
+        if store.add(c, local) is .Some(id) {
+            let e = store.efficacy(id, x)
+            if e > NODE_CUT_MIN && !known.contains(store.cuts[id].digest) { cands.push((e, id)) }
+        }
+    }
+    node_sort(mut cands)
+}
+
+/// Rounds of cuts at a node whose LP `l` was just solved to `z`. Violated cuts of the pool and
+/// new ones enter, slack ones leave. `best` is the best point known, empty without one. Returns
+/// the status and bound of the last LP, which `l` holds.
+fn NodeCuts.run(mut c: NodeCuts, mut l: CutLp, mut store: CutStore, best: Vec<f64>, z0: f64, target: f64) -> (LpStatus, f64) needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let r: (LpStatus, f64) = (.Optimal, z0)
+    for _ in 0..NODE_CUT_ROUNDS {
+        if l.s.deadline != 0 && std.sys.Clock.now() >= l.s.deadline { break }
+        let x = l.s.solution()
+        let cands = store.violated(x, l.active, NODE_CUT_MIN)
+        node_sort(mut cands)
+        let new = c.sep.separate(c.round, c.rows, c.m0, x, c.lb, c.ub)
+        c.round += 1
+        // Tableau cuts with the bounds of the whole tree hold everywhere, unless a cut of this
+        // subtree is among the rows. Those with the node's bounds hold only below it, and are
+        // used only until there is a point.
+        let global = true
+        for id in l.active {
+            if store.cuts[id].local { global = false }
+        }
+        if global {
+            let glb = l.s.lb0.slice(0, l.s.m)
+            let gub = l.s.ub0.slice(0, l.s.m)
+            for j in 0..l.s.n {
+                glb.push(c.lb[j] / l.s.cscale[j])
+                gub.push(c.ub[j] / l.s.cscale[j])
+            }
+            new.append_move(move l.s.gmi_cuts(glb, gub, c.rows.integer, x, 100))
+        }
+        let own: Vec<Cut> = []
+        if best.is_empty() {
+            let nlb = l.s.lb0.clone()
+            let nub = l.s.ub0.clone()
+            own = l.s.gmi_cuts(nlb, nub, c.rows.integer, x, 100)
+        }
+        let dir: Vec<f64> = if best.is_empty() { [] } else { Vec.from_fn(x.len()) { j => best[j] - x[j] } }
+        store.offer(select_cuts(move new, c.choice, l.base.obj, c.rows.integer, dir), false, x, l.active, mut cands)
+        store.offer(select_cuts(move own, c.choice, l.base.obj, c.rows.integer, dir), true, x, l.active, mut cands)
+        // The new LP keeps the tight cuts.
+        let keep: Vec<u64> = []
+        let ids: Vec<u64> = []
+        let ages: Vec<u64> = []
+        for k in 0..l.active.len() {
+            if l.s.stat[l.base.m + k] != BASIC {
+                keep.push(k)
+                ids.push(l.active[k])
+                ages.push(l.age[k])
+            }
+        }
+        let most = std.num.max(NODE_CUT_ACTIVE, l.base.m / 5)
+        let added: u64 = 0
+        for (_, id) in cands {
+            if ids.len() >= most { break }
+            ids.push(id)
+            ages.push(0)
+            added += 1
+        }
+        if added == 0 { break }
+        let was = l.active.clone()
+        let was_ages = l.age.clone()
+        let was_stat = l.s.stat.clone()
+        let b = l.remap(was_stat, keep, added)
+        l.set_active(store, ids)
+        l.age = ages
+        l.s.set_basis(b)
+        let next = l.solve(target)
+        if next.0 == .Failed {
+            // Back to the LP that worked.
+            l.set_active(store, was)
+            l.age = was_ages
+            l.s.set_basis(was_stat)
+            r = l.solve(target)
+            break
+        }
+        let gain = next.1 - r.1
+        r = next
+        if r.0 != .Optimal || gain <= 1e-6 * (1.0 + r.1.abs()) { break }
+        let whole = true
+        for j in 0..l.s.n {
+            let v = l.s.x[l.s.m + j]
+            if l.base.integer[j] && (v - std.f64.round(v)).abs() > INT_TOL { whole = false }
+        }
+        if whole { break }
+    }
+    c.spent += std.sys.Clock.now() - t0
+    r
+}
