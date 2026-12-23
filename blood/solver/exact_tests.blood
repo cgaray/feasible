@@ -8,7 +8,7 @@ const FREE_LO: f64 = std.f64.NEG_INFINITY
 /// A number of the model as the solve read it: as binary, or as the decimal it prints as.
 priv fn q(v: f64, dec: bool) -> feasible.Rational {
     if !dec { return feasible.Rational.from_f64(v) }
-    let d = feasible.Decimal.of(v) catch { _ => { assert false; return feasible.Rational.zero() } }
+    let d = feasible.Decimal.of(v)
     d.to_rational()
 }
 

@@ -18,23 +18,27 @@ build/feasible ../bench/fixtures/afiro.mps
 
 ## Solver
 
-It reads free-format MPS (`.mps`, `.mps.gz`) and prints the same `key: value` lines as the Rust
-command line.
+It reads MPS (free or fixed) and CPLEX LP files, gzipped or not, and prints the same `key: value`
+lines as the Rust command line. `build/feasible --help` lists the options.
 
-- **LP** (`simplex.blood`, `lu.blood`): bounded dual simplex with steepest-edge pricing and bound
-  flipping, primal simplex with Devex pricing, a sparse LU with product-form updates.
+- **LP**: presolve and postsolve (`presolve.blood`), bounded dual and primal simplex
+  (`simplex.blood`, `lu.blood`), interior point (`ipm.blood`) and PDLP (`pdlp.blood`) with crossover,
+  sensitivity ranges.
+- **Exact LP** (`exact.blood`, `--exact`): rational optima, Farkas proofs and rays, with the file's
+  numbers read as decimals.
 - **MIP** (`mip.blood`): branch and bound with bound propagation, pseudocosts and probing.
-- **Checks** (`certify.blood`): `optimal` needs a feasible point in the unscaled model (and, for an
-  LP, a matching dual bound), `infeasible` a Farkas proof, `unbounded` a ray. An answer that fails
-  its check is reported as `unproven`.
+- **Files** (`io*.blood`): readers and writers for MPS and LP.
+- **Checks** (`certify.blood`, `api.blood`): `optimal` needs a feasible point in the unscaled model
+  (and, for an LP, a matching dual bound), `infeasible` a Farkas proof, `unbounded` a ray. An answer
+  that fails its check is an error, not an answer.
 
-Not ported: presolve, cuts, the interior-point and PDLP methods, quadratic and conic models, SOS and
-indicator constraints, exact arithmetic and certificates, symmetry, conflict learning, the LP file
-format, MPS writing, sensitivity, IIS, threads, the MCP server, and the Python and WebAssembly
-bindings. A file that needs one of them is refused, never solved as something else.
+Not ported yet: cuts, presolve for MIPs, symmetry, conflict learning and most MIP heuristics;
+quadratic and conic models, SOS and indicator constraints; exact MIPs and VIPR certificates; IIS,
+threads, the MCP server, and the Python and WebAssembly bindings. The readers accept models with
+quadratic, SOS and indicator parts, but solving one is refused, never answered as something else.
 
 On the Netlib LPs it agrees with the Rust solver. MIPs are much weaker without cuts and presolve: of
-the 20 MIPLIB instances in the `mip` set, it finishes 7 in 8 seconds, against 12 for the Rust solver
+the 20 MIPLIB instances in the `mip` set, it finishes 7 in 20 seconds, against 15 for the Rust solver
 on one thread.
 
 `compare.py` checks it against the Rust binary, on model files or on random small models:

@@ -58,7 +58,7 @@ test "shortest decimals" {
         (2.5e-7, 25, 8), (0.0, 0, 0), (-0.0, 0, 0), (0.125, 125, 3), (0.1 + 0.2, 30000000000000004, 17), (1.5e10, 15000000000, 0)
     ]
     for c in cases {
-        let d = feasible.Decimal.of(c.0)?
+        let d = feasible.Decimal.of(c.0)
         assert d.digits == feasible.big(c.1) && d.places == c.2
     }
 }

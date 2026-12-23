@@ -1,0 +1,254 @@
+/// Reading and writing model files, as in `src/io/mod.rs`: MPS (free and fixed) and CPLEX LP,
+/// gzip-compressed or not. Only the functions that take a path need `std.sys.Fs`.
+namespace feasible
+
+@derive(Copy, Eq)
+pub enum MpsFormat {
+    /// Fields separated by whitespace; names without spaces.
+    Free
+    /// Fields at fixed columns; names may contain spaces.
+    Fixed
+}
+
+fn parse_error(line: u64, move msg: str) -> Error { Error.Parse { line, msg } }
+
+/// The message without the kind of error in front.
+fn bare_message(e: Error) -> str {
+    match e {
+        .Io { msg } | .Parse { msg, .. } | .Numerical { msg } | .Unsupported { msg } | .InvalidModel { msg } => msg.clone()
+    }
+}
+
+/// The length of the whitespace character at `b[i]`, or 0 if there is none. Knows every
+/// Unicode whitespace character, as the Rust readers do.
+fn space_at(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c == 32 || (c >= 9 && c <= 13) { return 1 }
+    if c < 0xc2 || c > 0xe3 { return 0 }
+    if c == 0xc2 { return if i + 1 < b.len() && (b[i + 1] == 0x85 || b[i + 1] == 0xa0) { 2 } else { 0 } }
+    if i + 2 >= b.len() { return 0 }
+    let d = b[i + 1]
+    let e = b[i + 2]
+    let blank = (c == 0xe1 && d == 0x9a && e == 0x80)
+        || (c == 0xe2 && d == 0x80 && ((e >= 0x80 && e <= 0x8a) || e == 0xa8 || e == 0xa9 || e == 0xaf))
+        || (c == 0xe2 && d == 0x81 && e == 0x9f)
+        || (c == 0xe3 && d == 0x80 && e == 0x80)
+    if blank { 3 } else { 0 }
+}
+
+/// `b[from..to]` without the whitespace at its ends.
+fn trim_span(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let i = from
+    while i < to {
+        let w = space_at(b, i)
+        if w == 0 { break }
+        i += w
+    }
+    let j = to
+    while j > i {
+        let w: u64 = 0
+        for back in 1..=3 {
+            if w == 0 && j >= i + back && space_at(b, j - back) == back { w = back }
+        }
+        if w == 0 { break }
+        j -= w
+    }
+    (i, j)
+}
+
+/// The bytes of the character that starts with `lead`.
+fn char_len(lead: u8) -> u64 { if lead < 0x80 { 1 } else { if lead < 0xe0 { 2 } else { if lead < 0xf0 { 3 } else { 4 } } } }
+
+fn has_space(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if space_at(b, i) > 0 { return true }
+    }
+    false
+}
+
+/// `d.ddde-x` from digits `d` and the exponent of the first one.
+priv fn exponent_form(neg: bool, digits: str, exp: i64) -> str {
+    let out = if neg { "-" } else { "" }
+    out.push(digits[0..1])
+    if digits.len() > 1 {
+        out.push(".")
+        out.push(digits[1..])
+    }
+    out.push("e$exp")
+    out
+}
+
+/// The digits of a printed number without leading and trailing zeros, and the exponent of the
+/// first: 0.0123 gives ("123", -2).
+priv fn digits_of(s: str) -> (str, i64) {
+    let b: [u8] = s
+    let digits = ""
+    let before: i64 = 0
+    let zeros: i64 = 0
+    let point = false
+    let exp: i64 = 0
+    for k in 0..b.len() {
+        let c = b[k]
+        if c == 'e' {
+            let from = if b[k + 1] == '+' { k + 2 } else { k + 1 }
+            exp = std.num.parse_i64(s[from..]) catch { _ => 0 }
+            break
+        }
+        if c == '.' { point = true }
+        if c < '0' || c > '9' { continue }
+        if digits.is_empty() && c == '0' {
+            if point { zeros += 1 }
+            continue
+        }
+        digits.push_byte(c)
+        if !point { before += 1 }
+    }
+    let n = digits.len()
+    let d: [u8] = digits
+    while n > 1 && d[n - 1] == '0' { n -= 1 }
+    let first = if before > 0 { before - 1 } else { -1 - zeros }
+    (digits[0..n].clone(), first + exp)
+}
+
+/// A number written compactly, so that it reads back exactly.
+pub fn fmt_num(v: f64) -> str {
+    if v == 0.0 { return "0" }
+    let s = shortest(v)
+    let a = v.abs()
+    if !v.is_finite() || (a >= 1e-4 && a < 1e15) { return s }
+    let (d, e) = digits_of(s)
+    exponent_form(v < 0.0, d, e)
+}
+
+/// `v` with `prec` digits after the first, rounding the exact value half to even.
+priv fn fmt_rounded(v: f64, prec: u64) -> str {
+    let s = std.text.fmt_f64_sci(v, prec)
+    let b: [u8] = s
+    let digits = ""
+    let exp: i64 = 0
+    for k in 0..b.len() {
+        if b[k] == 'e' {
+            let from = if b[k + 1] == '+' { k + 2 } else { k + 1 }
+            exp = std.num.parse_i64(s[from..]) catch { _ => 0 }
+            break
+        }
+        if b[k] >= '0' && b[k] <= '9' { digits.push_byte(b[k]) }
+    }
+    // The library rounds a tie away from zero. In a tie the exact value ends in a 5 one place
+    // further, so it is its own shortest decimal.
+    let q = Decimal.of(v)
+    let (d, e) = digits_of(fmt_num(v))
+    let db: [u8] = d
+    if db.len() == prec + 2 && db[prec + 1] == '5' && db[prec] % 2 == 0 {
+        let x = Dy.from_f64(v)
+        let left = if x.e >= 0 { x.m.shl(x.e.to_u64()) } else { x.m.clone() }
+        let right = if x.e < 0 { q.digits.shl((0 - x.e).to_u64()) } else { q.digits.clone() }
+        if left.mul(pow_ten(q.places)) == right { return exponent_form(v < 0.0, d[0..prec + 1], e) }
+    }
+    exponent_form(v < 0.0, digits, exp)
+}
+
+/// The bounds of a row or variable, as the writers tell them apart.
+@derive(Copy, Eq)
+enum Bnd { Free, Lower, Upper, Double, Fixed }
+
+fn classify(l: f64, u: f64) -> Bnd {
+    if l.is_finite() {
+        if !u.is_finite() { return .Lower }
+        return if l == u { .Fixed } else { .Double }
+    }
+    if u.is_finite() { .Upper } else { .Free }
+}
+
+/// A name for a file's header, kept on one line.
+fn one_line(s: str) -> str { s.replace("\n", " ").replace("\r", " ") }
+
+/// The largest file to unpack, against zip bombs.
+pub const MAX_UNPACKED: u64 = 536870912
+
+/// Unpacks gzip data, of one or more members. Zero padding after the last one is ignored, as the
+/// `gzip` tool does; the Rust version refuses it.
+pub fn unpack_gzip(data: [u8]) -> Vec<u8> fails { Error } {
+    if data.len() < 2 || data[0] != 0x1f || data[1] != 0x8b { fail parse_error(0, "gzip: not a gzip stream") }
+    std.compress.gzip.decompress(data, MAX_UNPACKED) catch {
+        std.compress.gzip.Error.OutputTooLarge => fail parse_error(0, "gzip: decompressed output exceeds size limit")
+        std.compress.gzip.Error.Truncated => fail parse_error(0, "gzip: unexpected end of file")
+        std.compress.gzip.Error.ChecksumMismatch => fail parse_error(0, "gzip: checksum mismatch")
+        _ => fail parse_error(0, "gzip: corrupt stream")
+    }
+}
+
+/// The text of a model file's bytes, unpacked if they start like gzip.
+pub fn model_text(data: [u8]) -> str fails { Error } {
+    let raw = if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b { unpack_gzip(data)? } else { data.to_vec() }
+    Vec.into_str(move raw) catch { std.Malformed { at } => fail parse_error(0, "not UTF-8 text: invalid byte at $at") }
+}
+
+/// Reads a text file, unpacking it if its content (not its name) is gzip.
+pub fn read_model_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error.Io { msg: "cannot read $path" } }
+    model_text(data)?
+}
+
+/// Whether the path names an LP file: `.lp` or `.lp.gz`, in any case.
+pub fn is_lp_path(path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    if p.ends_with(".gz") { p = p[0..p.len() - 3].clone() }
+    p.ends_with(".lp")
+}
+
+/// Parses MPS (a format) or LP (`.None`) for an ordinary solve: bounds on integer variables and
+/// integer-valued rows are tightened from their decimals, before rounding can lose on which
+/// side of an integer they lie. Set `relaxed` when reading for an LP relaxation.
+pub fn parse_for_solve(text: str, format: Option<MpsFormat>, relaxed: bool) -> Model fails { Error } {
+    let n = Numbers.new(false, relaxed)
+    let m = parse_numbers(text, format, mut n)?
+    let _ = n.finish(mut m.prob)?
+    m
+}
+
+priv fn parse_numbers(text: str, format: Option<MpsFormat>, mut n: Numbers) -> Model fails { Error } {
+    if format is .Some(f) { read_mps(text, f, mut n)? } else { read_lp(text, mut n)? }
+}
+
+/// A model whose file numbers are all exact in binary64, for exact solves and certificates.
+/// One-sided bounds of integer-valued rows are tightened; `original` keeps them as written.
+pub struct DecimalModel {
+    pub model: Model
+    /// By row.
+    pub original: Map<u64, Decimal>
+    pub relaxed: bool
+}
+
+/// Parses MPS or LP (`.None`), refusing any loss of precision.
+pub fn DecimalModel.parse(text: str, format: Option<MpsFormat>, relaxed: bool) -> DecimalModel fails { Error } {
+    let n = Numbers.new(true, relaxed)
+    let model = parse_numbers(text, format, mut n)?
+    let original = n.finish(mut model.prob)?
+    DecimalModel { model, original, relaxed }
+}
+
+pub fn DecimalModel.check_options(d: DecimalModel, opts: Options) fails { Error } {
+    if d.relaxed != opts.relax_integrality { fail Error.Unsupported { msg: "input and solve must agree on integrality" } }
+}
+
+/// Reads a model file, choosing LP by its name (`.lp`, `.lp.gz`) and free MPS otherwise.
+pub fn Model.read(path: str) -> Model needs { std.sys.Fs } fails { Error } {
+    if is_lp_path(path) { Model.read_lp(path)? } else { Model.read_mps(path, .Free)? }
+}
+
+pub fn Model.read_mps(path: str, format: MpsFormat) -> Model needs { std.sys.Fs } fails { Error } {
+    parse_mps(read_model_text(path)?, format)?
+}
+
+pub fn Model.read_lp(path: str) -> Model needs { std.sys.Fs } fails { Error } { parse_lp(read_model_text(path)?)? }
+
+pub fn Model.write_mps(m: Model, path: str, format: MpsFormat) needs { std.sys.Fs } fails { Error } {
+    std.sys.write_text(path, m.to_mps(format)) catch { std.sys.IoError { .. } => fail Error.Io { msg: "cannot write $path" } }
+}
+
+pub fn Model.write_lp(m: Model, path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.write_text(path, m.to_lp()) catch { std.sys.IoError { .. } => fail Error.Io { msg: "cannot write $path" } }
+}

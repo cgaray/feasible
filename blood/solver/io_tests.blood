@@ -1,0 +1,88 @@
+namespace feasible.io_tests
+
+priv fn message(text: str, format: Option<feasible.MpsFormat>, relaxed: bool) -> str {
+    try { let _ = feasible.parse_for_solve(text, format, relaxed)?; "" } catch { e => e.message() }
+}
+
+priv fn decimal_refused(text: str) -> bool {
+    try { let _ = feasible.DecimalModel.parse(text, .None, false)?; false } catch { _ => true }
+}
+
+test "numbers are written as Rust writes them" {
+    // Expected text from `format!` in the Rust writer.
+    for t in [(1.0f64, "1"), (-0.4f64, "-0.4"), (1e15f64, "1e15"), (1e14f64, "100000000000000"), (0.00001f64, "1e-5"), (0.0001f64, "0.0001"), (5e-324f64, "5e-324"),
+        (1.7976931348623157e308f64, "1.7976931348623157e308"), (-593949383726267.25f64, "-593949383726267.3")] {
+        assert feasible.fmt_num(t.0) == t.1
+        assert (std.num.parse_f64(t.1) ?? 0.0) == t.0
+    }
+}
+
+test "decimals compare by value" {
+    let .Some(a) = feasible.Decimal.parse("0.10") else { assert false; return }
+    let .Some(b) = feasible.Decimal.parse("1e-1") else { assert false; return }
+    let .Some(c) = feasible.Decimal.parse("0.1000000000000000000001") else { assert false; return }
+    assert a.same(b) && !a.same(c) && a.same(feasible.Decimal.of(0.1)) && c.to_f64() == 0.1
+    assert a.add(b).same(feasible.Decimal.of(0.2)) && a.add(a.neg()).to_f64() == 0.0
+    assert feasible.Decimal.parse("1e").is_none() && feasible.Decimal.parse("inf").is_none()
+}
+
+test "integer limits past 2^53 are kept or refused, never moved" {
+    for negative in [false, true] {
+        for delta in 0..5u64 {
+            let n: u64 = 9007199254740991 + delta
+            // Of these, 2^53 + 1 and 2^53 + 3 have no binary64 value.
+            let representable = delta != 2 && delta != 4
+            for sense in [true, false] {
+                let text = "${if sense { "Minimize" } else { "Maximize" }}\n obj: x\nSubject To\n c: x ${if sense { ">=" } else { "<=" }} ${if negative { "-" } else { "" }}$n\nBounds\n x free\nGeneral\n x\nEnd\n"
+                assert decimal_refused(text) != representable
+                let msg = message(text, .None, false)
+                assert msg.is_empty() == representable
+                assert representable || msg.contains("precision")
+            }
+        }
+    }
+}
+
+test "a limit on an integer rounds inwards from the decimal, not from its nearest double" {
+    // 2.9999999999999999999 is 3.0 as a double; the integers below it end at 2.
+    let text = "Maximize\n obj: x\nSubject To\n c: x >= 0\nBounds\n x <= 2.9999999999999999999\nGeneral\n x\nEnd\n"
+    assert feasible.parse_for_solve(text, .None, false)?.bounds(0) == (0.0, 2.0)
+    assert feasible.parse_lp(text)?.bounds(0) == (0.0, 3.0)
+    assert feasible.parse_for_solve(text, .None, true)?.bounds(0) == (0.0, 3.0)
+}
+
+test "a nonzero number that underflows to zero is refused" {
+    assert message("Minimize\n obj: x\nSubject To\n c: 1e-400 x >= 1\nEnd\n", .None, true) != ""
+    assert message("Minimize\n obj: x\nSubject To\n c: x >= 1\nEnd\n", .None, true) == ""
+}
+
+test "gzip is recognised by its first bytes" {
+    let text = "Minimize\n obj: x\nSubject To\n c: x >= 1\nEnd\n"
+    assert feasible.model_text(text)? == text
+    // `gzip` of "Minimize\n obj: x\nEnd\n", with mtime 0
+    let packed: Vec<u8> = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xf3, 0xcd, 0xcc, 0xcb, 0xcc, 0xcd, 0xac, 0x4a, 0xe5, 0x52, 0xc8, 0x4f, 0xca, 0xb2, 0x52, 0xa8, 0xe0, 0x72, 0xcd, 0x4b, 0xe1, 0x02, 0x00, 0x87, 0x9e, 0x52, 0x42, 0x15, 0x00, 0x00, 0x00]
+    assert feasible.model_text(packed)? == "Minimize\n obj: x\nEnd\n"
+    packed.truncate(12)
+    let failed = try { let _ = feasible.model_text(packed)?; false } catch { _ => true }
+    assert failed
+    let bad = try { let _ = feasible.model_text([0xffu8, 0xfeu8])?; false } catch { _ => true }
+    assert bad
+}
+
+test "files are read by extension" {
+    provide { std.sys.MemFs } {
+        let m = feasible.Model.new(true)
+        let x = m.add_var(0.0, 4.0, 1.0)?
+        m.set_var_name(x, "x")?
+        let _ = m.add_constr(feasible.Expr.of([(x, 2.0)]), std.f64.NEG_INFINITY, 6.0)?
+        m.write_lp("a.lp")?
+        m.write_mps("a.mps", .Free)?
+        for path in ["a.lp", "a.mps"] {
+            let b = feasible.Model.read(path)?
+            assert b.maximize() && b.bounds(0) == (0.0, 4.0) && b.constr_bounds(0) == (std.f64.NEG_INFINITY, 6.0)
+        }
+        assert feasible.is_lp_path("b.LP.gz") && !feasible.is_lp_path("b.mps.gz")
+        let missing = try { let _ = feasible.Model.read("none.lp")?; false } catch { feasible.Error.Io { .. } => true, _ => false }
+        assert missing
+    }
+}

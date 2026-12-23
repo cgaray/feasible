@@ -130,35 +130,3 @@ test "random integer programs match enumeration" (seed: u64) {
         }
     }
 }
-
-const SAMPLE: str = "* comment\nNAME demo\nOBJSENSE\n    MAX\nROWS\n N obj\n L cap\n G floor\n E tie\n N spare\nCOLUMNS\n x obj 3 cap 1\n x tie 1 floor 1\n M1 'MARKER' 'INTORG'\n k obj 2 cap 2\n b obj 1 tie -1\n M2 'MARKER' 'INTEND'\n y cap 1 $ trailing comment\nRHS\n rhs cap 10 floor 1\n rhs obj -5\n other cap 99\nRANGES\n rng cap 4 tie -2\nBOUNDS\n UP bnd y -3\n UP bnd k 7\n FR bnd x\nENDATA\n"
-
-test "MPS: sections, defaults and signs" {
-    let p = feasible.mps.parse(SAMPLE)?
-    assert p.maximize && p.m == 4 && p.n == 4 && p.name == "demo"
-    // A right-hand side on the objective is the negated constant; the second set is ignored.
-    assert p.offset == 5.0
-    assert p.row_lb[0] == 6.0 && p.row_ub[0] == 10.0
-    assert p.row_lb[1] == 1.0 && p.row_ub[1] == feasible.INF
-    assert p.row_lb[2] == -2.0 && p.row_ub[2] == 0.0
-    assert p.row_lb[3] == std.f64.NEG_INFINITY && p.row_ub[3] == feasible.INF
-    assert p.col_lb[0] == std.f64.NEG_INFINITY && !p.integer[0]
-    assert p.integer[1] && p.col_ub[1] == 7.0
-    // An integer column with no bounds is binary; a negative upper bound opens the lower one.
-    assert p.integer[2] && p.col_ub[2] == 1.0
-    assert p.col_ub[3] == -3.0 && p.col_lb[3] == std.f64.NEG_INFINITY
-}
-
-priv fn refused_at(text: str) -> u64 {
-    let p = feasible.mps.parse(text) catch { feasible.mps.Error { line, .. } => return line }
-    1000 + p.n
-}
-
-test "MPS: what can't be honored is refused, with its line" {
-    assert refused_at("ROWS\n N obj\n L c\nCOLUMNS\n x c 1\nQUADOBJ\n x x 1\nENDATA\n") == 6
-    assert refused_at("ROWS\n N obj\n L c\nCOLUMNS\n x nosuch 1\nENDATA\n") == 5
-    assert refused_at("ROWS\n N obj\n L c\nCOLUMNS\n x c 1 c 2\nENDATA\n") == 5
-    assert refused_at("ROWS\n N obj\n L c\nCOLUMNS\n x c 1x\nENDATA\n") == 5
-    assert refused_at("ROWS\n N obj\n L c\nCOLUMNS\n x c 1\n") == 5
-    assert refused_at("ROWS\n N obj\n L c\nCOLUMNS\n x c 1\nENDATA\n") == 1001
-}

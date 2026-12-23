@@ -1,0 +1,219 @@
+/// Writing a model to a file and reading it back must give the same model, by meaning rather than
+/// form: both are evaluated at random points. A writer may state a constraint another way (a cone
+/// as a quadratic row) as long as it means the same.
+namespace feasible.io_roundtrip_tests
+
+/// `exact` keeps to numbers fixed MPS writes without rounding: its fields are 12 characters wide.
+priv struct Rng { state: u64, exact: bool }
+
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.state += 0x9E3779B97F4A7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+priv fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+priv fn Rng.coin(mut r: Rng) -> bool { r.next() & 1 == 1 }
+
+/// A small number that is not always a round one.
+priv fn Rng.num(mut r: Rng) -> f64 {
+    let k = r.below(21).to_f64() - 10.0
+    let form = r.below(if r.exact { 3 } else { 4 })
+    if form == 0 { return k }
+    if form == 1 { return k / 4.0 }
+    if form == 2 { return k * 1000.0 + 0.125 }
+    k / 3.0
+}
+
+/// Names a careless writer gets wrong: words the LP format reserves, names that look like
+/// numbers, and characters with a meaning in one of the formats.
+priv fn odd_name(k: u64) -> str {
+    let names = ["sos", "indicator", "st", "end", "free", "bin", "inf", "infinity", "e1", "x.1", "obj", "R0", "C0", "bounds", "general", "minimize", "a_b", "y[2]", "z'", "q#1"]
+    names[k].clone()
+}
+
+priv fn random_model(mut r: Rng, short: bool) -> feasible.Model fails { feasible.Error } {
+    let inf = feasible.INF
+    let m = feasible.Model.new(r.coin())
+    let n = 2 + r.below(6)
+    let used: Set<str> = Set.new()
+    for j in 0..n {
+        let a = r.num()
+        let b = a + r.below(5).to_f64()
+        let k = r.below(8)
+        let l = if k <= 2 { -inf } else { if k == 5 { 0.0 } else { a } }
+        let u = if k == 0 || k == 3 || k == 5 { inf } else { if k == 2 { -1.0 - r.below(3).to_f64() } else { if k == 4 { a } else { b } } }
+        let kind = r.below(4)
+        let cost = r.num()
+        if kind == 0 {
+            let _ = m.add_bin_var(cost)?
+        } else {
+            let _ = if kind == 1 { m.add_int_var(std.f64.floor(l), -std.f64.floor(-u), cost)? } else { m.add_var(l, u, cost)? }
+        }
+        if r.below(3) > 0 {
+            let name = "v$j"
+            if !short {
+                name = odd_name(r.below(20))
+                if !used.insert(name.clone()) { name = "${name}_$j" }
+            }
+            m.set_var_name(j, name)?
+        }
+    }
+    for i in 0..1 + r.below(4) {
+        let e = feasible.Expr.new()
+        // possibly empty, possibly with a repeated variable
+        for _ in 0..r.below(4) { e.add_term(r.below(n), r.num()) }
+        let v = r.num()
+        let k = r.below(4)
+        let ub = if k == 0 || k == 2 { v } else { if k == 1 { inf } else { v + 1.0 + r.below(4).to_f64() } }
+        let c = m.add_constr(e, if k == 0 { -inf } else { v }, ub)?
+        if r.coin() { m.set_constr_name(c, if short { "r$i" } else { "${odd_name(r.below(20))}_r$i" })? }
+    }
+    if r.coin() { m.set_obj_offset(r.num())? }
+    if r.coin() {
+        // a convex objective: positive diagonal, in the direction of the sense
+        let s = if m.maximize() { -1.0 } else { 1.0 }
+        for _ in 0..1 + r.below(2) {
+            let v = r.below(n)
+            m.add_quad_term(v, v, s * (1 + r.below(3)).to_f64())?
+        }
+    }
+    if r.coin() {
+        let u = r.below(n)
+        let v = r.below(n)
+        let lin = feasible.Expr.of([(r.below(n), r.num())])
+        m.add_quad_constr([(u, u, 1.0), (v, v, 2.0)], lin, 5.0 + r.below(10).to_f64())?
+    }
+    if r.coin() && n >= 3 { m.add_soc_constr([(0, 1.0), (1, 0.5 + r.below(3).to_f64())], n - 1)? }
+    let z: u64 = 0
+    while z < n && !(m.is_integer(z) && m.bounds(z) == (0.0, 1.0)) { z += 1 }
+    if z < n {
+        let e = feasible.Expr.of([(r.below(n), 1.0), (r.below(n), -2.0)])
+        let v = r.num()
+        let k = r.below(3)
+        m.add_indicator(z, r.coin(), e, if k == 0 { -inf } else { v }, if k == 1 { inf } else { v })?
+    }
+    if r.coin() && n >= 3 {
+        let members: Vec<(u64, f64)> = [(0, 1.0), (1, 2.0), (2, 3.0)]
+        if r.coin() { m.add_sos1(members)? } else { m.add_sos2(members)? }
+    }
+    m
+}
+
+priv fn close(a: f64, b: f64) -> bool { a == b || (a - b).abs() <= 1e-9 * (1.0 + std.f64.max(a.abs(), b.abs())) }
+
+priv fn at(m: feasible.Model, x: [f64]) -> feasible.Violations {
+    m.violations(feasible.Solution { objective: 0.0, x: x.to_vec(), activities: [] }, false)
+}
+
+priv fn feasible_at(m: feasible.Model, x: [f64]) -> bool {
+    let v = at(m, x)
+    v.bound <= 1e-9 && v.constr <= 1e-9 && (v.integrality ?? 0.0) <= 1e-9
+}
+
+priv fn writable(name: str, kind: u64) -> bool { if kind == 0 { feasible.lp_name_ok(name) } else { feasible.mps_name_ok(name, kind == 2) } }
+
+/// Whether `b` kept the names of `a` that its format can write, each the first time it occurs.
+priv fn names_kept(a: Map<u64, str>, b: Map<u64, str>, n: u64, kind: u64) -> bool {
+    let seen: Set<str> = Set.new()
+    for k in 0..n {
+        if a.lookup(k) is .Some(name) {
+            if writable(name, kind) && seen.insert(name.clone()) && b.lookup(k) != .Some(name) { return false }
+        }
+    }
+    true
+}
+
+/// What differs between `a` and `b`, or an empty string.
+priv fn difference(a: feasible.Model, b: feasible.Model, kind: u64, mut r: Rng) -> str {
+    let n = a.num_vars()
+    if n != b.num_vars() || a.num_constrs() != b.num_constrs() { return "size" }
+    if a.maximize() != b.maximize() { return "sense" }
+    if !names_kept(a.names.var_names, b.names.var_names, n, kind) { return "variable names" }
+    if !names_kept(a.names.constr_names, b.names.constr_names, a.num_constrs(), kind) { return "row names" }
+    for j in 0..n { if a.is_integer(j) != b.is_integer(j) || a.bounds(j) != b.bounds(j) { return "variable $j" } }
+    for i in 0..a.num_constrs() {
+        let p = a.constr_bounds(i)
+        let q = b.constr_bounds(i)
+        if !close(p.0, q.0) || !close(p.1, q.1) { return "bounds of row $i" }
+    }
+    for _ in 0..20u64 {
+        let x: Vec<f64> = []
+        for j in 0..n {
+            let (l, u) = a.bounds(j)
+            let v = r.num()
+            // inside the bounds, outside them, or on one
+            let k = r.below(3)
+            x.push(if k == 0 && l.is_finite() { l } else { if k == 1 && u.is_finite() { u + 0.5 } else { v } })
+        }
+        if !close(a.eval_objective(x), b.eval_objective(x)) { return "objective at $x" }
+        let ra = a.eval_activities(x)
+        let rb = b.eval_activities(x)
+        for i in 0..ra.len() { if !close(ra[i], rb[i]) { return "row $i at $x" } }
+        let va = at(a, x)
+        let vb = at(b, x)
+        if !close(va.bound, vb.bound) || !close(va.integrality ?? 0.0, vb.integrality ?? 0.0) { return "bound violation at $x" }
+        // A cone written as a quadratic row is violated in other units, so only whether the point
+        // is feasible must agree.
+        if (va.bound <= 1e-9 && va.constr <= 1e-9) != (vb.bound <= 1e-9 && vb.constr <= 1e-9) { return "constraints at $x" }
+    }
+    ""
+}
+
+/// The LP writer gives each ranged row a slack column with the row's bounds. Folds those back
+/// into their rows; false if an extra column is something else.
+priv fn fold_slacks(mut b: feasible.Model, n: u64) -> bool {
+    for k in n..b.num_vars() {
+        let col = b.prob.cols[k].clone()
+        if col.coefs.len() != 1 { return false }
+        let (i, a) = col.coefs[0]
+        let named = b.var_name(k) ?? ""
+        if !named.starts_with("~r_") || a != -1.0 || b.constr_bounds(i) != (0.0, 0.0) || col.obj != 0.0 || col.integer { return false }
+        b.prob.rows[i].lb = col.lb
+        b.prob.rows[i].ub = col.ub
+        let _ = b.names.var_names.remove(k)
+    }
+    b.prob.cols.truncate(n)
+    true
+}
+
+test "files round-trip every feature" {
+    for case in 0..300u64 {
+        let r = Rng { state: 0x000F11E5 + case, exact: false }
+        for kind in 0..3u64 {
+            r.exact = kind == 2
+            let m = random_model(mut r, kind == 2)?
+            let text = if kind == 0 { m.to_lp() } else { m.to_mps(if kind == 1 { .Free } else { .Fixed }) }
+            let b = if kind == 0 { feasible.parse_lp(text)? } else { feasible.parse_mps(text, if kind == 1 { .Free } else { .Fixed })? }
+            if kind == 0 { assert fold_slacks(mut b, m.num_vars()) }
+            // The writers state the sign a cone puts on its right-hand side as a bound.
+            let written = m.clone()
+            if m.prob.with_cone_signs_as_bounds() is .Some(p) { written.prob = p }
+            let d = difference(written, b, kind, mut r)
+            if d != "" { std.test.fail_msg("case $case format $kind: $d\n$text") }
+            for _ in 0..20u64 {
+                let x: Vec<f64> = []
+                for j in 0..m.num_vars() {
+                    let (l, u) = m.bounds(j)
+                    x.push(if r.coin() { std.f64.min(std.f64.max(l, -5.0), u) } else { r.num() })
+                }
+                assert feasible_at(m, x) == feasible_at(b, x)
+            }
+        }
+    }
+}
+
+test "an infeasible cone stays infeasible in a file" {
+    // The cone alone, written as x^2 - t^2 <= 0, would hold at x = 0, t = -1.
+    let m = feasible.Model.new(false)
+    let x = m.add_var(-1.0, 1.0, 1.0)?
+    let t = m.add_var(-3.0, -1.0, 0.0)?
+    m.add_soc_constr([(x, 1.0)], t)?
+    for b in [feasible.parse_lp(m.to_lp())?, feasible.parse_mps(m.to_mps(.Free), .Free)?] {
+        for p in [(0.0f64, -1.0f64), (0.0f64, -3.0f64), (1.0f64, -1.0f64), (-1.0f64, -2.0f64)] { assert !feasible_at(b, [p.0, p.1]) }
+    }
+}

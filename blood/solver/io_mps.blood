@@ -1,0 +1,942 @@
+/// The MPS reader and writer, as in `src/io/mps.rs`. Comment lines start with `*`, section
+/// headers in column 1, and data lines are indented. Sections: `NAME`, `OBJSENSE`, `ROWS` (the
+/// first `N` row is the objective), `COLUMNS`, `RHS` (an entry on the objective is the negated
+/// constant), `RANGES`, `BOUNDS`, `QUADOBJ`, `QMATRIX`, `QCMATRIX`, `QSECTION`, `SOS`,
+/// `INDICATORS` and `ENDATA`. Only the first vector of `RHS`, `RANGES` and `BOUNDS` is read.
+namespace feasible
+
+@derive(Copy, Eq)
+priv enum MpsSection {
+    None
+    ObjSense
+    Rows
+    Columns
+    Rhs
+    Ranges
+    Bounds
+    QuadObj
+    QMatrix
+    /// `half` for `QSECTION`, which gives `1/2 x'Qx` where `QCMATRIX` gives `x'Qx`.
+    QcMatrix { row: u64, half: bool }
+    Sos
+    Indicators
+}
+
+priv struct MpsCol {
+    name: str
+    obj: Vec<f64>
+    coefs: Vec<(u64, f64)>
+    int: bool
+    lb: f64 = 0.0
+    ub: f64 = std.f64.INFINITY
+    lb_set: bool = false
+    ub_set: bool = false
+}
+
+priv struct MpsSos { kind: SosKind, members: Vec<(u64, f64)> }
+
+priv struct MpsReader {
+    fixed: bool
+    name: str = ""
+    maximize: bool = false
+    /// Empty until the first `N` row.
+    obj_row: str = ""
+    row_ix: Map<str, u64> = Map.new()
+    row_names: Vec<str> = []
+    kinds: Vec<u8> = []
+    rhs: Vec<f64> = []
+    range: Vec<Option<f64>> = []
+    col_ix: Map<str, u64> = Map.new()
+    cols: Vec<MpsCol> = []
+    obj_const: f64 = 0.0
+    in_int: bool = false
+    rhs_set: Option<str> = .None
+    rng_set: Option<str> = .None
+    bnd_set: Option<str> = .None
+    quad: Vec<(u64, u64, f64)> = []
+    qmatrix_seen: Set<(u64, u64)> = Set.new()
+    qc_rows: Map<u64, Vec<(u64, u64, f64)>> = Map.new()
+    qc_seen: Set<(u64, u64, u64)> = Set.new()
+    sos: Vec<MpsSos> = []
+    /// Row to its binary column and active value.
+    ind_rows: Map<u64, (u64, bool)> = Map.new()
+    section: MpsSection = .None
+}
+
+/// Parses an MPS document.
+pub fn parse_mps(text: str, format: MpsFormat) -> Model fails { Error } {
+    let n = Numbers.plain()
+    read_mps(text, format, mut n)?
+}
+
+/// Splits `b[from..to]` at whitespace, up to a field that starts with `$` if `comments`.
+priv fn mps_split(b: [u8], from: u64, to: u64, comments: bool, mut out: Vec<(u64, u64)>) {
+    out.clear()
+    let i = from
+    loop {
+        while i < to {
+            let w = space_at(b, i)
+            if w == 0 { break }
+            i += w
+        }
+        if i >= to || (comments && b[i] == '$') { return }
+        let s = i
+        while i < to && space_at(b, i) == 0 { i += 1 }
+        out.push((s, i))
+    }
+}
+
+/// The byte where character `k` of `b[from..to]` starts, or `to`.
+priv fn mps_char(b: [u8], from: u64, to: u64, k: u64) -> u64 {
+    let i = from
+    let c: u64 = 0
+    while c < k && i < to {
+        i += char_len(b[i])
+        c += 1
+    }
+    i
+}
+
+/// Splits a fixed-format line into its six fields, trimmed; `$` starts a comment in fields 1,
+/// 2, 3 and 5.
+priv fn mps_cards(b: [u8], from: u64, to: u64, mut out: Vec<(u64, u64)>) {
+    out.clear()
+    let spans: [(u64, u64); 6] = [(1, 3), (4, 12), (14, 22), (24, 36), (39, 47), (49, 61)]
+    for k in 0..6 {
+        let s = mps_char(b, from, to, spans[k].0)
+        let e = mps_char(b, s, to, spans[k].1 - spans[k].0)
+        out.push(trim_span(b, s, e))
+    }
+    let keep: u64 = 6
+    if mps_comment(b, out[4]) { keep = 4 }
+    if mps_comment(b, out[2]) { keep = 2 }
+    if mps_comment(b, out[0]) || mps_comment(b, out[1]) { keep = 0 }
+    for k in keep..6 { out[k] = (to, to) }
+}
+
+priv fn mps_comment(b: [u8], f: (u64, u64)) -> bool { f.0 < f.1 && b[f.0] == '$' }
+
+priv fn mps_raw_number(s: str, line: u64) -> f64 fails { Error } {
+    let v = std.num.parse_f64(s) catch { _ => fail parse_error(line, "invalid number '$s'") }
+    if !v.is_finite() { fail parse_error(line, "invalid number '$s'") }
+    v
+}
+
+priv fn mps_number(n: Numbers, s: str, line: u64) -> f64 fails { Error } {
+    let v = mps_raw_number(s, line)?
+    n.check(s, v)?
+    v
+}
+
+/// An owned uppercase copy.
+priv fn upper(move s: str) -> str { std.text.ascii_upper_str(s).clone() }
+
+priv fn mps_sense(s: str, line: u64) -> bool fails { Error } {
+    let up = std.text.ascii_upper_str(s)
+    if up == "MAX" || up == "MAXIMIZE" { return true }
+    if up == "MIN" || up == "MINIMIZE" { return false }
+    fail parse_error(line, "invalid objective sense '$up'")
+}
+
+/// One data line: its fields, as places in the text.
+priv struct MpsLine {
+    no: u64
+    f: Vec<(u64, u64)>
+}
+
+/// Field `i`, or an empty one.
+priv fn MpsLine.at(l: MpsLine, text: str, i: u64) -> str {
+    if i < l.f.len() { text[l.f[i].0..l.f[i].1].clone() } else { "" }
+}
+
+/// The name and value at fields `i` and `i + 1`; `.None` if both are empty.
+priv fn MpsLine.pair(l: MpsLine, text: str, i: u64, missing: str) -> Option<(str, str)> fails { Error } {
+    let a = l.at(text, i)
+    let v = l.at(text, i + 1)
+    if a.is_empty() && v.is_empty() { return .None }
+    if v.is_empty() { fail parse_error(l.no, missing.clone()) }
+    .Some((a, v))
+}
+
+priv fn MpsReader.is_obj(r: MpsReader, name: str) -> bool { !r.obj_row.is_empty() && r.obj_row == name }
+
+priv fn MpsReader.column(r: MpsReader, name: str, line: u64) -> u64 fails { Error } {
+    let .Some(j) = r.col_ix.lookup(name) else { fail parse_error(line, "unknown column '$name'") }
+    j
+}
+
+/// Reads an MPS document into a model, passing each number through `n`.
+fn read_mps(text: str, format: MpsFormat, mut n: Numbers) -> Model fails { Error } {
+    let b: [u8] = text
+    let r = MpsReader { fixed: format == .Fixed }
+    let l = MpsLine { no: 0, f: [] }
+    let at: u64 = 0
+    let ended = false
+    while at < b.len() {
+        let from = at
+        while at < b.len() && b[at] != '\n' { at += 1 }
+        let to = trim_span(b, from, at).1
+        at += 1
+        l.no += 1
+        if from >= to || b[from] == '*' { continue }
+        if space_at(b, from) == 0 {
+            if r.header(text, from, to, l.no)? {
+                ended = true
+                break
+            }
+            continue
+        }
+        if r.section == .Columns && text[from..to].contains("'MARKER'") {
+            r.marker(text, from, to, l.no)?
+            continue
+        }
+        if r.section == .ObjSense {
+            // Comments and empty cards are skipped here too, but the whole line is the sense.
+            if r.fixed { mps_cards(b, from, to, mut l.f) } else { mps_split(b, from, to, true, mut l.f) }
+            if mps_blank(l.f) { continue }
+            let (s, e) = trim_span(b, from, to)
+            r.maximize = mps_sense(text[s..e], l.no)?
+            r.section = .None
+            continue
+        }
+        if r.fixed { mps_cards(b, from, to, mut l.f) } else { mps_split(b, from, to, true, mut l.f) }
+        if mps_blank(l.f) { continue }
+        match r.section {
+            .None | .ObjSense => fail parse_error(l.no, "data line outside of a section")
+            .Rows => r.row_line(text, l)?
+            .Columns => r.column_line(text, l, n)?
+            .Rhs => r.rhs_line(text, l, true, mut n)?
+            .Ranges => r.rhs_line(text, l, false, mut n)?
+            .Bounds => r.bound_line(text, l, mut n)?
+            .QuadObj => r.quad_line(text, l, false, n)?
+            .QMatrix => r.quad_line(text, l, true, n)?
+            .QcMatrix { row, half } => r.qc_line(text, l, row, half, n)?
+            .Sos => r.sos_line(text, l, n)?
+            .Indicators => r.indicator_line(text, l, n)?
+        }
+    }
+    if !ended { fail parse_error(l.no, "missing ENDATA") }
+    r.build(mut n)?
+}
+
+/// Whether every field is empty.
+priv fn mps_blank(f: [(u64, u64)]) -> bool {
+    for (s, e) in f {
+        if s < e { return false }
+    }
+    true
+}
+
+/// Reads a section header; true at `ENDATA`.
+priv fn MpsReader.header(mut r: MpsReader, text: str, from: u64, to: u64, line: u64) -> bool fails { Error } {
+    if r.section == .ObjSense {
+        let up = upper(text[from..to].clone())
+        if up == "MAX" || up == "MAXIMIZE" || up == "MIN" || up == "MINIMIZE" {
+            r.maximize = mps_sense(up, line)?
+            r.section = .None
+            return false
+        }
+    }
+    let f: Vec<(u64, u64)> = []
+    mps_split(text, from, to, false, mut f)
+    let head = upper(text[f[0].0..f[0].1].clone())
+    match head {
+        "NAME" => {
+            let name = ""
+            if r.fixed {
+                let (s, e) = trim_span(text, mps_char(text, from, to, 14), to)
+                name = text[s..e].clone()
+            }
+            if name.is_empty() {
+                for k in 1..f.len() {
+                    if k > 1 { name.push(" ") }
+                    name.push(text[f[k].0..f[k].1])
+                }
+            }
+            r.name = name
+            r.section = .None
+        }
+        "OBJSENSE" => {
+            if f.len() > 1 {
+                r.maximize = mps_sense(text[f[1].0..f[1].1], line)?
+                r.section = .None
+            } else {
+                r.section = .ObjSense
+            }
+        }
+        "ROWS" => r.section = .Rows
+        "COLUMNS" => r.section = .Columns
+        "RHS" => r.section = .Rhs
+        "RANGES" => r.section = .Ranges
+        "BOUNDS" => r.section = .Bounds
+        "QUADOBJ" => r.section = .QuadObj
+        "QMATRIX" => r.section = .QMatrix
+        "QCMATRIX" | "QSECTION" => {
+            let name = if f.len() > 1 { text[f[1].0..f[1].1].clone() } else { "" }
+            let .Some(row) = r.row_ix.lookup(name) else { fail parse_error(line, "unknown row '$name' in $head") }
+            r.section = .QcMatrix { row, half: head == "QSECTION" }
+        }
+        "SOS" => r.section = .Sos
+        "INDICATORS" => r.section = .Indicators
+        "ENDATA" => return true
+        _ => fail parse_error(line, "unknown section '$head'")
+    }
+    false
+}
+
+priv fn MpsReader.marker(mut r: MpsReader, text: str, from: u64, to: u64, line: u64) fails { Error } {
+    let f: Vec<(u64, u64)> = []
+    mps_split(text, from, to, false, mut f)
+    let start = false
+    let stop = false
+    for (s, e) in f {
+        let t = upper(text[s..e].clone())
+        if t == "'INTORG'" { start = true }
+        if t == "'INTEND'" { stop = true }
+    }
+    if !start && !stop { fail parse_error(line, "invalid MARKER line") }
+    r.in_int = start
+}
+
+priv fn MpsReader.row_line(mut r: MpsReader, text: str, l: MpsLine) fails { Error } {
+    let kind = upper(l.at(text, 0))
+    let name = l.at(text, 1)
+    if !(kind == "N" || kind == "L" || kind == "G" || kind == "E") { fail parse_error(l.no, "invalid row type '$kind'") }
+    if name.is_empty() { fail parse_error(l.no, "missing row name") }
+    if kind == "N" && r.obj_row.is_empty() {
+        r.obj_row = name
+        return
+    }
+    if r.row_ix.contains(name) || r.is_obj(name) { fail parse_error(l.no, "duplicate row '$name'") }
+    r.row_ix.insert(name.clone(), r.kinds.len())
+    r.row_names.push(name)
+    r.kinds.push(kind.byte(0))
+    r.rhs.push(0.0)
+    r.range.push(.None)
+}
+
+priv fn MpsReader.column_line(mut r: MpsReader, text: str, l: MpsLine, n: Numbers) fails { Error } {
+    let k: u64 = if r.fixed { 1 } else { 0 }
+    let name = l.at(text, k)
+    if name.is_empty() { fail parse_error(l.no, "missing column name") }
+    let count = r.cols.len()
+    if r.col_ix.lookup(name) is .Some(j) {
+        if j + 1 != count { fail parse_error(l.no, "column '$name' is not contiguous") }
+    } else {
+        r.col_ix.insert(name.clone(), count)
+        r.cols.push(MpsCol { name, obj: [], coefs: [], int: r.in_int })
+    }
+    let j = r.cols.len() - 1
+    k += 1
+    while k < l.f.len() {
+        if l.pair(text, k, "row name without value")? is .Some(p) {
+            let v = mps_number(n, p.1, l.no)?
+            if r.is_obj(p.0) { r.cols[j].obj.push(v) } else {
+                let .Some(i) = r.row_ix.lookup(p.0) else { fail parse_error(l.no, "unknown row '${p.0}'") }
+                r.cols[j].coefs.push((i, v))
+            }
+        }
+        k += 2
+    }
+}
+
+/// Whether a line of `RHS`, `RANGES` or `BOUNDS` belongs to the first vector of its section. In
+/// free format a line without a set name always does.
+priv fn mps_chosen(mut chosen: Option<str>, set: str, fixed: bool) -> bool {
+    if chosen is .Some(s) { return (!fixed && set.is_empty()) || s == set }
+    chosen = .Some(set.clone())
+    true
+}
+
+priv fn MpsReader.rhs_line(mut r: MpsReader, text: str, l: MpsLine, is_rhs: bool, mut n: Numbers) fails { Error } {
+    let k: u64 = if r.fixed { 2 } else { l.f.len() % 2 }
+    let set = if k == 0 { "" } else { l.at(text, k - 1) }
+    let mine = if is_rhs { mps_chosen(mut r.rhs_set, set, r.fixed) } else { mps_chosen(mut r.rng_set, set, r.fixed) }
+    if !mine { return }
+    while k < l.f.len() {
+        let p = l.pair(text, k, "row name without value")?
+        k += 2
+        let .Some((name, num)) = p else { continue }
+        let v = mps_raw_number(num, l.no)?
+        if r.is_obj(name) {
+            n.check(num, v)?
+            if !is_rhs { fail parse_error(l.no, "range on objective row") }
+            r.obj_const = -v
+            continue
+        }
+        let .Some(i) = r.row_ix.lookup(name) else { fail parse_error(l.no, "unknown row '$name'") }
+        if is_rhs {
+            n.token(i, num, v)?
+            r.rhs[i] = v
+        } else {
+            n.range(i, num, v)?
+            if r.kinds[i] == 'N' { fail parse_error(l.no, "range on free row") }
+            r.range[i] = .Some(v)
+        }
+    }
+}
+
+priv fn MpsReader.bound_line(mut r: MpsReader, text: str, l: MpsLine, mut n: Numbers) fails { Error } {
+    let typ = upper(l.at(text, 0))
+    let valued = !(typ == "FR" || typ == "MI" || typ == "PL" || typ == "BV")
+    let set = ""
+    let name = ""
+    let val = ""
+    let nf = l.f.len()
+    // In free format the set name is optional: `TYPE [SET] COLUMN [VALUE]`.
+    if r.fixed || nf == 4 {
+        set = l.at(text, 1)
+        name = l.at(text, 2)
+        val = l.at(text, 3)
+    } else {
+        let f1 = l.at(text, 1)
+        let f2 = l.at(text, 2)
+        if nf == 3 && valued {
+            name = f1
+            val = f2
+        } else {
+            if nf == 2 && !valued { name = f1 } else {
+                if nf != 3 { fail parse_error(l.no, "invalid BOUNDS line") }
+                let unnamed = r.bnd_set is .Some("") || !r.col_ix.contains(f2)
+                if unnamed && r.col_ix.contains(f1) && mps_is_number(f2) { name = f1 } else {
+                    set = f1
+                    name = f2
+                }
+            }
+        }
+    }
+    if !mps_chosen(mut r.bnd_set, set, r.fixed) { return }
+    if valued && !(typ == "UP" || typ == "UI" || typ == "LO" || typ == "LI" || typ == "FX") {
+        fail parse_error(l.no, "unsupported bound type '$typ'")
+    }
+    let j = r.column(name, l.no)?
+    let v = 0.0
+    let source: Option<Source> = .None
+    if valued && !n.strict {
+        v = mps_raw_number(val, l.no)?
+        source = n.source(val, v)?
+    } else {
+        if valued || !val.is_empty() { v = mps_number(n, val, l.no)? }
+    }
+    match typ {
+        "UP" | "UI" => {
+            n.column(j, false, source)
+            r.cols[j].ub = v
+            r.cols[j].ub_set = true
+            if v < 0.0 && r.cols[j].lb == 0.0 && !r.cols[j].lb_set { r.cols[j].lb = std.f64.NEG_INFINITY }
+            if typ == "UI" { r.cols[j].int = true }
+        }
+        "LO" | "LI" => {
+            n.column(j, true, source)
+            r.cols[j].lb = v
+            r.cols[j].lb_set = true
+            if typ == "LI" {
+                r.cols[j].int = true
+                r.cols[j].ub_set = true
+            }
+        }
+        "FX" => {
+            n.column(j, true, source)
+            n.column(j, false, source)
+            r.set_box(j, v, v)
+        }
+        "FR" => {
+            n.column(j, true, .None)
+            n.column(j, false, .None)
+            r.set_box(j, std.f64.NEG_INFINITY, INF)
+        }
+        // The lower bound alone, as the format is now read and documented; the first MPS
+        // readers also set the upper bound to zero.
+        "MI" => {
+            n.column(j, true, .None)
+            r.cols[j].lb = std.f64.NEG_INFINITY
+            r.cols[j].lb_set = true
+        }
+        "PL" => {
+            n.column(j, false, .None)
+            r.cols[j].ub = INF
+            r.cols[j].ub_set = true
+        }
+        _ => {
+            n.column(j, true, .None)
+            n.column(j, false, .None)
+            r.cols[j].int = true
+            r.set_box(j, 0.0, 1.0)
+        }
+    }
+}
+
+priv fn MpsReader.set_box(mut r: MpsReader, j: u64, l: f64, u: f64) {
+    r.cols[j].lb = l
+    r.cols[j].ub = u
+    r.cols[j].lb_set = true
+    r.cols[j].ub_set = true
+}
+
+priv fn mps_is_number(s: str) -> bool { try { let _ = std.num.parse_f64(s)?; true } catch { _ => false } }
+
+/// The entries of a quadratic line as `(i <= j, value)`, without zeros.
+priv fn MpsReader.quad_pairs(r: MpsReader, text: str, l: MpsLine, n: Numbers, of: str) -> Vec<(u64, u64, f64)> fails { Error } {
+    let k: u64 = if r.fixed { 1 } else { 0 }
+    let first = l.at(text, k)
+    if first.is_empty() { fail parse_error(l.no, "missing column name in $of") }
+    let i = r.column(first, l.no)?
+    let out: Vec<(u64, u64, f64)> = []
+    k += 1
+    while k < l.f.len() {
+        let p = l.pair(text, k, "column name without value in $of")?
+        k += 2
+        let .Some((name, num)) = p else { continue }
+        let j = r.column(name, l.no)?
+        let v = mps_number(n, num, l.no)?
+        if v != 0.0 { out.push((std.num.min(i, j), std.num.max(i, j), v)) }
+    }
+    out
+}
+
+/// `QUADOBJ` lists one triangle, `QMATRIX` both, of which the first entry counts.
+priv fn MpsReader.quad_line(mut r: MpsReader, text: str, l: MpsLine, both: bool, n: Numbers) fails { Error } {
+    for (i, j, v) in r.quad_pairs(text, l, n, "quadratic section")? {
+        if both && !r.qmatrix_seen.insert((i, j)) { continue }
+        r.quad.push((i, j, v))
+    }
+}
+
+priv fn MpsReader.qc_line(mut r: MpsReader, text: str, l: MpsLine, row: u64, half: bool, n: Numbers) fails { Error } {
+    for (i, j, v) in r.quad_pairs(text, l, n, "QCMATRIX")? {
+        if !r.qc_seen.insert((row, i, j)) { continue }
+        // Both triangles are listed, so an off-diagonal entry stands for two; the model takes
+        // coefficients of `x_i x_j`.
+        let coef = if half { if i == j { 0.5 * v } else { v } } else { if i == j { v } else { 2.0 * v } }
+        r.qc_rows.push_entry(row, (i, j, coef))
+    }
+}
+
+priv fn MpsReader.sos_line(mut r: MpsReader, text: str, l: MpsLine, n: Numbers) fails { Error } {
+    let typ = upper(l.at(text, 0))
+    if typ == "S1" || typ == "S2" {
+        r.sos.push(MpsSos { kind: if typ == "S1" { .Sos1 } else { .Sos2 }, members: [] })
+        return
+    }
+    if r.sos.is_empty() { fail parse_error(l.no, "SOS member before S1/S2 header") }
+    let k: u64 = if r.fixed { 2 } else { 0 }
+    let name = l.at(text, k)
+    let weight = l.at(text, k + 1)
+    let .Some(j) = r.col_ix.lookup(name) else { fail parse_error(l.no, "unknown SOS column '$name'") }
+    let s = r.sos.len() - 1
+    let w = if weight.is_empty() { (r.sos[s].members.len() + 1).to_f64() } else { mps_number(n, weight, l.no)? }
+    r.sos[s].members.push((j, w))
+}
+
+priv fn MpsReader.indicator_line(mut r: MpsReader, text: str, l: MpsLine, n: Numbers) fails { Error } {
+    let tag = upper(l.at(text, 0))
+    if tag != "IF" { fail parse_error(l.no, "unsupported indicator type '$tag' (expected IF)") }
+    let row = l.at(text, 1)
+    let col = l.at(text, 2)
+    let val = l.at(text, 3)
+    let .Some(i) = r.row_ix.lookup(row) else { fail parse_error(l.no, "unknown indicator row '$row'") }
+    let .Some(j) = r.col_ix.lookup(col) else { fail parse_error(l.no, "unknown indicator binary column '$col'") }
+    let a = if val.is_empty() { 1.0 } else { mps_number(n, val, l.no)? }
+    if a != 1.0 && a != 0.0 { fail parse_error(l.no, "indicator active value must be 0 or 1") }
+    r.ind_rows.insert(i, (j, a == 1.0))
+}
+
+/// The interval of row `i` from its type, right-hand side and range.
+priv fn MpsReader.row_box(r: MpsReader, i: u64, n: Numbers) -> (f64, f64) fails { Error } {
+    let v = r.rhs[i]
+    let k = r.kinds[i]
+    if k == 'N' { return (std.f64.NEG_INFINITY, INF) }
+    if r.range[i] is .Some(w) {
+        if k == 'L' { return (n.add(v, -w.abs())?, v) }
+        if k == 'G' { return (v, n.add(v, w.abs())?) }
+        return if w >= 0.0 { (v, n.add(v, w)?) } else { (n.add(v, w)?, v) }
+    }
+    if k == 'L' { return (std.f64.NEG_INFINITY, v) }
+    if k == 'G' { return (v, INF) }
+    (v, v)
+}
+
+priv fn negated(terms: [(u64, f64)]) -> Vec<(u64, f64)> {
+    let out: Vec<(u64, f64)> = []
+    for (j, a) in terms { out.push((j, -a)) }
+    out
+}
+
+/// Makes the model of a document read to its end.
+priv fn MpsReader.build(r: MpsReader, mut n: Numbers) -> Model fails { Error } {
+    let m = Model.new(r.maximize)
+    if !r.name.is_empty() { m.names.name = .Some(r.name.clone()) }
+    if !r.obj_row.is_empty() { m.names.obj_name = .Some(r.obj_row.clone()) }
+    m.prob.obj_offset = r.obj_const
+    // Rows with a quadratic part or an indicator are not linear rows of the model.
+    let boxes: Vec<(f64, f64)> = []
+    let place: Vec<u64> = []
+    for i in 0..r.kinds.len() {
+        let (l, u) = r.row_box(i, n)?
+        if l > u { fail parse_error(0, "invalid bounds on row '${r.row_names[i]}'") }
+        boxes.push((l, u))
+        if r.qc_rows.contains(i) || r.ind_rows.contains(i) {
+            place.push(NONE)
+            continue
+        }
+        let c = m.prob.rows.len()
+        m.prob.rows.push(Row { lb: l, ub: u })
+        place.push(c)
+        if r.kinds[i] != 'N' { n.mps_row(i, c, r.kinds[i], r.rhs[i], r.range[i].is_some())? }
+        m.names.constr_names.insert(c, r.row_names[i].clone())
+    }
+    let special: Map<u64, Vec<(u64, f64)>> = Map.new()
+    for c in r.cols {
+        let j = m.prob.cols.len()
+        let ub = c.ub
+        // An integer column with no upper bound is binary, unless `MI` opened it below.
+        if c.int && !c.ub_set && c.lb <= 1.0 && c.lb != std.f64.NEG_INFINITY { ub = 1.0 }
+        if c.lb > ub { fail parse_error(0, "column '${c.name}' has lower bound above upper bound") }
+        let coefs = c.coefs.clone()
+        let sorted = true
+        for k in 1..coefs.len() {
+            if coefs[k].0 <= coefs[k - 1].0 { sorted = false }
+        }
+        if !sorted {
+            coefs.sort_by_key { t => t.0 }
+            for k in 1..coefs.len() {
+                if coefs[k].0 == coefs[k - 1].0 {
+                    fail parse_error(0, "duplicate coefficient in row '${r.row_names[coefs[k].0]}'")
+                }
+            }
+        }
+        let obj = n.sum(c.obj)?.value()
+        if !obj.is_finite() { fail parse_error(0, "non-finite objective coefficient on '${c.name}'") }
+        let kept: Vec<(u64, f64)> = Vec.with_capacity(coefs.len())
+        for (i, a) in coefs {
+            if a == 0.0 { continue }
+            if place[i] != NONE { kept.push((place[i], a)) } else { special.push_entry(i, (j, a)) }
+        }
+        m.prob.cols.push(Column { lb: c.lb, ub, obj, integer: c.int, coefs: kept })
+        m.names.var_names.insert(j, c.name.clone())
+    }
+    for (i, j, q) in r.quad {
+        m.prob.add_hessian_entry(i, j, q) catch { e => fail parse_error(0, bare_message(e)) }
+    }
+    let qc = r.qc_rows.keys()
+    qc.sort()
+    for i in qc {
+        let terms = r.qc_rows.lookup(i) ?? []
+        let lin = special.lookup(i) ?? []
+        let (lo, hi) = boxes[i]
+        if lo.is_finite() && hi.is_finite() {
+            fail parse_error(0, "quadratic row '${r.row_names[i]}' cannot be an equality or ranged row")
+        }
+        m.prob.add_one_sided(terms, lin, lo, hi) catch { e => fail parse_error(0, bare_message(e)) }
+    }
+    let ind = r.ind_rows.keys()
+    ind.sort()
+    for i in ind {
+        if r.qc_rows.contains(i) { fail parse_error(0, "indicator row cannot also have a QCMATRIX") }
+        let .Some((bin, active)) = r.ind_rows.lookup(i) else { continue }
+        let e = Expr.of(special.lookup(i) ?? [])
+        m.prob.add_indicator(bin, active, e, boxes[i].0, boxes[i].1) catch { e => fail parse_error(0, bare_message(e)) }
+    }
+    for s in r.sos {
+        m.prob.add_sos(s.kind, s.members) catch { e => fail parse_error(0, bare_message(e)) }
+    }
+    m
+}
+
+/// Adds a quadratic row with one finite side, turned around if that is the lower one.
+fn Problem.add_one_sided(mut p: Problem, terms: [(u64, u64, f64)], lin: [(u64, f64)], lo: f64, hi: f64) fails { Error } {
+    if hi.is_finite() {
+        p.add_quad_constr(terms, Expr.of(lin), hi)?
+        return
+    }
+    let t: Vec<(u64, u64, f64)> = []
+    for (i, j, a) in terms { t.push((i, j, -a)) }
+    p.add_quad_constr(t, Expr.of(negated(lin)), -lo)?
+}
+
+// ----- writing -----
+
+/// Whether `s` can be written as a name (`fixed`: in fixed format).
+fn mps_name_ok(s: str, fixed: bool) -> bool {
+    !s.is_empty() && !has_space(s) && !s.starts_with("$") && std.text.ascii_upper_str(s) != "'MARKER'" && (!fixed || std.text.char_count(s) <= 8)
+}
+
+/// The names to write: the stored one if usable and not taken, else `prefix` and a number.
+priv fn mps_names(stored: Map<u64, str>, count: u64, prefix: str, fixed: bool) -> Vec<str> {
+    let used: Set<str> = Set.new()
+    let out: Vec<str> = Vec.with_capacity(count)
+    for i in 0..count {
+        let s = stored.lookup(i) ?? ""
+        if mps_name_ok(s, fixed) && used.insert(s.clone()) { out.push(s) } else { out.push("") }
+    }
+    let next: u64 = 1
+    for i in 0..count {
+        if !out[i].is_empty() { continue }
+        let name = "$prefix${i + 1}"
+        while !used.insert(name.clone()) {
+            name = "$prefix$next"
+            next += 1
+        }
+        out[i] = name
+    }
+    out
+}
+
+/// A number in at most 12 characters where that is possible, rounded if it must be.
+fn mps_fixed_num(v: f64) -> str {
+    let s = fmt_num(v)
+    if s.len() <= 12 { return s }
+    let prec: u64 = 12
+    while prec > 0 {
+        prec -= 1
+        let t = fmt_rounded(v, prec)
+        if t.len() <= 12 { return t }
+    }
+    s
+}
+
+priv fn mps_num(v: f64, fixed: bool) -> str { if fixed { mps_fixed_num(v) } else { fmt_num(v) } }
+
+priv struct MpsWriter { out: str, fixed: bool }
+
+/// Writes a data line: the type code, then up to five fields. Empty ones are left out.
+priv fn MpsWriter.line(mut w: MpsWriter, a: str, b: str, c: str = "", d: str = "", e: str = "", f: str = "") {
+    let len: u64 = 0
+    w.field(mut len, 1, a)
+    w.field(mut len, 4, b)
+    w.field(mut len, 14, c)
+    w.field(mut len, 24, d)
+    w.field(mut len, 39, e)
+    w.field(mut len, 49, f)
+    w.out.push("\n")
+}
+
+/// Appends a field after a space, or in fixed format from column `start` (0-based) if the line,
+/// now `len` characters, doesn't already reach further.
+priv fn MpsWriter.field(mut w: MpsWriter, mut len: u64, start: u64, s: str) {
+    if s.is_empty() { return }
+    if w.fixed {
+        while len < start {
+            w.out.push(" ")
+            len += 1
+        }
+        len += std.text.char_count(s)
+    } else {
+        w.out.push(" ")
+    }
+    w.out.push(s)
+}
+
+priv fn mps_row_type(l: f64, u: f64) -> str {
+    match classify(l, u) {
+        .Free => "N"
+        .Lower | .Double => "G"
+        .Upper => "L"
+        .Fixed => "E"
+    }
+}
+
+/// The right-hand side and range of a row, or `.None` for a free row.
+priv fn mps_rhs(l: f64, u: f64) -> Option<(f64, f64)> {
+    match classify(l, u) {
+        .Free => .None
+        .Lower | .Fixed => .Some((l, 0.0))
+        .Upper => .Some((u, 0.0))
+        .Double => .Some((l, u - l))
+    }
+}
+
+/// The model as an MPS document. Free format keeps every number exactly; fixed format rounds
+/// those longer than its 12-character fields.
+pub fn Model.to_mps(m: Model, format: MpsFormat) -> str {
+    if m.prob.with_cone_signs_as_bounds() is .Some(p) { write_mps_problem(p, m.names, format) } else { write_mps_problem(m.prob, m.names, format) }
+}
+
+/// The objective's name: the stored one if usable and no row has it, else a generated one.
+priv fn mps_obj_name(stored: str, rows: Set<str>, fixed: bool) -> str {
+    if mps_name_ok(stored, fixed) && !rows.contains(stored) { return stored.clone() }
+    let name = "OBJ"
+    let k: u64 = 0
+    while rows.contains(name) {
+        name = if fixed && k >= 100000 { "O$k" } else { "OBJ$k" }
+        k += 1
+    }
+    name
+}
+
+priv fn write_mps_problem(p: Problem, nm: Names, format: MpsFormat) -> str {
+    let fixed = format == .Fixed
+    let rn = mps_names(nm.constr_names, p.rows.len(), "R", fixed)
+    let cn = mps_names(nm.var_names, p.cols.len(), "C", fixed)
+    let used: Set<str> = Set.new()
+    for i in 0..rn.len() { let _ = used.insert(rn[i].clone()) }
+    let obj = mps_obj_name(nm.obj_name.clone() ?? "", used, fixed)
+    let _ = used.insert(obj.clone())
+    // A row whose range overflows is written as two.
+    let split: Vec<str> = Vec.filled(p.rows.len(), "")
+    let next: u64 = 1
+    for i in 0..p.rows.len() {
+        if classify(p.rows[i].lb, p.rows[i].ub) == .Double && !(p.rows[i].ub - p.rows[i].lb).is_finite() {
+            let s = "U$next"
+            while !used.insert(s.clone()) {
+                next += 1
+                s = "U$next"
+            }
+            next += 1
+            split[i] = s
+        }
+    }
+    let qn: Vec<str> = []
+    for k in 0..p.qconstrs.len() {
+        let s = "QC${k + 1}"
+        while !used.insert(s.clone()) {
+            next += 1
+            s = "Q$next"
+        }
+        qn.push(s)
+    }
+    let inn: Vec<str> = []
+    for k in 0..p.indicators.len() {
+        let s = "IN${k + 1}"
+        while !used.insert(s.clone()) {
+            next += 1
+            s = "I$next"
+        }
+        inn.push(s)
+    }
+    // The entries of each column in quadratic and indicator rows.
+    let extra: Map<u64, Vec<(str, f64)>> = Map.new()
+    for k in 0..p.qconstrs.len() {
+        for (j, a) in p.qconstrs[k].lin { extra.push_entry(j, (qn[k].clone(), a)) }
+    }
+    for k in 0..p.indicators.len() {
+        for (j, a) in p.indicators[k].terms { extra.push_entry(j, (inn[k].clone(), a)) }
+    }
+
+    let w = MpsWriter { out: "* Problem written by feasible\nNAME          ${one_line(nm.name.clone() ?? "")}\n", fixed }
+    if p.maximize { w.out.push("OBJSENSE\n    MAX\n") }
+    w.out.push("ROWS\n")
+    w.line("N", obj)
+    for i in 0..p.rows.len() {
+        w.line(mps_row_type(p.rows[i].lb, p.rows[i].ub), rn[i])
+        if !split[i].is_empty() { w.line("L", split[i]) }
+    }
+    for s in qn { w.line("L", s) }
+    for k in 0..p.indicators.len() { w.line(mps_row_type(p.indicators[k].lb, p.indicators[k].ub), inn[k]) }
+
+    w.out.push("COLUMNS\n")
+    let in_int = false
+    let marker: u64 = 0
+    for j in 0..p.cols.len() {
+        let c = p.cols[j]
+        if c.integer != in_int {
+            w.line("", "M$marker", "'MARKER'", "", if c.integer { "'INTORG'" } else { "'INTEND'" })
+            marker += 1
+            in_int = c.integer
+        }
+        let entries: Vec<(str, f64)> = []
+        if c.obj != 0.0 { entries.push((obj.clone(), c.obj)) }
+        for (i, a) in c.coefs {
+            entries.push((rn[i].clone(), a))
+            if !split[i].is_empty() { entries.push((split[i].clone(), a)) }
+        }
+        if extra.get_view(j) is .Some(more) {
+            for k in 0..more.len() { entries.push((more[k].0.clone(), more[k].1)) }
+        }
+        if entries.is_empty() { entries.push((obj.clone(), 0.0)) }
+        let k: u64 = 0
+        while k < entries.len() {
+            if k + 1 < entries.len() {
+                w.line("", cn[j], entries[k].0, mps_num(entries[k].1, fixed), entries[k + 1].0, mps_num(entries[k + 1].1, fixed))
+            } else {
+                w.line("", cn[j], entries[k].0, mps_num(entries[k].1, fixed))
+            }
+            k += 2
+        }
+    }
+    if in_int { w.line("", "M$marker", "'MARKER'", "", "'INTEND'") }
+
+    w.out.push("RHS\n")
+    if p.obj_offset != 0.0 { w.line("", "RHS", obj, mps_num(-p.obj_offset, fixed)) }
+    let ranges: Vec<(str, f64)> = []
+    for i in 0..p.rows.len() {
+        let .Some((rhs, range)) = mps_rhs(p.rows[i].lb, p.rows[i].ub) else { continue }
+        if rhs != 0.0 { w.line("", "RHS", rn[i], mps_num(rhs, fixed)) }
+        if !split[i].is_empty() {
+            if p.rows[i].ub != 0.0 { w.line("", "RHS", split[i], mps_num(p.rows[i].ub, fixed)) }
+        } else {
+            if range != 0.0 { ranges.push((rn[i].clone(), range)) }
+        }
+    }
+    for k in 0..p.qconstrs.len() {
+        let rhs = if p.qconstrs[k].soc_rhs.is_some() { 0.0 } else { p.qconstrs[k].ub }
+        if rhs != 0.0 { w.line("", "RHS", qn[k], mps_num(rhs, fixed)) }
+    }
+    for k in 0..p.indicators.len() {
+        let .Some((rhs, range)) = mps_rhs(p.indicators[k].lb, p.indicators[k].ub) else { continue }
+        if rhs != 0.0 { w.line("", "RHS", inn[k], mps_num(rhs, fixed)) }
+        if range != 0.0 && range.is_finite() { ranges.push((inn[k].clone(), range)) }
+    }
+    if !ranges.is_empty() {
+        w.out.push("RANGES\n")
+        for t in ranges { w.line("", "RNG", t.0, mps_num(t.1, fixed)) }
+    }
+
+    let started = false
+    for j in 0..p.cols.len() {
+        let l = p.cols[j].lb
+        let u = p.cols[j].ub
+        let kind = classify(l, u)
+        if kind == .Lower && l == 0.0 && !p.cols[j].integer { continue }
+        if !started {
+            w.out.push("BOUNDS\n")
+            started = true
+        }
+        match kind {
+            .Lower => {
+                if l != 0.0 { w.line("LO", "BND", cn[j], mps_num(l, fixed)) }
+                if p.cols[j].integer { w.line("PL", "BND", cn[j]) }
+            }
+            .Free => w.line("FR", "BND", cn[j])
+            .Fixed => w.line("FX", "BND", cn[j], mps_num(l, fixed))
+            .Upper => {
+                w.line("MI", "BND", cn[j])
+                w.line("UP", "BND", cn[j], mps_num(u, fixed))
+            }
+            .Double => {
+                if l != 0.0 || u < 0.0 { w.line("LO", "BND", cn[j], mps_num(l, fixed)) }
+                w.line("UP", "BND", cn[j], mps_num(u, fixed))
+            }
+        }
+    }
+    if p.has_quadratic() {
+        w.out.push("QUADOBJ\n")
+        for h in p.quad { w.line("", cn[h.i], cn[h.j], mps_num(h.sum.value(), fixed)) }
+    }
+    for k in 0..p.qconstrs.len() {
+        w.out.push("QCMATRIX   ${qn[k]}\n")
+        for (i, j, q) in p.qconstrs[k].q {
+            let v = mps_num(0.5 * q, fixed)
+            w.line("", cn[i], cn[j], v)
+            if i != j { w.line("", cn[j], cn[i], v) }
+        }
+        if p.qconstrs[k].soc_rhs is .Some(t) { w.line("", cn[t.0], cn[t.0], mps_num(-(t.1 * t.1), fixed)) }
+    }
+    if !p.sos.is_empty() {
+        w.out.push("SOS\n")
+        for k in 0..p.sos.len() {
+            w.line(if p.sos[k].kind == .Sos1 { "S1" } else { "S2" }, "SOS${k + 1}")
+            for (j, a) in p.sos[k].members {
+                if fixed { w.line("", "", cn[j], mps_num(a, fixed)) } else { w.line(cn[j], mps_num(a, fixed)) }
+            }
+        }
+    }
+    if !p.indicators.is_empty() {
+        w.out.push("INDICATORS\n")
+        for k in 0..p.indicators.len() {
+            w.line("IF", inn[k], cn[p.indicators[k].bin], if p.indicators[k].active_val { "1" } else { "0" })
+        }
+    }
+    w.out.push("ENDATA\n")
+    w.out
+}
