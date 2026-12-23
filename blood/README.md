@@ -45,7 +45,7 @@ MIPs and VIPR certificates; IIS, threads, the MCP server, and the Python and Web
 What isn't supported is refused, never answered as something else.
 
 On the Netlib LPs it agrees with the Rust solver. Of the 20 MIPLIB instances in the `mip` set it
-finishes 12 in 20 seconds, against 14 or 15 for the Rust solver on one thread.
+finishes 14 in 20 seconds, against 14 or 15 for the Rust solver on one thread.
 
 `compare.py` checks it against the Rust binary, on model files or on random small models:
 
