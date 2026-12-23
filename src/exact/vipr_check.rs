@@ -100,6 +100,10 @@ fn inv(msg: impl Into<String>) -> Error {
     Error::Parse { line: 0, msg: format!("invalid VIPR certificate: {}", msg.into()) }
 }
 
+/// The largest power of ten a decimal token may need. Beyond this, writing the number out
+/// would take most of the memory; it must never wrap around to a small one.
+const MAX_POW10: u64 = 1_000_000;
+
 /// Parse an exact rational token (`p/q`, integer, or decimal/scientific notation).
 fn parse_rat(tok: &str) -> Result<BigRational, Error> {
     let low = tok.to_ascii_lowercase();
@@ -142,7 +146,10 @@ fn parse_rat(tok: &str) -> Result<BigRational, Error> {
     if neg {
         num = -num;
     }
-    let pow10 = exp_i64 - (fp.len() as i64);
+    let pow10 = exp_i64.saturating_sub(fp.len() as i64);
+    if pow10.unsigned_abs() > MAX_POW10 {
+        return Err(inv(format!("exponent out of range in '{tok}'")));
+    }
     if pow10 >= 0 {
         let scale = BigInt::from(10u32).pow(pow10 as u32);
         Ok(BigRational::from_integer(num * scale))
