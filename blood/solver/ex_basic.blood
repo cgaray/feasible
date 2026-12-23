@@ -1,0 +1,464 @@
+/// Exact basic solutions and exact simplex pivots, as in `src/exact/basic.rs`.
+///
+/// In `x_R = A x_S`, `lb <= x <= ub`, the basic columns solve the kernel system
+/// `A[R_N, S_B] x_B = x_{R_N} - A[R_N, S_N] x_{S_N}` over the nonbasic rows, and the duals its
+/// transpose. The kernel is scaled by powers of two to integers and factored once modulo a
+/// prime; each system with it is then solved by p-adic lifting.
+namespace feasible
+
+/// The status of a nonbasic variable with equal bounds, next to the simplex method's own.
+pub const EX_FIXED: u8 = 4
+
+/// The unscaled model as the exact code reads it: bounds and costs of the rows followed by the
+/// columns, to be minimized without the offset.
+pub struct ExLp {
+    pub m: u64
+    pub n: u64
+    pub p: Lp
+    pub rows: RowCopy
+    pub lb: Vec<f64>
+    pub ub: Vec<f64>
+    pub c: Vec<f64>
+}
+
+pub fn ExLp.new(p: Lp) -> ExLp {
+    let lb = p.row_lb.clone()
+    let ub = p.row_ub.clone()
+    lb.append_copy(p.col_lb)
+    ub.append_copy(p.col_ub)
+    let c: Vec<f64> = Vec.filled(p.m, 0.0)
+    for v in p.obj { c.push(if p.maximize { -v } else { v }) }
+    ExLp { m: p.m, n: p.n, p: p.clone(), rows: p.by_rows(), lb, ub, c }
+}
+
+/// An exact primal-dual pair over common denominators: `x[k] / xden` and `d[k] / dden`, where
+/// `d` on a row is its dual and on a column its reduced cost, in the minimization sense.
+pub struct ExactPoint {
+    pub x: Vec<Dy>
+    pub xden: std.bigint.BigInt
+    pub d: Vec<Dy>
+    pub dden: std.bigint.BigInt
+}
+
+/// A valid nonbasic status in `l..u`, keeping `prev` where it still means something.
+pub fn ex_nonbasic(l: f64, u: f64, prev: u8) -> u8 {
+    if !l.is_finite() { return if u.is_finite() { UPPER } else { FREE } }
+    if !u.is_finite() { return LOWER }
+    if l == u { return EX_FIXED }
+    if prev == UPPER { UPPER } else { LOWER }
+}
+
+/// Makes the statuses valid for the bounds and returns the nonbasic values (0 for basic).
+pub fn ex_normalize(lp: ExLp, mut stat: Vec<u8>) -> Vec<f64> {
+    let val: Vec<f64> = Vec.filled(lp.m + lp.n, 0.0)
+    for k in 0..lp.m + lp.n {
+        if stat[k] == BASIC { continue }
+        stat[k] = ex_nonbasic(lp.lb[k], lp.ub[k], stat[k])
+        if stat[k] == LOWER || stat[k] == EX_FIXED { val[k] = lp.lb[k] }
+        if stat[k] == UPPER { val[k] = lp.ub[k] }
+    }
+    val
+}
+
+pub fn ex_count_basic(stat: [u8]) -> u64 {
+    let c: u64 = 0
+    for s in stat {
+        if s == BASIC { c += 1 }
+    }
+    c
+}
+
+/// The factored kernel of a basis.
+pub struct Kernel {
+    m: u64
+    n: u64
+    // Kernel row of each row and kernel column of each column, or NONE.
+    kr: Vec<u64>
+    kc: Vec<u64>
+    rows_n: Vec<u64>
+    cols_b: Vec<u64>
+    // K = diag(2^rho) K' diag(2^f) with an integer K'.
+    rho: Vec<i64>
+    f: Vec<i64>
+    fac: Factored
+    val: Vec<f64>
+}
+
+pub enum KernelOutcome {
+    Ok { ker: Kernel }
+    /// These columns should leave the basis and these rows enter it.
+    Singular { cols: Vec<u64>, rows: Vec<u64> }
+    /// The statuses don't describe a basis.
+    Invalid
+}
+
+/// `v = 2^g * ints`.
+priv fn integerize(v: [Dy]) -> (Vec<std.bigint.BigInt>, i64) {
+    let g: Option<i64> = .None
+    for x in v {
+        if x.low_exp() is .Some(e) { g = .Some(std.num.min(e, g ?? e)) }
+    }
+    let s = g ?? 0
+    let out: Vec<std.bigint.BigInt> = Vec.with_capacity(v.len())
+    for x in v { out.push(x.to_int_scaled(s)) }
+    (out, s)
+}
+
+priv fn dy_zeros(n: u64) -> Vec<Dy> { Vec.filled(n, Dy.zero()) }
+
+pub fn Kernel.new(lp: ExLp, mut stat: Vec<u8>) -> KernelOutcome {
+    let m = lp.m
+    let n = lp.n
+    let val = ex_normalize(lp, mut stat)
+    let kr: Vec<u64> = Vec.filled(m, NONE)
+    let kc: Vec<u64> = Vec.filled(n, NONE)
+    let rows_n: Vec<u64> = []
+    let cols_b: Vec<u64> = []
+    for i in 0..m {
+        if stat[i] != BASIC {
+            kr[i] = rows_n.len()
+            rows_n.push(i)
+        }
+    }
+    for j in 0..n {
+        if stat[m + j] == BASIC {
+            kc[j] = cols_b.len()
+            cols_b.push(j)
+        }
+    }
+    if cols_b.len() != rows_n.len() { return .Invalid }
+    let k = cols_b.len()
+    let kcols: Vec<Vec<(u64, Dy)>> = Vec.with_capacity(k)
+    let f: Vec<i64> = Vec.with_capacity(k)
+    // Stays at the top value for a row without entries.
+    let rho: Vec<i64> = Vec.filled(k, std.i64.MAX)
+    for j in cols_b {
+        let col: Vec<(u64, Dy)> = []
+        let least = std.i64.MAX
+        for e in lp.p.col_start[j]..lp.p.col_start[j + 1] {
+            let i = kr[lp.p.row_idx[e]]
+            if i == NONE { continue }
+            let v = Dy.from_f64(lp.p.vals[e])
+            least = std.num.min(least, v.e)
+            col.push((i, move v))
+        }
+        if col.is_empty() { least = 0 }
+        for z in 0..col.len() { rho[col[z].0] = std.num.min(rho[col[z].0], col[z].1.e - least) }
+        f.push(least)
+        kcols.push(move col)
+    }
+    for i in 0..k {
+        if rho[i] == std.i64.MAX { rho[i] = 0 }
+    }
+    let ints: Vec<Vec<(u64, std.bigint.BigInt)>> = Vec.with_capacity(k)
+    for jc in 0..k {
+        let col: Vec<(u64, std.bigint.BigInt)> = []
+        for z in 0..kcols[jc].len() {
+            let i = kcols[jc][z].0
+            col.push((i, kcols[jc][z].1.to_int_scaled(f[jc] + rho[i])))
+        }
+        ints.push(move col)
+    }
+    match ex_factorize(IntMat.new(k, ints)) {
+        .Ok { f: fac } => .Ok { ker: Kernel { m, n, kr, kc, rows_n, cols_b, rho, f, fac: fac.clone(), val } }
+        .Singular { rows, cols } => {
+            let out: Vec<u64> = []
+            let into: Vec<u64> = []
+            for c in cols { out.push(cols_b[c]) }
+            for r in rows { into.push(rows_n[r]) }
+            .Singular { cols: out, rows: into }
+        }
+    }
+}
+
+/// `K x = rhs`, by kernel row and column: numerators and their common denominator.
+priv fn Kernel.solve_k(k: Kernel, rhs: [Dy]) -> (Vec<Dy>, std.bigint.BigInt) fails { Error } {
+    // K' (C x) = R^-1 rhs = 2^g b
+    let scaled: Vec<Dy> = Vec.with_capacity(rhs.len())
+    for i in 0..rhs.len() { scaled.push(rhs[i].shl(0 - k.rho[i])) }
+    let (b, g) = integerize(scaled)
+    let s = k.fac.solve(b, false)?
+    let x: Vec<Dy> = Vec.with_capacity(rhs.len())
+    for j in 0..rhs.len() { x.push(Dy { m: s.num[j].clone(), e: g - k.f[j] }.normalized()) }
+    (x, s.den.clone())
+}
+
+/// `K' y = rhs`.
+priv fn Kernel.solve_kt(k: Kernel, rhs: [Dy]) -> (Vec<Dy>, std.bigint.BigInt) fails { Error } {
+    let scaled: Vec<Dy> = Vec.with_capacity(rhs.len())
+    for j in 0..rhs.len() { scaled.push(rhs[j].shl(0 - k.f[j])) }
+    let (c, h) = integerize(scaled)
+    let s = k.fac.solve(c, true)?
+    let y: Vec<Dy> = Vec.with_capacity(rhs.len())
+    for i in 0..rhs.len() { y.push(Dy { m: s.num[i].clone(), e: h - k.rho[i] }.normalized()) }
+    (y, s.den.clone())
+}
+
+/// The exact basic solution. `cost` replaces the model's costs by `numerators / denominator`.
+pub fn Kernel.basic_solution(k: Kernel, lp: ExLp, stat: [u8], cost: Option<(Vec<Dy>, std.bigint.BigInt)>) -> ExactPoint fails { Error } {
+    let m = k.m
+    let n = k.n
+    let p = lp.p
+    let rhs: Vec<Dy> = Vec.with_capacity(k.rows_n.len())
+    for i in k.rows_n { rhs.push(Dy.from_f64(k.val[i])) }
+    for j in 0..n {
+        let v = k.val[m + j]
+        if stat[m + j] == BASIC || v == 0.0 { continue }
+        let xv = Dy.from_f64(v)
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            let i = k.kr[p.row_idx[e]]
+            if i != NONE { rhs[i].sub_assign(Dy.from_f64(p.vals[e]).mul(xv)) }
+        }
+    }
+    let (xb, xden) = k.solve_k(rhs)?
+    let x = dy_zeros(m + n)
+    for z in 0..m + n {
+        if stat[z] != BASIC { x[z] = Dy.from_f64(k.val[z]).mul_int(xden) }
+    }
+    for z in 0..xb.len() { x[m + k.cols_b[z]] = xb[z].clone() }
+    for j in 0..n {
+        if x[m + j].is_zero() { continue }
+        let xj = x[m + j].clone()
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            let i = p.row_idx[e]
+            if stat[i] == BASIC { x[i].add_assign(Dy.from_f64(p.vals[e]).mul(xj)) }
+        }
+    }
+    for i in 0..m {
+        if stat[i] == BASIC { x[i] = x[i].normalized() }
+    }
+    // d = c - M' pi with M = [I -A]: pi_i = c_i on basic rows, and
+    // K' pi_N = -c_SB - A[R_B, S_B]' c_RB.
+    let c: Vec<Dy> = []
+    let cden = std.bigint.BigInt.one()
+    if cost is .Some(given) {
+        c = given.0.clone()
+        cden = given.1.clone()
+    } else {
+        for v in lp.c { c.push(Dy.from_f64(v)) }
+    }
+    let back: Vec<Dy> = Vec.with_capacity(k.cols_b.len())
+    for j in k.cols_b { back.push(c[m + j].neg()) }
+    for i in 0..m {
+        if stat[i] != BASIC || c[i].is_zero() { continue }
+        for e in lp.rows.start[i]..lp.rows.start[i + 1] {
+            let jc = k.kc[lp.rows.col[e]]
+            if jc != NONE { back[jc].sub_assign(Dy.from_f64(lp.rows.val[e]).mul(c[i])) }
+        }
+    }
+    let (pn, sden) = k.solve_kt(back)?
+    let pi = dy_zeros(m)
+    for i in 0..m {
+        if stat[i] == BASIC { pi[i] = c[i].mul_int(sden) }
+    }
+    for z in 0..pn.len() { pi[k.rows_n[z]] = pn[z].clone() }
+    let d = dy_zeros(m + n)
+    for i in 0..m {
+        if stat[i] != BASIC { d[i] = c[i].mul_int(sden).sub(pi[i]).normalized() }
+    }
+    for j in 0..n {
+        if stat[m + j] == BASIC { continue }
+        let acc = c[m + j].mul_int(sden)
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            let i = p.row_idx[e]
+            if !pi[i].is_zero() { acc.add_assign(Dy.from_f64(p.vals[e]).mul(pi[i])) }
+        }
+        d[m + j] = acc.normalized()
+    }
+    ExactPoint { x, xden, d, dden: sden.mul(cden) }
+}
+
+/// The tableau row of the basic variable `r`: numerators over a common positive denominator
+/// for the nonbasic variables, zero for the basic ones.
+priv fn Kernel.tableau_row(k: Kernel, lp: ExLp, stat: [u8], r: u64) -> Vec<Dy> fails { Error } {
+    let m = k.m
+    let n = k.n
+    // B' rho = e_r: rho_i = [i == r] on basic rows, and
+    // K' rho_N = -[j == r] - sum over basic rows of a_ij rho_i.
+    let rhs = dy_zeros(k.cols_b.len())
+    if r >= m { rhs[k.kc[r - m]] = Dy.int(big(-1)) } else {
+        for e in lp.rows.start[r]..lp.rows.start[r + 1] {
+            let jc = k.kc[lp.rows.col[e]]
+            if jc != NONE { rhs[jc].sub_assign(Dy.from_f64(lp.rows.val[e])) }
+        }
+    }
+    let (rn, den) = k.solve_kt(rhs)?
+    let rho = dy_zeros(m)
+    for z in 0..rn.len() { rho[k.rows_n[z]] = rn[z].clone() }
+    if r < m { rho[r] = Dy.int(den) }
+    let alpha = dy_zeros(m + n)
+    for i in 0..m {
+        if stat[i] != BASIC { alpha[i] = rho[i].clone() }
+    }
+    for j in 0..n {
+        if stat[m + j] == BASIC { continue }
+        let acc = Dy.zero()
+        for e in lp.p.col_start[j]..lp.p.col_start[j + 1] {
+            let i = lp.p.row_idx[e]
+            if !rho[i].is_zero() { acc.sub_assign(Dy.from_f64(lp.p.vals[e]).mul(rho[i])) }
+        }
+        alpha[m + j] = acc.normalized()
+    }
+    alpha
+}
+
+/// The tableau column of the nonbasic variable `q`: numerators for the basic variables and
+/// their common positive denominator.
+priv fn Kernel.tableau_col(k: Kernel, lp: ExLp, stat: [u8], q: u64) -> (Vec<Dy>, std.bigint.BigInt) fails { Error } {
+    let m = k.m
+    let n = k.n
+    // M_q = e_q for a row, -a_q for a column. B w = M_q gives K w_SB = -(M_q)_RN and
+    // w_i = (M_q)_i + sum_j a_ij w_j on the basic rows.
+    let mq = dy_zeros(m)
+    if q < m { mq[q] = Dy.int(big(1)) } else {
+        for e in lp.p.col_start[q - m]..lp.p.col_start[q - m + 1] { mq[lp.p.row_idx[e]] = Dy.from_f64(-lp.p.vals[e]) }
+    }
+    let rhs: Vec<Dy> = Vec.with_capacity(k.rows_n.len())
+    for i in k.rows_n { rhs.push(mq[i].neg()) }
+    let (wb, den) = k.solve_k(rhs)?
+    let w = dy_zeros(m + n)
+    for z in 0..wb.len() { w[m + k.cols_b[z]] = wb[z].clone() }
+    for i in 0..m {
+        if stat[i] == BASIC { w[i] = mq[i].mul_int(den) }
+    }
+    for j in k.cols_b {
+        if w[m + j].is_zero() { continue }
+        let wj = w[m + j].clone()
+        for e in lp.p.col_start[j]..lp.p.col_start[j + 1] {
+            let i = lp.p.row_idx[e]
+            if stat[i] == BASIC { w[i].add_assign(Dy.from_f64(lp.p.vals[e]).mul(wj)) }
+        }
+    }
+    (w, den)
+}
+
+/// How far `x_k` lies outside its bounds, over `xden`: negative below the lower one, positive
+/// above the upper one, `.None` inside.
+priv fn primal_violation(lp: ExLp, pt: ExactPoint, k: u64) -> Option<Dy> {
+    if lp.lb[k].is_finite() {
+        let diff = pt.x[k].sub(Dy.from_f64(lp.lb[k]).mul_int(pt.xden))
+        if diff.signum() < 0 { return .Some(diff) }
+    }
+    if lp.ub[k].is_finite() {
+        let diff = pt.x[k].sub(Dy.from_f64(lp.ub[k]).mul_int(pt.xden))
+        if diff.signum() > 0 { return .Some(diff) }
+    }
+    .None
+}
+
+pub fn dual_violation(s: u8, d: Dy) -> bool {
+    let g = d.signum()
+    (s == LOWER && g < 0) || (s == UPPER && g > 0) || (s == FREE && g != 0)
+}
+
+/// The largest primal and dual violation, rounded; 0 only when there is exactly none.
+pub fn ex_violations(lp: ExLp, stat: [u8], pt: ExactPoint) -> (f64, f64) {
+    let least = std.f64.from_bits(1u64 << 52)
+    let pv = 0.0
+    let dv = 0.0
+    for k in 0..lp.m + lp.n {
+        if stat[k] == BASIC {
+            if primal_violation(lp, pt, k) is .Some(v) { pv = std.f64.max(pv, std.f64.max(v.round_div(pt.xden).abs(), least)) }
+        } else {
+            if dual_violation(stat[k], pt.d[k]) { dv = std.f64.max(dv, std.f64.max(pt.d[k].round_div(pt.dden).abs(), least)) }
+        }
+    }
+    (pv, dv)
+}
+
+/// The rounded difference `bound - x / den`.
+pub fn ex_shifted(bound: f64, x: Dy, den: std.bigint.BigInt) -> f64 {
+    if !bound.is_finite() { return bound }
+    Dy.from_f64(bound).mul_int(den).sub(x).round_div(den)
+}
+
+@derive(Copy, Eq)
+pub enum ExStep {
+    Moved
+    /// Dual feasible with a primal violation no pivot can repair: the LP is infeasible.
+    Infeasible
+    /// Primal feasible with an unbounded improving edge.
+    Unbounded
+    /// Neither primal nor dual feasible, or already optimal.
+    NotApplicable
+}
+
+priv fn leaving_status(lp: ExLp, k: u64, to_upper: bool) -> u8 {
+    if lp.lb[k] == lp.ub[k] { return EX_FIXED }
+    if to_upper { UPPER } else { LOWER }
+}
+
+/// One exact simplex pivot with Bland's rule, which can't cycle: a dual step if the basis is
+/// dual feasible, a primal one if it is primal feasible.
+pub fn exact_pivot(lp: ExLp, mut stat: Vec<u8>, ker: Kernel, pt: ExactPoint) -> ExStep fails { Error } {
+    let nt = lp.m + lp.n
+    let q = NONE
+    let r = NONE
+    for k in 0..nt {
+        if stat[k] == BASIC {
+            if r == NONE && primal_violation(lp, pt, k).is_some() { r = k }
+        } else {
+            if q == NONE && dual_violation(stat[k], pt.d[k]) { q = k }
+        }
+    }
+    if q == NONE {
+        if r == NONE { return .NotApplicable }
+        let below = if primal_violation(lp, pt, r) is .Some(v) { v.signum() < 0 } else { false }
+        let alpha = ker.tableau_row(lp, stat, r)?
+        // x_r = -sum alpha_k x_k. The least ratio |d_k| / |alpha_k|, first index on ties.
+        let enter = NONE
+        let bd = Dy.zero()
+        let ba = Dy.zero()
+        for k in 0..nt {
+            if stat[k] == BASIC || stat[k] == EX_FIXED || alpha[k].is_zero() { continue }
+            let s = if below { alpha[k].signum() } else { 0 - alpha[k].signum() }
+            if (stat[k] == LOWER && s > 0) || (stat[k] == UPPER && s < 0) { continue }
+            let dk = pt.d[k].abs()
+            let ak = alpha[k].abs()
+            if enter == NONE || dk.mul(ba).cmp(bd.mul(ak)) == .Less {
+                enter = k
+                bd = move dk
+                ba = move ak
+            }
+        }
+        if enter == NONE { return .Infeasible }
+        stat[enter] = BASIC
+        stat[r] = leaving_status(lp, r, !below)
+        return .Moved
+    }
+    if r != NONE { return .NotApplicable }
+    // A primal step moves x_q against its reduced cost, which changes x_k by -dir t w_k / wden.
+    let up = pt.d[q].signum() < 0
+    let (w, wden) = ker.tableau_col(lp, stat, q)?
+    let leave = NONE
+    let bn = Dy.zero()
+    let bd = Dy.int(big(1))
+    let to_upper = false
+    if lp.lb[q].is_finite() && lp.ub[q].is_finite() {
+        leave = q
+        bn = Dy.from_f64(lp.ub[q]).sub(Dy.from_f64(lp.lb[q]))
+        to_upper = up
+    }
+    for k in 0..nt {
+        if stat[k] != BASIC || w[k].is_zero() { continue }
+        let falling = (w[k].signum() > 0) == up
+        let bound = if falling { lp.lb[k] } else { lp.ub[k] }
+        if !bound.is_finite() { continue }
+        // The step to the bound is |bound - x_k| wden / |w_k|.
+        let num = Dy.from_f64(bound).mul_int(pt.xden).sub(pt.x[k]).abs().mul_int(wden)
+        let den = w[k].abs().mul_int(pt.xden)
+        let o: Ordering = if leave == NONE { .Less } else { num.mul(bd).cmp(bn.mul(den)) }
+        if o == .Less || (o == .Equal && k < leave) {
+            leave = k
+            bn = move num
+            bd = move den
+            to_upper = !falling
+        }
+    }
+    if leave == NONE { return .Unbounded }
+    if leave == q { stat[q] = if up { UPPER } else { LOWER } } else {
+        stat[q] = BASIC
+        stat[leave] = leaving_status(lp, leave, to_upper)
+    }
+    .Moved
+}

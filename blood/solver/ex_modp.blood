@@ -1,0 +1,230 @@
+/// Sparse LU modulo a prime below 2^31, as in `src/exact/modp.rs`. Every nonzero is an
+/// acceptable pivot, so the order only keeps the factors sparse: the sparsest column, then the
+/// sparsest row in it.
+namespace feasible
+
+pub fn mod_mul(a: u64, b: u64, p: u64) -> u64 { a * b % p }
+
+pub fn mod_pow(a: u64, e: u64, p: u64) -> u64 {
+    let r: u64 = 1
+    let b = a % p
+    let k = e
+    while k > 0 {
+        if (k & 1) == 1 { r = mod_mul(r, b, p) }
+        b = mod_mul(b, b, p)
+        k = k >> 1
+    }
+    r
+}
+
+/// The inverse of `a` modulo the prime `p`.
+pub fn mod_inv(a: u64, p: u64) -> u64 { mod_pow(a, p - 2, p) }
+
+/// Factors in elimination order.
+pub struct ModLu {
+    pub p: u64
+    pub k: u64
+    priv piv_row: Vec<u64>
+    priv piv_col: Vec<u64>
+    priv piv_inv: Vec<u64>
+    // Multipliers of step s, then the other entries of its pivot row.
+    priv l_start: Vec<u64>
+    priv l_row: Vec<u64>
+    priv l_val: Vec<u64>
+    priv u_start: Vec<u64>
+    priv u_col: Vec<u64>
+    priv u_val: Vec<u64>
+}
+
+pub enum ModLuOutcome {
+    Ok { lu: ModLu }
+    /// Rows and columns left without a pivot.
+    Singular { rows: Vec<u64>, cols: Vec<u64> }
+}
+
+// Entries of a row are packed as `column << 32 | value`.
+const LOW32: u64 = 0xffff_ffff
+
+/// Factors the matrix given by its columns of `(row, value mod p)`: nonzero values, distinct
+/// rows.
+pub fn mod_factor(k: u64, cols: [Vec<(u64, u64)>], p: u64) -> ModLuOutcome {
+    let rows: Vec<Vec<u64>> = Vec.from_fn(k) { i => Vec.new<u64>() }
+    let col_rows: Vec<Vec<u64>> = Vec.from_fn(k) { i => Vec.new<u64>() }
+    let count: Vec<u64> = Vec.filled(k, 0)
+    let heap = std.BinaryHeap.new<u64>()
+    for j in 0..k {
+        for (i, v) in cols[j] {
+            rows[i].push(j << 32 | v)
+            col_rows[j].push(i)
+        }
+        count[j] = cols[j].len()
+        // The heap pops its largest item, so the smallest (count, column) comes first.
+        heap.push(NONE - (count[j] << 32 | j))
+    }
+    let row_done: Vec<bool> = Vec.filled(k, false)
+    let col_done: Vec<bool> = Vec.filled(k, false)
+    let pivoted: Vec<bool> = Vec.filled(k, false)
+    let dirty: Vec<bool> = Vec.filled(k, false)
+    let lu = ModLu { p, k, piv_row: [], piv_col: [], piv_inv: [], l_start: [0], l_row: [], l_val: [], u_start: [0], u_col: [], u_val: [] }
+    let work: Vec<u64> = Vec.filled(k, 0)
+    let mark: Vec<u64> = Vec.filled(k, 0)
+    let stamp: u64 = 0
+    while heap.pop() is .Some(top) {
+        let key = NONE - top
+        let c = key & LOW32
+        let cnt = key >> 32
+        if col_done[c] || cnt != count[c] { continue }
+        col_done[c] = true
+        if cnt == 0 { continue }
+        // The active rows that hold column c; cancelled entries leave stale row numbers behind.
+        let holders: Vec<u64> = []
+        for i in col_rows[c] {
+            if !row_done[i] { holders.push(i) }
+        }
+        if dirty[c] {
+            holders.sort()
+            holders.dedup()
+            if holders.len() > cnt {
+                let kept: Vec<u64> = []
+                for i in holders {
+                    let has = false
+                    for e in rows[i] {
+                        if (e >> 32) == c { has = true }
+                    }
+                    if has { kept.push(i) }
+                }
+                holders = move kept
+            }
+        }
+        let r = holders[0]
+        for i in holders {
+            if rows[i].len() < rows[r].len() { r = i }
+        }
+        let prow = rows[r].clone()
+        rows[r].clear()
+        let pv: u64 = 0
+        for e in prow {
+            if (e >> 32) == c { pv = e & LOW32 }
+        }
+        let pinv = mod_inv(pv, p)
+        for i in holders {
+            if i == r { continue }
+            stamp += 1
+            let aic: u64 = 0
+            let fresh: Vec<u64> = Vec.with_capacity(rows[i].len() + prow.len())
+            for e in rows[i] {
+                let j = e >> 32
+                if j == c { aic = e & LOW32 } else {
+                    work[j] = e & LOW32
+                    mark[j] = stamp
+                    fresh.push(j)
+                }
+            }
+            let f = mod_mul(aic, pinv, p)
+            lu.l_row.push(i)
+            lu.l_val.push(f)
+            for e in prow {
+                let j = e >> 32
+                if j == c { continue }
+                let t = p - f * (e & LOW32) % p
+                if mark[j] == stamp { work[j] = (work[j] + t) % p } else {
+                    mark[j] = stamp
+                    work[j] = t % p
+                    fresh.push(j)
+                    count[j] += 1
+                    col_rows[j].push(i)
+                }
+            }
+            let at: u64 = 0
+            for z in 0..fresh.len() {
+                let j = fresh[z]
+                if work[j] == 0 {
+                    count[j] -= 1
+                    dirty[j] = true
+                } else {
+                    fresh[at] = j << 32 | work[j]
+                    at += 1
+                }
+            }
+            fresh.truncate(at)
+            rows[i] = move fresh
+        }
+        lu.l_start.push(lu.l_row.len())
+        row_done[r] = true
+        pivoted[c] = true
+        for e in prow {
+            let j = e >> 32
+            if j == c { continue }
+            count[j] -= 1
+            lu.u_col.push(j)
+            lu.u_val.push(e & LOW32)
+        }
+        // A count can only have changed in a column of the pivot row.
+        for e in prow {
+            let j = e >> 32
+            if j != c { heap.push(NONE - (count[j] << 32 | j)) }
+        }
+        lu.u_start.push(lu.u_col.len())
+        lu.piv_row.push(r)
+        lu.piv_col.push(c)
+        lu.piv_inv.push(pinv)
+        col_rows[c].clear()
+    }
+    if lu.piv_row.len() < k {
+        let left_rows: Vec<u64> = []
+        let left_cols: Vec<u64> = []
+        for i in 0..k {
+            if !row_done[i] { left_rows.push(i) }
+            if !pivoted[i] { left_cols.push(i) }
+        }
+        return .Singular { rows: left_rows, cols: left_cols }
+    }
+    .Ok { lu }
+}
+
+/// Solves `K x = b`; `b` is by row and overwritten, `x` by column.
+pub fn ModLu.solve(f: ModLu, mut b: Vec<u64>) -> Vec<u64> {
+    let p = f.p
+    for s in 0..f.k {
+        let t = b[f.piv_row[s]]
+        if t == 0 { continue }
+        for q in f.l_start[s]..f.l_start[s + 1] {
+            let i = f.l_row[q]
+            b[i] = (b[i] + (p - f.l_val[q]) * t) % p
+        }
+    }
+    let x: Vec<u64> = Vec.filled(f.k, 0)
+    for back in 0..f.k {
+        let s = f.k - 1 - back
+        let acc = b[f.piv_row[s]]
+        for q in f.u_start[s]..f.u_start[s + 1] {
+            let xj = x[f.u_col[q]]
+            if xj != 0 { acc = (acc + (p - f.u_val[q]) * xj) % p }
+        }
+        x[f.piv_col[s]] = mod_mul(acc, f.piv_inv[s], p)
+    }
+    x
+}
+
+/// Solves `K' y = h`; `h` is by column and overwritten, `y` by row.
+pub fn ModLu.solve_t(f: ModLu, mut h: Vec<u64>) -> Vec<u64> {
+    let p = f.p
+    let y: Vec<u64> = Vec.filled(f.k, 0)
+    for s in 0..f.k {
+        let w = mod_mul(h[f.piv_col[s]], f.piv_inv[s], p)
+        y[f.piv_row[s]] = w
+        if w == 0 { continue }
+        for q in f.u_start[s]..f.u_start[s + 1] {
+            let j = f.u_col[q]
+            h[j] = (h[j] + (p - f.u_val[q]) * w) % p
+        }
+    }
+    for back in 0..f.k {
+        let s = f.k - 1 - back
+        let acc: u64 = 0
+        for q in f.l_start[s]..f.l_start[s + 1] { acc = (acc + f.l_val[q] * y[f.l_row[q]]) % p }
+        let r = f.piv_row[s]
+        y[r] = (y[r] + p - acc) % p
+    }
+    y
+}

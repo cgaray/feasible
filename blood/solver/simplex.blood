@@ -256,7 +256,7 @@ priv fn Simplex.dot_col(s: Simplex, k: u64, y: Vec<f64>) -> f64 {
 
 /// Factorizes the basis, swapping in row activities where it is singular, then recomputes
 /// the primal and dual values.
-priv fn Simplex.refactor(mut s: Simplex) -> bool {
+pub fn Simplex.refactor(mut s: Simplex) -> bool {
     for attempt in 0..5u64 {
         s.lu.bs.clear()
         s.lu.bi.clear()
@@ -333,7 +333,7 @@ pub fn Simplex.obj(s: Simplex) -> f64 {
 }
 
 /// `arow = rho^T [-I A]` over the nonbasic variables.
-priv fn Simplex.price(mut s: Simplex) {
+pub fn Simplex.price(mut s: Simplex) {
     for k in 0..s.nt { s.arow[k] = 0.0 }
     for i in 0..s.m {
         let t = s.rho[i]
@@ -344,13 +344,13 @@ priv fn Simplex.price(mut s: Simplex) {
     for p in 0..s.m { s.arow[s.head[p]] = 0.0 }
 }
 
-priv fn Simplex.unit_row(mut s: Simplex, p: u64) {
+pub fn Simplex.unit_row(mut s: Simplex, p: u64) {
     for i in 0..s.m { s.wp[i] = 0.0 }
     s.wp[p] = 1.0
     s.lu.btran(mut s.wp, mut s.rho)
 }
 
-priv fn Simplex.unit_col(mut s: Simplex, q: u64) {
+pub fn Simplex.unit_col(mut s: Simplex, q: u64) {
     for i in 0..s.m { s.wr[i] = 0.0 }
     s.add_col(q, 1.0, mut s.wr)
     s.lu.ftran(mut s.wr, mut s.alpha)

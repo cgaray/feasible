@@ -1,0 +1,359 @@
+/// Exact LP solving, as in `src/exact/mod.rs`: the exact optimum of an LP with every number
+/// taken as the rational it is, or an exact proof that there is none.
+///
+/// A floating-point solve gives a basis, its basic solution is computed and checked exactly,
+/// and refinement repairs it where the check fails (`ex_refine.blood`). Infeasibility is proven
+/// by a phase-1 LP solved exactly, whose row duals are a Farkas certificate; unboundedness by an
+/// exactly feasible point and an exact improving ray. `ex_verify.blood` checks every result
+/// against the model.
+///
+/// Not ported: exact integer programs and VIPR certificates. Integer columns are refused unless
+/// integrality is relaxed.
+namespace feasible
+
+/// An exact optimum. Values are kept as numerators over common denominators; the accessors
+/// reduce them.
+pub struct ExactSolution {
+    pub objective: Rational
+    m: u64
+    // Maximizing: duals are reported in the model's sense.
+    neg: bool
+    x: Vec<Dy>
+    xden: std.bigint.BigInt
+    d: Vec<Dy>
+    dden: std.bigint.BigInt
+    pub basis: Basis
+    pub stats: ExactStats
+}
+
+pub fn ExactSolution.value(s: ExactSolution, j: u64) -> Rational { Rational.of_dy(s.x[s.m + j], s.xden) }
+
+pub fn ExactSolution.values(s: ExactSolution) -> Vec<Rational> { Vec.from_fn(s.x.len() - s.m) { j => s.value(j) } }
+
+pub fn ExactSolution.values_f64(s: ExactSolution) -> Vec<f64> {
+    Vec.from_fn(s.x.len() - s.m) { j => s.x[s.m + j].round_div(s.xden) }
+}
+
+/// The value of a row's expression.
+pub fn ExactSolution.activity(s: ExactSolution, i: u64) -> Rational { Rational.of_dy(s.x[i], s.xden) }
+
+priv fn ExactSolution.dual_of(s: ExactSolution, k: u64) -> Rational {
+    let r = Rational.of_dy(s.d[k], s.dden)
+    if s.neg { r.neg() } else { r }
+}
+
+/// The dual of a row, with the sign convention of `Solution.duals`.
+pub fn ExactSolution.dual(s: ExactSolution, i: u64) -> Rational { s.dual_of(i) }
+
+pub fn ExactSolution.duals(s: ExactSolution) -> Vec<Rational> { Vec.from_fn(s.m) { i => s.dual_of(i) } }
+
+pub fn ExactSolution.reduced_cost(s: ExactSolution, j: u64) -> Rational { s.dual_of(s.m + j) }
+
+/// Row multipliers `y` with `min over the row bounds of y'r - max over the column bounds of
+/// (A'y)'x > 0`, which no `r = A x` can meet.
+pub struct InfeasibilityCertificate { pub farkas: Vec<Rational>, pub stats: ExactStats }
+
+/// A feasible point and a direction that keeps every row and bound and improves the objective.
+pub struct UnboundedCertificate { pub point: Vec<Rational>, pub ray: Vec<Rational>, pub stats: ExactStats }
+
+pub enum ExactOutcome {
+    Optimal { sol: ExactSolution }
+    Infeasible { cert: InfeasibilityCertificate }
+    Unbounded { cert: UnboundedCertificate }
+    Stopped { limit: Limit }
+}
+
+/// What to try to prove next.
+priv enum ExHint {
+    Optimal { basis: Vec<u8> }
+    Infeasible
+    Unbounded { basis: Vec<u8> }
+}
+
+priv struct ExContext { deadline: u64, stats: ExactStats }
+
+priv fn ExContext.refine(mut c: ExContext, lp: ExLp, start: [u8], fallback_slack: bool) -> CoreOutcome needs { std.sys.Clock } fails { Error } {
+    let r = Refiner { lp: lp.clone(), deadline: c.deadline, fallback_slack }
+    r.run(start, mut c.stats)?
+}
+
+/// `c'x` in the minimization sense, over the point's denominator, without the offset.
+priv fn ex_objective(lp: ExLp, x: [Dy]) -> Dy {
+    let z = Dy.zero()
+    for k in lp.m..lp.m + lp.n {
+        if lp.c[k] != 0.0 { z.add_assign(Dy.from_f64(lp.c[k]).mul(x[k])) }
+    }
+    z
+}
+
+priv enum PhaseOne {
+    Proof { y: Vec<Dy> }
+    /// The model is feasible, and this basis is.
+    Feasible { basis: Vec<u8> }
+    Stopped { limit: Limit }
+}
+
+priv fn columns_of(lp: ExLp, pt: ExactPoint) -> Vec<Rational> {
+    Vec.from_fn(lp.n) { j => Rational.of_dy(pt.x[lp.m + j], pt.xden) }
+}
+
+/// Minimizes the sum of nonnegative artificials, two per bounded row, exactly.
+priv fn ExContext.phase_one(mut c: ExContext, lp: ExLp) -> PhaseOne needs { std.sys.Clock } fails { Error } {
+    let aux = lp.p.clone()
+    aux.maximize = false
+    aux.offset = 0.0
+    for j in 0..aux.n { aux.obj[j] = 0.0 }
+    let art: Vec<u64> = []
+    for i in 0..lp.m {
+        if !lp.lb[i].is_finite() && !lp.ub[i].is_finite() { continue }
+        for s in [1.0f64, -1.0f64] {
+            let _ = aux.add_col(1.0, 0.0, INF, false, [i], [s])
+            art.push(i)
+        }
+    }
+    let ax = ExLp.new(aux)
+    match c.refine(ax, [], true)? {
+        .Optimal { stat, pt } => {
+            if ex_objective(ax, pt.x).signum() > 0 {
+                let y = pt.d[0..lp.m].to_vec()
+                if !ex_farkas(lp, y) { fail Error.Numerical { msg: "exact: Farkas certificate failed verification" } }
+                return .Proof { y }
+            }
+            // The phase-1 basis without the artificials; a basic one is parallel to its row.
+            let nt = lp.m + lp.n
+            let basis = stat[0..nt].to_vec()
+            for a in 0..art.len() {
+                if stat[nt + a] == BASIC { basis[art[a]] = BASIC }
+            }
+            .Feasible { basis }
+        }
+        .Stopped { limit } => .Stopped { limit }
+        _ => fail Error.Numerical { msg: "exact: phase-1 LP not solved to optimality" }
+    }
+}
+
+priv enum RaySearch {
+    Proof { point: Vec<Rational>, ray: Vec<Rational> }
+    Next { hint: ExHint }
+    Stopped { limit: Limit }
+}
+
+/// Looks for a feasible point, then for the best direction in the recession cone cut to a unit
+/// box.
+priv fn ExContext.find_ray(mut c: ExContext, lp: ExLp, start: [u8]) -> RaySearch needs { std.sys.Clock } fails { Error } {
+    let feas = lp.p.clone()
+    for j in 0..feas.n { feas.obj[j] = 0.0 }
+    let fx = ExLp.new(feas)
+    let point: Vec<Rational> = []
+    let basis: Vec<u8> = []
+    match c.refine(fx, start, false)? {
+        .Optimal { stat, pt } => {
+            if !ex_primal_feasible(lp, pt.x, pt.xden) { fail Error.Numerical { msg: "exact: feasible point failed verification" } }
+            point = columns_of(lp, pt)
+            basis = stat.clone()
+        }
+        .Infeasible => return .Next { hint: .Infeasible }
+        .Stopped { limit } => return .Stopped { limit }
+        .Unbounded { .. } => fail Error.Numerical { msg: "exact: zero-objective LP reported unbounded" }
+    }
+    let cone = lp.p.clone()
+    cone.offset = 0.0
+    for k in 0..lp.m + lp.n {
+        let l = if lp.lb[k].is_finite() { 0.0 } else { -1.0 }
+        let u = if lp.ub[k].is_finite() { 0.0 } else { 1.0 }
+        if k < lp.m { cone.set_row(k, l, u) } else {
+            cone.col_lb[k - lp.m] = l
+            cone.col_ub[k - lp.m] = u
+        }
+    }
+    match c.refine(ExLp.new(cone), [], true)? {
+        .Optimal { pt, .. } => {
+            if ex_objective(lp, pt.x).signum() >= 0 { return .Next { hint: .Optimal { basis } } }
+            if !ex_ray(lp, pt.x) { fail Error.Numerical { msg: "exact: unbounded ray failed verification" } }
+            .Proof { point, ray: columns_of(lp, pt) }
+        }
+        .Stopped { limit } => .Stopped { limit }
+        _ => fail Error.Numerical { msg: "exact: ray LP not solved to optimality" }
+    }
+}
+
+/// Solves an LP or a relaxed integer program exactly. Every number is the exact value of its
+/// binary64, or with `Options.exact_decimal` its shortest decimal. A basis in
+/// `Options.warm_start` is checked before anything else.
+pub fn Problem.solve_exact(p: Problem, opts: Options) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
+    if opts.warm_start is .Some(b) { b.check_dimensions(p.rows.len(), p.cols.len())? }
+    if p.has_quadratic() || p.has_extensions() {
+        fail Error.Unsupported { msg: "exact solver does not support quadratic, indicator, or SOS constraints" }
+    }
+    p.to_lp().solve_exact(opts)?
+}
+
+/// The same for a packed model.
+pub fn Lp.solve_exact(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
+    if p.num_int() > 0 && !opts.relax_integrality { fail Error.Unsupported { msg: "exact solving of integer programs" } }
+    if opts.exact_decimal { ex_solve_decimal(p, opts)? } else { ex_solve_lp(p, opts)? }
+}
+
+/// The statuses of a basis with one basic variable per row, or nothing.
+priv fn warm_basis(m: u64, n: u64, b: Option<Basis>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if b is .Some(basis) {
+        if basis.constrs.len() != m || basis.vars.len() != n { return [] }
+        for s in basis.constrs { out.push(status_code(s)) }
+        for s in basis.vars { out.push(status_code(s)) }
+        if ex_count_basic(out) != m { return [] }
+    }
+    out
+}
+
+priv fn status_code(s: BasisStatus) -> u8 {
+    match s {
+        .Basic => BASIC
+        .AtLower => LOWER
+        .AtUpper => UPPER
+        .Free => FREE
+        .Fixed => EX_FIXED
+    }
+}
+
+priv fn status_name(s: u8) -> BasisStatus {
+    if s == BASIC { return .Basic }
+    if s == LOWER { return .AtLower }
+    if s == UPPER { return .AtUpper }
+    if s == FREE { .Free } else { .Fixed }
+}
+
+/// Solves the LP with every number as the binary64 it is.
+pub fn ex_solve_lp(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
+    let t0 = std.sys.Clock.now()
+    let deadline = if opts.time_limit_ns is .Some(t) { std.num.max(t0 + t, 1) } else { 0 }
+    let warm = warm_basis(p.m, p.n, opts.warm_start)
+    if !warm.is_empty() {
+        // A basis the refinement can't work from must not cost the caller the solve.
+        return ex_solve_from(p, warm, t0, deadline) catch {
+            Error.Numerical { .. } => ex_solve_from(p, [], t0, deadline)?
+            _ => ?
+        }
+    }
+    ex_solve_from(p, [], t0, deadline)?
+}
+
+priv fn ex_solve_from(p: Lp, warm: [u8], t0: u64, deadline: u64) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
+    // Crossed bounds have no phase-1 LP worth the name; the model type rules them out.
+    for i in 0..p.m { validate_bounds(p.row_lb[i], p.row_ub[i])? }
+    for j in 0..p.n { validate_bounds(p.col_lb[j], p.col_ub[j])? }
+    let lp = ExLp.new(p)
+    let m = lp.m
+    let c = ExContext { deadline, stats: ExactStats {} }
+    let hint: ExHint = .Optimal { basis: warm.to_vec() }
+    // The last basis known to be feasible.
+    let feasible: Vec<u8> = []
+    for attempt in 0..5u64 {
+        let next: ExHint = .Infeasible
+        match hint {
+            .Optimal { basis } => {
+                let start = if basis.is_empty() { feasible.clone() } else { basis.clone() }
+                match c.refine(lp, start, false)? {
+                    .Optimal { stat, pt } => {
+                        let z = Rational.of_dy(ex_objective(lp, pt.x), pt.xden)
+                        if p.maximize { z = z.neg() }
+                        let b = Basis { constrs: [], vars: [] }
+                        for k in 0..stat.len() {
+                            if k < m { b.constrs.push(status_name(stat[k])) } else { b.vars.push(status_name(stat[k])) }
+                        }
+                        c.stats.solve_ns = std.sys.Clock.now() - t0
+                        return .Optimal { sol: ExactSolution {
+                            objective: z.add(Rational.from_f64(p.offset)), m, neg: p.maximize
+                            x: pt.x.clone(), xden: pt.xden.clone(), d: pt.d.clone(), dden: pt.dden.clone(), basis: b, stats: c.stats
+                        } }
+                    }
+                    .Infeasible => {}
+                    .Unbounded { stat } => next = .Unbounded { basis: stat.clone() }
+                    .Stopped { limit } => return .Stopped { limit }
+                }
+            }
+            .Infeasible => {
+                match c.phase_one(lp)? {
+                    .Proof { y } => {
+                        c.stats.solve_ns = std.sys.Clock.now() - t0
+                        // Scaled by the positive common denominator, which proves the same.
+                        let farkas: Vec<Rational> = Vec.from_fn(m) { i => Rational.of_dy(y[i], std.bigint.BigInt.one()) }
+                        return .Infeasible { cert: InfeasibilityCertificate { farkas, stats: c.stats } }
+                    }
+                    .Feasible { basis } => {
+                        feasible = basis.clone()
+                        next = .Optimal { basis: basis.clone() }
+                    }
+                    .Stopped { limit } => return .Stopped { limit }
+                }
+            }
+            .Unbounded { basis } => {
+                let start = if basis.is_empty() { feasible.clone() } else { basis.clone() }
+                match c.find_ray(lp, start)? {
+                    .Proof { point, ray } => {
+                        c.stats.solve_ns = std.sys.Clock.now() - t0
+                        return .Unbounded { cert: UnboundedCertificate { point: point.clone(), ray: ray.clone(), stats: c.stats } }
+                    }
+                    .Next { hint: h } => {
+                        if h is .Optimal { basis: b } { feasible = b.clone() }
+                        next = h.clone()
+                    }
+                    .Stopped { limit } => return .Stopped { limit }
+                }
+            }
+        }
+        hint = move next
+    }
+    fail Error.Numerical { msg: "exact: floating-point statuses are inconsistent" }
+}
+
+/// Settles an LP answer that failed its check: refines the basis of `previous` exactly and
+/// returns the exact result, rounded, with a proven bound.
+pub fn recover_lp(p: Problem, opts: Options, previous: Solution) -> Outcome needs { std.sys.Clock } fails { Error } {
+    if p.has_quadratic() || p.has_extensions() || (p.has_integers() && !opts.relax_integrality) {
+        fail Error.Unsupported { msg: "exact refinement of anything but an LP" }
+    }
+    let warm = warm_basis(p.rows.len(), p.cols.len(), previous.basis)
+    if warm.is_empty() && !p.rows.is_empty() { fail Error.Numerical { msg: "no usable basis for exact refinement" } }
+    let t0 = std.sys.Clock.now()
+    let deadline = if opts.time_limit_ns is .Some(t) { std.num.max(t0 + t, 1) } else { 0 }
+    match ex_solve_from(p.to_lp(), warm, t0, deadline)? {
+        .Infeasible { .. } => .Infeasible
+        .Unbounded { .. } => .Unbounded
+        .Stopped { limit } => .Stopped { limit, best: .None }
+        .Optimal { sol } => .Optimal { sol: rounded_solution(p, sol, previous.stats)? }
+    }
+}
+
+/// The exact optimum as a floating-point solution.
+priv fn rounded_solution(p: Problem, s: ExactSolution, before: Stats) -> Solution fails { Error } {
+    let z = s.objective.to_f64()
+    if !z.is_finite() { fail Error.Numerical { msg: "exact objective outside binary64" } }
+    // The rounded optimum can lie on the wrong side of the exact one.
+    let side = Rational.from_f64(z).cmp(s.objective)
+    let bound = z
+    if s.neg && side == .Less { bound = next_up(z) }
+    if !s.neg && side == .Greater { bound = next_down(z) }
+    let x = s.values_f64()
+    let sign = if s.neg { -1.0 } else { 1.0 }
+    let duals: Vec<f64> = []
+    let reduced: Vec<f64> = []
+    let ok = bound.is_finite()
+    for k in 0..s.d.len() {
+        let v = sign * s.d[k].round_div(s.dden)
+        if !v.is_finite() { ok = false }
+        if k < s.m { duals.push(v) } else { reduced.push(v) }
+    }
+    for v in x {
+        if !v.is_finite() { ok = false }
+    }
+    if !ok { fail Error.Numerical { msg: "exact solution outside binary64" } }
+    let stats = before.clone()
+    stats.iterations += s.stats.simplex_iterations + s.stats.exact_pivots
+    stats.solve_ns += s.stats.solve_ns
+    stats.best_bound = z
+    Solution {
+        objective: z, activities: p.eval_activities(x), x, duals: .Some(duals), reduced_costs: .Some(reduced)
+        basis: .Some(s.basis.clone()), stats, certified: .Some(bound)
+    }
+}

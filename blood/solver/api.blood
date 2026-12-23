@@ -21,7 +21,7 @@ pub fn Problem.solve(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock
     }
     let r = solve_core(lp, Limits { time_ns: opts.time_limit_ns ?? 0, nodes: opts.node_limit ?? 0, gap: opts.mip_gap })
     let sol: Option<Solution> = .None
-    if r.has_point { sol = .Some(p.solution_of(r, std.sys.Clock.now() - t0)) }
+    if r.has_point { sol = .Some(p.solution_of(r, std.sys.Clock.now() - t0, opts.relax_integrality)) }
     let out: Outcome = match r.status {
         .Infeasible => .Infeasible
         .Unbounded => .Unbounded
@@ -37,7 +37,7 @@ pub fn Problem.solve(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock
 }
 
 /// The core's point with its activities, reduced costs and basis in the model's terms.
-priv fn Problem.solution_of(p: Problem, r: Answer, ns: u64) -> Solution {
+priv fn Problem.solution_of(p: Problem, r: Answer, ns: u64, relaxed: bool) -> Solution {
     let s = Solution {
         objective: p.eval_objective(r.x)
         x: r.x.clone()
@@ -58,6 +58,11 @@ priv fn Problem.solution_of(p: Problem, r: Answer, ns: u64) -> Solution {
     s.duals = .Some(r.y.clone())
     s.reduced_costs = .Some(red)
     s.basis = .Some(b)
+    // Only a pure LP's multipliers bound the model's optimum.
+    if !p.has_integers() || relaxed {
+        let z = safe_dual_bound(p, r.y)
+        if z.is_finite() { s.certified = .Some(z) }
+    }
     s
 }
 

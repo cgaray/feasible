@@ -1,0 +1,106 @@
+/// Post-optimality analysis of an LP, as in `src/lp/sensitivity.rs`.
+namespace feasible
+
+const SENS_PIV_TOL: f64 = 1e-11
+
+/// Stability intervals of an optimal basis: each `(lo, hi)` is the range over which one number
+/// can vary, all others fixed, with the basis staying primal and dual feasible.
+pub struct Sensitivity {
+    /// The range of each variable's objective coefficient.
+    pub obj_range: Vec<(f64, f64)>
+    /// The range of each row's active right-hand side.
+    pub constr_range: Vec<(f64, f64)>
+}
+
+priv fn Simplex.obj_step(mut s: Simplex, st: [u8], pos: [u64], v: u64) -> (f64, f64) {
+    let dv = s.d[v]
+    if st[v] == LOWER { return (-std.f64.max(dv, 0.0), INF) }
+    if st[v] == UPPER { return (NEG_INF, -std.f64.min(dv, 0.0)) }
+    if st[v] == FREE { return (-dv, -dv) }
+    if st[v] == EX_FIXED { return (NEG_INF, INF) }
+    s.unit_row(pos[v])
+    s.price()
+    let lo = NEG_INF
+    let hi = INF
+    for k in 0..s.nt {
+        if st[k] == BASIC || st[k] == EX_FIXED { continue }
+        let a = s.arow[k]
+        if a.abs() <= SENS_PIV_TOL { continue }
+        if st[k] == FREE {
+            lo = 0.0
+            hi = 0.0
+            continue
+        }
+        let up = st[k] == UPPER
+        let ratio = (if up { std.f64.min(s.d[k], 0.0) } else { std.f64.max(s.d[k], 0.0) }) / a
+        if (a > 0.0) != up { hi = std.f64.min(hi, ratio) } else { lo = std.f64.max(lo, ratio) }
+    }
+    (std.f64.min(lo, 0.0), std.f64.max(hi, 0.0))
+}
+
+priv fn Simplex.rhs_range(mut s: Simplex, st: [u8], i: u64) -> (f64, f64) {
+    let l = s.lb0[i]
+    let u = s.ub0[i]
+    if st[i] == FREE { return (NEG_INF, INF) }
+    if st[i] == BASIC {
+        let act = s.x[i]
+        if l.is_finite() {
+            // A ranged row shifts as a whole; its range is that of the upper side.
+            return if u.is_finite() { (act, act + (u - l)) } else { (NEG_INF, std.f64.max(act, l)) }
+        }
+        return if u.is_finite() { (std.f64.min(act, u), INF) } else { (NEG_INF, INF) }
+    }
+    let base = if st[i] == UPPER { u } else { l }
+    let lo = NEG_INF
+    let hi = INF
+    if st[i] == UPPER && l.is_finite() { lo = l - u }
+    if st[i] == LOWER && u.is_finite() { hi = u - l }
+    s.unit_col(i)
+    for p in 0..s.m {
+        let f = s.alpha[p]
+        if f.abs() <= SENS_PIV_TOL { continue }
+        // Needs lq <= xq - step * f <= uq.
+        let q = s.head[p]
+        let over = std.f64.min(s.x[q] - s.ub0[q], 0.0) / f
+        let under = std.f64.max(s.x[q] - s.lb0[q], 0.0) / f
+        if f > 0.0 {
+            if s.ub0[q].is_finite() { lo = std.f64.max(lo, over) }
+            if s.lb0[q].is_finite() { hi = std.f64.min(hi, under) }
+        } else {
+            if s.ub0[q].is_finite() { hi = std.f64.min(hi, over) }
+            if s.lb0[q].is_finite() { lo = std.f64.max(lo, under) }
+        }
+    }
+    (base + std.f64.min(lo, 0.0), base + std.f64.max(hi, 0.0))
+}
+
+/// The stability intervals of the optimal basis in `sol`, in the model's own sense.
+pub fn Problem.sensitivity(p: Problem, sol: Solution) -> Sensitivity fails { Error } {
+    if p.has_quadratic() || p.has_extensions() { fail Error.Unsupported { msg: "sensitivity analysis is only supported for linear programs" } }
+    let .Some(basis) = sol.basis else { fail Error.Unsupported { msg: "solution does not carry an LP simplex basis" } }
+    let m = p.rows.len()
+    let n = p.cols.len()
+    if basis.constrs.len() != m || basis.vars.len() != n { fail Error.Unsupported { msg: "solution basis dimensions do not match this model" } }
+    let st: Vec<u8> = []
+    for b in basis.constrs { st.push(status_code(b)) }
+    for b in basis.vars { st.push(status_code(b)) }
+    if ex_count_basic(st) != m { fail Error.Unsupported { msg: "solution basis dimensions do not match this model" } }
+    let lp = p.to_lp()
+    let _ = ex_normalize(ExLp.new(lp), mut st)
+    let s = Simplex.new(lp, false)
+    let start: Vec<u8> = Vec.from_fn(m + n) { k => if st[k] == EX_FIXED { LOWER } else { st[k] } }
+    s.set_basis(start.clone())
+    // A repaired basis would answer for another vertex.
+    if !s.refactor() || s.stat != start { fail Error.Numerical { msg: "the basis is singular" } }
+    let pos: Vec<u64> = Vec.filled(m + n, NONE)
+    for q in 0..m { pos[s.head[q]] = q }
+    let obj_range: Vec<(f64, f64)> = []
+    for j in 0..n {
+        let (lo, hi) = s.obj_step(st, pos, m + j)
+        let c = p.cols[j].obj
+        obj_range.push(if lp.maximize { (c - hi, c - lo) } else { (c + lo, c + hi) })
+    }
+    let constr_range: Vec<(f64, f64)> = []
+    for i in 0..m { constr_range.push(s.rhs_range(st, i)) }
+    Sensitivity { obj_range, constr_range }
+}
