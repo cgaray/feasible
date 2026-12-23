@@ -27,8 +27,9 @@ lines as the Rust command line. `build/feasible --help` lists the options.
 - **Exact LP** (`exact.blood`, `--exact`): rational optima, Farkas proofs and rays, with the file's
   numbers read as decimals.
 - **MIP** (`mip.blood`): branch and cut with bound propagation, pseudocosts and probing, and clique,
-  cover, flow cover, mixed-integer rounding and Gomory cuts (`cut*.blood`), on the
-  model reduced by `mip_presolve*.blood`: bound and coefficient tightening, dual fixing, probing,
+  cover, flow cover, mixed-integer rounding and Gomory cuts (`cut*.blood`); conflict learning
+  (`mip_learn.blood`), symmetries (`mip_symmetry.blood`), feasibility jump, dives and neighbourhood
+  searches (`mip_fj.blood`, `mip_heur.blood`), and restarts. It works on the model reduced by `mip_presolve*.blood`: bound and coefficient tightening, dual fixing, probing,
   set rows and cliques, in rounds with the LP presolve. An answer that fails its check in the
   original model is found again without presolve.
 - **Quadratic and conic** (`qp*.blood`): convex QP, quadratic and second-order cone constraints,
@@ -40,12 +41,12 @@ lines as the Rust command line. `build/feasible --help` lists the options.
   that fails its check is an error, not an answer. For conic models `infeasible` and `unbounded` rest
   on certificates that hold to a tolerance, as in Rust.
 
-Not ported yet: symmetry, conflict learning and most MIP heuristics; exact
+Not ported yet: an iteration limit for MIPs; exact
 MIPs and VIPR certificates; IIS, threads, the MCP server, and the Python and WebAssembly bindings.
 What isn't supported is refused, never answered as something else.
 
 On the Netlib LPs it agrees with the Rust solver. Of the 20 MIPLIB instances in the `mip` set it
-finishes 14 in 20 seconds, against 14 or 15 for the Rust solver on one thread.
+finishes 15 in 20 seconds, like the Rust solver on one thread; the two trade places on the others.
 
 `compare.py` checks it against the Rust binary, on model files or on random small models:
 

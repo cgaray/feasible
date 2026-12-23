@@ -250,6 +250,8 @@ priv fn Tree.probe(mut w: Tree, j: u64, up: bool, b: f64, lb: Vec<f64>, ub: Vec<
     if up { plb[j] = b } else { pub[j] = b }
     let len = w.trail.ent.len()
     let level = w.trail.level
+    let depth = w.g.path.len()
+    w.g.path.push((j, if !w.binary_split(j, if up { b - 1.0 } else { b }) { KIND_WIDE } else { if up { KIND_UP } else { KIND_DOWN } }))
     let ok = true
     if learn {
         w.trail.level = len
@@ -261,10 +263,11 @@ priv fn Tree.probe(mut w: Tree, j: u64, up: bool, b: f64, lb: Vec<f64>, ub: Vec<
         w.scratch.decide(j, !up, b)
         ok = w.g.run_here(mut w.scratch, 0, mut plb, mut pub, false)
     }
+    w.g.path.truncate(depth)
     let out = (INF, INF)
     if ok {
         w.set_bounds(plb, pub)
-        w.l.s.set_basis(stat)
+        w.l.start(stat)
         w.l.s.cutoff = w.target()
         let before = w.l.s.iters
         let st = w.l.s.run(w.l.lp, limit)

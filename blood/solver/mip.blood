@@ -114,12 +114,13 @@ struct Tree {
     nodes: u64
     root_iters: u64
     probe_iters: u64
+    /// Iterations in other trees.
+    other_iters: u64
     start: u64
     deadline: u64
     stop: Status
     /// How many integer columns were fixed at the start, and whether a restart is due.
     fixed_before: u64
-    again: bool
     /// The answer of a model whose relaxation is unbounded.
     early: Option<Answer>
     learned: Vec<Learned>
@@ -599,7 +600,7 @@ fn Tree.of(p: Lp, opts: MipOptions, deadline: u64) -> Option<(Tree, Vec<u8>)> ne
     while scale.len() < q.m { scale.push(1.0) }
     let store = CutStore.new(s.cscale)
     for c in spare { store.add(c, false) }
-    let l = CutLp { lp: q.clone(), s: Simplex.scaled(q, scale, s.cscale), base: q.clone(), rscale: scale.clone(), active: [], age: [] }
+    let l = CutLp { lp: q.clone(), s: Simplex.scaled(q, scale, s.cscale), base: q.clone(), rscale: scale.clone(), active: [], age: [], kept: ([], [], []) }
     l.s.deadline = deadline
     l.s.seed = opts.seed
     l.s.iters = iters
@@ -620,7 +621,7 @@ fn Tree.of(p: Lp, opts: MipOptions, deadline: u64) -> Option<(Tree, Vec<u8>)> ne
         p: p.clone(), sign, opts: opts.clone(), ints, whole, num_whole, zero_obj, first: (q.col_lb.clone(), q.col_ub.clone())
         g: move g, trail: Trail.new(p.n), scratch: Trail.new(p.n), pc: PseudoCosts.new(p.n, sym), l: move l, store: move store, sepr: move sepr, fix: move fix
         open: [], forks: [], best: goal, goal, best_x: [], has_best: false, pool: [], grid, root: .None, heur: Heuristics.new(q), lost: INF, nodes: 0
-        root_iters: iters, probe_iters: 0, start, deadline, stop: .Optimal, fixed_before: 0, again: false, early: .None, learned: []
+        root_iters: iters, probe_iters: 0, other_iters: 0, start, deadline, stop: .Optimal, fixed_before: 0, early: .None, learned: []
     }
     w.fixed_before = w.count_fixed()
     w.add_conflicts()
@@ -728,7 +729,7 @@ priv fn Tree.restart(mut w: Tree, z: f64) -> bool needs { std.sys.Clock } {
     }
     let .Some(a) = solve_presolving(q, opts) else { return false }
     w.nodes += a.nodes
-    w.l.s.iters += a.iterations
+    w.other_iters += a.iterations
     if a.status == .Unbounded || a.status == .Unproven { return false }
     if a.has_point {
         let was = w.best
@@ -753,7 +754,7 @@ priv fn Tree.answer(mut w: Tree) -> Answer needs { std.sys.Clock } {
     for node in w.open { low = std.f64.min(low, node.bound) }
     let status: Status = w.stop
     if w.stop == .Optimal { status = if w.lost >= w.target() { if w.has_best { .Optimal } else { .Infeasible } } else { .Unproven } }
-    let r = Answer.none(status, w.l.s.iters + w.fix.iters)
+    let r = Answer.none(status, w.l.s.iters + w.fix.iters + w.other_iters)
     r.nodes = w.nodes
     r.bound = w.p.offset + w.sign * low
     if w.has_best {
@@ -900,6 +901,7 @@ priv fn Tree.visit(mut w: Tree, move node: Node) -> Option<Node> needs { std.sys
         return .None
     }
     let stat = w.l.s.stat.clone()
+    w.l.keep()
     let x = w.l.s.solution()
     if root {
         w.keep_root(r.1)

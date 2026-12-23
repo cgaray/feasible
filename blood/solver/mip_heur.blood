@@ -58,7 +58,7 @@ priv fn Tree.after(w: Tree, seconds: f64) -> u64 needs { std.sys.Clock } {
 /// Solves the node's LP in the box `lb..ub` from `stat` in at most `max` iterations.
 priv fn Tree.lp_in(mut w: Tree, lb: Vec<f64>, ub: Vec<f64>, stat: Vec<u8>, max: u64) -> LpStatus needs { std.sys.Clock } {
     w.set_bounds(lb, ub)
-    w.l.s.set_basis(stat)
+    w.l.start(stat)
     w.l.s.cutoff = w.target()
     w.l.s.run(w.l.lp, max)
 }
@@ -450,7 +450,7 @@ priv fn Tree.search_model(mut w: Tree, sub: Lp, nodes: u64, seconds: f64) -> boo
     opts.tune.record = false
     if w.target() < INF { opts.cutoff = .Some(w.sign * w.target() + w.p.offset) }
     let .Some(a) = solve_presolving(sub, opts) else { return false }
-    w.l.s.iters += a.iterations
+    w.other_iters += a.iterations
     if !a.has_point { return false }
     let x = a.x
     let was = w.best

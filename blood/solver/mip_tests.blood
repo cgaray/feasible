@@ -134,7 +134,11 @@ pub fn wrong_result(p: feasible.Lp, want: Vec<f64>, opts: feasible.MipOptions) -
         left.push(z)
     }
     let who = "${a.status.label()} ${a.objective} bound ${a.bound}, tune ${opts.tune}, cuts ${opts.limits.cuts}, pool ${opts.limits.pool_limit}, cutoff ${opts.cutoff}, nodes ${a.nodes}"
-    if left.is_empty() { return if a.status == .Infeasible { "" } else { "$who: not infeasible" } }
+    if left.is_empty() {
+        // An optimum that equals the cutoff can come out below it by the tolerance on the rows.
+        if a.status == .Optimal && want.len() > 0 && (a.objective - want[0]).abs() < 1e-7 && opts.cutoff is .Some(c) && (a.objective - c).abs() < 1e-7 { return "" }
+        return if a.status == .Infeasible { "" } else { "$who: not infeasible" }
+    }
     if a.status != .Optimal || !feasible.cuts_tests.near(a.objective, left[0]) { return "$who: not ${left[0]}" }
     let gap = if p.maximize { a.bound - left[0] } else { left[0] - a.bound }
     if gap < -1e-6 * (1.0 + left[0].abs()) { return "$who: bound beyond ${left[0]}" }
