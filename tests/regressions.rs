@@ -1194,6 +1194,48 @@ fn reduced_cost_fixing_starts_from_the_bound_of_the_root_lp() {
     }
 }
 
+/// Multiplying the rows by a constant changes no answer. With entries around 1e9 a row dual
+/// of the wrong sign passed the absolute tolerance, which made a vertex far from the optimum
+/// "optimal", and the search closed integral leaves at such a vertex.
+#[test]
+fn rows_with_only_huge_entries_keep_their_optimum() {
+    let inf = f64::INFINITY;
+    for scale in [1.0, 3e8] {
+        let ten = 10.0 * scale;
+        let mut a = Model::new(Sense::Maximize);
+        let x0 = a.add_int_var(1.0..=10.0, 0.0);
+        let x1 = a.add_int_var(0.0..=7.0, -1.0);
+        let x2 = a.add_var(0.0..=9.0, 2.0);
+        let x3 = a.add_int_var(1.0..=3.0, 4.0);
+        a.add_constr(2.0 * ten * x2 + 6.0 * ten * x3, (18.0 * ten, 18.0 * ten));
+        a.add_constr(-7.0 * ten * x0 - 9.0 * ten * x1 - 6.0 * ten * x2, (-inf, -92.0 * ten));
+        a.add_constr(2.0 * ten * x0 + 3.0 * ten * x1 - 3.0 * ten * x3, (19.0 * ten, inf));
+
+        let mut b = Model::new(Sense::Maximize);
+        let x0 = b.add_var(-1.0..=5.0, -3.0);
+        let x1 = b.add_var(-2.0..=3.0, -1.0);
+        let x2 = b.add_int_var(-4.0..=2.0, -5.0);
+        let x3 = b.add_int_var(-4.0..=5.0, 4.0);
+        let x4 = b.add_var(0.0..=7.0, -1.0);
+        let row = -5.0 * scale * x0 - 4.0 * scale * x1 - scale * x2 - 9.0 * scale * x3 - 8.0 * scale * x4;
+        b.add_constr(row, (-103.0 * scale, inf));
+        b.add_constr(7.0 * scale * x2 - 3.0 * scale * x4, (-32.0 * scale, inf));
+        b.add_constr(-scale * x0 - 4.0 * scale * x1 - 3.0 * scale * x4, (-14.0 * scale, -14.0 * scale));
+        b.add_constr(6.0 * scale * x0 + scale * x1 + 9.0 * scale * x3, (67.0 * scale, 67.0 * scale));
+
+        // (model, optimum, optimum of the relaxation)
+        for (k, (m, best, relaxed)) in [(a, 15.0, 46.0 / 3.0), (b, 636.0 / 23.0, 636.0 / 23.0)].iter().enumerate() {
+            for presolve in [false, true] {
+                for (relax, want) in [(false, best), (true, relaxed)] {
+                    let opts = Options::default().threads(1).presolve(presolve).relax_integrality(relax);
+                    let got = m.solve(&opts).unwrap().into_optimal().unwrap().objective();
+                    assert!((got - want).abs() < 1e-6, "model {k}, {scale:e}, presolve {presolve}, relax {relax}: {got}");
+                }
+            }
+        }
+    }
+}
+
 /// Issue #138: flux variability over a closed metabolic network, each LP warm-started
 /// from the one before, split into chunks the way a 18-thread run splits it. One warm
 /// start cycled for ever in the primal simplex: steps of 1e-13 each counted as progress,

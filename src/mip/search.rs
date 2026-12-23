@@ -1505,7 +1505,12 @@ impl<'a> Worker<'a> {
                     self.sh.record_pruned_bound(z);
                     return Ok(None);
                 }
-                if valid && (self.opts.pool_limit <= 1 || self.opts.internal.heuristic_depth > 0) {
+                // The point closes the node only if the node's verified bound reaches its
+                // objective. When the LP stopped short of its optimum the bound stays below,
+                // and better points can be left among the integers that are still free.
+                let proven = z >= self.z_prune() - self.prune_tol().max(1e-6 * (1.0 + z.abs()));
+                let single = self.opts.pool_limit <= 1 || self.opts.internal.heuristic_depth > 0;
+                if valid && single && (proven || self.opts.internal.master.lazy_callback().is_some()) {
                     return Ok(None);
                 }
                 if !valid && self.branch_cols.iter().all(|&j| lb[j] >= ub[j]) {
