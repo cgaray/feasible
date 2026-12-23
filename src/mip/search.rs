@@ -1511,6 +1511,18 @@ impl<'a> Worker<'a> {
                     return Ok(None);
                 }
                 if !valid && self.branch_cols.iter().all(|&j| lb[j] >= ub[j]) {
+                    // The screen that rejected the point is on the scaled rows, and a cut scaled
+                    // up by 100 fails it by noise. Nothing is left to branch on, so let the LP
+                    // over the continuous columns decide: its optimum settles the leaf.
+                    let mut fixed = x.to_vec();
+                    for &j in &self.branch_cols {
+                        fixed[j] = fixed[j].round();
+                    }
+                    if let Some(y) = self.with_integers_fixed(&fixed)
+                        && self.check_incumbent(&y, self.m).is_ok()
+                    {
+                        return Ok(None);
+                    }
                     return Err(unresolved_leaf());
                 }
             }

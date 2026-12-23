@@ -27,6 +27,105 @@ fn dup_col_mip_postsolve_preserves_primal_feasibility() {
     }
 }
 
+/// A leaf with all its integers fixed was given up with "integer leaf failed validation"
+/// when its LP point missed a row by an amount that is noise in one of its two scales.
+#[test]
+fn a_leaf_missed_by_noise_on_a_scaled_row_is_settled() {
+    let cases = [
+        // the point misses a row that scaling enlarged: the LP over the continuous columns has the answer
+        (
+            19400.0 / 481.0,
+            "\
+NAME p\n\
+ROWS\n\
+\x20N obj\n\
+\x20G r0\n\
+\x20E r1\n\
+\x20G r2\n\
+\x20G r3\n\
+\x20E r4\n\
+\x20G r5\n\
+COLUMNS\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x0 r0 20.0\n\
+\x20x0 r1 130.0\n\
+\x20x0 r2 -200.0\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20x1 obj 40.0\n\
+\x20x1 r0 -50.0\n\
+\x20x1 r3 1.3\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x2 r1 5.0\n\
+\x20x2 r2 200.0\n\
+\x20x2 r4 -600.0\n\
+\x20x2 r5 0.0002\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20x3 r0 6000.0\n\
+\x20x4 r0 2.0\n\
+\x20x4 r4 30.0\n\
+\x20x4 r5 -2e-05\n\
+\x20x5 r0 -0.0006\n\
+\x20x5 r1 0.0296\n\
+\x20x5 r3 8e-05\n\
+\x20x5 r4 -0.12\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x6 r4 1000.0\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x7 r1 50.0\n\
+\x20x7 r2 300.0\n\
+\x20x7 r5 -0.0002\n\
+\x20M 'MARKER' 'INTEND'\n\
+RHS\n\
+\x20rhs r1 1130.0\n\
+\x20rhs r3 4.0\n\
+\x20rhs r4 -2770.0\n\
+\x20rhs r5 -0.0004\n\
+BOUNDS\n\
+ENDATA\n\
+",
+        ),
+        // that LP holds a row that scaling shrank to its tolerance, which is not enough in the row's own units
+        (
+            0.0,
+            "\
+NAME p\n\
+ROWS\n\
+\x20N obj\n\
+\x20L r0\n\
+\x20G r1\n\
+\x20G r2\n\
+\x20G r3\n\
+\x20G r4\n\
+\x20L r5\n\
+COLUMNS\n\
+\x20x0 r0 40.0\n\
+\x20x0 r5 -2000.0\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x1 r1 -200.0\n\
+\x20x1 r3 0.28\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20x2 r0 -0.8\n\
+\x20x2 r1 33.0\n\
+\x20x2 r5 470.0\n\
+RHS\n\
+\x20rhs r1 2000.0\n\
+\x20rhs r3 0.142\n\
+\x20rhs r5 30000.0\n\
+BOUNDS\n\
+ENDATA\n\
+",
+        ),
+    ];
+    for (want, text) in cases {
+        let m = io::mps::parse(text, io::MpsFormat::Free).unwrap();
+        for presolve in [false, true] {
+            let sol = m.solve(&Options::default().threads(1).presolve(presolve)).unwrap().into_optimal().unwrap();
+            assert!((sol.objective() - want).abs() < 1e-6, "presolve {presolve}: {} instead of {want}", sol.objective());
+        }
+    }
+}
+
 #[test]
 fn fractional_infeasible_integer_bounds_detected() {
     // Integer variable with no integer in [0.2, 0.8] must be Infeasible both

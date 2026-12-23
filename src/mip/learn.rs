@@ -1134,7 +1134,7 @@ impl<'a> Worker<'a> {
     /// columns fixed at their values in `x` (internal column values), if that is
     /// feasible and the result satisfies the model's rows. Never with lazy cuts: the model
     /// lacks them, so the LP would lower an epigraph column below the function it stands for.
-    fn with_integers_fixed(&self, x: &[f64]) -> Option<Vec<f64>> {
+    pub(super) fn with_integers_fixed(&self, x: &[f64]) -> Option<Vec<f64>> {
         let d = self.data;
         if self.model.num_vars() != self.n || self.int_cols.len() == self.n || self.opts.internal.master.lazy_callback().is_some()
         {
@@ -1146,12 +1146,20 @@ impl<'a> Worker<'a> {
             fixed.cols[j].lb = v;
             fixed.cols[j].ub = v;
         }
-        let opts = self.opts.for_fixed_int_polish();
-        let Ok(Outcome::Optimal(sol)) = (self.solve_sub)(&fixed, &opts) else {
-            return None;
-        };
-        let y: Vec<f64> = sol.values().iter().zip(&d.col_scale).map(|(v, s)| v / s).collect();
-        self.satisfies_rows(&y, true, self.m, Self::REPAIR_TOL).then_some(y)
+        // The LP holds its rows to the tolerance after scaling, and on a row scaled by 1e-3
+        // that is not enough for the model's own rows. Ask for more accuracy then.
+        let mut opts = self.opts.for_fixed_int_polish();
+        for primal_tol in [opts.primal_tol, opts.primal_tol.min(1e-12)] {
+            opts.primal_tol = primal_tol;
+            let Ok(Outcome::Optimal(sol)) = (self.solve_sub)(&fixed, &opts) else {
+                break;
+            };
+            let y: Vec<f64> = sol.values().iter().zip(&d.col_scale).map(|(v, s)| v / s).collect();
+            if self.satisfies_rows(&y, true, self.m, Self::REPAIR_TOL) {
+                return Some(y);
+            }
+        }
+        None
     }
 
     /// Core incumbent acceptance check (bounds, linear constraints, and better objective),
