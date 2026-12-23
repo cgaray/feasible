@@ -1,0 +1,69 @@
+namespace feasible.cli_json_tests
+
+priv fn round(s: str) -> str {
+    let j = feasible.Json.parse(s) catch { e => return "${e.message}" }
+    j.text()
+}
+
+test "values are written as serde_json writes them" {
+    assert round(" { \"b\" : [ 1 , -2 , 3.0 , null , true , false ] , \"a\" : {} } ") == "{\"a\":{},\"b\":[1,-2,3.0,null,true,false]}"
+    // Keys are sorted, and the last of two equal ones counts.
+    assert round("{\"b\":1,\"a\":2,\"b\":3}") == "{\"a\":2,\"b\":3}"
+    assert round("\"\\u0041\\n\\\"\\\\\\/\\u00e9\\ud83d\\ude00\\u0001\"") == "\"A\\n\\\"\\\\/é😀\\u0001\""
+}
+
+test "numbers keep their kind and shortest form" {
+    for (s, want) in [
+        ("0", "0"), ("18446744073709551615", "18446744073709551615"), ("18446744073709551616", "1.8446744073709552e+19"),
+        ("-9223372036854775808", "-9223372036854775808"), ("-9223372036854775809", "-9.223372036854776e+18"), ("-0", "-0.0"),
+        ("1e0", "1.0"), ("1E+15", "1000000000000000.0"), ("1e16", "1e+16"), ("0.00001", "0.00001"), ("0.000001", "1e-6"),
+        ("1.5e-7", "1.5e-7"), ("5e-324", "5e-324"), ("123.456", "123.456"), ("1e-99999999999", "0.0"), ("0e99999999999", "0.0")
+    ] { assert round(s) == want }
+}
+
+test "bad input is refused with the crate's messages" {
+    for (s, want) in [
+        ("", "EOF while parsing a value at line 1 column 0"), ("[", "EOF while parsing a list at line 1 column 1"),
+        ("[1,]", "trailing comma at line 1 column 4"), ("[1 2]", "expected `,` or `]` at line 1 column 4"),
+        ("{\"a\" 1}", "expected `:` at line 1 column 6"), ("{1:2}", "key must be a string at line 1 column 2"),
+        ("{\"a\":1\n,}", "trailing comma at line 2 column 2"), ("tru", "EOF while parsing a value at line 1 column 3"),
+        ("txue", "expected ident at line 1 column 2"), ("01", "invalid number at line 1 column 2"),
+        ("1.", "EOF while parsing a value at line 1 column 2"), ("1e400", "number out of range at line 1 column 5"),
+        ("\"\\ud800\"", "unexpected end of hex escape at line 1 column 8"), ("{} x", "trailing characters at line 1 column 4"),
+        ("\"\t\"", "control character (\\u0000-\\u001F) found while parsing a string at line 1 column 2")
+    ] { assert round(s) == want }
+}
+
+test "nesting stops at 127 levels" {
+    let deep = ""
+    for k in 0..127u64 { deep.push("[") }
+    let ok = deep.clone()
+    for k in 0..127u64 { ok.push("]") }
+    assert round(ok) == ok
+    assert round("[$deep") == "recursion limit exceeded at line 1 column 128"
+}
+
+test "numbers in text follow Rust's formats" {
+    for (v, plain) in [(1e21f64, "1000000000000000000000"), (1e-7, "0.0000001"), (-0.0, "-0"), (123.25, "123.25"), (1.0, "1")] {
+        assert feasible.cli_plain(v) == plain
+    }
+    // Ties go to even.
+    assert feasible.cli_sci(2.5, 0) == "2e0" && feasible.cli_sci(0.0, 3) == "0.000e0" && feasible.cli_sci(-12345.678, 3) == "-1.235e4"
+    assert feasible.cli_fixed(0.125, 2) == "0.12" && feasible.cli_fixed(2.5, 0) == "2"
+    for (v, sig) in [(0.0f64, "0"), (2200.0 / 3.0, "733.333333333"), (100.0, "100"), (1e12, "1.000000e12"), (0.00012345, "0.00012345"), (1e-5, "1.000000e-5")] {
+        assert feasible.cli_sig(v, 12) == sig
+    }
+    assert feasible.cli_group(1234567) == "1,234,567" && feasible.cli_group(12) == "12"
+    assert feasible.cli_time(0.0124) == "12ms" && feasible.cli_time(3.421) == "3.42s"
+    assert feasible.cli_time(125.9) == "2m05s" && feasible.cli_time(3725.0) == "1h02m"
+}
+
+test "arguments are read as Rust reads them" {
+    for (s, v) in [(".5", 0.5f64), ("5.", 5.0), ("+1e3", 1000.0), ("-0010.250", -10.25), ("1E-2", 0.01), ("inf", feasible.INF)] {
+        assert feasible.cli_parse_f64(s) == .Some(v)
+    }
+    for s in ["", ".", "1e", "1 ", "0x1", "1_0", "e5", "--1"] { assert feasible.cli_parse_f64(s) is .None }
+    assert feasible.cli_parse_u64("+7") == .Some(7) && feasible.cli_parse_u64("18446744073709551616") is .None
+    assert feasible.cli_parse_u64("-1") is .None && feasible.cli_parse_u64("+") is .None
+    assert feasible.cli_seconds(-1.0) is .None && feasible.cli_seconds(1.5) == .Some(1500000000)
+}

@@ -1,0 +1,565 @@
+/// `feasible solve`: its options, the solve with Ctrl-C, and the human, `key: value` and JSON
+/// reports, after `src/bin/feasible/main.rs`.
+///
+/// The solver has no progress callback and no internal log, so there is no progress table, and
+/// `--verbose` says so after the line with the model's size.
+namespace feasible
+
+@derive(Copy, Eq)
+pub enum CliFormat { Human, Kv, Json }
+
+/// The options of a solve as given.
+pub struct SolveArgs {
+    pub help: bool = false
+    pub version: bool = false
+    pub file: Option<str> = .None
+    pub opts: Options = Options {}
+    /// The method option given, if any.
+    pub method: str = ""
+    pub seed: bool = false
+    pub fixed: bool = false
+    pub print: bool = false
+    pub sensitivity: bool = false
+    pub check: bool = false
+    pub exact: bool = false
+    pub quiet: bool = false
+    pub output: Option<str> = .None
+    pub start: Option<str> = .None
+    pub certificate: Option<str> = .None
+    pub format: Option<CliFormat> = .None
+}
+
+priv fn bad_value(flag: str, v: str) -> CliError { CliError.Args { msg: "invalid value for $flag: $v" } }
+
+priv fn number_of(flag: str, v: str) -> f64 fails { CliError } {
+    let .Some(x) = cli_parse_f64(v) else { fail bad_value(flag, v) }
+    x
+}
+
+priv fn count_of(flag: str, v: str) -> u64 fails { CliError } {
+    let .Some(n) = cli_parse_u64(v) else { fail bad_value(flag, v) }
+    n
+}
+
+/// Reads the options. Those after `--help` or `--version` are not looked at.
+pub fn SolveArgs.parse(args: [str]) -> SolveArgs fails { CliError } {
+    let a = SolveArgs {}
+    let i: u64 = 0
+    while i < args.len() {
+        let opt = args[i].clone()
+        i += 1
+        let v = ""
+        let takes = match opt {
+            "-t" | "--time-limit" | "--mip-gap" | "--node-limit" | "--pool-limit" | "-j" | "--threads" | "--cutoff" | "--seed" => true
+            "-o" | "--output" | "--start" | "--certificate" | "-f" | "--format" => true
+            _ => false
+        }
+        if takes {
+            if i >= args.len() { fail CliError.Args { msg: "$opt needs a value" } }
+            v = args[i].clone()
+            i += 1
+        }
+        match opt {
+            "-h" | "--help" => {
+                a.help = true
+                return a
+            }
+            "-V" | "--version" => {
+                a.version = true
+                return a
+            }
+            "-t" | "--time-limit" => {
+                let secs = number_of(opt, v)?
+                let .Some(ns) = cli_seconds(secs) else { fail bad_value("--time-limit", cli_plain(secs)) }
+                a.opts.time_limit_ns = .Some(ns)
+            }
+            "--mip-gap" => {
+                let gap = number_of(opt, v)?
+                if !(gap >= 0.0 && gap.is_finite()) { fail bad_value(opt, cli_plain(gap)) }
+                a.opts.mip_gap = gap
+            }
+            "--node-limit" => a.opts.node_limit = .Some(count_of(opt, v)?)
+            "--pool-limit" => {
+                a.opts.pool_limit = count_of(opt, v)?
+                if a.opts.pool_limit == 0 { fail CliError.Args { msg: "--pool-limit must be at least 1" } }
+            }
+            "--relax" => a.opts.relax_integrality = true
+            "--barrier" | "--pdlp" => {
+                if !a.method.is_empty() && a.method != opt { fail CliError.Args { msg: "${a.method} and $opt choose different methods: give one" } }
+                a.method = opt.clone()
+                a.opts.method = if opt == "--barrier" { .Barrier } else { .Pdlp }
+                a.opts.concurrent = false
+            }
+            "--no-presolve" => a.opts.presolve = false
+            "--no-concurrent" => a.opts.concurrent = false
+            "--no-symmetry" => a.opts.symmetry = false
+            // Every solve runs on one thread, which any number of threads allows.
+            "-j" | "--threads" => a.opts.threads = count_of(opt, v)?
+            "--cutoff" => {
+                let c = number_of(opt, v)?
+                if !c.is_finite() { fail bad_value(opt, cli_plain(c)) }
+                a.opts.objective_cutoff = .Some(c)
+            }
+            "--seed" => {
+                a.opts.seed = count_of(opt, v)?
+                a.seed = true
+            }
+            "-o" | "--output" => a.output = .Some(v)
+            "--start" => a.start = .Some(v)
+            "--certificate" => a.certificate = .Some(v)
+            "-f" | "--format" => a.format = .Some(match v {
+                "human" => .Human
+                "kv" => .Kv
+                "json" => .Json
+                _ => fail CliError.Args { msg: "unknown format $v (use human, kv or json)" }
+            })
+            "-q" | "--quiet" => a.quiet = true
+            "--fixed-mps" => a.fixed = true
+            "--verbose" => a.opts.verbose = true
+            "--print-solution" => a.print = true
+            "--sensitivity" => a.sensitivity = true
+            "--check" => a.check = true
+            "--exact" => a.exact = true
+            _ => {
+                if opt != "-" && opt.starts_with("-") { fail CliError.Args { msg: "unknown option $opt" } }
+                if a.file.is_some() { fail CliError.Args { msg: "unexpected argument $opt (one model file at a time)" } }
+                a.file = .Some(opt)
+            }
+        }
+    }
+    if a.file.is_none() { fail CliError.Args { msg: "no input file" } }
+    if a.exact {
+        // Saying that these do nothing here beats dropping them.
+        for (flag, given) in [("--certificate", a.certificate.is_some()), ("--sensitivity", a.sensitivity), ("--start", a.start.is_some())] {
+            if given { fail CliError.Args { msg: "$flag cannot be used with --exact" } }
+        }
+    }
+    a
+}
+
+/// The one list of options that `Problem.solve` would pass over on this model without a word, as
+/// the error to report. Options it refuses itself are not here.
+pub fn cli_unsupported(p: Problem, o: Options, seeded: bool) -> Option<Error> {
+    let search = p.has_integers() && !o.relax_integrality && !p.has_extensions() && !p.has_quadratic()
+    let msg = ""
+    if seeded { msg = "a seed (this build makes no random choices)" }
+    if search && (o.method == .Barrier || o.method == .Pdlp) { msg = "the ${if o.method == .Barrier { "barrier" } else { "pdlp" }} method for a model with integer variables" }
+    if search && o.node_limit == .Some(0) { msg = "a node limit of 0 for a linear model with integer variables" }
+    if o.mip_start.is_some() && (search || !p.indicators.is_empty() || !p.sos.is_empty()) { msg = "a start for this class of model" }
+    if msg.is_empty() { .None } else { .Some(Error.Unsupported { msg }) }
+}
+
+// ----- solving -----
+
+pub enum CliAnswer {
+    Float { out: Outcome }
+    Exact { out: ExactOutcome }
+    Failed { e: Error }
+}
+
+/// The time an interrupted solve sees: past every limit.
+const CLI_JUMP: u64 = 4611686018427387904
+
+/// The limit of a solve that has none, so that it looks at the clock.
+const CLI_FOREVER: u64 = 2305843009213693952
+
+/// The limit to solve with: at least 1, as some solvers take 0 for none.
+pub fn cli_limit(ns: Option<u64>) -> u64 { std.num.clamp(ns ?? CLI_FOREVER, 1, CLI_FOREVER) }
+
+/// The clock with `skip` added to it.
+priv layer CliClock(skip: std.sync.Atomic<u64>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() + skip.load(.Relaxed) }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+/// Solves, exactly or not. The one place that calls the solver, for the MCP server too.
+pub fn cli_answer(p: Problem, opts: Options, exact: bool) -> CliAnswer needs { std.sys.Clock } {
+    try {
+        if exact { CliAnswer.Exact { out: p.solve_exact(opts)? } } else { CliAnswer.Float { out: p.solve(opts)? } }
+    } catch { e => .Failed { e } }
+}
+
+priv fn cli_answer_until(p: Problem, opts: Options, exact: bool, skip: std.sync.Atomic<u64>) -> CliAnswer needs { std.sys.Clock } {
+    provide { CliClock(skip) } { cli_answer(p, opts, exact) }
+}
+
+/// Solves until done or Ctrl-C, which ends the solve with the best solution so far; a second one
+/// ends the program. Answers with the time taken.
+pub fn cli_answer_stoppable(p: Problem, given: Options, exact: bool) -> (CliAnswer, f64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } {
+    let opts = given.clone()
+    opts.time_limit_ns = .Some(cli_limit(opts.time_limit_ns))
+    let t0 = std.sys.Clock.now()
+    let watcher = std.sys.Signals.open([.Int]) catch { _ => {
+        let a = cli_answer(p, opts, exact)
+        return (a, (std.sys.Clock.now() - t0).to_f64() / 1e9)
+    } }
+    let skip = std.sync.Atomic.new(0u64)
+    let done = std.sync.Atomic.new(false)
+    let (answer, secs) = scope {
+        let task = fork {
+            let a = cli_answer_until(p, opts, exact, skip)
+            let secs = (std.sys.Clock.now() - t0).to_f64() / 1e9
+            done.store(true, .Release)
+            (a, secs)
+        }
+        while !done.load(.Acquire) {
+            // Short waits first, so that a quick solve is not held up.
+            let wait = std.num.min((std.sys.Clock.now() - t0) / 20 + 50000, 20000000)
+            let got = std.sys.Signals.wait(watcher, .Some(wait)) catch { _ => .None }
+            if got.is_none() { continue }
+            if skip.load(.Relaxed) != 0 { std.sys.Process.exit(130) }
+            std.sys.Stdio.eprintln("\ninterrupted: stopping (Ctrl-C again to quit)")
+            skip.store(CLI_JUMP, .Relaxed)
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+    std.sys.Signals.close(move watcher) catch { _ => {} }
+    if skip.load(.Relaxed) == 0 { return (answer, secs) }
+    let named: CliAnswer = match move answer {
+        .Float { out: .Stopped { limit: .Time, best } } => .Float { out: .Stopped { limit: .Interrupted, best } }
+        .Exact { out: .Stopped { .. } } => .Exact { out: .Stopped { limit: .Interrupted } }
+        a => a
+    }
+    (named, secs)
+}
+
+// ----- the command -----
+
+/// A solve and what its reports need.
+priv struct CliRun { a: SolveArgs, m: Model, format: CliFormat, parse: f64, secs: f64 }
+
+/// `text` for standard output in the `kv` format, or as `message` of a JSON object, or on
+/// standard error after `label` for a human.
+priv fn cli_report_error(format: CliFormat, label: str, msg: str, more: str) needs { std.sys.Stdio, std.sys.Env } fails { CliError } {
+    match format {
+        .Human => std.sys.Stdio.eprintln("${Style.of(2).red(label)} $msg")
+        .Kv => cli_out("status: error\nmessage: $msg\n$more")?
+        .Json => cli_out("${JsonObject.of([("status", json_str("error")), ("message", json_str(msg))]).value().text()}\n")?
+    }
+}
+
+pub fn cli_solve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { CliError } {
+    let a = SolveArgs.parse(args)?
+    if a.help || a.version {
+        cli_out(if a.help { CLI_HELP } else { "feasible $CLI_VERSION\n" })?
+        return 0
+    }
+    let file = a.file ?? ""
+    let format = a.format ?? (if std.sys.Stdio.is_tty(1) { CliFormat.Human } else { CliFormat.Kv })
+    let t0 = std.sys.Clock.now()
+    let decimal: Option<DecimalModel> = .None
+    let m = try {
+        let (text, kind) = cli_read_text(file, a.fixed)?
+        if a.exact || a.certificate.is_some() {
+            let d = DecimalModel.parse(text, kind, a.opts.relax_integrality)?
+            decimal = .Some(d.clone())
+            d.model
+        } else { parse_for_solve(text, kind, a.opts.relax_integrality)? }
+    } catch {
+        CliError.Args { msg } | CliError.Runtime { msg } => {
+            cli_report_error(format, "error:", msg, "")?
+            return 1
+        }
+        e => {
+            cli_report_error(format, "error:", e.message(), "")?
+            return 1
+        }
+    }
+    let parse = (std.sys.Clock.now() - t0).to_f64() / 1e9
+    if a.start is .Some(path) { a.opts.mip_start = .Some(cli_read_start(m, path)?) }
+    let sum = ModelSummary.of(m.prob)
+    let label = cli_label(file)
+    if a.opts.verbose {
+        let name: str = if label.ends_with(".gz") { label[0..label.len() - 3].clone() } else { label.clone() }
+        std.sys.Stdio.eprintln("$name: ${sum.rows} rows, ${sum.cols} columns, ${sum.nnz} non-zeros, ${sum.ints} integer")
+        std.sys.Stdio.eprintln("(this build has no internal log)")
+    }
+    let run = CliRun { a, m, format, parse, secs: 0.0 }
+    if format == .Human && !run.a.exact {
+        let s = Style.of(1)
+        cli_out("${s.bold("feasible")} ${s.dim("$CLI_VERSION · $label")}\n  ${sum.line(s)}\n")?
+    }
+    let refused = cli_unsupported(run.m.prob, run.a.opts, run.a.seed)
+    // Certificates are not ported: this is the place to solve with one instead of below.
+    if run.a.certificate.is_some() { refused = .Some(Error.Unsupported { msg: "--certificate isn't ported to Blood yet" }) }
+    if decimal is .Some(d) && refused.is_none() {
+        run.a.opts.exact_decimal = true
+        try { d.check_options(run.a.opts)? } catch { e => refused = .Some(e) }
+    }
+    let answer: CliAnswer = .Failed { e: Error.Unsupported { msg: "" } }
+    if refused is .Some(e) { answer = .Failed { e } } else {
+        let (x, secs) = cli_answer_stoppable(run.m.prob, run.a.opts, run.a.exact)
+        answer = x
+        run.secs = secs
+    }
+    match move answer {
+        .Float { out } => run.report(out)?
+        .Exact { out } => {
+            run.report_exact(out)?
+            0
+        }
+        .Failed { e } => {
+            let times = "time: ${cli_fixed(run.secs, 6)}\nparse_time: ${cli_fixed(run.parse, 6)}\n"
+            // The exact report has no form of its own for humans.
+            cli_report_error(if run.a.exact && format == .Human { .Kv } else { format }, "solver error:", e.message(), times)?
+            1
+        }
+    }
+}
+
+/// The solution of an outcome.
+pub fn Outcome.point(move o: Outcome) -> Option<Solution> {
+    match move o {
+        .Optimal { sol } => .Some(move sol)
+        .Stopped { best, .. } => move best
+        _ => .None
+    }
+}
+
+priv fn CliRun.report(r: CliRun, move out: Outcome) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let status = out.status()
+    let best = Outcome.point(move out)
+    let sens: Option<Sensitivity> = .None
+    if r.a.sensitivity && best is .Some(sol) {
+        sens = .Some(r.m.prob.sensitivity(sol) catch { e => {
+            cli_report_error(r.format, "sensitivity error:", e.message(), "")?
+            return 1
+        } })
+    }
+    let s = Style.of(1)
+    let text = match r.format {
+        .Kv => r.kv(status, best)
+        .Json => r.json(status, best, sens)
+        .Human => r.human(status, best, s)
+    }
+    if r.format != .Json {
+        if sens is .Some(x) { text.push(sensitivity_text(r.m, x)) }
+        if best is .Some(sol) {
+            if r.a.check { text.push(violations_text(r.m, sol, r.a.opts.relax_integrality)) }
+            if r.a.print {
+                let names = r.m.unique_var_names()
+                for j in 0..sol.x.len() {
+                    if sol.x[j] != 0.0 { text.push("${names[j]} ${cli_plain(sol.x[j])}\n") }
+                }
+            }
+        }
+    }
+    cli_out(text)?
+    let .Some(path) = r.a.output else { return 0 }
+    let .Some(sol) = best else {
+        if r.format == .Human { cli_out("  ${s.dim("no solution to write")}\n")? }
+        return 0
+    }
+    let names = r.m.unique_var_names()
+    let file = "# feasible $CLI_VERSION\n# status $status\n# objective ${cli_sci(sol.objective, 17)}\n"
+    for j in 0..sol.x.len() { file.push("${names[j]} ${cli_sci(sol.x[j], 17)}\n") }
+    cli_write_file(path, file)?
+    if r.format == .Human { cli_out("  ${s.dim("solution written to $path")}\n")? }
+    0
+}
+
+/// The feasible points found with their objectives, best first: at least the solution itself.
+pub fn Solution.points(s: Solution) -> Vec<(f64, Vec<f64>)> {
+    if s.pool.is_empty() { [(s.objective, s.x.clone())] } else { s.pool.clone() }
+}
+
+priv fn CliRun.kv(r: CliRun, status: str, best: Option<Solution>) -> str {
+    let out = "status: $status\n"
+    if best is .Some(sol) {
+        out.push("objective: ${cli_sci(sol.objective, 12)}\niterations: ${sol.stats.iterations}\nnodes: ${sol.stats.nodes}\n")
+        if r.a.opts.pool_limit > 1 { out.push("pool_count: ${sol.points().len()}\n") }
+    }
+    out.push("time: ${cli_fixed(r.secs, 6)}\nparse_time: ${cli_fixed(r.parse, 6)}\n")
+    out
+}
+
+priv fn CliRun.human(r: CliRun, status: str, best: Option<Solution>, s: Style) -> str {
+    let words = status.replace("_", " ")
+    let proven = status == "optimal"
+    let icon = ""
+    let label = ""
+    if proven {
+        icon = s.green("✓")
+        label = s.green(words)
+    } else {
+        if status == "infeasible" || status == "unbounded" {
+            icon = s.red("✗")
+            label = s.red(words)
+        } else {
+            icon = s.yellow(if best.is_some() { "●" } else { "○" })
+            label = s.yellow(words)
+        }
+    }
+    let .Some(sol) = best else {
+        let hint = if status == "infeasible" { "    ${s.dim("run `feasible iis FILE` to see which constraints conflict")}\n" } else { "" }
+        return "\n  $icon $label\n    ${s.dim(cli_time(r.secs))}\n$hint"
+    }
+    let st = sol.stats
+    let facts: Vec<str> = [cli_time(r.secs)]
+    if st.nodes > 0 { facts.push("${cli_group(st.nodes)} nodes") }
+    let quad = r.m.has_quadratic() || r.m.num_quad_constrs() > 0
+    facts.push("${cli_group(st.iterations)} ${if quad { "iterations" } else { "simplex iterations" }}")
+    if r.a.opts.pool_limit > 1 && sol.points().len() > 1 { facts.push("${cli_group(sol.points().len())} pool solutions") }
+    if !proven && st.best_bound.is_finite() {
+        let z = sol.objective
+        let gap = (z - st.best_bound).abs() / std.f64.max(std.f64.max(z.abs(), st.best_bound.abs()), 1e-10)
+        facts.push("bound ${cli_sig(st.best_bound, 9)} (gap ${cli_fixed(100.0 * gap, 2)}%)")
+    }
+    "\n  $icon $label  ${s.bold(cli_sig(sol.objective, 12))}\n    ${s.dim(std.text.join(facts, " · "))}\n"
+}
+
+/// The nonzero values by name.
+pub fn json_point(names: [str], x: [f64]) -> Json {
+    let out: Vec<(str, Json)> = []
+    for j in 0..x.len() {
+        if x[j] != 0.0 { out.push((names[j].clone(), json_num(x[j]))) }
+    }
+    JsonObject.of(move out).value()
+}
+
+priv fn json_ranges(names: [str], ranges: [(f64, f64)]) -> Json {
+    let out: Vec<(str, Json)> = []
+    for k in 0..ranges.len() { out.push((names[k].clone(), Json.List { items: [json_num(ranges[k].0), json_num(ranges[k].1)] })) }
+    JsonObject.of(move out).value()
+}
+
+pub fn Sensitivity.json(s: Sensitivity, m: Model) -> Json {
+    JsonObject.of([("obj_range", json_ranges(m.unique_var_names(), s.obj_range)), ("constr_range", json_ranges(m.unique_constr_names(), s.constr_range))]).value()
+}
+
+priv fn CliRun.json(r: CliRun, status: str, best: Option<Solution>, sens: Option<Sensitivity>) -> str {
+    let out: Vec<(str, Json)> = [("status", json_str(status)), ("time", json_num(r.secs)), ("parse_time", json_num(r.parse))]
+    if best is .Some(sol) {
+        let st = sol.stats
+        out.push(("objective", json_num(sol.objective)))
+        out.push(("bound", json_num(st.best_bound)))
+        out.push(("iterations", json_u64(st.iterations)))
+        out.push(("nodes", json_u64(st.nodes)))
+        if r.a.check {
+            let c = r.m.violations(sol, r.a.opts.relax_integrality)
+            let items: Vec<(str, Json)> = [("bound_viol", json_num(c.bound)), ("row_viol", json_num(c.constr))]
+            if c.integrality is .Some(v) { items.push(("int_viol", json_num(v))) }
+            if c.dual is .Some(v) { items.push(("dual_viol", json_num(v))) }
+            out.push(("check", JsonObject.of(move items).value()))
+        }
+        if sens is .Some(x) { out.push(("sensitivity", x.json(r.m))) }
+        let names = r.m.unique_var_names()
+        if r.a.opts.pool_limit > 1 {
+            let pool: Vec<Json> = []
+            for (z, x) in sol.points() {
+                let entry: Vec<(str, Json)> = [("objective", json_num(z))]
+                if r.a.print { entry.push(("solution", json_point(names, x))) }
+                pool.push(JsonObject.of(move entry).value())
+            }
+            out.push(("pool", Json.List { items: pool }))
+        }
+        if r.a.print { out.push(("solution", json_point(names, sol.x))) }
+    }
+    "${JsonObject.of(move out).value().text()}\n"
+}
+
+priv fn sensitivity_text(m: Model, s: Sensitivity) -> str {
+    let out = ""
+    let names = m.unique_var_names()
+    for j in 0..s.obj_range.len() { out.push("sens_obj ${names[j]}: [${range_end(s.obj_range[j].0)}, ${range_end(s.obj_range[j].1)}]\n") }
+    let rows = m.unique_constr_names()
+    for i in 0..s.constr_range.len() { out.push("sens_rhs ${rows[i]}: [${range_end(s.constr_range[i].0)}, ${range_end(s.constr_range[i].1)}]\n") }
+    out
+}
+
+priv fn range_end(v: f64) -> str {
+    if v == NEG_INF { return "-inf" }
+    if v == INF { "+inf" } else { cli_sig(v, 9) }
+}
+
+/// The largest violations in the unscaled model.
+priv fn violations_text(m: Model, sol: Solution, relax: bool) -> str {
+    let c = m.violations(sol, relax)
+    let out = "check_bound_viol: ${cli_sci(c.bound, 3)} (rel ${cli_sci(c.bound_rel, 3)})\ncheck_row_viol: ${cli_sci(c.constr, 3)} (rel ${cli_sci(c.constr_rel, 3)})\n"
+    if c.integrality is .Some(v) { out.push("check_int_viol: ${cli_sci(v, 3)}\n") }
+    if c.dual is .Some(v) {
+        out.push("check_dual_viol: ${cli_sci(v, 3)}\n")
+        if sol.certified is .Some(b) {
+            let gap = (sol.objective - b).abs() / (1.0 + sol.objective.abs())
+            out.push("certified_bound: ${cli_sci(b, 15)} (relative gap to objective ${cli_sci(gap, 2)})\n")
+        }
+    }
+    out
+}
+
+// ----- exact reports -----
+
+/// About how many decimal digits a number has.
+priv fn digits_in(v: std.bigint.BigInt) -> u64 { std.f64.ceil(v.bit_len().to_f64() * 0.301029995663981195213738894724493027) .to_u64() }
+
+priv fn exact_counts(st: ExactStats) -> str {
+    "exact_rounds: ${st.refinement_rounds}\nfloat_solves: ${st.float_solves}\nrepairs: ${st.basis_repairs}\nexact_time: ${cli_fixed(st.exact_ns.to_f64() / 1e9, 6)}\n"
+}
+
+priv fn CliRun.report_exact(r: CliRun, out: ExactOutcome) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let times = "time: ${cli_fixed(r.secs, 6)}\nparse_time: ${cli_fixed(r.parse, 6)}\n"
+    let text = ""
+    let members: Vec<(str, Json)> = [("time", json_num(r.secs)), ("parse_time", json_num(r.parse))]
+    match out {
+        .Infeasible { cert } => {
+            text = "status: infeasible (exact Farkas certificate)\n${exact_counts(cert.stats)}$times"
+            members.push(("status", json_str("infeasible")))
+            members.push(("exact_rounds", json_u64(cert.stats.refinement_rounds)))
+        }
+        .Unbounded { cert } => {
+            text = "status: unbounded (exact point and ray)\n${exact_counts(cert.stats)}$times"
+            members.push(("status", json_str("unbounded")))
+            members.push(("exact_rounds", json_u64(cert.stats.refinement_rounds)))
+        }
+        .Stopped { limit } => {
+            let word = match limit {
+                .Time => "Time"
+                .Iterations => "Iterations"
+                .Nodes => "Nodes"
+                .Interrupted => "Interrupted"
+            }
+            text = "status: stopped ($word)\n$times"
+            members.push(("status", json_str(if limit == .Nodes { "stopped" } else { limit.label() })))
+        }
+        .Optimal { sol } => {
+            let names = r.m.unique_var_names()
+            let x = sol.values()
+            let z = sol.objective
+            let nd = digits_in(z.num)
+            let dd = digits_in(z.den)
+            let shown = if nd + dd > 400 { "<~$nd-digit numerator> / <~$dd-digit denominator>" } else { z.text() }
+            text = "status: optimal\nobjective_exact: $shown\nobjective: ${cli_sci(z.to_f64(), 17)}\n${exact_counts(sol.stats)}$times"
+            members.push(("status", json_str("optimal")))
+            members.push(("objective_exact", json_str(z.text())))
+            members.push(("objective", json_num(z.to_f64())))
+            members.push(("exact_rounds", json_u64(sol.stats.refinement_rounds)))
+            members.push(("float_solves", json_u64(sol.stats.float_solves)))
+            members.push(("repairs", json_u64(sol.stats.basis_repairs)))
+            if r.a.check {
+                // An exact optimum meets every condition exactly.
+                text.push("check_bound_viol: 0.000e0 (rel 0.000e0)\ncheck_row_viol: 0.000e0 (rel 0.000e0)\ncheck_dual_viol: 0.000e0\n")
+                members.push(("check", JsonObject.of([("bound_viol", json_num(0.0)), ("row_viol", json_num(0.0)), ("dual_viol", json_num(0.0))]).value()))
+            }
+            if r.a.print {
+                let point: Vec<(str, Json)> = []
+                for j in 0..x.len() {
+                    if x[j].is_zero() { continue }
+                    text.push("${names[j]} ${x[j].text()}\n")
+                    point.push((names[j].clone(), json_str(x[j].text())))
+                }
+                members.push(("solution", JsonObject.of(move point).value()))
+            }
+        }
+    }
+    if r.format == .Json { text = "${JsonObject.of(move members).value().text()}\n" }
+    cli_out(text)?
+    if r.a.output is .Some(path) && out is .Optimal { sol } {
+        let names = r.m.unique_var_names()
+        let x = sol.values_f64()
+        let file = "# feasible $CLI_VERSION\n# status optimal (exact)\n# objective ${sol.objective.text()}\n"
+        for j in 0..x.len() { file.push("${names[j]} ${cli_sci(x[j], 17)}\n") }
+        cli_write_file(path, file)?
+    }
+}

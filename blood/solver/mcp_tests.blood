@@ -1,0 +1,251 @@
+/// The MCP server, message by message and over standard input. After `tests/mcp.rs` and the tests
+/// in `mcp.rs`.
+namespace feasible.mcp_tests
+
+const MIP: str = "Maximize\n obj: 5 x + 8 y\nSubject To\n c1: x + y <= 6\n c2: 5 x + 9 y <= 45\nGenerals\n x y\nEnd\n"
+
+const LP: str = "Maximize\n obj: 3 x + 2 y\nSubject To\n c1: x + y <= 4\n c2: 2 x + y <= 6\nEnd\n"
+
+const INFEASIBLE: str = "Minimize\n obj: x\nSubject To\n c1: x >= 5\n c2: x <= 2\nEnd\n"
+
+const BINARY: str = "Minimize\n obj: x + 2 y\nSubject To\n r1: x + y >= 1\nBinary\n x\nEnd\n"
+
+const TOOLS: str = "solve_model,analyze_sensitivity,inspect_model,explain_infeasibility,convert_model,write_model"
+
+priv fn scope_of(args: [str]) -> feasible.McpScope { feasible.McpScope.parse(args) catch { _ => feasible.McpScope { read_only: true, sets: [] } } }
+
+/// The member at a path such as `result.tools.0.name`.
+priv fn at(j: feasible.Json, path: str) -> feasible.Json {
+    let v = j.clone()
+    for part in std.text.split(path, ".") {
+        let next: feasible.Json = match v {
+            .Object { o } => o.get(part) ?? feasible.Json.Null
+            .List { items } => {
+                let k = feasible.cli_parse_u64(part) ?? 0
+                if k < items.len() { items[k].clone() } else { .Null }
+            }
+            _ => .Null
+        }
+        v = next
+    }
+    v
+}
+
+priv fn text_at(j: feasible.Json, path: str) -> str { at(j, path).text() }
+
+priv fn answer(scope: feasible.McpScope, line: str) -> feasible.Json needs { std.sys.Fs, std.sys.Clock } {
+    feasible.Json.parse(feasible.mcp_answer(scope, line) ?? "null") catch { _ => .Null }
+}
+
+priv fn request(scope: feasible.McpScope, method: str, params: feasible.Json) -> feasible.Json needs { std.sys.Fs, std.sys.Clock } {
+    let m = feasible.JsonObject.of([("jsonrpc", feasible.json_str("2.0")), ("id", feasible.json_u64(1)), ("method", feasible.json_str(method)), ("params", params.clone())])
+    answer(scope, (move m).value().text())
+}
+
+priv fn call_raw(scope: feasible.McpScope, tool: str, args: str) -> feasible.Json needs { std.sys.Fs, std.sys.Clock } {
+    let given = feasible.Json.parse(args) catch { _ => .Null }
+    request(scope, "tools/call", feasible.JsonObject.of([("name", feasible.json_str(tool)), ("arguments", given)]).value())
+}
+
+/// A call's payload, or its error text as a string.
+priv fn call(scope: feasible.McpScope, tool: str, args: str) -> feasible.Json needs { std.sys.Fs, std.sys.Clock } {
+    let r = call_raw(scope, tool, args)
+    let text = at(r, "result.content.0.text")
+    if text_at(r, "result.isError") != "false" { return text }
+    feasible.Json.parse(text.as_str() ?? "") catch { _ => .Null }
+}
+
+/// The arguments with a model in `model`, and more members after it.
+priv fn with_model(text: str, more: str) -> str { "{\"model\":${feasible.json_str(text).text()}$more}" }
+
+priv fn err(j: feasible.Json) -> str { j.as_str() ?? "" }
+
+test "each tool works" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        let s = scope_of([])
+        std.sys.write_text("m.lp", MIP)?
+        assert text_at(call(s, "solve_model", with_model(MIP, "")), "objective") == "40.0"
+        let all = call(s, "solve_model", "{\"path\":\"m.lp\",\"time_limit\":10,\"mip_gap\":0,\"node_limit\":1000,\"pool_limit\":3,\"relax\":false,\"method\":\"simplex\",\"threads\":1,\"presolve\":false}")
+        assert text_at(all, "objective") == "40.0" && text_at(all, "pool.1.objective") != "null"
+        assert at(call(s, "solve_model", with_model(LP, ",\"method\":\"barrier\"")), "duals.c1").as_f64() is .Some(_)
+        let exact = call(s, "solve_model", with_model(LP, ",\"exact\":true"))
+        assert text_at(exact, "objective_exact") == "\"10\"" && text_at(exact, "values_exact") == "{\"x\":\"2\",\"y\":\"2\"}"
+
+        let sens = call(s, "analyze_sensitivity", with_model(LP, ",\"time_limit\":10"))
+        assert text_at(sens, "obj_range") == "{\"x\":[2.0,4.0],\"y\":[1.5,3.0]}" && text_at(sens, "constr_range") == "{\"c1\":[3.0,6.0],\"c2\":[4.0,8.0]}"
+
+        let info = call(s, "inspect_model", with_model(BINARY, ""))
+        assert text_at(info, "num_vars") == "2" && text_at(info, "num_binary") == "1" && text_at(info, "row_types.ge") == "1"
+
+        let iis = call(s, "explain_infeasibility", with_model(INFEASIBLE, ",\"time_limit\":10"))
+        // A row with one side has no null for the other.
+        assert text_at(iis, "members") == "[{\"kind\":\"constraint\",\"lb\":5.0,\"name\":\"c1\"},{\"kind\":\"constraint\",\"name\":\"c2\",\"ub\":2.0}]"
+        assert text_at(iis, "infeasible") == "true" && text_at(iis, "minimal") == "true"
+        assert text_at(call(s, "explain_infeasibility", with_model(LP, "")), "infeasible") == "false"
+
+        for (format, marker) in [("mps", "ROWS"), ("fixed_mps", "COLUMNS"), ("lp", "Subject To")] {
+            assert text_at(call(s, "convert_model", with_model(LP, ",\"output_format\":\"$format\"")), "model").contains(marker)
+        }
+        let wrote = call(s, "write_model", with_model(LP, ",\"output_format\":\"mps\",\"output_path\":\"w.mps\""))
+        assert text_at(wrote, "bytes") == "${std.sys.Fs.read("w.mps")?.len()}"
+        assert text_at(call(s, "convert_model", "{\"path\":\"w.mps\",\"output_format\":\"lp\"}"), "model").contains("c2")
+        let _ = call(s, "write_model", with_model(MIP, ",\"output_format\":\"lp\",\"output_path\":\"w.mps\""))
+        assert std.sys.Fs.read_text("w.mps")?.contains("Generals")
+    }
+}
+
+test "a scope shows its tools, names only them and refuses the rest" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        for (args, want) in [
+            ("", TOOLS), ("--read-only", "solve_model,analyze_sensitivity,inspect_model,explain_infeasibility,convert_model")
+            ("--toolsets solve", "solve_model,analyze_sensitivity"), ("--toolsets=diagnose", "inspect_model,explain_infeasibility")
+            ("--read-only --toolsets convert,diagnose", "inspect_model,explain_infeasibility,convert_model")
+        ] {
+            let s = scope_of(std.text.split_whitespace(args))
+            let names: Vec<str> = []
+            if at(request(s, "tools/list", .Null), "result.tools") is .List { items } {
+                for t in items { names.push(at(t, "name").as_str() ?? "") }
+            }
+            assert std.text.join(names, ",") == want
+            let about = text_at(request(s, "initialize", .Null), "result.instructions")
+            for tool in std.text.split("$TOOLS,verify_certificate", ",") {
+                assert about.contains(tool) == names.contains(tool)
+                if !names.contains(tool) { assert text_at(call_raw(s, tool, "{}"), "error.code") == "-32602" }
+            }
+        }
+    }
+}
+
+test "bad options are refused" {
+    for args in ["--toolsets nope", "--toolsets", "--toolsets=", "--toolsets verify", "--writable"] {
+        let refused = try { let _ = feasible.McpScope.parse(std.text.split(args, " "))?; false } catch { _ => true }
+        assert refused
+    }
+}
+
+test "schemas are strict, flat and annotated" {
+    for t in feasible.mcp_tools() {
+        let j = t.schema()
+        assert text_at(j, "inputSchema.type") == "\"object\"" && text_at(j, "inputSchema.additionalProperties") == "false"
+        for r in t.required { assert t.props.has(r) }
+        assert t.description.len() <= 250
+        assert text_at(j, "annotations.readOnlyHint") == "${!t.writes}" && text_at(j, "annotations.destructiveHint") == "${t.writes}"
+    }
+}
+
+test "bad arguments fail before any file is touched" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        let s = scope_of([])
+        for t in feasible.mcp_tools() {
+            let more = if t.required.is_empty() { "" } else { ",\"output_format\":\"lp\"" }
+            if t.writes { more.push(",\"output_path\":\"out\"") }
+            assert err(call(s, t.name, "{\"path\":\"gone.lp\",\"bogus\":true$more}")).contains("unknown parameter 'bogus'")
+            assert err(call(s, t.name, "{\"path\":42$more}")).contains("invalid path: must be a string")
+            assert err(call(s, t.name, "{\"path\":\"gone.lp\"$more}")) == "gone.lp: No such file or directory (os error 2)"
+            assert !std.sys.Fs.exists("out")?
+        }
+        for (tool, args, want) in [
+            ("solve_model", "{\"path\":\"gone\",\"node_limit\":1.5}", "invalid node_limit: must be a whole number"), ("explain_infeasibility", "{\"path\":\"gone\",\"time_limit\":-1}", "invalid time_limit: -1 is below 0")
+            ("solve_model", "{\"path\":\"gone\",\"pool_limit\":10001}", "invalid pool_limit: 10001 is above 10000"), ("solve_model", "{\"model\":\"\",\"time_limit\":1e30}", "invalid time_limit: 1000000000000000000000000000000")
+            ("solve_model", "{\"path\":\"gone\",\"method\":\"magic\"}", "invalid method: \"magic\" is not one of auto, simplex, primal, barrier, pdlp")
+            ("write_model", "{\"model\":\"\",\"output_format\":\"lp\"}", "missing required parameter 'output_path'"), ("inspect_model", "{\"model\":\"\",\"path\":\"gone\"}", "give either 'model' or 'path', not both")
+            ("inspect_model", "{}", "give the model as 'model' text or a file 'path'")
+        ] { assert err(call(s, tool, args)) == want }
+        // What the solver would pass over is refused.
+        assert err(call(s, "solve_model", with_model(MIP, ",\"method\":\"pdlp\""))).starts_with("unsupported: ")
+        assert text_at(call_raw(s, "inspect_model", "[1]"), "error.code") == "-32602"
+    }
+}
+
+test "large results are cut to a bounded size" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        let n: u64 = 5000
+        let terms: Vec<str> = Vec.from_fn(n) { i => "x$i" }
+        let rows = ""
+        for i in 0..n { rows.push(" c$i: x$i >= ${1 + i % 7}\n") }
+        let wide = "Minimize\n obj: ${std.text.join(terms, " + ")}\nSubject To\n${rows}End\n"
+        let s = scope_of([])
+        let r = call(s, "solve_model", with_model(wide, ""))
+        let .Object { o: values } = at(r, "values") else { fail feasible.Error.Io { msg: "no values" } }
+        // The largest are the ones kept.
+        assert values.items.len() == 500 && values.items.view_of().all { x => x.1.text() == "7.0" }
+        assert text_at(r, "truncated.values") == "{\"shown\":500,\"total\":5000}"
+        let sens = call(s, "analyze_sensitivity", with_model(wide, ""))
+        assert text_at(sens, "truncated.obj_range.total") == "5000" && text_at(sens, "obj_range.x0") != "null"
+        let much = err(call(s, "convert_model", with_model(wide, ",\"output_format\":\"mps\"")))
+        assert much.contains("limit for returned text") && much.contains("write_model")
+        let hidden = err(call(scope_of(["--read-only"]), "convert_model", with_model(wide, ",\"output_format\":\"mps\"")))
+        assert hidden.contains("limit for returned text") && !hidden.contains("write_model")
+    }
+}
+
+test "old tool names still work" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        let s = scope_of([])
+        std.sys.write_text("m.lp", MIP)?
+        assert text_at(call(s, "solve_lp_text", with_model(MIP, ",\"format\":\"lp\"")), "objective") == "40.0"
+        assert text_at(call(s, "solve_file", "{\"path\":\"m.lp\",\"fixed_mps\":false}"), "objective") == "40.0"
+        assert text_at(call(s, "model_info", with_model(BINARY, "")), "num_binary") == "1"
+        assert text_at(call(s, "explain_infeasible", with_model(INFEASIBLE, "")), "infeasible") == "true"
+        // A format used to be ignored for files.
+        assert text_at(call(s, "sensitivity_analysis", "{\"path\":\"m.lp\",\"format\":\"mps\"}"), "status") == "\"optimal\""
+        assert text_at(call(s, "convert_model", with_model(LP, ",\"input_format\":\"lp\",\"output_format\":\"mps\"")), "model").contains("ROWS")
+        let _ = call(s, "convert_model", "{\"input_path\":\"m.lp\",\"output_format\":\"mps\",\"output_path\":\"old.mps\"}")
+        assert std.sys.Fs.exists("old.mps")?
+        // The old way to write is a write, and hidden when read-only.
+        let r = call_raw(scope_of(["--read-only"]), "convert_model", with_model(LP, ",\"output_format\":\"mps\",\"output_path\":\"new.mps\""))
+        assert text_at(r, "error.code") == "-32602" && !std.sys.Fs.exists("new.mps")?
+    }
+}
+
+test "versions, ids and invalid requests" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        let s = scope_of([])
+        for (asked, got) in [("2024-11-05", "2024-11-05"), ("2025-03-26", "2025-03-26"), ("2099-01-01", "2025-06-18")] {
+            assert text_at(answer(s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$asked\"}}"), "result.protocolVersion") == "\"$got\""
+        }
+        assert feasible.mcp_answer(s, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+        for (line, code, id) in [
+            ("{", "-32700", "null"), ("[]", "-32600", "null"), ("{\"jsonrpc\":\"1.0\",\"id\":9,\"method\":\"ping\"}", "-32600", "9"), ("{\"jsonrpc\":\"2.0\",\"id\":\"a\"}", "-32600", "\"a\"")
+            ("{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"ping\"}", "-32600", "null"), ("{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"nope\"}", "-32601", "1.5")
+            ("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\"}", "-32602", "2"), ("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}", "-32602", "2")
+        ] {
+            let r = answer(s, line)
+            assert text_at(r, "error.code") == code && text_at(r, "id") == id
+        }
+        let utf8 = "\\ café naïve — Ω\nMinimize\n obj: x\nSubject To\n c1: x >= 3\nEnd\n"
+        assert text_at(call(s, "solve_model", with_model(utf8, "")), "objective") == "3.0"
+    }
+}
+
+test "an oversized line takes nothing of the next one" {
+    provide { std.sys.Stdio.Capture } {
+        let r = feasible.LineReader.new()
+        std.sys.Stdio.Capture.feed_text("0123456789abcdef\nnext\n12345678\n123456789\n\nlast")
+        let got = ""
+        while true {
+            match r.next(8)? {
+                .Eof => break
+                .TooLong => got.push("<long>")
+                .Message { data } => got.push("<${std.text.from_utf8_lossy(data)}>")
+            }
+        }
+        assert got == "<long><next><12345678><long><><last>"
+    }
+}
+
+test "the server answers bad input and keeps running" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Live } {
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}"
+        let pong = "{\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{}}\n"
+        std.sys.Stdio.Capture.feed_text("$ping\n\n  \n{oops\n${std.text.repeat("x", 200)}\n")
+        std.sys.Stdio.Capture.feed([0xff, 0xfe, '\n'])
+        std.sys.Stdio.Capture.feed_text("${std.text.repeat("[", 100)}\n$ping")
+        feasible.mcp_serve(scope_of([]), 100)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = std.text.split(out, "\n")
+        assert lines.len() == 7 && lines[6].is_empty() && out.starts_with(pong) && out.ends_with(pong)
+        assert lines[1].contains("-32700") && lines[2].contains("-32600") && lines[2].contains("line exceeds")
+        assert lines[3].contains("Parse error: invalid UTF-8") && lines[4].contains("EOF while parsing a list")
+    }
+}

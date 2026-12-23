@@ -1,0 +1,440 @@
+/// The tools of the MCP server: their schemas, the check of their arguments, and what they do.
+/// After `src/bin/feasible/mcp.rs`.
+namespace feasible
+
+/// The most named entries in one result map or list.
+const MCP_ENTRIES: u64 = 500
+
+/// The most pool solutions in one result.
+const MCP_POOL: u64 = 10
+
+pub struct McpTool {
+    pub name: str
+    pub set: str
+    /// Changes something outside the server (a file).
+    pub writes: bool
+    pub description: str
+    /// When to use it, for the server's instructions.
+    pub hint: str
+    pub props: JsonObject
+    pub required: Vec<str>
+}
+
+pub fn mcp_tools() -> Vec<McpTool> {
+    [
+        McpTool {
+            name: "solve_model", set: "solve", writes: false
+            description: "Solve an LP, QP, conic or mixed-integer model and return the status, objective, variable values and duals. Time limit 30 s unless set. Use analyze_sensitivity for ranging."
+            hint: "solve_model to optimize a model", props: JsonObject.of(solve_props()), required: []
+        }
+        McpTool {
+            name: "analyze_sensitivity", set: "solve", writes: false
+            description: "Solve the LP relaxation and return the ranges of each objective coefficient and right-hand side over which the optimal basis stays optimal."
+            hint: "analyze_sensitivity for LP objective and right-hand-side ranges", props: JsonObject.of(limited_props()), required: []
+        }
+        McpTool {
+            name: "inspect_model", set: "diagnose", writes: false
+            description: "Report a model's size and structure (variables, integers, rows by type, quadratic parts, SOS, indicators) without solving it."
+            hint: "inspect_model to see a model's size before solving", props: JsonObject.of(model_props()), required: []
+        }
+        McpTool {
+            name: "explain_infeasibility", set: "diagnose", writes: false
+            description: "Find an irreducible set of constraints and bounds that cannot all hold (an IIS), to explain why a model is infeasible."
+            hint: "explain_infeasibility when a model is infeasible", props: JsonObject.of(limited_props()), required: []
+        }
+        McpTool {
+            name: "convert_model", set: "convert", writes: false
+            description: "Translate a model to CPLEX LP, free MPS or fixed MPS and return the text. Results over 64 KiB are refused."
+            hint: "convert_model to translate a model between LP and MPS", props: JsonObject.of(convert_props()), required: ["output_format"]
+        }
+        McpTool {
+            name: "write_model", set: "convert", writes: true
+            description: "Write a model to a file as CPLEX LP, free MPS or fixed MPS, replacing any file at that path."
+            hint: "write_model to save a model to a file", props: JsonObject.of(write_props()), required: ["output_format", "output_path"]
+        }
+    ]
+}
+
+/// Runs a tool on checked arguments.
+pub fn mcp_run(name: str, args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+    match name {
+        "solve_model" => mcp_solve(args)?
+        "analyze_sensitivity" => mcp_sensitivity(args)?
+        "inspect_model" => mcp_inspect(mcp_model(args)?)
+        "explain_infeasibility" => mcp_iis(args)?
+        "convert_model" => {
+            let (text, format) = mcp_converted(args)?
+            JsonObject.of([("format", json_str(format)), ("model", json_str(text))]).value()
+        }
+        "write_model" => {
+            let path = args.text_of("output_path") ?? ""
+            let (text, _) = mcp_converted(args)?
+            cli_write_file(path, text)?
+            JsonObject.of([("written", json_str(path)), ("bytes", json_u64(text.len()))]).value()
+        }
+        _ => fail CliError.Runtime { msg: "Unknown tool: $name" }
+    }
+}
+
+// ----- schemas -----
+
+priv fn prop(kind: str, about: str) -> Json { JsonObject.of([("type", json_str(kind)), ("description", json_str(about))]).value() }
+
+priv fn choice(about: str, options: [str]) -> Json {
+    JsonObject.of([("type", json_str("string")), ("enum", json_strings(options)), ("description", json_str(about))]).value()
+}
+
+priv fn json_strings(items: [str]) -> Json { .List { items: Vec.from_fn(items.len()) { k => json_str(items[k]) } } }
+
+priv fn whole(about: str, min: u64, max: u64) -> Json {
+    JsonObject.of([("type", json_str("integer")), ("minimum", json_u64(min)), ("maximum", json_u64(max)), ("description", json_str(about))]).value()
+}
+
+priv fn at_least_zero(about: str) -> Json {
+    JsonObject.of([("type", json_str("number")), ("minimum", json_num(0.0)), ("description", json_str(about))]).value()
+}
+
+priv fn model_props() -> Vec<(str, Json)> {
+    [
+        ("model", prop("string", "Model text. Give this or path."))
+        ("path", prop("string", "Model file: .lp or .mps, optionally .gz. Give this or model."))
+        ("format", choice("Model format. Default: lp for model text, from the extension for path.", ["lp", "mps", "fixed_mps"]))
+    ]
+}
+
+priv fn limited_props() -> Vec<(str, Json)> {
+    let out = model_props()
+    out.push(("time_limit", at_least_zero("Seconds before stopping (default 30).")))
+    out
+}
+
+priv fn solve_props() -> Vec<(str, Json)> {
+    let out = limited_props()
+    out.push(("mip_gap", at_least_zero("Relative MIP gap to stop at (default 1e-6).")))
+    out.push(("node_limit", whole("Most branch-and-bound nodes.", 0, 9007199254740992)))
+    out.push(("pool_limit", whole("Distinct MIP solutions to collect (default 1).", 1, 10000)))
+    out.push(("relax", prop("boolean", "Ignore integrality and solve the relaxation.")))
+    out.push(("method", choice("LP algorithm (default auto).", ["auto", "simplex", "primal", "barrier", "pdlp"])))
+    out.push(("threads", whole("Threads; 0 uses every core.", 0, 1024)))
+    out.push(("presolve", prop("boolean", "Simplify the model before solving (default true).")))
+    out.push(("exact", prop("boolean", "Solve in exact rational arithmetic; values come back as fractions.")))
+    out
+}
+
+priv fn convert_props() -> Vec<(str, Json)> {
+    let out = model_props()
+    out.push(("output_format", choice("Format to produce.", ["lp", "mps", "fixed_mps"])))
+    out
+}
+
+priv fn write_props() -> Vec<(str, Json)> {
+    let out = convert_props()
+    out.push(("output_path", prop("string", "File to write; replaced if it exists.")))
+    out
+}
+
+pub fn McpTool.schema(t: McpTool) -> Json {
+    let schema = JsonObject.of([("type", json_str("object")), ("properties", t.props.clone().value()), ("additionalProperties", json_bool(false))])
+    if !t.required.is_empty() { schema.set("required", json_strings(t.required)) }
+    let notes = JsonObject.of([
+        ("readOnlyHint", json_bool(!t.writes)), ("destructiveHint", json_bool(t.writes)), ("idempotentHint", json_bool(true)), ("openWorldHint", json_bool(false))
+    ])
+    JsonObject.of([
+        ("name", json_str(t.name)), ("description", json_str(t.description)), ("inputSchema", (move schema).value()), ("annotations", (move notes).value())
+    ]).value()
+}
+
+/// Refuses unknown keys, wrong types, values outside a list or range, and missing arguments.
+pub fn McpTool.validate(t: McpTool, args: JsonObject) fails { CliError } {
+    for (key, v) in args.items {
+        let .Some(.Object { o: spec }) = t.props.get(key) else {
+            fail CliError.Runtime { msg: "unknown parameter '$key': expected one of ${std.text.join(t.props.keys(), ", ")}" }
+        }
+        if v.is_null() { continue }
+        let x = v.as_f64()
+        let want = match spec.text_of("type") ?? "" {
+            "boolean" => if v is .Bool { .. } { "" } else { "true or false" }
+            "number" => if x.is_some() { "" } else { "a number" }
+            "integer" => {
+                let n = x ?? 0.5
+                if n == std.f64.trunc(n) { "" } else { "a whole number" }
+            }
+            _ => if v.as_str().is_some() { "" } else { "a string" }
+        }
+        if !want.is_empty() { fail CliError.Runtime { msg: "invalid $key: must be $want" } }
+        if spec.get("enum") is .Some(.List { items }) {
+            let names = items.map { s => s.as_str() ?? "" }
+            if !names.contains(v.as_str() ?? "") { fail CliError.Runtime { msg: "invalid $key: ${v.text()} is not one of ${std.text.join(names, ", ")}" } }
+        }
+        let .Some(value) = x else { continue }
+        if spec.number_of("minimum") is .Some(min) && value < min { fail CliError.Runtime { msg: "invalid $key: ${v.text()} is below ${cli_plain(min)}" } }
+        if spec.number_of("maximum") is .Some(max) && value > max { fail CliError.Runtime { msg: "invalid $key: ${v.text()} is above ${cli_plain(max)}" } }
+    }
+    for key in t.required {
+        if (args.get(key) ?? Json.Null).is_null() { fail CliError.Runtime { msg: "missing required parameter '$key'" } }
+    }
+}
+
+// ----- arguments, which have been checked -----
+
+priv fn JsonObject.number_of(o: JsonObject, key: str) -> Option<f64> {
+    let .Some(v) = o.get(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn JsonObject.count_of(o: JsonObject, key: str) -> Option<u64> {
+    let .Some(x) = o.number_of(key) else { return .None }
+    .Some(x.to_u64())
+}
+
+priv fn JsonObject.flag_of(o: JsonObject, key: str, other: bool) -> bool {
+    match o.get(key) {
+        .Some(.Bool { b }) => b
+        _ => other
+    }
+}
+
+priv fn mcp_limit(args: JsonObject) -> u64 fails { CliError } {
+    let secs = args.number_of("time_limit") ?? 30.0
+    let .Some(ns) = cli_seconds(secs) else { fail CliError.Runtime { msg: "invalid time_limit: ${cli_plain(secs)}" } }
+    cli_limit(.Some(ns))
+}
+
+priv fn named_format(name: str) -> Option<MpsFormat> {
+    match name {
+        "mps" => .Some(.Free)
+        "fixed_mps" => .Some(.Fixed)
+        _ => .None
+    }
+}
+
+/// The model text from `model` or `path`, and the format to read it in.
+priv fn mcp_input(args: JsonObject) -> (str, Option<MpsFormat>) needs { std.sys.Fs } fails { CliError } {
+    let format = args.text_of("format")
+    let text = args.text_of("model")
+    let path = args.text_of("path")
+    if text.is_some() && path.is_some() { fail CliError.Runtime { msg: "give either 'model' or 'path', not both" } }
+    if text is .Some(t) { return (t, named_format(format ?? "lp")) }
+    let .Some(file) = path else { fail CliError.Runtime { msg: "give the model as 'model' text or a file 'path'" } }
+    let by_name = if is_lp_path(file) { "lp" } else { "mps" }
+    (cli_file_text(file)?, named_format(format ?? by_name))
+}
+
+priv fn mcp_model(args: JsonObject) -> Model needs { std.sys.Fs } fails { CliError } {
+    let (text, format) = mcp_input(args)?
+    cli_parse(text, format) catch { e => fail CliError.Runtime { msg: if args.text_of("path") is .Some(p) { "$p: ${e.message()}" } else { e.message() } } }
+}
+
+// ----- results of bounded size -----
+
+/// Notes which maps and lists were cut, and from how many entries.
+priv struct Cuts { notes: JsonObject }
+
+priv fn Cuts.new() -> Cuts { Cuts { notes: JsonObject.new() } }
+
+priv fn Cuts.note(mut c: Cuts, key: str, shown: u64, total: u64) {
+    c.notes.set(key, JsonObject.of([("shown", json_u64(shown)), ("total", json_u64(total))]).value())
+}
+
+/// A map of at most `MCP_ENTRIES` names, keeping the heaviest and the earliest among equals.
+priv fn Cuts.map(mut c: Cuts, key: str, move items: Vec<(str, Json, f64)>) -> Json {
+    if items.len() > MCP_ENTRIES {
+        c.note(key, MCP_ENTRIES, items.len())
+        // By weight, then by place in the model.
+        let order: Vec<(f64, u64)> = Vec.from_fn(items.len()) { k => (items[k].2, k) }
+        order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { if a.0 > b.0 { .Less } else { .Greater } } }
+        let kept: Vec<(str, Json)> = Vec.from_fn(MCP_ENTRIES) { k => (items[order[k].1].0.clone(), items[order[k].1].1.clone()) }
+        return JsonObject.of(move kept).value()
+    }
+    JsonObject.of(items.map { t => (t.0.clone(), t.1.clone()) }).value()
+}
+
+priv fn Cuts.finish(c: Cuts, mut out: JsonObject) {
+    if !c.notes.items.is_empty() { out.set("truncated", c.notes.clone().value()) }
+}
+
+/// Named values with their magnitudes: every one of a short list, the nonzeros of a long one.
+priv fn weighted(names: [str], x: [f64]) -> Vec<(str, Json, f64)> {
+    let out: Vec<(str, Json, f64)> = []
+    for j in 0..x.len() {
+        if x.len() <= 50 || x[j].abs() > 1e-12 { out.push((names[j].clone(), json_num(x[j]), x[j].abs())) }
+    }
+    out
+}
+
+// ----- the tools -----
+
+/// Solves, with the time it took.
+priv fn mcp_timed(p: Problem, opts: Options, exact: bool) -> (CliAnswer, f64) needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let a = cli_answer(p, opts, exact)
+    (a, (std.sys.Clock.now() - t0).to_f64() / 1e9)
+}
+
+priv fn mcp_solve(args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let (text, format) = mcp_input(args)?
+    let exact = args.flag_of("exact", false)
+    let opts = Options {
+        time_limit_ns: .Some(mcp_limit(args)?), mip_gap: args.number_of("mip_gap") ?? 1e-6, node_limit: args.count_of("node_limit")
+        pool_limit: args.count_of("pool_limit") ?? 1, relax_integrality: args.flag_of("relax", false), presolve: args.flag_of("presolve", true)
+        threads: args.count_of("threads") ?? 0, exact_decimal: exact
+    }
+    match args.text_of("method") ?? "auto" {
+        "primal" => opts.method = .Primal
+        "barrier" => opts.method = .Barrier
+        "pdlp" => opts.method = .Pdlp
+        _ => {}
+    }
+    let m = try {
+        if exact {
+            let d = DecimalModel.parse(text, format, opts.relax_integrality)?
+            d.check_options(opts)?
+            d.model
+        } else { parse_for_solve(text, format, opts.relax_integrality)? }
+    } catch { e => fail CliError.Runtime { msg: e.message() } }
+    if cli_unsupported(m.prob, opts, false) is .Some(e) { fail CliError.Runtime { msg: e.message() } }
+    let (answer, secs) = mcp_timed(m.prob, opts, exact)
+    match move answer {
+        .Failed { e } => fail CliError.Runtime { msg: e.message() }
+        .Exact { out } => mcp_exact(m, out, secs)
+        .Float { out } => {
+            let status = out.status()
+            mcp_solution(m, opts, status, Outcome.point(move out), secs)
+        }
+    }
+}
+
+priv fn mcp_solution(m: Model, opts: Options, status: str, best: Option<Solution>, secs: f64) -> Json {
+    let out = JsonObject.of([("status", json_str(status)), ("time_sec", json_num(secs))])
+    let .Some(sol) = best else { return out.value() }
+    let cuts = Cuts.new()
+    let st = sol.stats
+    out.set("objective", json_num(sol.objective))
+    if st.best_bound.is_finite() { out.set("bound", json_num(st.best_bound)) }
+    out.set("iterations", json_u64(st.iterations))
+    out.set("nodes", json_u64(st.nodes))
+    let names = m.unique_var_names()
+    out.set("values", cuts.map("values", weighted(names, sol.x)))
+    if sol.duals is .Some(y) {
+        let duals = weighted(m.unique_constr_names(), y)
+        if !duals.is_empty() { out.set("duals", cuts.map("duals", duals)) }
+    }
+    if opts.pool_limit > 1 {
+        let points = sol.points()
+        let pool: Vec<Json> = []
+        for k in 0..std.num.min(points.len(), MCP_POOL) {
+            pool.push(JsonObject.of([("objective", json_num(points[k].0)), ("values", cuts.map("pool_values", weighted(names, points[k].1)))]).value())
+        }
+        if points.len() > MCP_POOL { cuts.note("pool", MCP_POOL, points.len()) }
+        out.set("pool", Json.List { items: pool })
+    }
+    cuts.finish(mut out)
+    out.value()
+}
+
+priv fn mcp_exact(m: Model, outcome: ExactOutcome, secs: f64) -> Json {
+    let out = JsonObject.of([("time_sec", json_num(secs))])
+    match outcome {
+        .Infeasible { .. } => out.set("status", json_str("infeasible"))
+        .Unbounded { .. } => out.set("status", json_str("unbounded"))
+        .Stopped { limit } => out.set("status", json_str(if limit == .Nodes { "stopped" } else { limit.label() }))
+        .Optimal { sol } => {
+            let names = m.unique_var_names()
+            let x = sol.values()
+            let vals: Vec<(str, Json, f64)> = []
+            for j in 0..x.len() {
+                if x.len() <= 50 || !x[j].is_zero() { vals.push((names[j].clone(), json_str(x[j].text()), 0.0)) }
+            }
+            let cuts = Cuts.new()
+            out.set("status", json_str("optimal"))
+            out.set("objective", json_num(sol.objective.to_f64()))
+            out.set("objective_exact", json_str(sol.objective.text()))
+            out.set("values_exact", cuts.map("values_exact", vals))
+            out.set("exact_rounds", json_u64(sol.stats.refinement_rounds))
+            cuts.finish(mut out)
+        }
+    }
+    out.value()
+}
+
+priv fn mcp_inspect(m: Model) -> Json {
+    let s = ModelSummary.of(m.prob)
+    let k = cli_row_kinds(m.prob)
+    let rows = JsonObject.of([("eq", json_u64(k[0])), ("le", json_u64(k[1])), ("ge", json_u64(k[2])), ("ranged", json_u64(k[3])), ("free", json_u64(k[4]))])
+    JsonObject.of([
+        ("name", json_str(m.name() ?? "model")), ("sense", json_str(if m.maximize() { "maximize" } else { "minimize" }))
+        ("num_vars", json_u64(s.cols)), ("num_integer", json_u64(s.ints)), ("num_binary", json_u64(s.bins)), ("num_constrs", json_u64(s.rows))
+        ("num_nonzeros", json_u64(s.nnz)), ("has_quadratic", json_bool(s.qnnz > 0)), ("num_quad_nonzeros", json_u64(s.qnnz))
+        ("num_quad_constrs", json_u64(s.qconstrs)), ("num_indicators", json_u64(s.indicators)), ("num_sos", json_u64(s.sos)), ("row_types", (move rows).value())
+    ]).value()
+}
+
+/// The model in `output_format`, and that format's name.
+priv fn mcp_converted(args: JsonObject) -> (str, str) needs { std.sys.Fs } fails { CliError } {
+    let m = mcp_model(args)?
+    let name = args.text_of("output_format") ?? ""
+    let text = match named_format(name) {
+        .Some(f) => m.to_mps(f)
+        .None => m.to_lp()
+    }
+    (text, name)
+}
+
+priv fn mcp_iis(args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let m = mcp_model(args)?
+    let opts = Options { time_limit_ns: .Some(mcp_limit(args)?) }
+    let t0 = std.sys.Clock.now()
+    let found = m.compute_iis(opts) catch { e => fail CliError.Runtime { msg: e.message() } }
+    let secs = (std.sys.Clock.now() - t0).to_f64() / 1e9
+    let .Some(iis) = found else {
+        return JsonObject.of([("infeasible", json_bool(false)), ("time_sec", json_num(secs)), ("members", Json.List { items: [] })]).value()
+    }
+    let members: Vec<Json> = []
+    let cuts = Cuts.new()
+    if iis.members.len() > MCP_ENTRIES { cuts.note("members", MCP_ENTRIES, iis.members.len()) }
+    for k in 0..std.num.min(iis.members.len(), MCP_ENTRIES) {
+        members.push(match iis.members[k] {
+            .Constr { row } => {
+                let (l, u) = m.constr_bounds(row)
+                let o = JsonObject.of([("kind", json_str("constraint")), ("name", json_str(m.constr_name(row) ?? "r$row"))])
+                if l.is_finite() { o.set("lb", json_num(l)) }
+                if u.is_finite() { o.set("ub", json_num(u)) }
+                o.value()
+            }
+            .Lower { col } => mcp_bound("lower_bound", m, col, m.bounds(col).0)
+            .Upper { col } => mcp_bound("upper_bound", m, col, m.bounds(col).1)
+        })
+    }
+    let out = JsonObject.of([("infeasible", json_bool(true)), ("minimal", json_bool(iis.minimal)), ("time_sec", json_num(secs)), ("members", Json.List { items: members })])
+    cuts.finish(mut out)
+    out.value()
+}
+
+priv fn mcp_bound(kind: str, m: Model, col: u64, v: f64) -> Json {
+    JsonObject.of([("kind", json_str(kind)), ("name", json_str(m.var_name(col) ?? "x$col")), ("bound", json_num(v))]).value()
+}
+
+priv fn mcp_sensitivity(args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let m = mcp_model(args)?
+    let opts = Options { time_limit_ns: .Some(mcp_limit(args)?), relax_integrality: true }
+    let (answer, secs) = mcp_timed(m.prob, opts, false)
+    let outcome = match move answer {
+        .Float { out } => out
+        .Failed { e } => fail CliError.Runtime { msg: e.message() }
+        .Exact { .. } => fail CliError.Runtime { msg: "an exact answer to a plain solve" }
+    }
+    let out = JsonObject.of([("status", json_str(outcome.status())), ("time_sec", json_num(secs))])
+    let .Some(sol) = Outcome.point(move outcome) else { return out.value() }
+    let s = m.prob.sensitivity(sol) catch { e => fail CliError.Runtime { msg: e.message() } }
+    let cuts = Cuts.new()
+    out.set("objective", json_num(sol.objective))
+    out.set("obj_range", cuts.map("obj_range", mcp_ranges(m.unique_var_names(), s.obj_range)))
+    out.set("constr_range", cuts.map("constr_range", mcp_ranges(m.unique_constr_names(), s.constr_range)))
+    cuts.finish(mut out)
+    out.value()
+}
+
+/// Ranges with equal weights, so that the earliest stay when a map is cut.
+priv fn mcp_ranges(names: [str], ranges: [(f64, f64)]) -> Vec<(str, Json, f64)> {
+    Vec.from_fn(ranges.len()) { k => (names[k].clone(), Json.List { items: [json_num(ranges[k].0), json_num(ranges[k].1)] }, 0.0) }
+}

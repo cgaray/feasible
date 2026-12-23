@@ -1,0 +1,158 @@
+namespace feasible.iis_tests
+
+/// A xorshift generator, as the crate's test uses.
+priv struct Rng { s: u64 }
+
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.s ^= r.s << 13
+    r.s ^= r.s >> 7
+    r.s ^= r.s << 17
+    r.s
+}
+
+priv fn Rng.int(mut r: Rng, lo: i64, hi: i64) -> i64 { lo + (r.next() % (hi - lo + 1).to_u64()).to_i64() }
+
+/// Two to four variables with small boxes and two to five rows of small whole numbers.
+priv fn random_model(mut r: Rng, integer: bool) -> feasible.Problem {
+    let p = feasible.Problem.new(false)
+    let n = r.int(2, 4)
+    for j in 0..n {
+        let lb = r.int(-3, 1).to_f64()
+        let ub = lb + r.int(0, 3).to_f64()
+        p.cols.push(feasible.Column { lb, ub, obj: 1.0, integer, coefs: [] })
+    }
+    for i in 0..r.int(2, 5).to_u64() {
+        for j in 0..p.cols.len() {
+            let a = r.int(-3, 3)
+            if a != 0 { p.cols[j].coefs.push((i, a.to_f64())) }
+        }
+        let b = r.int(-4, 4).to_f64()
+        let kind = r.int(0, 2)
+        p.rows.push(feasible.Row { lb: if kind == 0 { feasible.NEG_INF } else { b }, ub: if kind == 1 { feasible.INF } else { b } })
+    }
+    p
+}
+
+/// Whether an integer model with finite boxes has a point, by trying them all; `.None` when a
+/// box is not finite.
+priv fn enumerate(p: feasible.Problem) -> Option<bool> {
+    for c in p.cols {
+        if !c.lb.is_finite() || !c.ub.is_finite() { return .None }
+    }
+    let x: Vec<f64> = p.cols.map { c => c.lb }
+    while true {
+        let act = p.eval_activities(x)
+        let ok = true
+        for i in 0..act.len() {
+            if act[i] < p.rows[i].lb || act[i] > p.rows[i].ub { ok = false }
+        }
+        if ok { return .Some(true) }
+        let k: u64 = 0
+        while k < x.len() && x[k] >= p.cols[k].ub {
+            x[k] = p.cols[k].lb
+            k += 1
+        }
+        if k == x.len() { return .Some(false) }
+        x[k] += 1.0
+    }
+    .None
+}
+
+/// Whether the model is feasible: integer ones by enumeration when their boxes are finite, the
+/// rest by the exact LP solver; `.None` when neither can tell.
+priv fn feasible_model(p: feasible.Problem, integer: bool) -> Option<bool> needs { std.sys.Clock } fails { feasible.Error } {
+    if integer {
+        if enumerate(p) is .Some(b) { return .Some(b) }
+        let out = p.solve(feasible.Options { time_limit_ns: .Some(300000000) })?
+        return match out {
+            .Infeasible => .Some(false)
+            .Stopped { best: .None, .. } => .None
+            _ => .Some(true)
+        }
+    }
+    let out = p.solve_exact(feasible.Options {})?
+    .Some(!(out is .Infeasible { .. }))
+}
+
+/// Checks every subsystem of `trials` random models: infeasible, and feasible without any one
+/// member. Returns how many it checked in full.
+priv fn check(integer: bool, seed: u64, trials: u64) -> u64 needs { std.sys.Clock, std.test.Asserts } fails { feasible.Error } {
+    let r = Rng { s: seed }
+    let checked: u64 = 0
+    for t in 0..trials {
+        let p = random_model(mut r, integer)
+        let found = p.compute_iis(feasible.Options { time_limit_ns: .Some(500000000) })?
+        let whole = feasible_model(p, integer)?
+        let .Some(s) = found else {
+            assert whole != .Some(false)
+            continue
+        }
+        assert whole != .Some(true)
+        if !s.minimal { continue }
+        assert feasible_model(feasible.iis_restricted(p, s.members), integer)? != .Some(true)
+        let sure = true
+        for k in 0..s.members.len() {
+            let fewer = s.members.clone()
+            feasible.remove_at(mut fewer, k)
+            let f = feasible_model(feasible.iis_restricted(p, fewer), integer)?
+            assert f != .Some(false)
+            if f is .None { sure = false }
+        }
+        if sure { checked += 1 }
+    }
+    checked
+}
+
+test "subsystems of random infeasible LPs are infeasible and minimal" {
+    provide { std.sys.Clock.Live } { assert check(false, 0x9e3779b97f4a7c15, 400)? >= 40 }
+}
+
+test "subsystems of random infeasible integer models are infeasible and minimal" {
+    provide { std.sys.Clock.Live } { assert check(true, 0x2545f4914f6cdd1d, 100)? >= 10 }
+}
+
+/// Like the model of the crate's documentation: `x + y <= 5` and `x + 2 y >= 12` cannot both hold
+/// for `x >= 0`, with an irrelevant row between them.
+priv fn docs_model() -> feasible.Model fails { feasible.Error } {
+    let m = feasible.Model.new(false)
+    let x = m.add_var(0.0, 10.0, 1.0)?
+    let y = m.add_var(0.0, 10.0, 1.0)?
+    let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), feasible.NEG_INF, 5.0)?
+    let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, -1.0)]), feasible.NEG_INF, 100.0)?
+    let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, 2.0)]), 12.0, feasible.INF)?
+    m
+}
+
+test "the irrelevant row is left out" {
+    provide { std.sys.Clock.Live } {
+        let .Some(s) = docs_model()?.compute_iis(feasible.Options {})? else { fail feasible.Error.Io { msg: "no subsystem" } }
+        assert s.minimal && s.constrs() == [0, 2]
+        // x >= 0 is needed: x = -2, y = 7 meets both rows.
+        assert s.members == [.Constr { row: 0 }, .Constr { row: 2 }, .Lower { col: 0 }]
+    }
+}
+
+test "a feasible model has none, and no time decides nothing" {
+    provide { std.sys.Clock.Live } {
+        let m = docs_model()?
+        m.set_constr_bounds(2, 9.0, feasible.INF)?
+        assert m.compute_iis(feasible.Options {})? is .None
+        let failed = try { let _ = m.compute_iis(feasible.Options { time_limit_ns: .Some(0) })?; false } catch {
+            feasible.Error.Unsupported { msg } => msg.contains("limit reached")
+            _ => false
+        }
+        assert failed
+    }
+}
+
+test "integrality alone can make a model infeasible" {
+    provide { std.sys.Clock.Live } {
+        // 2 x = 1 with x in 0..3: no bound is to blame.
+        let m = feasible.Model.new(false)
+        let x = m.add_int_var(0.0, 3.0, 0.0)?
+        let _ = m.add_constr(feasible.Expr.of([(x, 2.0)]), 1.0, 1.0)?
+        let .Some(s) = m.compute_iis(feasible.Options {})? else { fail feasible.Error.Io { msg: "no subsystem" } }
+        assert s.members == [.Constr { row: 0 }]
+    }
+}

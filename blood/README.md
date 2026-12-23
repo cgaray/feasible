@@ -18,8 +18,10 @@ build/feasible ../bench/fixtures/afiro.mps
 
 ## Solver
 
-It reads MPS (free or fixed) and CPLEX LP files, gzipped or not, and prints the same `key: value`
-lines as the Rust command line. `build/feasible --help` lists the options.
+It reads MPS (free or fixed) and CPLEX LP files, gzipped or not, from a file or standard input. The
+command line is the Rust one: `solve`, `info`, `iis`, `convert`, `completions` and `mcp`, with the
+same options, output (human, `key: value` or JSON) and exit codes. `build/feasible --help` lists them.
+Every solve runs on one thread, whatever `-j` says.
 
 - **LP**: presolve and postsolve (`presolve.blood`), bounded dual and primal simplex
   (`simplex.blood`, `lu.blood`), interior point (`ipm.blood`) and PDLP (`pdlp.blood`) with crossover,
@@ -34,6 +36,10 @@ lines as the Rust command line. `build/feasible --help` lists the options.
 - **Quadratic and conic** (`qp*.blood`): convex QP, quadratic and second-order cone constraints,
   indicators, ordered sets, and all of these with integers. MIQPs use branch and bound only, without
   the crate's outer approximation, so portfolio models with a cardinality limit are much slower.
+- **Infeasible models** (`iis.blood`, `feasible iis`): a minimal set of constraints and bounds that
+  cannot all hold.
+- **MCP server** (`mcp_*.blood`, `feasible mcp`): the Rust server's tools, except the one that
+  verifies certificates.
 - **Files** (`io*.blood`): readers and writers for MPS and LP.
 - **Checks** (`certify.blood`, `api.blood`): `optimal` needs a feasible point in the unscaled model
   (and, for an LP, a matching dual bound), `infeasible` a Farkas proof, `unbounded` a ray. An answer
@@ -41,8 +47,10 @@ lines as the Rust command line. `build/feasible --help` lists the options.
   on certificates that hold to a tolerance, as in Rust.
 
 Not ported yet: symmetry, conflict learning and most MIP heuristics; exact
-MIPs and VIPR certificates; IIS, threads, the MCP server, and the Python and WebAssembly bindings.
-What isn't supported is refused, never answered as something else.
+MIPs and VIPR certificates (`--certificate`, `feasible verify`); threads; the progress table and the
+solver log of `--verbose`; and the Python and WebAssembly bindings. What isn't supported is refused,
+never answered as something else: on the command line also `--seed`, and `--start`, `--cutoff`,
+`--barrier`, `--pdlp` and a `--node-limit` of 0 for linear models with integers.
 
 On the Netlib LPs it agrees with the Rust solver. Of the 20 MIPLIB instances in the `mip` set it
 finishes 14 in 20 seconds, against 14 or 15 for the Rust solver on one thread.
