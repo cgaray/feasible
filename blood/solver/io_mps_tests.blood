@@ -1,0 +1,182 @@
+namespace feasible.io_mps_tests
+
+const SAMPLE: str = "NAME          TESTLP
+ROWS
+ N  COST
+ L  LIM1
+ G  LIM2
+ E  MYEQN
+COLUMNS
+    X1        COST               1.0   LIM1               1.0
+    X1        LIM2               1.0
+    MARKER    'MARKER'                 'INTORG'
+    X2        COST               2.0   LIM1               1.0
+    X2        MYEQN             -1.0
+    MARKER    'MARKER'                 'INTEND'
+    X3        COST              -1.0   MYEQN              1.0
+RHS
+    RHS       COST              -2.5
+    RHS       LIM1               4.0   LIM2               1.0
+    RHS       MYEQN              7.0
+RANGES
+    RNG       LIM1               2.5
+BOUNDS
+ UP BND       X1                 4.0
+ LO BND       X2                -1.0
+ UP BND       X2                 1.0
+ MI BND       X3
+ENDATA
+"
+
+priv fn is_sample(p: feasible.Model) -> bool {
+    let inf = feasible.INF
+    p.name() == .Some("TESTLP") && p.num_constrs() == 3 && p.num_vars() == 3 && p.obj_offset() == 2.5
+        && p.constr_bounds(0) == (1.5, 4.0) && p.constr_bounds(1) == (1.0, inf) && p.constr_bounds(2) == (7.0, 7.0)
+        && p.bounds(0) == (0.0, 4.0) && p.bounds(1) == (-1.0, 1.0) && p.bounds(2) == (-inf, inf)
+        && p.is_integer(1) && !p.is_integer(2) && p.column(1) == [(0, 1.0), (2, -1.0)] && p.obj(2) == -1.0
+}
+
+priv fn failure(text: str, format: feasible.MpsFormat) -> str {
+    try { let _ = feasible.parse_mps(text, format)?; "" } catch { e => e.message() }
+}
+
+test "the sample reads the same in both formats and survives writing" {
+    for fmt in [feasible.MpsFormat.Free, feasible.MpsFormat.Fixed] {
+        let p = feasible.parse_mps(SAMPLE, fmt)?
+        assert is_sample(p)
+        assert is_sample(feasible.parse_mps(p.to_mps(fmt), fmt)?)
+    }
+}
+
+test "bounds FR, MI, PL, LI and the default bounds of marked integers" {
+    let doc = "NAME BNDS
+OBJSENSE
+MAX
+ROWS
+ N  OBJ
+ L  R1
+COLUMNS
+    X_FR      OBJ  1.0  R1  1.0
+    X_MI      OBJ  1.0  R1  1.0
+    X_MIUP    OBJ  1.0  R1  1.0
+    M0        'MARKER'  'INTORG'
+    I_BIN     OBJ  1.0  R1  1.0
+    I_GEN     OBJ  1.0  R1  1.0
+    I_LI      OBJ  1.0  R1  1.0
+    M1        'MARKER'  'INTEND'
+RHS
+    RHS       R1  10.0
+BOUNDS
+ FR BND       X_FR
+ MI BND       X_MI
+ MI BND       X_MIUP
+ UP BND       X_MIUP  5.0
+ PL BND       I_GEN
+ LI BND       I_LI    2.0
+ENDATA
+"
+    let inf = feasible.INF
+    let want: Vec<(f64, f64)> = [(-inf, inf), (-inf, inf), (-inf, 5.0), (0.0, 1.0), (0.0, inf), (2.0, inf)]
+    let p = feasible.parse_mps(doc, .Free)?
+    let models = [p.clone(), feasible.parse_mps(p.to_mps(.Free), .Free)?, feasible.parse_mps(p.to_mps(.Fixed), .Fixed)?]
+    for m in models {
+        assert m.maximize()
+        for j in 0..6u64 { assert m.bounds(j) == want[j] && m.is_integer(j) == (j >= 3) }
+    }
+    assert p.var_by_name("I_LI") == .Some(5)
+}
+
+test "fixed format takes names with spaces; free format can't tell them apart" {
+    let doc = "NAME          SPACES
+ROWS
+ N  COST
+ G  ROW A
+ G  ROW B
+COLUMNS
+    COL 1     COST               1.0   ROW A              1.0
+    COL 2     COST               2.0   ROW B              1.0
+RHS
+    RHS       ROW A              3.0   ROW B              4.0
+ENDATA
+"
+    let m = feasible.parse_mps(doc, .Fixed)?
+    assert m.var_name(1) == .Some("COL 2") && m.constr_by_name("ROW B") == .Some(1)
+    assert m.constr_bounds(0) == (3.0, feasible.INF) && m.constr_bounds(1) == (4.0, feasible.INF)
+    assert failure(doc, .Free).contains("duplicate row 'ROW'")
+    // As in Rust, both writers rename them.
+    for fmt in [feasible.MpsFormat.Free, feasible.MpsFormat.Fixed] {
+        let b = feasible.parse_mps(m.to_mps(fmt), fmt)?
+        assert b.var_name(0) == .Some("C1") && b.constr_name(1) == .Some("R2") && b.constr_bounds(1) == (4.0, feasible.INF)
+    }
+}
+
+test "a range extends an equality row by its sign" {
+    let doc = "NAME R\nROWS\n N C\n E A\n E B\n G D\nCOLUMNS\n X C 1 A 1\n X B 1 D 1\nRHS\n RHS A 5 B 5\n RHS D 5\nRANGES\n RNG A 2 B -2\n RNG D -2\nENDATA\n"
+    let m = feasible.parse_mps(doc, .Free)?
+    assert m.constr_bounds(0) == (5.0, 7.0) && m.constr_bounds(1) == (3.0, 5.0) && m.constr_bounds(2) == (5.0, 7.0)
+}
+
+test "QUADOBJ and QMATRIX give the same objective and round-trip" {
+    let head = "NAME          QP1
+ROWS
+ N  OBJ
+ G  C1
+COLUMNS
+    X1        OBJ                2.0   C1                 1.0
+    X2        OBJ               -3.0   C1                 1.0
+RHS
+    RHS       C1                 1.0
+"
+    let half = "${head}QUADOBJ
+    X1        X1                 4.0
+    X1        X2                 6.0
+    X2        X2                10.0
+ENDATA
+"
+    let whole = "${head}QMATRIX
+    X1        X1                 4.0
+    X1        X2                 6.0
+    X2        X1                 6.0
+    X2        X2                10.0
+ENDATA
+"
+    let m = feasible.parse_mps(half, .Free)?
+    // at (3, -2): 2*3 + 3*2 + 2*9 - 6*3*2 + 5*4 = 14
+    assert m.eval_objective([3.0, -2.0]) == 14.0
+    for n in [feasible.parse_mps(whole, .Free)?, feasible.parse_mps(m.to_mps(.Free), .Free)?, feasible.parse_mps(m.to_mps(.Fixed), .Fixed)?] {
+        assert n.eval_objective([3.0, -2.0]) == 14.0 && n.hessian_entries() == m.hessian_entries()
+    }
+}
+
+test "QCMATRIX, SOS and INDICATORS round-trip" {
+    let inf = feasible.INF
+    let m = feasible.Model.new(false)
+    let x = m.add_var(-inf, inf, -1.0)?
+    let y = m.add_var(-inf, inf, -2.0)?
+    let z = m.add_bin_var(5.0)?
+    m.add_quad_constr([(x, x, 1.0), (y, y, 1.0)], feasible.Expr.new(), 4.0)?
+    m.add_indicator(z, true, feasible.Expr.of([(x, 1.0), (y, 1.0)]), 2.5, inf)?
+    m.add_sos1([(x, 1.0), (y, 2.0)])?
+    for fmt in [feasible.MpsFormat.Free, feasible.MpsFormat.Fixed] {
+        let b = feasible.parse_mps(m.to_mps(fmt), fmt)?
+        assert b.num_quad_constrs() == 1 && b.num_indicators() == 1 && b.num_sos() == 1
+        let q = b.prob.qconstrs[0]
+        assert q.eval([1.0, 2.0, 0.0]) == 5.0 && q.ub == 4.0
+        let i = b.prob.indicators[0]
+        assert i.bin == z && i.active_val && i.lb == 2.5 && i.ub == inf
+        assert b.prob.sos[0].kind == .Sos1
+    }
+}
+
+test "malformed files fail with the line they are wrong on" {
+    let head = "NAME x\nROWS\n N C\n L A\nCOLUMNS\n"
+    for t in [("$head X C 1 B 1\nENDATA\n", "line 6: unknown row 'B'"),
+        ("$head X C one\nENDATA\n", "line 6: invalid number 'one'"),
+        ("$head X A 1\n X A 2\nENDATA\n", "duplicate coefficient in row 'A'"),
+        ("$head X A 1\n Y A 1\n X C 1\nENDATA\n", "column 'X' is not contiguous"),
+        ("$head X A 1\nBOUNDS\n ZZ BND X 1\nENDATA\n", "unsupported bound type 'ZZ'"),
+        ("$head X A 1\n", "missing ENDATA"),
+        ("NAME x\nROWS\n N C\n L A\n L A\n", "line 5: duplicate row 'A'")] {
+        assert failure(t.0, .Free).contains(t.1)
+    }
+}

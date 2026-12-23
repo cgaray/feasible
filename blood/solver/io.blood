@@ -114,8 +114,7 @@ priv fn digits_of(s: str) -> (str, i64) {
 /// A number written compactly, so that it reads back exactly.
 pub fn fmt_num(v: f64) -> str {
     if v == 0.0 { return "0" }
-    let s = ""
-    s.push_f64_shortest_compact(v)
+    let s = shortest(v)
     let a = v.abs()
     if !v.is_finite() || (a >= 1e-4 && a < 1e15) { return s }
     let (d, e) = digits_of(s)

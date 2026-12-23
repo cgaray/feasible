@@ -42,11 +42,33 @@ pub fn Decimal.parse(text: str) -> Option<Decimal> {
     .Some(Decimal { digits: n, places: (0 - shift).to_u64() })
 }
 
-/// The shortest decimal that rounds to `v`, which must be finite.
-pub fn Decimal.of(v: f64) -> Decimal {
+/// The shortest digits that read back as `v`. When two such numbers are equally near, Rust
+/// prints the larger one and the library the even one; this follows Rust, so that both accept
+/// the same literals as exact.
+fn shortest(v: f64) -> str {
     let s = ""
     s.push_f64_shortest_compact(v)
-    let .Some(d) = Decimal.parse(s) else { return Decimal { digits: std.bigint.BigInt.zero(), places: 0 } }
+    // A tie takes 16 digits, one of them after the point.
+    if s.len() < 17 || !s.contains(".") || !v.is_finite() { return s }
+    let b: [u8] = s
+    let last: u64 = 0
+    while last + 1 < b.len() && b[last + 1] != 'e' { last += 1 }
+    if b[last] % 2 != 0 { return s }
+    let .Some(d) = Decimal.parse(s) else { return s }
+    let x = Dy.from_f64(v.abs())
+    if x.e >= 0 { return s }
+    // Is |v| = |d| + 1/2 unit of the last place?
+    let half = d.digits.abs().shl(1).add(std.bigint.BigInt.one())
+    if x.m.mul(pow_ten(d.places)).shl(1) != half.shl((0 - x.e).to_u64()) { return s }
+    let up = s[0..last].clone()
+    up.push_u64((b[last] - '0').to_u64() + 1)
+    up.push(s[last + 1..])
+    up
+}
+
+/// The shortest decimal that rounds to `v`, which must be finite.
+pub fn Decimal.of(v: f64) -> Decimal {
+    let .Some(d) = Decimal.parse(shortest(v)) else { return Decimal { digits: std.bigint.BigInt.zero(), places: 0 } }
     d
 }
 

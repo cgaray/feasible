@@ -1,0 +1,29 @@
+namespace feasible.model_tests
+
+test "names are found by lookup, and the first variable with a name wins" {
+    let m = feasible.Model.new(false)
+    let x = m.add_var(0.0, 1.0, 1.0)?
+    let y = m.add_var(0.0, 1.0, 2.0)?
+    let z = m.add_bin_var(0.0)?
+    m.set_var_name(y, "same")?
+    m.set_var_name(z, "same")?
+    assert m.var_by_name("same") == .Some(y)
+    assert m.var_name(x).is_none() && m.var_by_name("x").is_none()
+    let c = m.add_constr(feasible.Expr.of([(x, 1.0), (y, 2.0)]), 1.0, feasible.INF)?
+    m.set_constr_name(c, "row")?
+    assert m.constr_by_name("row") == .Some(c) && m.constr_name(c) == .Some("row")
+    assert m.coef(c, y) == 2.0 && m.num_nonzeros() == 2 && m.has_integers()
+}
+
+test "an index that is not in the model fails and changes nothing" {
+    let m = feasible.Model.new(false)
+    let _ = m.add_var(0.0, 1.0, 1.0)?
+    let failed: u64 = 0
+    try { m.set_var_name(1, "a")? } catch { feasible.Error.InvalidModel { .. } => failed += 1, _ => () }
+    try { m.set_constr_name(0, "a")? } catch { feasible.Error.InvalidModel { .. } => failed += 1, _ => () }
+    try { m.set_bounds(3, 0.0, 1.0)? } catch { feasible.Error.InvalidModel { .. } => failed += 1, _ => () }
+    try { m.set_obj(0, std.f64.NAN)? } catch { feasible.Error.InvalidModel { .. } => failed += 1, _ => () }
+    try { m.set_bounds(0, 2.0, 1.0)? } catch { feasible.Error.InvalidModel { .. } => failed += 1, _ => () }
+    assert failed == 5
+    assert m.bounds(0) == (0.0, 1.0) && m.obj(0) == 1.0 && m.var_by_name("a").is_none()
+}
