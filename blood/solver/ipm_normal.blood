@@ -1,0 +1,209 @@
+/// Normal equations `(A diag(theta) A' + delta I) dy = r`, as in `src/lp/ipm/normal.rs`. The
+/// sparse part is factorized; dense columns come back as a low-rank correction. The two together
+/// precondition conjugate gradients on the full system, which also refine the result.
+namespace feasible
+
+/// The factorized part of the system: what the preconditioner reads.
+priv struct IpmNormalCore {
+    m: u64
+    input: CholInput
+    fac: Chol
+    dense: Vec<u64>
+    /// `L^-1 P U` by column for `U = A_d diag(theta_d)^1/2`, `m` by the number of dense columns.
+    v: Vec<f64>
+    /// The Cholesky factor of `I + V'V`.
+    s: Vec<f64>
+}
+
+pub struct IpmNormal {
+    core: IpmNormalCore
+    delta: f64
+    tmp: Vec<f64>
+    t: Vec<f64>
+    gather: Vec<f64>
+    wn: Vec<f64>
+    r: Vec<f64>
+    q: Vec<f64>
+    z: Vec<f64>
+    d: Vec<f64>
+    best: Vec<f64>
+}
+
+/// Orders and analyzes the system of `p`. None when out of time.
+pub fn IpmNormal.new(p: IpmForm, deadline: u64) -> Option<IpmNormal> needs { std.sys.Clock } {
+    let m = p.m
+    let n = p.n
+    let nnz = p.ri.len()
+    let avg = nnz.to_f64() / std.num.max(n, 1).to_f64()
+    let cut = std.f64.max(std.f64.max(10.0 * avg, 40.0), 0.05 * m.to_f64()).to_u64()
+    let skip: Vec<bool> = Vec.filled(n, false)
+    let dense: Vec<u64> = []
+    if m > 200 {
+        let cand: Vec<(u64, u64)> = []
+        for j in 0..n {
+            let c = p.cp[j + 1] - p.cp[j]
+            if c > cut { cand.push((c, j)) }
+        }
+        cand.sort_unstable_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { b.1.cmp(a.1) } }
+        for z in 0..std.num.min(cand.len(), 600) {
+            skip[cand[z].1] = true
+            dense.push(cand[z].1)
+        }
+    }
+    let ptr: Vec<u64> = [0]
+    let idx: Vec<u64> = []
+    let mark: Vec<u64> = Vec.filled(m, NONE)
+    for i in 0..m {
+        if i % 256 == 0 && ipm_late(deadline) { return .None }
+        mark[i] = i
+        for t in p.rp[i]..p.rp[i + 1] {
+            let j = p.ci[t]
+            if skip[j] { continue }
+            for e in p.cp[j]..p.cp[j + 1] {
+                let r = p.ri[e]
+                if mark[r] != i {
+                    mark[r] = i
+                    idx.push(r)
+                }
+            }
+        }
+        ptr.push(idx.len())
+    }
+    let .Some(order) = ipm_amd(m, ptr, idx, deadline) else { return .None }
+    let sym = CholSym.analyze(m, ptr, idx, order)
+    let input = CholInput.new(m, p.cp, p.ri, p.cv, sym.iperm, skip)
+    let k = dense.len()
+    let z: Vec<f64> = Vec.filled(m, 0.0)
+    .Some(IpmNormal {
+        core: IpmNormalCore { m, input, fac: Chol.new(move sym), dense, v: Vec.filled(m * k, 0.0), s: Vec.filled(k * k, 0.0) }
+        delta: 0.0, tmp: z.clone(), t: Vec.filled(k, 0.0), gather: [], wn: Vec.filled(n, 0.0)
+        r: z.clone(), q: z.clone(), z: z.clone(), d: z.clone(), best: z
+    })
+}
+
+/// How many pivots the last factorization replaced.
+pub fn IpmNormal.huge(ne: IpmNormal) -> u64 { ne.core.fac.huge }
+
+/// Factorizes `A diag(theta) A' + delta I`. False when out of time.
+pub fn IpmNormal.factor(mut ne: IpmNormal, p: IpmForm, theta: Vec<f64>, delta: f64, deadline: u64) -> bool needs { std.sys.Clock } {
+    ne.delta = delta
+    let m = ne.core.m
+    if !ne.core.fac.factorize(ne.core.input, theta, delta, 1e-14, deadline) { return false }
+    let k = ne.core.dense.len()
+    if k == 0 { return true }
+    // The transpose of V, which is what the product kernel takes.
+    let vt: Vec<f64> = Vec.filled(m * k, 0.0)
+    for c in 0..k {
+        if ipm_late(deadline) { return false }
+        let j = ne.core.dense[c]
+        for i in 0..m { ne.tmp[i] = 0.0 }
+        let sq = theta[j].sqrt()
+        for e in p.cp[j]..p.cp[j + 1] { ne.tmp[ne.core.fac.sym.iperm[p.ri[e]]] += sq * p.cv[e] }
+        ne.core.fac.forward(mut ne.tmp, mut ne.gather)
+        for i in 0..m {
+            ne.core.v[c * m + i] = ne.tmp[i]
+            vt[i * k + c] = ne.tmp[i]
+        }
+    }
+    let s: Vec<f64> = Vec.filled(k * k, 0.0)
+    let pack = GemmPack.new()
+    ipm_gemm_sub(mut pack, vt, k, 0, 0, k, k, m, mut s, 0, k)
+    for e in 0..k * k { s[e] = 0.0 - s[e] }
+    for j in 0..k {
+        s[j * k + j] += 1.0
+        for t in 0..j {
+            let l = s[t * k + j]
+            if l == 0.0 { continue }
+            for i in j..k { s[j * k + i] -= l * s[t * k + i] }
+        }
+        let d = std.f64.max(s[j * k + j], 1e-18).sqrt()
+        s[j * k + j] = d
+        for i in j + 1..k { s[j * k + i] /= d }
+    }
+    ne.core.s = move s
+    true
+}
+
+/// `x = M^-1 r` for the preconditioner `M`.
+priv fn IpmNormalCore.apply(c: IpmNormalCore, r: Vec<f64>, mut x: Vec<f64>, mut tmp: Vec<f64>, mut t: Vec<f64>, mut gather: Vec<f64>) {
+    let m = c.m
+    let k = c.dense.len()
+    for i in 0..m { tmp[i] = r[c.fac.sym.perm[i]] }
+    c.fac.forward(mut tmp, mut gather)
+    if k > 0 {
+        for j in 0..k { t[j] = ipm_dot(c.v, j * m, tmp, 0, m) }
+        for j in 0..k {
+            let v = t[j]
+            for i in 0..j { v -= c.s[j + i * k] * t[i] }
+            t[j] = v / c.s[j + j * k]
+        }
+        let j = k
+        while j > 0 {
+            j -= 1
+            t[j] = (t[j] - ipm_dot(c.s, j + 1 + j * k, t, j + 1, k - j - 1)) / c.s[j + j * k]
+        }
+        for q in 0..k { ipm_axpy(mut tmp, 0, 0.0 - t[q], c.v, q * m, m) }
+    }
+    c.fac.backward(mut tmp, mut gather)
+    for i in 0..m { x[c.fac.sym.perm[i]] = tmp[i] }
+}
+
+/// `out = (A diag(theta) A' + delta I) v`.
+priv fn ipm_normal_times(delta: f64, p: IpmForm, theta: Vec<f64>, v: Vec<f64>, mut out: Vec<f64>) {
+    for i in 0..p.m { out[i] = delta * v[i] }
+    for j in 0..p.n {
+        let s = p.col_dot(j, v) * theta[j]
+        if s != 0.0 {
+            for e in p.cp[j]..p.cp[j + 1] { out[p.ri[e]] += p.cv[e] * s }
+        }
+    }
+}
+
+/// Solves for the right-hand side `b` by preconditioned conjugate gradients and returns the
+/// final relative residual.
+pub fn IpmNormal.solve(mut ne: IpmNormal, p: IpmForm, theta: Vec<f64>, b: Vec<f64>, mut x: Vec<f64>) -> f64 {
+    let m = ne.core.m
+    let k = ne.core.dense.len()
+    let bnorm = ipm_norm(b)
+    if !bnorm.is_finite() { return std.f64.NAN }
+    if bnorm == 0.0 {
+        for i in 0..m { x[i] = 0.0 }
+        return 0.0
+    }
+    let delta = std.f64.min(ne.delta, 1e-12)
+    ne.core.apply(b, mut x, mut ne.tmp, mut ne.t, mut ne.gather)
+    ipm_normal_times(delta, p, theta, x, mut ne.q)
+    for i in 0..m { ne.r[i] = b[i] - ne.q[i] }
+    let tol = 1e-12 * bnorm
+    let rn = ipm_norm(ne.r)
+    if rn <= tol { return rn / bnorm }
+    let extra: u64 = if ne.core.fac.huge > 0 || ne.delta > 1e-10 { 8 } else { 4 }
+    for i in 0..m { ne.best[i] = x[i] }
+    let best = rn
+    ne.core.apply(ne.r, mut ne.z, mut ne.tmp, mut ne.t, mut ne.gather)
+    for i in 0..m { ne.d[i] = ne.z[i] }
+    let rz = ipm_dot(ne.r, 0, ne.z, 0, m)
+    for it in 0..extra + std.num.min(k, 50) {
+        ipm_normal_times(delta, p, theta, ne.d, mut ne.q)
+        let dq = ipm_dot(ne.d, 0, ne.q, 0, m)
+        if !(dq > 0.0) || !(rz > 0.0) { break }
+        let a = rz / dq
+        ipm_axpy(mut x, 0, a, ne.d, 0, m)
+        ipm_axpy(mut ne.r, 0, 0.0 - a, ne.q, 0, m)
+        rn = ipm_norm(ne.r)
+        if rn < best {
+            best = rn
+            for i in 0..m { ne.best[i] = x[i] }
+        }
+        if rn <= tol { break }
+        ne.core.apply(ne.r, mut ne.z, mut ne.tmp, mut ne.t, mut ne.gather)
+        let rz2 = ipm_dot(ne.r, 0, ne.z, 0, m)
+        let beta = rz2 / rz
+        rz = rz2
+        for i in 0..m { ne.d[i] = ne.z[i] + beta * ne.d[i] }
+    }
+    if !(rn <= best) {
+        for i in 0..m { x[i] = ne.best[i] }
+    }
+    best / bnorm
+}

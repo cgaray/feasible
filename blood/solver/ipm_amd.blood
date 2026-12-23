@@ -1,0 +1,265 @@
+/// Approximate minimum degree ordering, as in `src/lp/ipm/amd.rs`: the quotient-graph method of
+/// Amestoy, Davis and Duff (SIAM J. Matrix Anal. Appl. 17(4), 1996) with element absorption,
+/// aggressive absorption, supervariables found by hashing, and mass elimination. Dense rows are
+/// ordered last.
+namespace feasible
+
+const AMD_VAR: u8 = 0
+const AMD_ELEM: u8 = 1
+/// An absorbed element, or a variable that was eliminated or merged into another.
+const AMD_DEAD: u8 = 2
+const AMD_DENSE: u8 = 3
+
+/// Whether the deadline has passed (0: none).
+pub fn ipm_late(deadline: u64) -> bool needs { std.sys.Clock } { deadline != 0 && std.sys.Clock.now() >= deadline }
+
+/// Variables by degree, as doubly linked lists.
+priv struct AmdLists { head: Vec<u64>, next: Vec<u64>, prev: Vec<u64> }
+
+priv fn AmdLists.insert(mut l: AmdLists, i: u64, d: u64) {
+    let h = l.head[d]
+    l.next[i] = h
+    l.prev[i] = NONE
+    if h != NONE { l.prev[h] = i }
+    l.head[d] = i
+}
+
+priv fn AmdLists.remove(mut l: AmdLists, i: u64, d: u64) {
+    let p = l.prev[i]
+    let q = l.next[i]
+    if p != NONE { l.next[p] = q } else { l.head[d] = q }
+    if q != NONE { l.prev[q] = p }
+}
+
+/// Appends `i` and the variables merged into it.
+priv fn amd_emit(mut order: Vec<u64>, chain: Vec<u64>, i: u64) {
+    let k = i
+    while k != NONE {
+        order.push(k)
+        k = chain[k]
+    }
+}
+
+/// An elimination order of the symmetric pattern `ptr`, `idx` (both triangles; the diagonal and
+/// repeats are ignored): the result's `k`-th entry is eliminated `k`-th. None when out of time.
+pub fn ipm_amd(n: u64, ptr: Vec<u64>, idx: Vec<u64>, deadline: u64) -> Option<Vec<u64>> needs { std.sys.Clock } {
+    let order: Vec<u64> = Vec.with_capacity(n)
+    if n == 0 { return .Some(order) }
+    let state: Vec<u8> = Vec.filled(n, AMD_VAR)
+    // The variables next to a variable, or the members of an element.
+    let vadj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    // The elements next to a variable.
+    let eadj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let mark: Vec<u64> = Vec.filled(n, 0)
+    let stamp: u64 = 0
+    let ndense: u64 = 0
+    let cut = std.f64.max(10.0 * n.to_f64().sqrt(), 16.0).to_u64()
+    for j in 0..n {
+        stamp += 1
+        mark[j] = stamp
+        let v: Vec<u64> = Vec.with_capacity(ptr[j + 1] - ptr[j])
+        for e in ptr[j]..ptr[j + 1] {
+            let i = idx[e]
+            if mark[i] != stamp {
+                mark[i] = stamp
+                v.push(i)
+            }
+        }
+        if v.len() > cut && n > 100 {
+            state[j] = AMD_DENSE
+            ndense += 1
+        }
+        vadj.push(move v)
+        eadj.push([])
+    }
+    let deg: Vec<u64> = Vec.filled(n, 0)
+    for j in 0..n {
+        if ndense > 0 && state[j] != AMD_DENSE {
+            let k: u64 = 0
+            for t in 0..vadj[j].len() {
+                let i = vadj[j][t]
+                if state[i] != AMD_DENSE {
+                    vadj[j][k] = i
+                    k += 1
+                }
+            }
+            vadj[j].truncate(k)
+        }
+        deg[j] = vadj[j].len()
+    }
+    let nv: Vec<u64> = Vec.filled(n, 1)
+    let esize: Vec<u64> = Vec.filled(n, 0)
+    let lists = AmdLists { head: Vec.filled(n + 1, NONE), next: Vec.filled(n, NONE), prev: Vec.filled(n, NONE) }
+    for j in 0..n {
+        if state[j] == AMD_VAR { lists.insert(j, deg[j]) }
+    }
+    let chain: Vec<u64> = Vec.filled(n, NONE)
+    let tail: Vec<u64> = Vec.from_fn(n) { i => i }
+    // What is left of an element outside the pivot's, valid while `wmark` holds the round.
+    let w: Vec<i64> = Vec.filled(n, 0)
+    let wmark: Vec<u64> = Vec.filled(n, 0)
+    let round: u64 = 0
+    let total = n - ndense
+    let nel: u64 = 0
+    let mindeg: u64 = 0
+    let lp: Vec<u64> = []
+    let cand: Vec<(u64, u64)> = []
+    while nel < total {
+        if round % 64 == 0 && ipm_late(deadline) { return .None }
+        round += 1
+        while lists.head[mindeg] == NONE { mindeg += 1 }
+        let p = lists.head[mindeg]
+        lists.remove(p, mindeg)
+        nel += nv[p]
+
+        // The members of the new element.
+        stamp += 1
+        mark[p] = stamp
+        lp.clear()
+        let dlp: u64 = 0
+        for t in 0..vadj[p].len() {
+            let v = vadj[p][t]
+            if state[v] == AMD_VAR && nv[v] > 0 && mark[v] != stamp {
+                mark[v] = stamp
+                lp.push(v)
+                dlp += nv[v]
+            }
+        }
+        for z in 0..eadj[p].len() {
+            let e = eadj[p][z]
+            if state[e] != AMD_ELEM { continue }
+            for t in 0..vadj[e].len() {
+                let v = vadj[e][t]
+                if state[v] == AMD_VAR && nv[v] > 0 && mark[v] != stamp {
+                    mark[v] = stamp
+                    lp.push(v)
+                    dlp += nv[v]
+                }
+            }
+            state[e] = AMD_DEAD
+            vadj[e] = []
+        }
+        eadj[p] = []
+        state[p] = AMD_ELEM
+        amd_emit(mut order, chain, p)
+        for i in lp { lists.remove(i, deg[i]) }
+
+        for i in lp {
+            for z in 0..eadj[i].len() {
+                let e = eadj[i][z]
+                if state[e] != AMD_ELEM { continue }
+                if wmark[e] != round {
+                    wmark[e] = round
+                    w[e] = esize[e].to_i64()
+                }
+                w[e] -= nv[i].to_i64()
+            }
+        }
+
+        // New degrees.
+        let remaining = total - nel
+        cand.clear()
+        for i in lp {
+            let dext: u64 = 0
+            let h: u64 = 0
+            let k: u64 = 0
+            for t in 0..eadj[i].len() {
+                let e = eadj[i][t]
+                if state[e] != AMD_ELEM { continue }
+                if w[e] <= 0 {
+                    // Aggressive absorption: every member is in the new element too.
+                    state[e] = AMD_DEAD
+                    vadj[e] = []
+                    continue
+                }
+                dext += w[e].to_u64()
+                h = h.wrapping_add(e)
+                eadj[i][k] = e
+                k += 1
+            }
+            eadj[i].truncate(k)
+            eadj[i].push(p)
+            let da: u64 = 0
+            k = 0
+            for t in 0..vadj[i].len() {
+                let v = vadj[i][t]
+                if state[v] == AMD_VAR && nv[v] > 0 && mark[v] != stamp {
+                    da += nv[v]
+                    h = h.wrapping_add(v)
+                    vadj[i][k] = v
+                    k += 1
+                }
+            }
+            vadj[i].truncate(k)
+            if eadj[i].len() == 1 && vadj[i].is_empty() {
+                // Nothing left outside the element: eliminated along with the pivot.
+                nel += nv[i]
+                amd_emit(mut order, chain, i)
+                state[i] = AMD_DEAD
+                eadj[i] = []
+                continue
+            }
+            let ext = dlp - nv[i]
+            let room = if remaining > nv[i] { remaining - nv[i] } else { 0 }
+            deg[i] = std.num.min(std.num.min(deg[i] + ext, da + ext + dext), room)
+            cand.push((h.wrapping_mul(0x9E3779B97F4A7C15) ^ (eadj[i].len() << 32) ^ vadj[i].len(), i))
+        }
+
+        // Variables with the same neighbours become one.
+        cand.sort_unstable_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+        let a: u64 = 0
+        while a < cand.len() {
+            let b = a + 1
+            while b < cand.len() && cand[b].0 == cand[a].0 { b += 1 }
+            for s in a..b {
+                if b - a == 1 { break }
+                let i = cand[s].1
+                if nv[i] == 0 { continue }
+                stamp += 1
+                for z in 0..eadj[i].len() { mark[eadj[i][z]] = stamp }
+                for z in 0..vadj[i].len() { mark[vadj[i][z]] = stamp }
+                for t in s + 1..b {
+                    let j = cand[t].1
+                    if nv[j] == 0 || eadj[j].len() != eadj[i].len() || vadj[j].len() != vadj[i].len() { continue }
+                    let same = true
+                    for z in 0..eadj[j].len() {
+                        if mark[eadj[j][z]] != stamp { same = false }
+                    }
+                    for z in 0..vadj[j].len() {
+                        if mark[vadj[j][z]] != stamp { same = false }
+                    }
+                    if !same { continue }
+                    let more = nv[j]
+                    nv[i] += more
+                    nv[j] = 0
+                    deg[i] = if deg[i] > more { deg[i] - more } else { 0 }
+                    state[j] = AMD_DEAD
+                    eadj[j] = []
+                    vadj[j] = []
+                    chain[tail[i]] = j
+                    tail[i] = tail[j]
+                }
+            }
+            a = b
+        }
+
+        let size: u64 = 0
+        let k: u64 = 0
+        for t in 0..lp.len() {
+            let i = lp[t]
+            if state[i] != AMD_VAR || nv[i] == 0 { continue }
+            lp[k] = i
+            k += 1
+            size += nv[i]
+            lists.insert(i, deg[i])
+            mindeg = std.num.min(mindeg, deg[i])
+        }
+        lp.truncate(k)
+        esize[p] = size
+        vadj[p] = lp.clone()
+    }
+    for j in 0..n {
+        if state[j] == AMD_DENSE { order.push(j) }
+    }
+    .Some(order)
+}

@@ -1,0 +1,533 @@
+/// Supernodal sparse Cholesky factorization of `P (A diag(theta) A' + delta I) P'`, as in
+/// `src/lp/ipm/chol.rs`: minimum degree and a postorder of the elimination tree, relaxed
+/// supernodes, and left-looking updates between dense blocks. A tiny pivot is replaced by a huge
+/// one, which takes its direction out of the solve. Runs on one thread; Rust may use more.
+namespace feasible
+
+/// Columns factorized together, and the columns within those between two block updates.
+const CHOL_PANEL: u64 = 48
+const CHOL_STRIP: u64 = 8
+const CHOL_HUGE: f64 = 1e128
+
+/// The structure of the factor. Indices are pivot positions except in `perm`.
+pub struct CholSym {
+    pub n: u64
+    /// `perm[k]` is the original index of pivot `k`, and `iperm` its inverse.
+    pub perm: Vec<u64>
+    pub iperm: Vec<u64>
+    /// The first column of each supernode, and the end.
+    pub start: Vec<u64>
+    /// The rows of each supernode, sorted, its own columns first.
+    pub rs: Vec<u64>
+    pub rows: Vec<u64>
+    pub node: Vec<u64>
+    /// Multiply-adds of one factorization.
+    pub flops: f64
+}
+
+/// The matrix `A` by column with rows in pivot order, sorted, and the place of each entry by row.
+pub struct CholInput { cs: Vec<u64>, ri: Vec<u64>, cv: Vec<f64>, rs: Vec<u64>, col: Vec<u64>, at: Vec<u64> }
+
+pub struct Chol {
+    pub sym: CholSym
+    /// One dense column-major block for each supernode.
+    val: Vec<Vec<f64>>
+    /// Pivots replaced in the last factorization.
+    pub huge: u64
+    work: Vec<f64>
+    rel: Vec<u64>
+    head: Vec<u64>
+    next: Vec<u64>
+    pos: Vec<u64>
+    tmp: Vec<f64>
+    diag: Vec<f64>
+    pack: GemmPack
+}
+
+/// The strictly upper pattern in the order `iperm`: column `j` lists its rows `i < j`.
+priv fn chol_upper(n: u64, ptr: Vec<u64>, idx: Vec<u64>, iperm: Vec<u64>, mut us: Vec<u64>, mut ui: Vec<u64>) {
+    us.clear()
+    for j in 0..n + 1 { us.push(0) }
+    for j in 0..n {
+        let b = iperm[j]
+        for e in ptr[j]..ptr[j + 1] {
+            if iperm[idx[e]] < b { us[b + 1] += 1 }
+        }
+    }
+    for j in 0..n { us[j + 1] += us[j] }
+    let next = us.clone()
+    ui.clear()
+    for e in 0..us[n] { ui.push(0) }
+    for j in 0..n {
+        let b = iperm[j]
+        for e in ptr[j]..ptr[j + 1] {
+            let a = iperm[idx[e]]
+            if a < b {
+                ui[next[b]] = a
+                next[b] += 1
+            }
+        }
+    }
+}
+
+/// The elimination tree of a strictly upper pattern.
+priv fn chol_etree(n: u64, us: Vec<u64>, ui: Vec<u64>) -> Vec<u64> {
+    let parent: Vec<u64> = Vec.filled(n, NONE)
+    let anc: Vec<u64> = Vec.filled(n, NONE)
+    for j in 0..n {
+        for e in us[j]..us[j + 1] {
+            let r = ui[e]
+            while anc[r] != NONE && anc[r] != j {
+                let t = anc[r]
+                anc[r] = j
+                r = t
+            }
+            if anc[r] == NONE {
+                anc[r] = j
+                parent[r] = j
+            }
+        }
+    }
+    parent
+}
+
+/// The nodes of a forest, children before parents.
+priv fn chol_postorder(n: u64, parent: Vec<u64>) -> Vec<u64> {
+    let head: Vec<u64> = Vec.filled(n, NONE)
+    let next: Vec<u64> = Vec.filled(n, NONE)
+    let k = n
+    while k > 0 {
+        k -= 1
+        if parent[k] != NONE {
+            next[k] = head[parent[k]]
+            head[parent[k]] = k
+        }
+    }
+    let post: Vec<u64> = Vec.with_capacity(n)
+    let stack: Vec<u64> = []
+    for r in 0..n {
+        if parent[r] != NONE { continue }
+        stack.push(r)
+        while !stack.is_empty() {
+            let t = stack[stack.len() - 1]
+            let c = head[t]
+            if c == NONE {
+                stack.truncate(stack.len() - 1)
+                post.push(t)
+            } else {
+                head[t] = next[c]
+                stack.push(c)
+            }
+        }
+    }
+    post
+}
+
+/// The factor's structure for the symmetric pattern `ptr`, `idx` (both triangles, the diagonal
+/// optional) eliminated in the order `first`, up to a postorder.
+pub fn CholSym.analyze(n: u64, ptr: Vec<u64>, idx: Vec<u64>, first: Vec<u64>) -> CholSym {
+    let iperm: Vec<u64> = Vec.filled(n, 0)
+    for k in 0..n { iperm[first[k]] = k }
+    let us: Vec<u64> = []
+    let ui: Vec<u64> = []
+    chol_upper(n, ptr, idx, iperm, mut us, mut ui)
+    let post = chol_postorder(n, chol_etree(n, us, ui))
+    let perm: Vec<u64> = Vec.from_fn(n) { k => first[post[k]] }
+    for k in 0..n { iperm[perm[k]] = k }
+    chol_upper(n, ptr, idx, iperm, mut us, mut ui)
+    let parent = chol_etree(n, us, ui)
+    // Entries of each column of the factor, with the diagonal.
+    let count: Vec<u64> = Vec.filled(n, 1)
+    let flag: Vec<u64> = Vec.filled(n, NONE)
+    let kids: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n {
+        flag[i] = i
+        for e in us[i]..us[i + 1] {
+            let t = ui[e]
+            while flag[t] != i {
+                count[t] += 1
+                flag[t] = i
+                t = parent[t]
+            }
+        }
+        if parent[i] != NONE { kids[parent[i]] += 1 }
+    }
+    // Columns that continue the one before them share its supernode.
+    let fstart: Vec<u64> = []
+    let fnode: Vec<u64> = Vec.filled(n, 0)
+    for j in 0..n {
+        if !(j > 0 && parent[j - 1] == j && count[j - 1] == count[j] + 1 && kids[j] == 1) { fstart.push(j) }
+        fnode[j] = fstart.len() - 1
+    }
+    fstart.push(n)
+    let nf = fstart.len() - 1
+    // Merge a supernode into its parent when that adds few zeros.
+    let nc: Vec<u64> = Vec.from_fn(nf) { s => fstart[s + 1] - fstart[s] }
+    let nr: Vec<u64> = Vec.from_fn(nf) { s => count[fstart[s]] }
+    let zeros: Vec<u64> = Vec.filled(nf, 0)
+    let begin: Vec<u64> = Vec.from_fn(nf) { s => fstart[s] }
+    let edge: Vec<bool> = Vec.filled(n + 1, false)
+    for f in fstart { edge[f] = true }
+    let group: Vec<u64> = Vec.from_fn(nf) { s => s }
+    let s = nf
+    while s > 0 {
+        s -= 1
+        let g = group[s]
+        let last = begin[g] + nc[g] - 1
+        if parent[last] == NONE { continue }
+        let pg = group[fnode[parent[last]]]
+        while group[pg] != pg { pg = group[pg] }
+        if begin[pg] != last + 1 { continue }
+        let ncm = nc[g] + nc[pg]
+        let nrm = nc[g] + nr[pg]
+        let z = zeros[g] + zeros[pg] + nc[g] * (nrm - nr[g])
+        let frac = z.to_f64() / (ncm * nrm - ncm * (ncm - 1) / 2).to_f64()
+        if !(ncm <= 4 || (ncm <= 16 && frac < 0.8) || (ncm <= 48 && frac < 0.1) || frac < 0.05) { continue }
+        edge[begin[pg]] = false
+        begin[pg] = begin[g]
+        nc[pg] = ncm
+        nr[pg] = nrm
+        zeros[pg] = z
+        group[g] = pg
+    }
+    let start: Vec<u64> = []
+    let node: Vec<u64> = Vec.filled(n, 0)
+    for j in 0..n {
+        if edge[j] { start.push(j) }
+        node[j] = start.len() - 1
+    }
+    let ns = start.len()
+    start.push(n)
+    // The strictly lower pattern by column.
+    let ls: Vec<u64> = Vec.filled(n + 1, 0)
+    for i in ui { ls[i + 1] += 1 }
+    for j in 0..n { ls[j + 1] += ls[j] }
+    let next = ls.clone()
+    let li: Vec<u64> = Vec.filled(ui.len(), 0)
+    for j in 0..n {
+        for e in us[j]..us[j + 1] {
+            li[next[ui[e]]] = j
+            next[ui[e]] += 1
+        }
+    }
+    let khead: Vec<u64> = Vec.filled(ns, NONE)
+    let knext: Vec<u64> = Vec.filled(ns, NONE)
+    for s2 in 0..ns {
+        let p = parent[start[s2 + 1] - 1]
+        if p != NONE {
+            knext[s2] = khead[node[p]]
+            khead[node[p]] = s2
+        }
+    }
+    // The rows of a supernode: its own columns, and what its entries and children bring.
+    let rs: Vec<u64> = [0]
+    let rows: Vec<u64> = []
+    let mark: Vec<u64> = Vec.filled(n, NONE)
+    let buf: Vec<u64> = []
+    let flops = 0.0
+    for s2 in 0..ns {
+        let l = start[s2 + 1]
+        buf.clear()
+        for j in start[s2]..l {
+            rows.push(j)
+            for e in ls[j]..ls[j + 1] {
+                let i = li[e]
+                if i >= l && mark[i] != s2 {
+                    mark[i] = s2
+                    buf.push(i)
+                }
+            }
+        }
+        let c = khead[s2]
+        while c != NONE {
+            for e in rs[c]..rs[c + 1] {
+                let i = rows[e]
+                if i >= l && mark[i] != s2 {
+                    mark[i] = s2
+                    buf.push(i)
+                }
+            }
+            c = knext[c]
+        }
+        buf.sort_unstable()
+        rows.append_copy(buf)
+        rs.push(rows.len())
+        let all = rs[s2 + 1] - rs[s2]
+        for q in 0..l - start[s2] {
+            let below = (all - q - 1).to_f64()
+            flops += below * below + below
+        }
+    }
+    CholSym { n, perm, iperm, start, rs, rows, node, flops }
+}
+
+/// Entries of the factor, the zeros of relaxed supernodes included.
+pub fn CholSym.nnz(y: CholSym) -> u64 {
+    let t: u64 = 0
+    for s in 0..y.start.len() - 1 {
+        let nc = y.start[s + 1] - y.start[s]
+        t += nc * (y.rs[s + 1] - y.rs[s]) - nc * (nc - 1) / 2
+    }
+    t
+}
+
+/// `A` by column, without the columns in `skip`, with its rows in the order `iperm`.
+pub fn CholInput.new(m: u64, cs: Vec<u64>, ri: Vec<u64>, cv: Vec<f64>, iperm: Vec<u64>, skip: Vec<bool>) -> CholInput {
+    let a = CholInput { cs: [0], ri: [], cv: [], rs: Vec.filled(m + 1, 0), col: [], at: [] }
+    let buf: Vec<(u64, f64)> = []
+    for j in 0..cs.len() - 1 {
+        if !skip[j] {
+            buf.clear()
+            for e in cs[j]..cs[j + 1] { buf.push((iperm[ri[e]], cv[e])) }
+            buf.sort_unstable_by { x, y => x.0.cmp(y.0) }
+            for (i, v) in buf {
+                a.ri.push(i)
+                a.cv.push(v)
+                a.rs[i + 1] += 1
+            }
+        }
+        a.cs.push(a.ri.len())
+    }
+    for i in 0..m { a.rs[i + 1] += a.rs[i] }
+    let next = a.rs.clone()
+    a.col = Vec.filled(a.ri.len(), 0)
+    a.at = Vec.filled(a.ri.len(), 0)
+    for j in 0..cs.len() - 1 {
+        for e in a.cs[j]..a.cs[j + 1] {
+            let to = next[a.ri[e]]
+            next[a.ri[e]] += 1
+            a.col[to] = j
+            a.at[to] = e
+        }
+    }
+    a
+}
+
+/// Adds column `k` of `A diag(theta) A'`, from the diagonal down, to `w`.
+priv fn CholInput.column(a: CholInput, k: u64, theta: Vec<f64>, mut w: Vec<f64>) {
+    for t in a.rs[k]..a.rs[k + 1] {
+        let e0 = a.at[t]
+        let s = theta[a.col[t]] * a.cv[e0]
+        if s == 0.0 { continue }
+        for e in e0..a.cs[a.col[t] + 1] { w[a.ri[e]] += s * a.cv[e] }
+    }
+}
+
+pub fn Chol.new(move sym: CholSym) -> Chol {
+    let ns = sym.start.len() - 1
+    let val: Vec<Vec<f64>> = Vec.with_capacity(ns)
+    for s in 0..ns { val.push(Vec.filled((sym.rs[s + 1] - sym.rs[s]) * (sym.start[s + 1] - sym.start[s]), 0.0)) }
+    let n = sym.n
+    Chol {
+        sym, val, huge: 0
+        work: Vec.filled(n, 0.0), rel: Vec.filled(n, 0)
+        head: Vec.filled(ns, NONE), next: Vec.filled(ns, NONE), pos: Vec.filled(ns, 0)
+        tmp: [], diag: [], pack: GemmPack.new()
+    }
+}
+
+/// Factorizes `A diag(theta) A' + delta I`. A pivot no larger than `tol` times its diagonal
+/// entry is replaced. False when out of time.
+pub fn Chol.factorize(mut f: Chol, a: CholInput, theta: Vec<f64>, delta: f64, tol: f64, deadline: u64) -> bool needs { std.sys.Clock } {
+    let ns = f.sym.start.len() - 1
+    for s in 0..ns { f.head[s] = NONE }
+    f.huge = 0
+    for s in 0..ns {
+        if s % 16 == 0 && ipm_late(deadline) { return false }
+        let c0 = f.sym.start[s]
+        let c1 = f.sym.start[s + 1]
+        let nc = c1 - c0
+        let r0 = f.sym.rs[s]
+        let nr = f.sym.rs[s + 1] - r0
+        let block = std.mem.take(mut f.val[s])
+        f.diag.clear()
+        for c in 0..nc {
+            a.column(c0 + c, theta, mut f.work)
+            f.work[c0 + c] += delta
+            let at = c * nr
+            for r in 0..c { block[at + r] = 0.0 }
+            for r in c..nr {
+                let i = f.sym.rows[r0 + r]
+                block[at + r] = f.work[i]
+                f.work[i] = 0.0
+            }
+            f.diag.push(block[at + c])
+        }
+        for r in 0..nr { f.rel[f.sym.rows[r0 + r]] = r }
+        // Updates from the supernodes below in the tree that reach these columns.
+        let k = f.head[s]
+        f.head[s] = NONE
+        let count: u64 = 0
+        while k != NONE {
+            if count % 8 == 7 && ipm_late(deadline) {
+                f.val[s] = move block
+                return false
+            }
+            count += 1
+            let after = f.next[k]
+            let k0 = f.sym.rs[k]
+            let nrk = f.sym.rs[k + 1] - k0
+            let nck = f.sym.start[k + 1] - f.sym.start[k]
+            let p = f.pos[k]
+            let q: u64 = 0
+            while p + q < nrk && f.sym.rows[k0 + p + q] < c1 { q += 1 }
+            let mr = nrk - p
+            if q > 0 {
+                let row0 = f.sym.rows[k0 + p]
+                let to = f.rel[row0]
+                if f.rel[f.sym.rows[k0 + nrk - 1]] - to == mr - 1 && f.sym.rows[k0 + p + q - 1] - row0 == q - 1 {
+                    // The target is contiguous.
+                    ipm_gemm_sub(mut f.pack, f.val[k], nrk, p, p, mr, q, nck, mut block, (row0 - c0) * nr + to, nr)
+                } else {
+                    while f.tmp.len() < mr * q { f.tmp.push(0.0) }
+                    for e in 0..mr * q { f.tmp[e] = 0.0 }
+                    ipm_gemm_sub(mut f.pack, f.val[k], nrk, p, p, mr, q, nck, mut f.tmp, 0, mr)
+                    for c in 0..q {
+                        let at = (f.sym.rows[k0 + p + c] - c0) * nr
+                        for r in c..mr { block[at + f.rel[f.sym.rows[k0 + p + r]]] += f.tmp[c * mr + r] }
+                    }
+                }
+            }
+            f.pos[k] = p + q
+            if p + q < nrk {
+                let t = f.sym.node[f.sym.rows[k0 + p + q]]
+                f.next[k] = f.head[t]
+                f.head[t] = k
+            }
+            k = after
+        }
+        f.huge += chol_block(mut block, nr, nc, f.diag, tol, mut f.tmp, mut f.pack)
+        f.val[s] = move block
+        if nr > nc {
+            f.pos[s] = nc
+            let t = f.sym.node[f.sym.rows[r0 + nc]]
+            f.next[s] = f.head[t]
+            f.head[t] = s
+        }
+    }
+    true
+}
+
+/// Subtracts from the columns `at..to` what the columns `from..at` contribute, rows `at..nr`.
+priv fn chol_update(mut b: Vec<f64>, nr: u64, from: u64, at: u64, to: u64, mut tmp: Vec<f64>, mut pack: GemmPack) {
+    if at == from { return }
+    // A copy, because the source and the target are the same block.
+    let mr = nr - at
+    while tmp.len() < mr * (at - from) { tmp.push(0.0) }
+    for k in from..at {
+        let src = k * nr + at
+        let dst = (k - from) * mr
+        for r in 0..mr { tmp[dst + r] = b[src + r] }
+    }
+    ipm_gemm_sub(mut pack, tmp, mr, 0, 0, mr, to - at, at - from, mut b, at * nr + at, nr)
+}
+
+/// Factorizes a supernode's block, returning how many pivots were replaced.
+priv fn chol_block(mut b: Vec<f64>, nr: u64, nc: u64, diag: Vec<f64>, tol: f64, mut tmp: Vec<f64>, mut pack: GemmPack) -> u64 {
+    let huge: u64 = 0
+    let p0: u64 = 0
+    while p0 < nc {
+        let p1 = std.num.min(p0 + CHOL_PANEL, nc)
+        chol_update(mut b, nr, 0, p0, p1, mut tmp, mut pack)
+        let c0 = p0
+        while c0 < p1 {
+            let c1 = std.num.min(c0 + CHOL_STRIP, p1)
+            chol_update(mut b, nr, p0, c0, c1, mut tmp, mut pack)
+            for j in c0..c1 {
+                let at = j * nr
+                for k in c0..j {
+                    let t = b[k * nr + j]
+                    if t != 0.0 { chol_column(mut b, at + j, 0.0 - t, k * nr + j, nr - j) }
+                }
+                let d = b[at + j]
+                if !(d > tol * diag[j].abs()) || !d.is_finite() {
+                    d = CHOL_HUGE
+                    huge += 1
+                }
+                d = d.sqrt()
+                b[at + j] = d
+                let inv = 1.0 / d
+                for r in j + 1..nr { b[at + r] *= inv }
+            }
+            c0 = c1
+        }
+        p0 = p1
+    }
+    huge
+}
+
+/// `b[to..] += t * b[from..]` over `n` elements that don't overlap.
+@overflow(wrap)
+priv fn chol_column(mut b: Vec<f64>, to: u64, t: f64, from: u64, n: u64) {
+    let v = std.simd.f64x4.splat(t)
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(b, from + i), std.simd.f64x4.load_slice(b, to + i)), mut b, to + i)
+        i += 4
+    }
+    while i < n {
+        b[to + i] += t * b[from + i]
+        i += 1
+    }
+}
+
+/// `y = L^-1 y`, in pivot order.
+pub fn Chol.forward(f: Chol, mut y: Vec<f64>, mut t: Vec<f64>) {
+    for s in 0..f.sym.start.len() - 1 {
+        let c0 = f.sym.start[s]
+        let nc = f.sym.start[s + 1] - c0
+        let r0 = f.sym.rs[s]
+        let nr = f.sym.rs[s + 1] - r0
+        let mb = nr - nc
+        let gather = nc >= 4 && mb > 0
+        if gather {
+            while t.len() < mb { t.push(0.0) }
+            for r in 0..mb { t[r] = 0.0 }
+        }
+        for c in 0..nc {
+            let at = c * nr
+            let v = y[c0 + c] / f.val[s][at + c]
+            y[c0 + c] = v
+            if v == 0.0 { continue }
+            ipm_axpy(mut y, c0 + c + 1, 0.0 - v, f.val[s], at + c + 1, nc - c - 1)
+            if gather {
+                ipm_axpy(mut t, 0, v, f.val[s], at + nc, mb)
+            } else {
+                for r in nc..nr { y[f.sym.rows[r0 + r]] -= f.val[s][at + r] * v }
+            }
+        }
+        if gather {
+            for r in 0..mb { y[f.sym.rows[r0 + nc + r]] -= t[r] }
+        }
+    }
+}
+
+/// `y = L^-T y`, in pivot order.
+pub fn Chol.backward(f: Chol, mut y: Vec<f64>, mut t: Vec<f64>) {
+    let s = f.sym.start.len() - 1
+    while s > 0 {
+        s -= 1
+        let c0 = f.sym.start[s]
+        let nc = f.sym.start[s + 1] - c0
+        let r0 = f.sym.rs[s]
+        let nr = f.sym.rs[s + 1] - r0
+        let mb = nr - nc
+        let gather = nc >= 4 && mb > 0
+        if gather {
+            while t.len() < mb { t.push(0.0) }
+            for r in 0..mb { t[r] = y[f.sym.rows[r0 + nc + r]] }
+        }
+        let c = nc
+        while c > 0 {
+            c -= 1
+            let at = c * nr
+            let v = y[c0 + c] - ipm_dot(f.val[s], at + c + 1, y, c0 + c + 1, nc - c - 1)
+            if gather {
+                v -= ipm_dot(f.val[s], at + nc, t, 0, mb)
+            } else {
+                for r in nc..nr { v -= f.val[s][at + r] * y[f.sym.rows[r0 + r]] }
+            }
+            y[c0 + c] = v / f.val[s][at + c]
+        }
+    }
+}

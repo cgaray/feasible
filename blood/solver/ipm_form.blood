@@ -1,0 +1,242 @@
+/// The two forms of an LP the interior-point method works on, as in `src/lp/ipm/mod.rs`.
+namespace feasible
+
+/// `min c'x, A x = b, l <= x <= u`, built from the scaled model of a `Simplex`.
+pub struct IpmForm {
+    pub m: u64
+    pub n: u64
+    cp: Vec<u64>
+    ri: Vec<u64>
+    cv: Vec<f64>
+    rp: Vec<u64>
+    ci: Vec<u64>
+    b: Vec<f64>
+    c: Vec<f64>
+    l: Vec<f64>
+    u: Vec<f64>
+    /// The variable of each model column, or with `dualized` its row; NONE if the column is fixed.
+    col_var: Vec<u64>
+    /// The row of each model row, NONE if dropped. Empty with `dualized`.
+    row_of: Vec<u64>
+    /// Whether this is the dual `A'y + z = c`: then `x_j` is minus the multiplier of row
+    /// `col_var[j]`, and `row_y[i]` names the one or two variables of model row `i`.
+    pub dualized: bool
+    row_y: Vec<(u64, u64)>
+}
+
+/// `column j` times `v`.
+pub fn IpmForm.col_dot(p: IpmForm, j: u64, v: Vec<f64>) -> f64 {
+    let t = 0.0
+    for e in p.cp[j]..p.cp[j + 1] { t += p.cv[e] * v[p.ri[e]] }
+    t
+}
+
+/// `out = A v`.
+pub fn IpmForm.times(p: IpmForm, v: Vec<f64>, mut out: Vec<f64>) {
+    for i in 0..p.m { out[i] = 0.0 }
+    for j in 0..p.n {
+        if v[j] != 0.0 {
+            for e in p.cp[j]..p.cp[j + 1] { out[p.ri[e]] += p.cv[e] * v[j] }
+        }
+    }
+}
+
+/// Appends a variable whose entries are already in `ri` and `cv`, and returns its index.
+priv fn IpmForm.close_col(mut p: IpmForm, lo: f64, hi: f64, cost: f64) -> u64 {
+    p.cp.push(p.ri.len())
+    p.l.push(lo)
+    p.u.push(hi)
+    p.c.push(cost)
+    p.n += 1
+    p.n - 1
+}
+
+priv fn IpmForm.build_rows(mut p: IpmForm) {
+    p.rp = Vec.filled(p.m + 1, 0)
+    for r in p.ri { p.rp[r + 1] += 1 }
+    for i in 0..p.m { p.rp[i + 1] += p.rp[i] }
+    let next = p.rp.clone()
+    p.ci = Vec.filled(p.ri.len(), 0)
+    for j in 0..p.n {
+        for e in p.cp[j]..p.cp[j + 1] {
+            p.ci[next[p.ri[e]]] = j
+            next[p.ri[e]] += 1
+        }
+    }
+}
+
+/// Whether some variable has no value, or none strictly between two different finite bounds:
+/// such a model goes to the simplex method.
+priv fn ipm_bad_bounds(s: Simplex) -> bool {
+    for k in 0..s.nt {
+        let l = s.lb0[k]
+        let u = s.ub0[k]
+        if !(l <= u) || l == INF || u == std.f64.NEG_INFINITY { return true }
+        if l < u && l.is_finite() && u.is_finite() {
+            let mid = l + 0.5 * (u - l)
+            if !(mid > l && mid < u) { return true }
+        }
+    }
+    false
+}
+
+/// What the fixed columns contribute to each row, and the entries of other columns in it.
+/// `col_var` numbers the columns that are not fixed.
+priv fn ipm_split(s: Simplex, mut contrib: Vec<f64>, mut cnt: Vec<u64>, mut col_var: Vec<u64>) -> u64 {
+    let nv: u64 = 0
+    for j in 0..s.n {
+        let l = s.lb0[s.m + j]
+        let fixed = l == s.ub0[s.m + j]
+        col_var.push(if fixed { NONE } else { nv })
+        if !fixed { nv += 1 }
+        for e in s.cs[j]..s.cs[j + 1] {
+            if fixed { contrib[s.ri[e]] += s.vs[e] * l } else { if s.vs[e] != 0.0 { cnt[s.ri[e]] += 1 } }
+        }
+    }
+    nv
+}
+
+priv fn IpmForm.empty(m: u64) -> IpmForm {
+    IpmForm { m, n: 0, cp: [0], ri: [], cv: [], rp: [], ci: [], b: [], c: [], l: [], u: [], col_var: [], row_of: [], dualized: false, row_y: [] }
+}
+
+/// The primal form: fixed columns substituted out, free and empty rows dropped, and a slack for
+/// each row that is not an equation. None if the bounds don't suit the method.
+pub fn IpmForm.primal(s: Simplex) -> Option<IpmForm> {
+    if ipm_bad_bounds(s) { return .None }
+    let contrib: Vec<f64> = Vec.filled(s.m, 0.0)
+    let cnt: Vec<u64> = Vec.filled(s.m, 0)
+    let p = IpmForm.empty(0)
+    let _ = ipm_split(s, mut contrib, mut cnt, mut p.col_var)
+    for i in 0..s.m {
+        let free = s.lb0[i] == std.f64.NEG_INFINITY && s.ub0[i] == INF
+        if cnt[i] > 0 && !free {
+            p.row_of.push(p.m)
+            p.m += 1
+            p.b.push((if s.lb0[i] == s.ub0[i] { s.lb0[i] } else { 0.0 }) - contrib[i])
+        } else {
+            p.row_of.push(NONE)
+        }
+    }
+    for j in 0..s.n {
+        if p.col_var[j] == NONE { continue }
+        for e in s.cs[j]..s.cs[j + 1] {
+            let r = p.row_of[s.ri[e]]
+            if r != NONE && s.vs[e] != 0.0 {
+                p.ri.push(r)
+                p.cv.push(s.vs[e])
+            }
+        }
+        let _ = p.close_col(s.lb0[s.m + j], s.ub0[s.m + j], s.c0[s.m + j])
+    }
+    for i in 0..s.m {
+        if p.row_of[i] != NONE && s.lb0[i] != s.ub0[i] {
+            p.ri.push(p.row_of[i])
+            p.cv.push(-1.0)
+            let _ = p.close_col(s.lb0[i], s.ub0[i], 0.0)
+        }
+    }
+    p.build_rows()
+    .Some(p)
+}
+
+/// The dual form, whose normal equations have a row for each column that is not fixed. Used for
+/// models with many more rows than columns, or always with `force`; None when it doesn't apply.
+pub fn IpmForm.dual(s: Simplex, force: bool) -> Option<IpmForm> {
+    if ipm_bad_bounds(s) { return .None }
+    let contrib: Vec<f64> = Vec.filled(s.m, 0.0)
+    let cnt: Vec<u64> = Vec.filled(s.m, 0)
+    let p = IpmForm.empty(0)
+    p.dualized = true
+    p.m = ipm_split(s, mut contrib, mut cnt, mut p.col_var)
+    let alive: u64 = 0
+    for i in 0..s.m {
+        if cnt[i] > 0 && !(s.lb0[i] == std.f64.NEG_INFINITY && s.ub0[i] == INF) { alive += 1 }
+    }
+    if p.m == 0 || alive == 0 || (!force && (alive < 200 || 2 * alive <= 3 * p.m)) { return .None }
+    for j in 0..s.n {
+        if p.col_var[j] != NONE { p.b.push(s.c0[s.m + j]) }
+    }
+    for i in 0..s.m {
+        let ids = (NONE, NONE)
+        if cnt[i] > 0 && !(s.lb0[i] == std.f64.NEG_INFINITY && s.ub0[i] == INF) {
+            let lo = s.lb0[i] - contrib[i]
+            let hi = s.ub0[i] - contrib[i]
+            if lo == hi {
+                ids.0 = p.multiplier(s, i, std.f64.NEG_INFINITY, INF, 0.0 - lo)
+            } else {
+                if lo.is_finite() { ids.0 = p.multiplier(s, i, 0.0, INF, 0.0 - lo) }
+                if hi.is_finite() { ids.1 = p.multiplier(s, i, std.f64.NEG_INFINITY, 0.0, 0.0 - hi) }
+            }
+        }
+        p.row_y.push(ids)
+    }
+    // A slack `zl >= 0` or `zu <= 0` for each finite column bound.
+    for j in 0..s.n {
+        let r = p.col_var[j]
+        if r == NONE { continue }
+        let lo = s.lb0[s.m + j]
+        let hi = s.ub0[s.m + j]
+        if lo.is_finite() {
+            p.ri.push(r)
+            p.cv.push(1.0)
+            let _ = p.close_col(0.0, INF, 0.0 - lo)
+        }
+        if hi.is_finite() {
+            p.ri.push(r)
+            p.cv.push(1.0)
+            let _ = p.close_col(std.f64.NEG_INFINITY, 0.0, 0.0 - hi)
+        }
+    }
+    p.build_rows()
+    .Some(p)
+}
+
+/// Adds a dual variable for model row `i`.
+priv fn IpmForm.multiplier(mut p: IpmForm, s: Simplex, i: u64, lo: f64, hi: f64, cost: f64) -> u64 {
+    for e in s.rs[i]..s.rs[i + 1] {
+        let r = p.col_var[s.ci[e]]
+        if r != NONE && s.rv[e] != 0.0 {
+            p.ri.push(r)
+            p.cv.push(s.rv[e])
+        }
+    }
+    p.close_col(lo, hi, cost)
+}
+
+/// The point `(x, y)` of this form as values and reduced costs of all model variables, rows
+/// first, in the scaled model.
+pub fn IpmForm.expand(p: IpmForm, s: Simplex, x: Vec<f64>, y: Vec<f64>, mut xs: Vec<f64>, mut ds: Vec<f64>) {
+    let row: Vec<f64> = Vec.filled(s.m, 0.0)
+    for i in 0..s.m {
+        if p.dualized {
+            let (a, b) = p.row_y[i]
+            if a != NONE { row[i] += x[a] }
+            if b != NONE { row[i] += x[b] }
+        } else {
+            if p.row_of[i] != NONE { row[i] = y[p.row_of[i]] }
+        }
+    }
+    let val: Vec<f64> = Vec.filled(s.n, 0.0)
+    for j in 0..s.n {
+        let v = p.col_var[j]
+        val[j] = if v == NONE { s.lb0[s.m + j] } else { if p.dualized { 0.0 - y[v] } else { x[v] } }
+    }
+    ipm_all_values(s, val, row, mut xs, mut ds)
+}
+
+/// Fills in activities and reduced costs around column values and row multipliers.
+pub fn ipm_all_values(s: Simplex, val: Vec<f64>, row: Vec<f64>, mut xs: Vec<f64>, mut ds: Vec<f64>) {
+    xs = Vec.filled(s.nt, 0.0)
+    ds = Vec.filled(s.nt, 0.0)
+    for i in 0..s.m { ds[i] = row[i] }
+    for j in 0..s.n {
+        xs[s.m + j] = val[j]
+        let d = s.c0[s.m + j]
+        for e in s.cs[j]..s.cs[j + 1] {
+            xs[s.ri[e]] += s.vs[e] * val[j]
+            d -= s.vs[e] * row[s.ri[e]]
+        }
+        ds[s.m + j] = d
+    }
+}

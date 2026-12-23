@@ -1,0 +1,411 @@
+/// Restarted primal-dual hybrid gradient (PDLP) with crossover, as in `src/lp/pdlp.rs`, after
+/// Applegate and others, "Practical Large-Scale Linear Programming using Primal-Dual Hybrid
+/// Gradient" (NeurIPS 2021): adaptive steps, a primal weight, averaging, and restarts on the KKT
+/// error. Its point only picks the basis the simplex method starts from; the simplex method and
+/// its certificates decide the status.
+namespace feasible
+
+const PDLP_ITERS: u64 = 20000
+const PDLP_CHECK: u64 = 64
+const PDLP_TOL: f64 = 1e-7
+
+/// The model `lr <= A x <= ur, xl <= x <= xu`, rescaled once more by `dr` and `dc`.
+priv struct Pdlp {
+    m: u64
+    n: u64
+    dr: Vec<f64>
+    dc: Vec<f64>
+    // The matrix values by column and by row; the pattern is the simplex's.
+    va: Vec<f64>
+    ra: Vec<f64>
+    lr: Vec<f64>
+    ur: Vec<f64>
+    xl: Vec<f64>
+    xu: Vec<f64>
+    c: Vec<f64>
+    b_inf: f64
+    c_norm: f64
+    // Work vectors of the KKT error.
+    ax: Vec<f64>
+    aty: Vec<f64>
+}
+
+/// Solves the LP `p` by first-order steps, crossover and simplex. `deadline` is a `Clock` time,
+/// or 0. A model with integer columns goes to branch and bound instead.
+pub fn solve_pdlp(p: Lp, deadline: u64) -> Answer needs { std.sys.Clock } {
+    if lp_direct(p, deadline) is .Some(r) { return r.clone() }
+    let s = Simplex.new(p, true)
+    s.deadline = deadline
+    if p.m == 0 || p.n == 0 { return lp_finish(p, mut s, 0, deadline) }
+    let x: Vec<f64> = []
+    let y: Vec<f64> = []
+    let (good, spent) = pdlp_run(s, deadline, mut x, mut y)
+    if ipm_late(deadline) { return Answer.none(.TimeLimit, spent) }
+    if good {
+        let xs: Vec<f64> = []
+        let ds: Vec<f64> = []
+        ipm_all_values(s, x, y, mut xs, mut ds)
+        s.set_basis(crossover(s, move xs, move ds, deadline))
+    }
+    lp_finish(p, mut s, spent, deadline)
+}
+
+priv fn pdlp_clamp(v: f64, l: f64, u: f64) -> f64 { std.f64.min(std.f64.max(v, l), u) }
+
+/// `out = A x`.
+priv fn Pdlp.times(q: Pdlp, s: Simplex, x: Vec<f64>, mut out: Vec<f64>) {
+    for i in 0..q.m { out[i] = 0.0 }
+    for j in 0..q.n {
+        if x[j] == 0.0 { continue }
+        for e in s.cs[j]..s.cs[j + 1] { out[s.ri[e]] += q.va[e] * x[j] }
+    }
+}
+
+/// `out = A'y`.
+priv fn Pdlp.times_t(q: Pdlp, s: Simplex, y: Vec<f64>, mut out: Vec<f64>) {
+    for j in 0..q.n { out[j] = 0.0 }
+    for i in 0..q.m {
+        if y[i] == 0.0 { continue }
+        for e in s.rs[i]..s.rs[i + 1] { out[s.ci[e]] += q.ra[e] * y[i] }
+    }
+}
+
+priv fn pdlp_pow2(v: f64) -> f64 {
+    if !v.is_finite() || !(v > 0.0) { return 1.0 }
+    std.f64.exp2(pdlp_clamp(std.f64.round(std.f64.log2(v)), -500.0, 500.0))
+}
+
+/// Four rounds of Ruiz scaling and one of Pock and Chambolle, rounded to powers of two; ones if
+/// something would overflow.
+priv fn pdlp_scale(s: Simplex, mut dr: Vec<f64>, mut dc: Vec<f64>) {
+    let sum: Vec<f64> = Vec.filled(s.m, 0.0)
+    for pass in 0..5u64 {
+        // The last pass uses sums where the others use maxima.
+        let last = pass == 4
+        for i in 0..s.m { sum[i] = 0.0 }
+        for j in 0..s.n {
+            for e in s.cs[j]..s.cs[j + 1] {
+                let i = s.ri[e]
+                let a = (s.vs[e] * dr[i] * dc[j]).abs()
+                sum[i] = if last { sum[i] + a } else { std.f64.max(sum[i], a) }
+            }
+        }
+        for i in 0..s.m {
+            if sum[i] > 0.0 && (!last || sum[i].is_finite()) { dr[i] /= sum[i].sqrt() }
+        }
+        for j in 0..s.n {
+            let t = 0.0
+            for e in s.cs[j]..s.cs[j + 1] {
+                let a = (s.vs[e] * dr[s.ri[e]] * dc[j]).abs()
+                t = if last { t + a } else { std.f64.max(t, a) }
+            }
+            if t > 0.0 && (!last || t.is_finite()) { dc[j] /= t.sqrt() }
+        }
+    }
+    for i in 0..s.m { dr[i] = pdlp_pow2(dr[i]) }
+    for j in 0..s.n { dc[j] = pdlp_pow2(dc[j]) }
+    let ok = true
+    for i in 0..s.m {
+        if s.lb0[i].is_finite() && !(s.lb0[i] * dr[i]).is_finite() { ok = false }
+        if s.ub0[i].is_finite() && !(s.ub0[i] * dr[i]).is_finite() { ok = false }
+    }
+    for j in 0..s.n {
+        let l = s.lb0[s.m + j]
+        let u = s.ub0[s.m + j]
+        if (l.is_finite() && !(l / dc[j]).is_finite()) || (u.is_finite() && !(u / dc[j]).is_finite()) { ok = false }
+        if !(s.c0[s.m + j] * dc[j]).is_finite() { ok = false }
+        for e in s.cs[j]..s.cs[j + 1] {
+            if !(s.vs[e] * dr[s.ri[e]] * dc[j]).is_finite() { ok = false }
+        }
+    }
+    if ok { return }
+    for i in 0..s.m { dr[i] = 1.0 }
+    for j in 0..s.n { dc[j] = 1.0 }
+}
+
+/// The Euclidean norm of `a - b`, without overflow.
+priv fn pdlp_dist(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let top = pdlp_gap(a, b)
+    if top == 0.0 || !top.is_finite() { return top }
+    let t = 0.0
+    for i in 0..a.len() {
+        let d = (a[i] - b[i]) / top
+        t += d * d
+    }
+    top * t.sqrt()
+}
+
+/// The largest difference between elements of `a` and `b`.
+priv fn pdlp_gap(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let top = 0.0
+    for i in 0..a.len() { top = std.f64.max(top, (a[i] - b[i]).abs()) }
+    top
+}
+
+/// About the largest singular value of the matrix, by six power steps.
+priv fn Pdlp.norm(q: Pdlp, s: Simplex) -> f64 {
+    let v: Vec<f64> = Vec.from_fn(q.n) { j => 1.0 / (1.0 + (j % 7).to_f64()) }
+    let u: Vec<f64> = Vec.filled(q.m, 0.0)
+    let zn: Vec<f64> = Vec.filled(q.n, 0.0)
+    let zm: Vec<f64> = Vec.filled(q.m, 0.0)
+    let norm = 1.0
+    for k in 0..6u64 {
+        let vn = pdlp_dist(v, zn)
+        if vn <= 0.0 { break }
+        for j in 0..q.n { v[j] /= vn }
+        q.times(s, v, mut u)
+        norm = pdlp_dist(u, zm)
+        if norm <= 0.0 { break }
+        q.times_t(s, u, mut v)
+    }
+    norm
+}
+
+/// The largest of the relative primal and dual violations and the relative gap at `(x, y)`.
+priv fn Pdlp.merit(mut q: Pdlp, s: Simplex, x: Vec<f64>, y: Vec<f64>) -> f64 {
+    let ax = std.mem.take(mut q.ax)
+    let aty = std.mem.take(mut q.aty)
+    q.times(s, x, mut ax)
+    q.times_t(s, y, mut aty)
+    let pviol = 0.0
+    let dviol = 0.0
+    let pobj = 0.0
+    let dobj = 0.0
+    for i in 0..q.m {
+        pviol = std.f64.max(pviol, std.f64.max(q.lr[i] - ax[i], ax[i] - q.ur[i]))
+        if y[i] == 0.0 { continue }
+        let b = if y[i] > 0.0 { q.lr[i] } else { q.ur[i] }
+        if b.is_finite() { dobj += y[i] * b } else { pviol = INF }
+    }
+    for j in 0..q.n {
+        pobj += q.c[j] * x[j]
+        let rc = q.c[j] - aty[j]
+        if rc == 0.0 { continue }
+        let b = if rc > 0.0 { q.xl[j] } else { q.xu[j] }
+        if b.is_finite() { dobj += rc * b } else { dviol = std.f64.max(dviol, rc.abs()) }
+    }
+    q.ax = move ax
+    q.aty = move aty
+    let gap = (pobj - dobj).abs() / (1.0 + pobj.abs() + dobj.abs())
+    std.f64.max(std.f64.max(pviol / (1.0 + q.b_inf), dviol / (1.0 + q.c_norm)), gap)
+}
+
+/// Whether the row multipliers `y` prove the scaled model infeasible, rounded outwards. As
+/// `verify_lpdata_farkas` in `src/lp/certify.rs`.
+priv fn pdlp_farkas(s: Simplex, y: Vec<f64>) -> bool {
+    let top = ipm_norm(y)
+    if !(top > 0.0) || !top.is_finite() { return false }
+    let yc: Vec<f64> = Vec.filled(s.m, 0.0)
+    for pass in 0..2u64 {
+        let sg = if pass == 0 { 1.0 } else { -1.0 }
+        let sum = IpmIv { lo: 0.0, hi: 0.0 }
+        for i in 0..s.m {
+            let v = sg * y[i]
+            let b = if v > 0.0 { s.lb0[i] } else { s.ub0[i] }
+            yc[i] = if b.is_finite() { v } else { 0.0 }
+            if yc[i] != 0.0 { sum = sum.add_product(1.0, v, b) }
+        }
+        let ok = true
+        for j in 0..s.n {
+            let g = IpmIv { lo: 0.0, hi: 0.0 }
+            for e in s.cs[j]..s.cs[j + 1] { g = g.add_product(-1.0, yc[s.ri[e]], s.vs[e]) }
+            let t = g.min_product(s.lb0[s.m + j], s.ub0[s.m + j])
+            if !t.is_finite() {
+                ok = false
+                break
+            }
+            sum = IpmIv { lo: ipm_next_down(sum.lo + t), hi: sum.hi }
+        }
+        if ok && sum.lo > 1e-8 * top { return true }
+    }
+    false
+}
+
+/// Runs the iteration. Returns whether `x` and `y`, column values and row multipliers of the
+/// scaled model, are worth a crossover, and the number of steps.
+pub fn pdlp_run(s: Simplex, deadline: u64, mut x_out: Vec<f64>, mut y_out: Vec<f64>) -> (bool, u64) needs { std.sys.Clock } {
+    let m = s.m
+    let n = s.n
+    let dr: Vec<f64> = Vec.filled(m, 1.0)
+    let dc: Vec<f64> = Vec.filled(n, 1.0)
+    pdlp_scale(s, mut dr, mut dc)
+    let q = Pdlp {
+        m, n, va: s.vs.clone(), ra: s.rv.clone()
+        lr: Vec.from_fn(m) { i => s.lb0[i] * dr[i] }, ur: Vec.from_fn(m) { i => s.ub0[i] * dr[i] }
+        xl: Vec.from_fn(n) { j => s.lb0[m + j] / dc[j] }, xu: Vec.from_fn(n) { j => s.ub0[m + j] / dc[j] }
+        c: Vec.from_fn(n) { j => s.c0[m + j] * dc[j] }
+        dr, dc, b_inf: 0.0, c_norm: 0.0, ax: Vec.filled(m, 0.0), aty: Vec.filled(n, 0.0)
+    }
+    for j in 0..n {
+        for e in s.cs[j]..s.cs[j + 1] { q.va[e] *= q.dr[s.ri[e]] * q.dc[j] }
+    }
+    for i in 0..m {
+        for e in s.rs[i]..s.rs[i + 1] { q.ra[e] *= q.dr[i] * q.dc[s.ci[e]] }
+        if q.lr[i].is_finite() { q.b_inf = std.f64.max(q.b_inf, q.lr[i].abs()) }
+        if q.ur[i].is_finite() { q.b_inf = std.f64.max(q.b_inf, q.ur[i].abs()) }
+    }
+    // Costs of a normal size keep the first primal weight balanced.
+    let c_scale = 1.0
+    let c_inf = ipm_norm(q.c)
+    if c_inf > 1e6 || (c_inf > 0.0 && c_inf < 1e-6) {
+        let f = pdlp_pow2(1.0 / c_inf)
+        let ok = true
+        for j in 0..n {
+            if !(q.c[j] * f).is_finite() { ok = false }
+        }
+        if ok {
+            c_scale = f
+            for j in 0..n { q.c[j] *= f }
+        }
+    }
+    q.c_norm = ipm_norm(q.c)
+    let norm_a = std.f64.max(q.norm(s), 1e-6)
+    let eta = 0.9 / norm_a
+    let omega = 1.0
+    if q.b_inf > 1e-12 && q.c_norm > 1e-12 && (q.c_norm / q.b_inf).is_finite() { omega = pdlp_clamp(q.c_norm / q.b_inf, 1e-6, 1e6) }
+
+    let x: Vec<f64> = Vec.from_fn(n) { j =>
+        if q.xl[j].is_finite() && q.xu[j].is_finite() { 0.5 * q.xl[j] + 0.5 * q.xu[j] } else { pdlp_clamp(0.0, q.xl[j], q.xu[j]) }
+    }
+    let y: Vec<f64> = Vec.filled(m, 0.0)
+    let x_anc = x.clone()
+    let y_anc = y.clone()
+    let x_sum: Vec<f64> = Vec.filled(n, 0.0)
+    let y_sum = y.clone()
+    let w_sum = 0.0
+    let ax = y.clone()
+    let ax2 = y.clone()
+    let aty: Vec<f64> = Vec.filled(n, 0.0)
+    let x2 = x.clone()
+    let y2 = y.clone()
+    q.times(s, x, mut ax)
+    let anchor = q.merit(s, x, y)
+    let best = anchor
+    let best_x = x.clone()
+    let best_y = y.clone()
+    let epoch: u64 = 0
+    let stall: u64 = 0
+    let done: u64 = 0
+    let good = false
+    while done < PDLP_ITERS {
+        if done % 32 == 0 && ipm_late(deadline) { return (false, done) }
+        // One step, shortened until primal and dual movement don't disturb each other.
+        let accepted = false
+        for attempt in 0..8u64 {
+            let sigma = eta / omega
+            let tau = eta * omega
+            if !sigma.is_finite() || !tau.is_finite() || sigma <= 0.0 || tau <= 0.0 { break }
+            for j in 0..n { x2[j] = pdlp_clamp(x[j] - sigma * (q.c[j] - aty[j]), q.xl[j], q.xu[j]) }
+            q.times(s, x2, mut ax2)
+            for i in 0..m {
+                if !q.lr[i].is_finite() && !q.ur[i].is_finite() {
+                    y2[i] = 0.0
+                } else {
+                    let v = y[i] - tau * (2.0 * ax2[i] - ax[i])
+                    y2[i] = v + tau * pdlp_clamp(0.0 - v / tau, q.lr[i], q.ur[i])
+                }
+            }
+            let dx = pdlp_gap(x2, x)
+            let dy = pdlp_gap(y2, y)
+            if !dx.is_finite() || !dy.is_finite() {
+                eta *= 0.5
+                continue
+            }
+            if dx == 0.0 && dy == 0.0 {
+                accepted = true
+                break
+            }
+            let unit = std.f64.max(std.f64.max(dx, dy), 1e-300)
+            let dx2 = 0.0
+            for j in 0..n {
+                let d = (x2[j] - x[j]) / unit
+                dx2 += d * d
+            }
+            let dy2 = 0.0
+            let inter = 0.0
+            for i in 0..m {
+                let d = (y2[i] - y[i]) / unit
+                dy2 += d * d
+                inter += d * ((ax2[i] - ax[i]) / unit)
+            }
+            let move2 = 0.5 * (dx2 / sigma + dy2 / tau)
+            if inter.abs() <= 0.95 * move2 || move2 == 0.0 {
+                let grow = if inter.abs() > 0.0 { std.f64.min(0.9 * move2 / inter.abs(), 1.15) } else { 1.1 }
+                eta = pdlp_clamp(eta * grow, 1e-12 / norm_a, 1e6 / norm_a)
+                accepted = true
+                break
+            }
+            eta *= 0.5
+        }
+        if !accepted { break }
+        std.mem.swap(mut x, mut x2)
+        std.mem.swap(mut y, mut y2)
+        std.mem.swap(mut ax, mut ax2)
+        q.times_t(s, y, mut aty)
+        ipm_axpy(mut x_sum, 0, eta, x, 0, n)
+        ipm_axpy(mut y_sum, 0, eta, y, 0, m)
+        w_sum += eta
+        epoch += 1
+        done += 1
+        if epoch % PDLP_CHECK != 0 { continue }
+
+        // The better of the current point and the average since the last restart.
+        let cand = q.merit(s, x, y)
+        let average = false
+        if w_sum > 0.0 {
+            for j in 0..n { x2[j] = pdlp_clamp(x_sum[j] / w_sum, q.xl[j], q.xu[j]) }
+            for i in 0..m { y2[i] = y_sum[i] / w_sum }
+            let v = q.merit(s, x2, y2)
+            if v < cand {
+                cand = v
+                average = true
+            }
+        }
+        if cand < 0.9 * best { stall = 0 } else { stall += 1 }
+        if cand < best {
+            best = cand
+            for j in 0..n { best_x[j] = if average { x2[j] } else { x[j] } }
+            for i in 0..m { best_y[i] = if average { y2[i] } else { y[i] } }
+        }
+        if best <= PDLP_TOL {
+            good = true
+            break
+        }
+        if ipm_norm(y) > 1e5 * (1.0 + q.c_norm) {
+            // Multipliers that prove infeasibility: no point to cross over from.
+            let ray: Vec<f64> = Vec.from_fn(m) { i => y[i] * q.dr[i] / c_scale }
+            if pdlp_farkas(s, ray) { break }
+        }
+        if (ipm_norm(x) > 1e9 * (1.0 + q.b_inf) && done >= 256) || stall >= 25 {
+            good = best <= 1e-3
+            break
+        }
+        if cand <= 0.5 * anchor || epoch >= 512 {
+            if average {
+                std.mem.swap(mut x, mut x2)
+                std.mem.swap(mut y, mut y2)
+                q.times(s, x, mut ax)
+                q.times_t(s, y, mut aty)
+            }
+            let dx = pdlp_dist(x, x_anc)
+            let dy = pdlp_dist(y, y_anc)
+            if dx > 1e-16 && dy > 1e-16 && (dy / dx).is_finite() {
+                omega = pdlp_clamp(std.f64.exp(0.5 * std.f64.ln(dy / dx) + 0.5 * std.f64.ln(omega)), 1e-6, 1e6)
+            }
+            for j in 0..n {
+                x_anc[j] = x[j]
+                x_sum[j] = 0.0
+            }
+            for i in 0..m {
+                y_anc[i] = y[i]
+                y_sum[i] = 0.0
+            }
+            w_sum = 0.0
+            epoch = 0
+            anchor = cand
+        }
+    }
+    x_out = Vec.from_fn(n) { j => pdlp_clamp(best_x[j] * q.dc[j], s.lb0[m + j], s.ub0[m + j]) }
+    y_out = Vec.from_fn(m) { i => best_y[i] * q.dr[i] / c_scale }
+    (good, done)
+}

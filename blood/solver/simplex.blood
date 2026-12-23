@@ -197,7 +197,7 @@ priv fn Simplex.random(mut s: Simplex) -> f64 {
     (z >> 12u64).to_f64() / 4503599627370496.0
 }
 
-priv fn Simplex.rest_status(s: Simplex, k: u64, want: u8) -> u8 {
+fn Simplex.rest_status(s: Simplex, k: u64, want: u8) -> u8 {
     let l = s.lb0[k].is_finite()
     let u = s.ub0[k].is_finite()
     if l && u { return if want == UPPER { UPPER } else { LOWER } }
@@ -239,7 +239,7 @@ pub fn Simplex.set_basis(mut s: Simplex, stat: Vec<u8>) {
 }
 
 /// `a += t * column k`.
-priv fn Simplex.add_col(s: Simplex, k: u64, t: f64, mut a: Vec<f64>) {
+fn Simplex.add_col(s: Simplex, k: u64, t: f64, mut a: Vec<f64>) {
     if k < s.m {
         a[k] -= t
         return
@@ -247,7 +247,7 @@ priv fn Simplex.add_col(s: Simplex, k: u64, t: f64, mut a: Vec<f64>) {
     for e in s.cs[k - s.m]..s.cs[k - s.m + 1] { a[s.ri[e]] += s.vs[e] * t }
 }
 
-priv fn Simplex.dot_col(s: Simplex, k: u64, y: Vec<f64>) -> f64 {
+fn Simplex.dot_col(s: Simplex, k: u64, y: Vec<f64>) -> f64 {
     if k < s.m { return 0.0 - y[k] }
     let t = 0.0
     for e in s.cs[k - s.m]..s.cs[k - s.m + 1] { t += s.vs[e] * y[s.ri[e]] }
