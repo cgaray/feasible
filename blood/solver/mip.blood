@@ -19,6 +19,8 @@ struct MipTuning {
     learn: bool = true
     costs: bool = true
     heuristics: bool = true
+    /// Run every heuristic on small models too, whatever the clock says.
+    force: bool = false
     /// Keep what is learned, with the bounds of the whole tree at the end.
     record: bool = false
 }
@@ -30,6 +32,10 @@ struct MipOptions {
     node_selection: NodeSelection = .Hybrid
     /// Only points better than this count, in the model's sense.
     cutoff: Option<f64> = .None
+    /// For the simplex method, which breaks ties at random.
+    seed: u64 = 0x2545F4914F6CDD1D
+    /// 1 in the search of a neighbourhood, which doesn't search others.
+    depth: u64 = 0
     tune: MipTuning = MipTuning {}
 }
 
@@ -92,6 +98,7 @@ struct Tree {
     /// Every feasible objective is a multiple of this (0: unknown).
     grid: f64
     root: Option<RootLp>
+    heur: Heuristics
     /// The lowest bound of a subproblem dropped without a proof.
     lost: f64
     nodes: u64
@@ -232,6 +239,7 @@ priv fn Tree.offer(mut w: Tree, z: f64, x: Vec<f64>) -> bool {
     w.best = z
     w.best_x = x.clone()
     w.has_best = true
+    w.heur.last = w.nodes
     w.fix_by_root_costs()
     w.g.settle_tree(w.first)
     true
@@ -289,11 +297,11 @@ fn Tree.complete(mut w: Tree, x: Vec<f64>, stat: Vec<u8>) -> f64 needs { std.sys
     z
 }
 
-/// The statuses of the current LP without its cuts.
-fn Tree.plain_basis(w: Tree) -> Vec<u8> {
-    let stat: Vec<u8> = w.l.s.stat.slice(0, w.p.m)
-    stat.append_copy(w.l.s.stat.slice(w.l.s.m, w.l.s.nt))
-    stat
+/// The statuses `stat` of the node's LP without its cuts.
+fn Tree.plain_basis(w: Tree, stat: Vec<u8>) -> Vec<u8> {
+    let b: Vec<u8> = stat.slice(0, w.p.m)
+    b.append_copy(stat.slice(w.l.s.m, stat.len()))
+    b
 }
 
 /// Whether node `a` comes before `b`: by bound, then the deeper one.
@@ -397,6 +405,21 @@ priv fn Tree.fork(mut w: Tree, up: u64, col: u64, lb: f64, ub: f64, kind: u8) ->
 
 /// Solves `p` by branch and bound. Also returns what was learned when that is recorded.
 fn solve_mip(p: Lp, opts: MipOptions, deadline: u64) -> (Answer, Vec<Learned>) needs { std.sys.Clock } {
+    let .Some((w, stat)) = Tree.of(p, opts, deadline) else { return (Answer.none(.Infeasible, 0), []) }
+    w.search(stat)
+    if w.early is .Some(a) { return (a.clone(), []) }
+    let a = w.answer()
+    if opts.tune.record {
+        for j in 0..p.n {
+            if w.changed(j) { w.learned.push(.Row { idx: [j], val: [1.0], lo: w.g.lb[j], hi: w.g.ub[j], below: w.target() }) }
+        }
+    }
+    (a, w.learned.clone())
+}
+
+/// The search of `p` before its first node, with the root's bounds and cuts, and the basis to start
+/// from; or nothing if propagation shows that no point exists.
+fn Tree.of(p: Lp, opts: MipOptions, deadline: u64) -> Option<(Tree, Vec<u8>)> needs { std.sys.Clock } {
     let limits = opts.limits
     let sign = if p.maximize { -1.0 } else { 1.0 }
     let start = std.sys.Clock.now()
@@ -410,7 +433,7 @@ fn solve_mip(p: Lp, opts: MipOptions, deadline: u64) -> (Answer, Vec<Learned>) n
             ints.push(j)
             q.col_lb[j] = std.f64.ceil(p.col_lb[j] - INT_TOL)
             q.col_ub[j] = std.f64.floor(p.col_ub[j] + INT_TOL)
-            if q.col_lb[j] > q.col_ub[j] { return (Answer.none(.Infeasible, 0), []) }
+            if q.col_lb[j] > q.col_ub[j] { return .None }
         }
     }
     let s = Simplex.new(p, true)
@@ -418,7 +441,7 @@ fn solve_mip(p: Lp, opts: MipOptions, deadline: u64) -> (Answer, Vec<Learned>) n
     let trail = Trail.new(p.n)
     let lb = q.col_lb.clone()
     let ub = q.col_ub.clone()
-    if !g.run(mut trail, 0, mut lb, mut ub, true) { return (Answer.none(.Infeasible, 0), []) }
+    if !g.run(mut trail, 0, mut lb, mut ub, true) { return .None }
     for j in ints {
         q.col_lb[j] = lb[j]
         q.col_ub[j] = ub[j]
@@ -456,6 +479,7 @@ fn solve_mip(p: Lp, opts: MipOptions, deadline: u64) -> (Answer, Vec<Learned>) n
     for c in spare { store.add(c, false) }
     let l = CutLp { lp: q.clone(), s: Simplex.scaled(q, scale, s.cscale), base: q.clone(), rscale: scale.clone(), active: [], age: [] }
     l.s.deadline = deadline
+    l.s.seed = opts.seed
     l.s.iters = iters
     let sepr = NodeCuts {
         on: limits.cuts, sep: move sep, m0: p.m, lb: q.col_lb.clone(), ub: q.col_ub.clone(), round: 0, calls: 0, gain: 0.0, skipped: 0
@@ -471,18 +495,10 @@ fn solve_mip(p: Lp, opts: MipOptions, deadline: u64) -> (Answer, Vec<Learned>) n
     let w = Tree {
         p: p.clone(), sign, opts: opts.clone(), ints, whole, num_whole, zero_obj, first: (q.col_lb.clone(), q.col_ub.clone())
         g: Propagator.new(q, scale), trail: Trail.new(p.n), scratch: Trail.new(p.n), pc: PseudoCosts.new(p.n), l: move l, store: move store, sepr: move sepr, fix: move fix
-        open: [], forks: [], best: goal, goal, best_x: [], has_best: false, pool: [], grid, root: .None, lost: INF, nodes: 0
+        open: [], forks: [], best: goal, goal, best_x: [], has_best: false, pool: [], grid, root: .None, heur: Heuristics.new(q), lost: INF, nodes: 0
         root_iters: iters, probe_iters: 0, start, deadline, stop: .Optimal, early: .None, learned: []
     }
-    w.search(stat)
-    if w.early is .Some(a) { return (a.clone(), []) }
-    let a = w.answer()
-    if opts.tune.record {
-        for j in 0..p.n {
-            if w.changed(j) { w.learned.push(.Row { idx: [j], val: [1.0], lo: w.g.lb[j], hi: w.g.ub[j], below: w.target() }) }
-        }
-    }
-    (a, w.learned.clone())
+    .Some((move w, stat))
 }
 
 priv fn Tree.changed(w: Tree, j: u64) -> bool { w.g.lb[j] > w.first.0[j] || w.g.ub[j] < w.first.1[j] }
@@ -491,6 +507,7 @@ priv fn Tree.changed(w: Tree, j: u64) -> bool { w.g.lb[j] > w.first.0[j] || w.g.
 priv fn Tree.search(mut w: Tree, stat: Vec<u8>) needs { std.sys.Clock } {
     let next: Option<Node> = .Some(Node { bound: NEG_INF, fork: NONE, stat: stat.clone(), cuts: [], depth: 0, col: NONE, up: false, dist: 0.0, from: 0.0, tight: 0 })
     let sweep_at: u64 = 100000
+    if w.opts.tune.heuristics && w.opts.depth == 0 && (w.p.n >= 30 || w.p.m >= 30 || w.opts.tune.force) { w.jump(if w.p.n < 300 { 0.03 } else { 0.15 }) }
     while true {
         if next.is_none() { next = w.pop() }
         let .Some(node) = std.mem.take(mut next) else { break }
@@ -671,40 +688,42 @@ priv fn Tree.visit(mut w: Tree, move node: Node) -> Option<Node> needs { std.sys
     }
     let frac = w.fractional(x, INT_TOL)
     let whole = frac.is_empty()
-    if whole || (w.opts.tune.heuristics && (root || w.nodes % 50 == 0)) {
-        let basis = w.plain_basis()
+    let y = w.l.s.duals()
+    if whole {
+        let basis = w.plain_basis(stat)
         let got = w.complete(x, basis)
         if z >= w.target() { return .None }
-        if whole {
-            // The first is the optimum of the box unless rounding cost something. Other points of the
-            // box can be wanted too.
-            let obj = std.f64.max(z, w.l.s.obj())
-            if got <= obj + 1e-9 * (1.0 + obj.abs()) && w.opts.limits.pool_limit <= 1 { return .None }
-            if got > obj + 1e-9 * (1.0 + obj.abs()) {
-                for j in w.fractional(x, 1e-12) {
-                    if lb[j] < ub[j] { frac.push(j) }
-                }
-            }
-            if frac.is_empty() {
-                for j in w.ints {
-                    if lb[j] < ub[j] {
-                        frac.push(j)
-                        break
-                    }
-                }
-            }
-            if frac.is_empty() {
-                // One integer point is left. Without a feasible point there, nothing is proven of it.
-                if got == INF { w.lost = std.f64.min(w.lost, z) }
-                return .None
+        // The first is the optimum of the box unless rounding cost something. Other points of the
+        // box can be wanted too.
+        let obj = std.f64.max(z, w.l.s.obj())
+        if got <= obj + 1e-9 * (1.0 + obj.abs()) && w.opts.limits.pool_limit <= 1 { return .None }
+        if got > obj + 1e-9 * (1.0 + obj.abs()) {
+            for j in w.fractional(x, 1e-12) {
+                if lb[j] < ub[j] { frac.push(j) }
             }
         }
+        if frac.is_empty() {
+            for j in w.ints {
+                if lb[j] < ub[j] {
+                    frac.push(j)
+                    break
+                }
+            }
+        }
+        if frac.is_empty() {
+            // One integer point is left. Without a feasible point there, nothing is proven of it.
+            if got == INF { w.lost = std.f64.min(w.lost, z) }
+            return .None
+        }
+    } else {
+        w.run_heuristics(root, z, x, frac, stat, lb, ub)
+        if z >= w.target() { return .None }
     }
 
     // What is derived here goes to the children: bounds from reduced costs, sides closed by probes.
     let lb0 = lb.clone()
     let ub0 = ub.clone()
-    if w.target() < INF && !w.fix_by_costs(mut lb, mut ub) { return .None }
+    if w.target() < INF && !w.fix_by_costs(y, mut lb, mut ub) { return .None }
     let narrowed = lb != lb0 || ub != ub0
     if narrowed && !w.propagate(mut lb, mut ub) { return .None }
     let left: Vec<u64> = []

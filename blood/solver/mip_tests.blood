@@ -120,7 +120,7 @@ pub fn any_options(mut r: feasible.cuts_tests.Rng) -> feasible.MipOptions {
     let opts = feasible.MipOptions { limits: feasible.Limits { gap: 0.0, cuts: r.chance(30) } }
     opts.branching = [feasible.Branching.Pseudocost, .Pseudocost, .FirstFractional, .MostFractional, .LastFractional][r.count(0, 4)]
     opts.node_selection = [feasible.NodeSelection.Hybrid, .Hybrid, .DepthFirst, .BestBound][r.count(0, 3)]
-    opts.tune = feasible.MipTuning { learn: r.chance(70), costs: r.chance(70), heuristics: r.chance(50) }
+    opts.tune = feasible.MipTuning { learn: r.chance(70), costs: r.chance(70), heuristics: r.chance(60), force: r.chance(50) }
     opts
 }
 
@@ -215,4 +215,61 @@ test "resolution through a clause with two literals on a column" {
     let got: Vec<(u64, bool, f64)> = Vec.from_fn(c.lits.len()) { k => (c.lits[k].col, c.lits[k].ge, c.lits[k].v) }
     // From x1 <= 72 on level 0 to x0 >= 12 and x1 <= 73, from x2 <= 5 to x1 >= 72.
     assert got == [(0, false, 11.0), (1, false, 71.0), (1, true, 74.0)]
+}
+
+test "the jump finds the point of a small model" {
+    provide { std.sys.Clock.Fixed } {
+        // x + y + z = 2 and x + y <= 1 over binaries.
+        let b = feasible.cuts_tests.Build { cols: [], rows: [] }
+        for _ in 0..3u64 { b.bin(1.0) }
+        b.row([(0, 1.0), (1, 1.0), (2, 1.0)], 2.0, 2.0)
+        b.row([(0, 1.0), (1, 1.0)], feasible.NEG_INF, 1.0)
+        let x = feasible.feasibility_jump(b.lp(false), 0, 100000, 7) ?? [0.0, 0.0, 0.0]
+        assert x[2] == 1.0 && x[0] + x[1] == 1.0
+    }
+}
+
+test "the points of the jump satisfy the model" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let r = feasible.cuts_tests.Rng.new(seed + 7)
+        let found: u64 = 0
+        for trial in 0..200u64 {
+            let p = feasible.cuts_tests.structured(mut r, trial % 10)
+            if feasible.feasibility_jump(p, 0, 20000, seed) is .Some(x) {
+                found += 1
+                assert feasible.violation(p, x, true) <= 2e-6
+            }
+        }
+        assert found > 100
+    }
+}
+
+/// Whether dives and pumps alone, from the root's LP, find points on models where rounding fails.
+fn points_found(which: u64, seed: u64) -> (u64, u64) needs { std.sys.Clock } {
+    let r = feasible.cuts_tests.Rng.new(seed)
+    let found: u64 = 0
+    let tried: u64 = 0
+    for trial in 0..200u64 {
+        let p = feasible.cuts_tests.structured(mut r, trial % 10)
+        let .Some((w, _)) = feasible.Tree.of(p, feasible.MipOptions { limits: feasible.Limits { cuts: false } }, 0) else { continue }
+        if w.l.s.run(w.l.lp, 10000) != .Optimal { continue }
+        let x = w.l.s.solution()
+        let stat = w.l.s.stat.clone()
+        if w.fractional(x, 1e-6).is_empty() { continue }
+        tried += 1
+        if which == 3 { w.pump(p.col_lb, p.col_ub, stat, x, 1.0, 50) } else { w.dive(p.col_lb, p.col_ub, stat, x, [feasible.Dive.Fractional, .Locks, .Gains][which]) }
+        if !w.has_best { continue }
+        found += 1
+        if feasible.violation(p, w.best_x, true) > 1e-6 { return (0, tried) }
+    }
+    (found, tried)
+}
+
+test "dives and the pump find points" {
+    provide { std.sys.Clock.Fixed } {
+        for which in 0..4u64 {
+            let (found, tried) = points_found(which, 5)
+            assert tried > 20 && 4 * found > 3 * tried
+        }
+    }
 }

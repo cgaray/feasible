@@ -188,18 +188,18 @@ fn Tree.learn_infeasible(mut w: Tree, lb: Vec<f64>, ub: Vec<f64>) {
 /// Learns from an LP whose bound in the box `lb..ub` reached the target.
 fn Tree.learn_cutoff(mut w: Tree, lb: Vec<f64>, ub: Vec<f64>) {
     if !w.opts.tune.learn { return }
-    let .Some((beta, rhs)) = w.cutoff_row(true) else { return }
+    let .Some((beta, rhs)) = w.cutoff_row(w.l.s.duals(), true) else { return }
     w.store_cutoff(beta, rhs, lb, ub)
     w.analyze_proof(beta, rhs)
 }
 
 /// The row `beta x <= rhs` that every point below the target satisfies: the objective less the rows
-/// of the LP times their duals. None if a row's term is unbounded, or with `global` if one with a
+/// of the LP times `duals`. None if a row's term is unbounded, or with `global` if one with a
 /// dual is local.
-priv fn Tree.cutoff_row(mut w: Tree, global: bool) -> Option<(Vec<f64>, f64)> {
+priv fn Tree.cutoff_row(w: Tree, duals: [f64], global: bool) -> Option<(Vec<f64>, f64)> {
     let below = w.target()
     if !below.is_finite() { return .None }
-    let y = w.l.s.duals()
+    let y = duals.to_vec()
     let d = w.l.lp
     let ymax = largest(y)
     for i in 0..d.m {
@@ -309,11 +309,11 @@ priv fn Tree.store_cutoff(mut w: Tree, beta: [f64], rhs: f64, lb: Vec<f64>, ub: 
     w.keep_proof(Proof { idx, val, lo: NEG_INF, hi })
 }
 
-/// Tightens a node's bounds with the row of its LP that every better point satisfies. False if that
-/// leaves nothing.
-fn Tree.fix_by_costs(mut w: Tree, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
+/// Tightens a node's bounds with the row that every better point satisfies by its LP, whose duals are
+/// `y`. False if that leaves nothing.
+fn Tree.fix_by_costs(mut w: Tree, y: [f64], mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
     if !w.opts.tune.costs { return true }
-    let .Some((beta, rhs)) = w.cutoff_row(false) else { return true }
+    let .Some((beta, rhs)) = w.cutoff_row(y, false) else { return true }
     let idx: Vec<u64> = []
     let val: Vec<f64> = []
     for j in 0..w.p.n {

@@ -1,0 +1,557 @@
+/// The heuristics of the search, as `src/mip/heuristics.rs`: rounding, dives, the feasibility pump, and
+/// searches of a neighbourhood (RENS, RINS, DINS, local branching). None of them knows the symmetries.
+namespace feasible
+
+const SECOND: f64 = 1e9
+/// Integer columns that a rounding step may propagate one by one, and changes of direction in one.
+const ROUND_STEPS: u64 = 500
+const ROUND_TURNS: u64 = 8
+const DIVE_TURNS: u64 = 5
+
+@derive(Copy, Eq)
+enum Dive { Fractional, Locks, Gains }
+
+/// What the heuristics keep between calls.
+struct Heuristics {
+    /// Rows that a column moving down or up may violate.
+    down: Vec<u64>
+    up: Vec<u64>
+    dive_iters: u64
+    /// Nodes between searches of a neighbourhood, and the calls and successes of each kind.
+    every: u64
+    turns: u64
+    calls: [f64; 3]
+    hits: [f64; 3]
+    /// The node of the last better point.
+    last: u64
+}
+
+fn Heuristics.new(p: Lp) -> Heuristics {
+    let h = Heuristics { down: Vec.filled(p.n, 0), up: Vec.filled(p.n, 0), dive_iters: 0, every: 200, turns: 0, calls: [0.0, 0.0, 0.0], hits: [0.0, 0.0, 0.0], last: 0 }
+    for j in 0..p.n {
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            let i = p.row_idx[e]
+            let a = p.vals[e]
+            if (if a > 0.0 { p.row_lb[i] } else { p.row_ub[i] }).is_finite() { h.down[j] += 1 }
+            if (if a > 0.0 { p.row_ub[i] } else { p.row_lb[i] }).is_finite() { h.up[j] += 1 }
+        }
+    }
+    h
+}
+
+/// Seconds since the search began.
+priv fn Tree.elapsed(w: Tree) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - w.start).to_f64() / SECOND }
+
+/// Seconds until the deadline.
+priv fn Tree.left(w: Tree) -> f64 needs { std.sys.Clock } {
+    if w.deadline == 0 { return INF }
+    let now = std.sys.Clock.now()
+    if now < w.deadline { (w.deadline - now).to_f64() / SECOND } else { 0.0 }
+}
+
+/// The time `seconds` from now, or the deadline if that is earlier.
+priv fn Tree.after(w: Tree, seconds: f64) -> u64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.now() + (seconds * SECOND).to_u64()
+    if w.deadline == 0 { t } else { std.num.min(t, w.deadline) }
+}
+
+/// Solves the node's LP in the box `lb..ub` from `stat` in at most `max` iterations.
+priv fn Tree.lp_in(mut w: Tree, lb: Vec<f64>, ub: Vec<f64>, stat: Vec<u8>, max: u64) -> LpStatus needs { std.sys.Clock } {
+    w.set_bounds(lb, ub)
+    w.l.s.set_basis(stat)
+    w.l.s.cutoff = w.target()
+    w.l.s.run(w.l.lp, max)
+}
+
+/// The heuristics of a node with the LP point `x` and bound `z`, where `frac` holds the fractional
+/// columns. The node's LP is left with other bounds and another basis.
+fn Tree.run_heuristics(mut w: Tree, root: bool, z: f64, x: Vec<f64>, frac: Vec<u64>, stat: Vec<u8>, lb: Vec<f64>, ub: Vec<f64>) needs { std.sys.Clock } {
+    if !w.opts.tune.heuristics { return }
+    let top = w.opts.depth == 0
+    w.round_simply(x, frac)
+    if z >= w.target() { return }
+    if root || !w.has_best || w.nodes % 16 == 0 {
+        w.round_by_slack(x, frac, lb, ub)
+        if z >= w.target() { return }
+    }
+    if root || w.nodes % 50 == 0 {
+        let basis = w.plain_basis(stat)
+        w.complete(x, basis)
+        if z >= w.target() { return }
+    }
+    if root || w.nodes % 100 == 0 {
+        w.dive(lb, ub, stat, x, if root { .Fractional } else { [Dive.Fractional, .Locks, .Gains][w.nodes / 50 % 3] })
+        if z >= w.target() { return }
+    }
+    if root && top {
+        if !w.has_best {
+            w.dive(lb, ub, stat, x, .Locks)
+            if z >= w.target() { return }
+        }
+        w.fix_and_search(0.5, false, 1000, 0.02, w.rounding_box(x, lb, ub))
+        if z >= w.target() { return }
+        if !w.has_best {
+            w.pump(lb, ub, stat, x, 2.0, 80)
+            if z >= w.target() { return }
+        }
+    }
+    if !root && top && !w.has_best && (w.nodes == 50 || w.nodes == 250) {
+        w.pump(lb, ub, stat, x, 0.35, 25)
+        if z >= w.target() { return }
+    }
+    if top && w.has_best && (root || w.nodes % w.heur.every == 0) { w.heur.every = if w.search_around(x) { 200 } else { std.num.min(2 * w.heur.every, 10000) } }
+}
+
+/// Tries a rounded point, unless it can't be better than the best one.
+priv fn Tree.try_rounding(mut w: Tree, y: Vec<f64>) {
+    if w.opts.limits.pool_limit > 1 || w.cost(y) < w.best { let _ = w.try_point(y) }
+}
+
+/// Rounds every fractional column the way that can't violate a row, if each has one.
+priv fn Tree.round_simply(mut w: Tree, x: Vec<f64>, frac: Vec<u64>) {
+    let y = x.clone()
+    for j in frac {
+        if w.heur.down[j] > 0 && w.heur.up[j] > 0 { return }
+        y[j] = if w.heur.down[j] == 0 { std.f64.floor(x[j]) } else { std.f64.ceil(x[j]) }
+    }
+    w.try_rounding(y)
+}
+
+priv fn off_whole(v: f64) -> f64 { (v - std.f64.round(v)).abs() }
+
+/// Moves fractional columns towards an integer as far as the slack of their rows allows (ZI round,
+/// Wallace 2010).
+priv fn Tree.round_by_slack(mut w: Tree, x: Vec<f64>, frac: Vec<u64>, lb: Vec<f64>, ub: Vec<f64>) {
+    if frac.is_empty() || w.p.n > 20000 { return }
+    let y = x.clone()
+    let d = w.l.base
+    let act: Vec<f64> = Vec.filled(d.m, 0.0)
+    for j in 0..d.n {
+        if y[j] == 0.0 { continue }
+        for e in d.col_start[j]..d.col_start[j + 1] { act[d.row_idx[e]] += d.vals[e] * y[j] }
+    }
+    let whole = false
+    for sweep in 0..3u64 {
+        let moved = false
+        let rest: u64 = 0
+        for j in frac {
+            let v = y[j]
+            let now = off_whole(v)
+            if now <= INT_TOL { continue }
+            rest += 1
+            let up = std.f64.max(ub[j] - v, 0.0)
+            let down = std.f64.max(v - lb[j], 0.0)
+            for e in d.col_start[j]..d.col_start[j + 1] {
+                let i = d.row_idx[e]
+                let a = d.vals[e]
+                let over = std.f64.max((d.row_ub[i] - act[i]) / a.abs(), 0.0)
+                let under = std.f64.max((act[i] - d.row_lb[i]) / a.abs(), 0.0)
+                up = std.f64.min(up, if a > 0.0 { over } else { under })
+                down = std.f64.min(down, if a > 0.0 { under } else { over })
+            }
+            up = std.f64.min(up, std.f64.ceil(v) - v)
+            down = std.f64.min(down, v - std.f64.floor(v))
+            let after_up = if up > INT_TOL { off_whole(v + up) } else { now }
+            let after_down = if down > INT_TOL { off_whole(v - down) } else { now }
+            if std.f64.min(after_up, after_down) >= now - 1e-9 { continue }
+            let go_up = after_up < after_down
+            if (after_up - after_down).abs() <= 1e-9 { go_up = w.sign * w.p.obj[j] < 0.0 }
+            let by = if go_up { up } else { -down }
+            y[j] += by
+            for e in d.col_start[j]..d.col_start[j + 1] { act[d.row_idx[e]] += d.vals[e] * by }
+            moved = true
+            if off_whole(y[j]) <= INT_TOL { rest -= 1 }
+        }
+        whole = rest == 0
+        if whole || !moved { break }
+    }
+    if whole { w.try_rounding(y) }
+}
+
+/// Fixes fractional columns one after another, or a few at once while there are many, each time solving
+/// the LP again. A step that fails is tried once the other way.
+fn Tree.dive(mut w: Tree, lb0: Vec<f64>, ub0: Vec<f64>, stat0: Vec<u8>, x0: Vec<f64>, mode: Dive) needs { std.sys.Clock } {
+    if w.heur.dive_iters > 5000 + w.l.s.iters / 10 { return }
+    let limit = if w.opts.limits.time_ns == 0 { 1.5 } else { std.f64.clamp(0.1 * w.opts.limits.time_ns.to_f64() / SECOND, 0.15, 1.5) }
+    let end = w.after(limit)
+    let lb = lb0.clone()
+    let ub = ub0.clone()
+    let stat = stat0.clone()
+    let x = x0.clone()
+    let turns: u64 = 0
+    let before = w.l.s.iters
+    for step in 0..std.num.min(w.num_whole, 200) {
+        let frac = w.fractional(x, INT_TOL)
+        if frac.is_empty() {
+            if !w.try_point(x) {
+                let basis = w.plain_basis(stat)
+                w.complete(x, basis)
+            }
+            break
+        }
+        if std.sys.Clock.now() >= end && !w.opts.tune.force { break }
+        // The lowest score goes first.
+        let cand: Vec<(f64, u64, bool)> = []
+        for j in frac {
+            let f = x[j] - std.f64.floor(x[j])
+            let near = std.f64.min(f, 1.0 - f)
+            match mode {
+                .Fractional => cand.push((near, j, f >= 0.5))
+                .Locks => {
+                    let d = w.heur.down[j]
+                    let u = w.heur.up[j]
+                    let up = if u == d { f >= 0.5 } else { u < d }
+                    cand.push((std.num.min(d, u).to_f64() + (if up { 1.0 - f } else { f }), j, up))
+                }
+                .Gains => {
+                    let d = w.pc.value(j, false) * f
+                    let u = w.pc.value(j, true) * (1.0 - f)
+                    cand.push((std.f64.min(d, u), j, u < d))
+                }
+            }
+        }
+        cand.sort_by { a, b => if a.0 < b.0 { .Less } else { if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } } }
+        let many = if frac.len() >= 40 && turns == 0 { std.num.clamp(frac.len() / 20, 1, 16) } else { 1 }
+        let nlb = lb.clone()
+        let nub = ub.clone()
+        let first = NONE
+        let ok = true
+        for c in 0..std.num.min(many, cand.len()) {
+            let (_, j, up) = cand[c]
+            let v = if up { std.f64.ceil(x[j]) } else { std.f64.floor(x[j]) }
+            if v > nub[j] || v < nlb[j] { continue }
+            if up { nlb[j] = v } else { nub[j] = v }
+            if first == NONE { first = c }
+            if !w.propagate(mut nlb, mut nub) {
+                ok = false
+                break
+            }
+        }
+        if first == NONE { break }
+        if !ok || w.lp_in(nlb, nub, stat, 1000) != .Optimal {
+            if turns >= DIVE_TURNS { break }
+            turns += 1
+            let (_, j, up) = cand[first]
+            nlb = lb.clone()
+            nub = ub.clone()
+            if up { nub[j] = std.f64.min(nub[j], std.f64.floor(x[j])) } else { nlb[j] = std.f64.max(nlb[j], std.f64.ceil(x[j])) }
+            if nlb[j] > nub[j] || !w.propagate(mut nlb, mut nub) || w.lp_in(nlb, nub, stat, 1000) != .Optimal { break }
+        }
+        lb = nlb
+        ub = nub
+        x = w.l.s.solution()
+        stat = w.l.s.stat.clone()
+    }
+    w.heur.dive_iters += w.l.s.iters - before
+}
+
+/// Rounds the integer columns of `x` into `goal`, the least fractional first, and propagates after each.
+/// Whether the propagation found no contradiction.
+priv fn Tree.round_and_propagate(mut w: Tree, x: Vec<f64>, lb: Vec<f64>, ub: Vec<f64>, mut goal: Vec<f64>, end: u64) -> bool needs { std.sys.Clock } {
+    let rlb = lb.clone()
+    let rub = ub.clone()
+    let order: Vec<(f64, u64)> = []
+    for j in 0..w.p.n {
+        if !w.whole[j] { continue }
+        let v = std.f64.clamp(x[j], rlb[j], rub[j])
+        if off_whole(v) > INT_TOL {
+            order.push((off_whole(v), j))
+            continue
+        }
+        goal[j] = std.f64.clamp(std.f64.round(v), rlb[j], rub[j])
+        rlb[j] = goal[j]
+        rub[j] = goal[j]
+    }
+    order.sort_by { a, b => if a.0 < b.0 { .Less } else { if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } } }
+    let ok = w.propagate(mut rlb, mut rub)
+    let turns: u64 = 0
+    for step in 0..order.len() {
+        let j = order[step].1
+        if !ok || rlb[j] > rub[j] {
+            ok = false
+            goal[j] = std.f64.clamp(std.f64.round(x[j]), lb[j], ub[j])
+            continue
+        }
+        let v = std.f64.clamp(std.f64.round(x[j]), rlb[j], rub[j])
+        let other = if v > x[j] { std.f64.max(v - 1.0, rlb[j]) } else { std.f64.min(v + 1.0, rub[j]) }
+        goal[j] = v
+        if step >= ROUND_STEPS {
+            rlb[j] = v
+            rub[j] = v
+            continue
+        }
+        if step % 32 == 0 && std.sys.Clock.now() >= end && !w.opts.tune.force {
+            ok = false
+            continue
+        }
+        let keep = (rlb.clone(), rub.clone())
+        rlb[j] = v
+        rub[j] = v
+        if w.propagate(mut rlb, mut rub) { continue }
+        ok = false
+        if turns >= ROUND_TURNS || other == v { continue }
+        turns += 1
+        rlb = keep.0.clone()
+        rub = keep.1.clone()
+        goal[j] = other
+        rlb[j] = other
+        rub[j] = other
+        ok = w.propagate(mut rlb, mut rub)
+    }
+    ok
+}
+
+/// The feasibility pump (Fischetti and Salvagnin 2009; Achterberg and Berthold 2007): rounds with
+/// propagation, then solves an LP for the closest point to that, with a share of the objective that
+/// decays. A cycle is left by moving the columns farthest from their goals.
+fn Tree.pump(mut w: Tree, lb: Vec<f64>, ub: Vec<f64>, stat: Vec<u8>, x0: Vec<f64>, seconds: f64, most: u64) needs { std.sys.Clock } {
+    let limit = std.f64.min(seconds, 0.2 * w.left())
+    if limit < 0.05 { return }
+    let end = w.after(limit)
+    let m = w.l.s.m
+    w.set_bounds(lb, ub)
+    let s = Simplex.scaled(w.l.lp, w.l.s.rscale, w.l.s.cscale)
+    s.deadline = w.deadline
+    s.lb0 = w.l.s.lb0.clone()
+    s.ub0 = w.l.s.ub0.clone()
+    s.set_basis(stat)
+    let costs = s.c0.slice(m, s.nt)
+    let norm = cut_length(costs)
+    let share: f64 = if norm > 0.0 { 0.5 } else { 0.0 }
+    let x = x0.clone()
+    let goal: Vec<f64> = Vec.from_fn(w.p.n) { j => std.f64.round(x[j]) }
+    let seen: Set<u64> = Set.new()
+    let seed: u64 = 0x9E3779B97F4A7C15
+    let nearest: Vec<f64> = []
+    let least = NONE
+    let tries: u64 = 0
+    for it in 0..most {
+        if std.sys.Clock.now() >= end && !w.opts.tune.force { break }
+        let ok = w.round_and_propagate(x, lb, ub, mut goal, end)
+        let y = x.clone()
+        let digest: u64 = 0xcbf29ce484222325
+        for j in 0..w.p.n {
+            if !w.whole[j] { continue }
+            y[j] = goal[j]
+            digest = (digest ^ goal[j].to_bits()).wrapping_mul(0x100000001b3)
+        }
+        if w.try_point(y) { break }
+        let new = seen.insert(digest)
+        if new && ok && w.num_whole < w.p.n && tries < 5 {
+            tries += 1
+            if w.complete(y, []) < INF { break }
+        }
+        if !new {
+            let far: Vec<(f64, u64)> = []
+            for j in 0..w.p.n {
+                if w.whole[j] { far.push(((x[j] - goal[j]).abs(), j)) }
+            }
+            far.sort_by { a, b => if a.0 > b.0 { .Less } else { if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } } }
+            for k in 0..std.num.min(10 + it % 4 * 5, far.len()) {
+                seed = seed ^ (seed << 13)
+                seed = seed ^ (seed >> 7)
+                seed = seed ^ (seed << 17)
+                let j = far[k].1
+                if far[k].0 > 0.0 || seed % 3 == 0 { goal[j] = std.f64.clamp(if goal[j] > x[j] { goal[j] - 1.0 } else { goal[j] + 1.0 }, lb[j], ub[j]) }
+            }
+        }
+        let count = 0.0
+        for j in 0..w.p.n {
+            s.c0[m + j] = 0.0
+            if !w.whole[j] { continue }
+            let c: f64 = 0.0
+            if goal[j] <= lb[j] { c = 1.0 } else {
+                if goal[j] >= ub[j] { c = -1.0 } else {
+                    // A slope of the distance, for a goal between the bounds.
+                    if x[j] - goal[j] > INT_TOL { c = 1.0 }
+                    if x[j] - goal[j] < -INT_TOL { c = -1.0 }
+                }
+            }
+            s.c0[m + j] = c
+            count += c.abs()
+        }
+        if count == 0.0 { break }
+        if share > 1e-3 && norm > 0.0 {
+            for j in 0..w.p.n { s.c0[m + j] = (1.0 - share) / count.sqrt() * s.c0[m + j] + share / norm * costs[j] }
+        }
+        share *= 0.85
+        if s.run(w.l.lp, if it == 0 { 4000 } else { 2000 }) != .Optimal { break }
+        x = s.solution()
+        let off = w.fractional(x, INT_TOL).len()
+        if off == 0 {
+            if !w.try_point(x) { w.complete(x, []) }
+            break
+        }
+        if off < least {
+            least = off
+            nearest = x.clone()
+        }
+    }
+    w.l.s.iters += s.iters
+    // A nearly integral point: search the few columns that are off.
+    if !w.has_best && least != NONE && least <= w.num_whole / 2 { let _ = w.fix_and_search(0.5, false, 300, 0.02, w.rounding_box(nearest, lb, ub)) }
+}
+
+/// The whole numbers around each entry of `x`: one for an integral entry, two for another.
+priv fn Tree.rounding_box(w: Tree, x: Vec<f64>, lb: Vec<f64>, ub: Vec<f64>) -> Vec<(f64, f64)> {
+    Vec.from_fn(w.p.n) { j =>
+        if off_whole(x[j]) < 1e-6 { (std.f64.round(x[j]), std.f64.round(x[j])) } else { (std.f64.max(std.f64.floor(x[j]), lb[j]), std.f64.min(std.f64.ceil(x[j]), ub[j])) }
+    }
+}
+
+/// How long the search has gone without a better point, from 0 to 1.
+priv fn Tree.stall(w: Tree) -> f64 { std.f64.min((w.nodes - w.heur.last).to_f64() / 2000.0, 1.0) }
+
+/// Searches the model with the integer columns in the given box, if at least the share `least` of them
+/// is fixed there, and with `some` not all.
+priv fn Tree.fix_and_search(mut w: Tree, least: f64, some: bool, nodes: u64, seconds: f64, box: Vec<(f64, f64)>) -> bool needs { std.sys.Clock } {
+    if w.opts.depth > 0 { return false }
+    let sub = w.neighbours()
+    let fixed: u64 = 0
+    for j in 0..w.p.n {
+        if !w.whole[j] { continue }
+        let l = std.f64.max(box[j].0, sub.col_lb[j])
+        let u = std.f64.min(box[j].1, sub.col_ub[j])
+        if l > u { return false }
+        sub.col_lb[j] = l
+        sub.col_ub[j] = u
+        if box[j].0 == box[j].1 { fixed += 1 }
+    }
+    if (some && fixed == w.num_whole) || fixed.to_f64() < least * w.num_whole.to_f64() { return false }
+    w.search_model(sub, nodes, seconds)
+}
+
+/// The model to search neighbourhoods in: with the root's cuts, and without the integrality that is
+/// only implied. A cut that handles symmetry would only hide points, so none is there.
+priv fn Tree.neighbours(w: Tree) -> Lp {
+    let q = w.l.base.clone()
+    q.integer = w.p.integer.clone()
+    q
+}
+
+/// Searches `sub`, the model with more rows or tighter bounds, for a better point. The time grows with
+/// that spent so far: a small model must not spend most of it here.
+priv fn Tree.search_model(mut w: Tree, sub: Lp, nodes: u64, seconds: f64) -> bool needs { std.sys.Clock } {
+    let limit = std.f64.min(std.f64.clamp(0.25 * w.elapsed(), seconds, 5.0), 0.5 * w.left())
+    if w.opts.tune.force { limit = 1.0 }
+    if limit < 0.05 { return false }
+    let end = w.after(limit)
+    let opts = MipOptions {
+        limits: Limits { nodes, gap: w.opts.limits.gap, cuts: false, time_ns: (limit * SECOND).to_u64() }
+        branching: w.opts.branching, node_selection: w.opts.node_selection, depth: w.opts.depth + 1, seed: w.opts.seed, tune: w.opts.tune
+    }
+    opts.tune.record = false
+    if w.target() < INF { opts.cutoff = .Some(w.sign * w.target() + w.p.offset) }
+    let model = sub.to_problem()
+    let x: Vec<f64> = []
+    match presolve_mip(model, end) {
+        .Infeasible => return false
+        .Unchanged => {
+            let a = solve_core_with(sub, opts)
+            w.l.s.iters += a.iterations
+            if !a.has_point { return false }
+            x = a.x.clone()
+        }
+        .Reduced { pre } => {
+            let a = solve_core_with(pre.model.to_lp(), opts)
+            w.l.s.iters += a.iterations
+            if !a.has_point { return false }
+            x = pre.restore(model, a.x)
+        }
+    }
+    let was = w.best
+    if !w.try_point(x) { w.complete(x, []) }
+    w.best < was
+}
+
+/// Searches one neighbourhood of the best point: RINS (columns where it agrees with the LP point), DINS
+/// (Ghosh 2007: with the root's too), or local branching (Fischetti and Lodi 2003: few binaries
+/// changed). Which one goes by their successes so far (UCB1). Whether that found a better point.
+priv fn Tree.search_around(mut w: Tree, x: Vec<f64>) -> bool needs { std.sys.Clock } {
+    let arm = w.heur.turns
+    if arm >= 3 {
+        let total = w.heur.turns.to_f64()
+        let top = NEG_INF
+        for a in 0..3u64 {
+            let s = (w.heur.hits[a] + 0.5) / (w.heur.calls[a] + 1.5) + 0.35 * (std.f64.log2(total) * 0.6931471805599453 / (w.heur.calls[a] + 1.0)).sqrt()
+            if s > top {
+                top = s
+                arm = a
+            }
+        }
+    }
+    w.heur.turns += 1
+    w.heur.calls[arm] += 1.0
+    let s = w.stall()
+    let ok = false
+    if arm == 2 { ok = w.search_near(s) } else {
+        let box: Vec<(f64, f64)> = Vec.filled(w.p.n, (NEG_INF, INF))
+        for j in 0..w.p.n {
+            let v = w.best_x[j]
+            if !w.whole[j] || (x[j] - v).abs() >= 1e-6 { continue }
+            if arm == 1 && w.root is .Some(r) && (r.x[j] - v).abs() >= 0.1 + 0.15 * s { continue }
+            box[j] = (std.f64.round(v), std.f64.round(v))
+        }
+        ok = if arm == 0 { w.fix_and_search(0.35 - 0.2 * s, true, (400.0 + 600.0 * s).to_u64(), 0.02 + 0.02 * s, box) } else { w.fix_and_search(0.28 - 0.16 * s, true, (350.0 + 550.0 * s).to_u64(), 0.02 + 0.02 * s, box) }
+    }
+    if ok { w.heur.hits[arm] += 1.0 }
+    ok
+}
+
+/// Local branching: a row lets few binaries differ from the best point.
+priv fn Tree.search_near(mut w: Tree, s: f64) -> bool needs { std.sys.Clock } {
+    let bins: Vec<u64> = []
+    let ones: f64 = 0.0
+    for j in w.ints {
+        if w.p.col_lb[j] != 0.0 || w.p.col_ub[j] != 1.0 { continue }
+        bins.push(j)
+        if w.best_x[j] >= 0.5 { ones += 1.0 }
+    }
+    if bins.len() < 10 { return false }
+    let radius = std.f64.clamp(std.f64.floor(bins.len().to_f64() * (0.08 + 0.08 * s)), 10.0, 20.0 + std.f64.floor(20.0 * s))
+    radius = std.f64.min(radius, (bins.len() - 1).to_f64())
+    // `sum of the zeros' x - sum of the ones' x <= radius - ones`, as a cut from below.
+    let row = Cut { coefs: Vec.from_fn(bins.len()) { k => (bins[k], if w.best_x[bins[k]] >= 0.5 { 1.0 } else { -1.0 }) }, rhs: ones - radius, efficacy: 0.0 }
+    w.search_model(w.neighbours().with_cuts([row]), (250.0 + 500.0 * s).to_u64(), 0.02 + 0.02 * s)
+}
+
+/// Feasibility Jump before the root's LP, for about `seconds`: after each point again with a row that
+/// asks for a better one. The integers it finds are completed by an LP.
+fn Tree.jump(mut w: Tree, seconds: f64) needs { std.sys.Clock } {
+    let limit = if w.opts.limits.time_ns == 0 { 40.0 } else { w.opts.limits.time_ns.to_f64() / SECOND }
+    let end = w.after(std.f64.max(std.f64.min(0.05 * limit, seconds), 0.01))
+    // The work is bounded too, a little above what fits in the time.
+    let work: u64 = if w.opts.tune.force { 5000 } else { (seconds * 4e8).to_u64() }
+    let p = w.p.clone()
+    for round in 0..20u64 {
+        if std.sys.Clock.now() >= end && !w.opts.tune.force { return }
+        let .Some(x) = feasibility_jump(p, end, work, 0x9E3779B9 ^ (round << 32)) else { return }
+        let was = w.best
+        w.complete(x, [])
+        if !w.has_best { w.try_point(x) }
+        if w.best == INF || w.best == was { return }
+        let z = w.sign * w.best
+        let step = 1e-4 * std.f64.max((z + w.p.offset).abs(), 1.0)
+        let coefs: Vec<(u64, f64)> = []
+        for j in 0..w.p.n {
+            if w.p.obj[j] != 0.0 { coefs.push((j, -w.sign * w.p.obj[j])) }
+        }
+        if coefs.is_empty() { return }
+        p = w.p.with_cuts([Cut { coefs, rhs: step - w.best, efficacy: 0.0 }])
+    }
+}
+
+/// The model with its columns as separate lists, as presolve takes it.
+fn Lp.to_problem(p: Lp) -> Problem {
+    let q = Problem.new(p.maximize)
+    q.obj_offset = p.offset
+    for i in 0..p.m { q.rows.push(Row { lb: p.row_lb[i], ub: p.row_ub[i] }) }
+    for j in 0..p.n {
+        let coefs: Vec<(u64, f64)> = []
+        for e in p.col_start[j]..p.col_start[j + 1] { coefs.push((p.row_idx[e], p.vals[e])) }
+        // Presolve looks entries up by row.
+        coefs.sort_by_key { e => e.0 }
+        q.cols.push(Column { lb: p.col_lb[j], ub: p.col_ub[j], obj: p.obj[j], integer: p.integer[j], coefs })
+    }
+    q
+}
