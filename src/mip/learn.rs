@@ -1108,7 +1108,7 @@ impl<'a> Worker<'a> {
     /// The continuous columns solved for again on the unscaled model with the integer
     /// columns fixed at their values in `x` (internal column values), if that is
     /// feasible and the result satisfies the model's rows.
-    fn with_integers_fixed(&self, x: &[f64]) -> Option<Vec<f64>> {
+    pub(super) fn with_integers_fixed(&self, x: &[f64]) -> Option<Vec<f64>> {
         let d = self.data;
         if self.model.num_vars() != self.n || self.int_cols.len() == self.n {
             return None;
