@@ -11,7 +11,8 @@
 /// solved instead, so such outcomes are always established by the simplex method.
 ///
 /// The Rust version's environment variables are `PreConfig` here, and its timing lines are left
-/// out. Integer columns are handled as in Rust; the reductions that need integrality are not here.
+/// out. Integer columns are handled as in Rust, except where a comment says so; the reductions
+/// that need integrality are in `mip_presolve.blood`.
 namespace feasible
 
 const PRE_FEAS_TOL: f64 = 1e-9
@@ -301,7 +302,12 @@ priv fn PreWork.pass_rows(mut w: PreWork) -> bool fails { PreAbandon } {
             let l = if a > 0.0 { rl / a } else { ru / a }
             let u = if a > 0.0 { ru / a } else { rl / a }
             if l == INF || u == std.f64.NEG_INFINITY || l.is_nan() || u.is_nan() { fail PreAbandon {} }
-            let r = w.rounded(j, l, u)
+            // Substitution can leave a coefficient that is only rounding, like 4e-11. Its side is
+            // then off by a large part of it, and rounding the quotient would cut off an integer.
+            // So the row may be missed by the feasibility tolerance. The Rust version has no such
+            // slack, and loses optimal points.
+            let slack = if w.integer[j] { PRE_FEAS_TOL / a.abs() } else { 0.0 }
+            let r = w.rounded(j, l - slack, u + slack)
             let before = (w.cl[j], w.cu[j])
             let after = (std.f64.max(before.0, r.0), std.f64.min(before.1, r.1))
             if after.0 > after.1 {

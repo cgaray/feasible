@@ -1,0 +1,156 @@
+/// Bound tightening from pairs of rows, as in `src/presolve/mip_extra.rs`: for short rows `r1` and
+/// `r2` that share at least two unfixed columns, `r1 + alpha r2` cancels one of them, and its
+/// activity bounds the others.
+namespace feasible
+
+/// Longest row used, and most short rows of a column used to find pairs.
+const MPRE_PAIR_ROW: u64 = 32
+const MPRE_PAIR_COL: u64 = 64
+
+/// Scratch space of the combined row; all zero between uses.
+struct MpreCombo {
+    coef: Vec<f64>
+    // Sizes of the terms that were added, which bound the rounding error.
+    size: Vec<f64>
+    marked: Vec<bool>
+}
+
+/// A shared column that could be cancelled, and what is left of its coefficient.
+@derive(Copy)
+struct MprePivot {
+    col: u64
+    alpha: f64
+    left: f64
+    span: f64
+}
+
+/// Tightens column bounds from pairs of rows, looking at about `max_pairs` shared entries.
+/// Returns the number of columns tightened.
+fn MipWork.tighten_pairs(mut w: MipWork, max_pairs: u64) -> u64 fails { MipInfeasible } {
+    let n = w.a.cols.len()
+    let short: Vec<u64> = []
+    let col_short: Vec<Vec<u64>> = Vec.from_fn(n) { _ => Vec.new<u64>() }
+    for i in 0..w.a.rows.len() {
+        let len = w.a.rows[i].len()
+        if len < 2 || len > MPRE_PAIR_ROW || (!w.a.rl[i].is_finite() && !w.a.ru[i].is_finite()) { continue }
+        let unfixed: u64 = 0
+        for (j, a) in w.a.rows[i] {
+            if a != 0.0 && w.lb[j] < w.ub[j] { unfixed += 1 }
+        }
+        if unfixed < 2 { continue }
+        for (j, a) in w.a.rows[i] {
+            if a != 0.0 && w.lb[j] < w.ub[j] { col_short[j].push(short.len()) }
+        }
+        short.push(i)
+    }
+    if short.len() < 2 { return 0 }
+    let hits: Vec<u64> = Vec.filled(short.len(), 0)
+    let combo = MpreCombo { coef: Vec.filled(n, 0.0), size: Vec.filled(n, 0.0), marked: Vec.filled(n, false) }
+    let looked: u64 = 0
+    let count: u64 = 0
+    for s in 0..short.len() {
+        if looked >= max_pairs { break }
+        // Later rows that share a column, and those that share two.
+        let met: Vec<u64> = []
+        let pairs: Vec<u64> = []
+        for (j, a) in w.a.rows[short[s]] {
+            if a == 0.0 || w.lb[j] >= w.ub[j] || col_short[j].len() > MPRE_PAIR_COL { continue }
+            for t in col_short[j] {
+                if t <= s { continue }
+                looked += 1
+                hits[t] += 1
+                if hits[t] == 1 { met.push(t) }
+                if hits[t] == 2 { pairs.push(t) }
+            }
+        }
+        for t in met { hits[t] = 0 }
+        for t in pairs { count += w.tighten_pair(short[s], short[t], mut combo)? }
+    }
+    if count > 0 { w.tighten_all()? }
+    count
+}
+
+/// Cancels each of the two shared columns with the largest activity span, so that on a link
+/// between two variables either one gets to bound the other.
+fn MipWork.tighten_pair(mut w: MipWork, r1: u64, r2: u64, mut combo: MpreCombo) -> u64 fails { MipInfeasible } {
+    let pivots: Vec<MprePivot> = []
+    for (j, a1) in w.a.rows[r1] {
+        if a1 == 0.0 || w.lb[j] >= w.ub[j] { continue }
+        let p = pre_find(w.a.rows[r2], j)
+        if p == NONE || w.a.rows[r2][p].1 == 0.0 { continue }
+        let a2 = w.a.rows[r2][p].1
+        let alpha = -a1 / a2
+        if !(alpha.abs() >= 1e-4 && alpha.abs() <= 1e4) { continue }
+        let width = w.ub[j] - w.lb[j]
+        let left = a1 + alpha * a2
+        if !width.is_finite() && left != 0.0 { continue }
+        pivots.push(MprePivot { col: j, alpha, left, span: a1.abs() * (if width.is_finite() { width } else { 1e30 }) })
+    }
+    // Largest first, ties in row order.
+    pivots.sort_by { a, b => if a.span > b.span { Ordering.Less } else if a.span < b.span { Ordering.Greater } else { a.col.cmp(b.col) } }
+    let count: u64 = 0
+    for t in 0..std.num.min(pivots.len(), 2) { count += w.cancel(r1, r2, pivots[t], mut combo)? }
+    count
+}
+
+priv fn MpreCombo.add(mut c: MpreCombo, mut cols: Vec<u64>, j: u64, v: f64) {
+    if !c.marked[j] {
+        c.marked[j] = true
+        cols.push(j)
+    }
+    c.coef[j] += v
+    c.size[j] += v.abs()
+}
+
+fn MipWork.cancel(mut w: MipWork, r1: u64, r2: u64, p: MprePivot, mut combo: MpreCombo) -> u64 fails { MipInfeasible } {
+    // The sides of `r1 + alpha r2`, padded for rounding.
+    let above = p.alpha * (if p.alpha > 0.0 { w.a.ru[r2] } else { w.a.rl[r2] })
+    let below = p.alpha * (if p.alpha > 0.0 { w.a.rl[r2] } else { w.a.ru[r2] })
+    let ru = INF
+    let rl = std.f64.NEG_INFINITY
+    if w.a.ru[r1].is_finite() && above.is_finite() { ru = w.a.ru[r1] + above + 1e-12 * (w.a.ru[r1].abs() + above.abs()) }
+    if w.a.rl[r1].is_finite() && below.is_finite() { rl = w.a.rl[r1] + below - 1e-12 * (w.a.rl[r1].abs() + below.abs()) }
+    if !rl.is_finite() && !ru.is_finite() { return 0 }
+    let cols: Vec<u64> = []
+    for (j, a) in w.a.rows[r1] { combo.add(mut cols, j, a) }
+    for (j, a) in w.a.rows[r2] { combo.add(mut cols, j, p.alpha * a) }
+    combo.coef[p.col] = p.left
+    // What cancellation may have lost goes into the sides. Where it can't, because the column is
+    // unbounded, the pair is given up.
+    let slack = 0.0
+    let lost = false
+    let row: Vec<(u64, f64)> = []
+    for j in cols {
+        let c = combo.coef[j]
+        let size = combo.size[j]
+        let far = std.f64.max(w.lb[j].abs(), w.ub[j].abs())
+        if size > 0.0 {
+            if far.is_finite() { slack += 1e-12 * size * far } else if c.abs() <= 1e-9 * size { lost = true }
+        }
+        if c.abs() > 1e-12 * size { row.push((j, c)) } else if c != 0.0 {
+            if far.is_finite() { slack += c.abs() * far } else { lost = true }
+        }
+        combo.marked[j] = false
+        combo.coef[j] = 0.0
+        combo.size[j] = 0.0
+    }
+    if lost || row.is_empty() { return 0 }
+    rl -= slack
+    ru += slack
+    let act = mpre_activity(row, w.lb, w.ub)
+    let err = 1e-12 * act.mag
+    let tol = mpre_row_tol(rl, ru) + err
+    if (act.min_inf == 0 && act.min > ru + tol) || (act.max_inf == 0 && act.max < rl - tol) { fail MipInfeasible {} }
+    let count: u64 = 0
+    for (j, a) in row {
+        if j == p.col || a.abs() < 1e-6 || err / a.abs() > 1e-3 || w.lb[j] >= w.ub[j] { continue }
+        let offer = mpre_term_bounds(act, term_range(a, w.lb[j], w.ub[j]), a, rl, ru, err)
+        let next = mpre_narrow(w.a.is_int[j], w.lb[j], w.ub[j], offer)
+        if next.0 == w.lb[j] && next.1 == w.ub[j] { continue }
+        let done = mpre_settle(w.a.is_int[j], next.0, next.1)?
+        w.lb[j] = done.0
+        w.ub[j] = done.1
+        count += 1
+    }
+    count
+}

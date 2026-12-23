@@ -1,0 +1,825 @@
+/// Presolve for models with integer columns, as in `src/presolve/mip.rs`. The reductions keep the
+/// column and row spaces and change only bounds, row sides and coefficients, so every point of the
+/// reduced model is a point of the original one with the same objective. The LP presolve then
+/// removes the fixed columns and redundant rows; `presolve_mip` alternates the two.
+///
+/// * Bound tightening from row activities, with integer rounding, on single rows and on pairs of
+///   rows (`mip_presolve_pairs.blood`).
+/// * Coefficient tightening for binaries in one-sided rows (Savelsbergh 1994): when `a x + c y <= b`
+///   is redundant for `y = 0`, it becomes `a x + (c - d) y <= b - d`.
+/// * Dual fixing: a column whose objective and row locks agree on a direction.
+/// * Probing on binaries: both values are propagated.
+/// * Set rows, cliques and two-literal conflicts (`mip_presolve_sets.blood`).
+///
+/// The Rust version's environment variable for switching reductions off is left out.
+namespace feasible
+
+/// Work budgets of probing, in non-zeros visited: the first round, and the later ones.
+pub const MPRE_PROBE_FIRST: u64 = 30000000
+pub const MPRE_PROBE_LATER: u64 = 7500000
+/// Time cap of probing. Only a safety net: the work budget, which does not depend on the load of
+/// the machine, is what normally ends it.
+const MPRE_PROBE_NS: u64 = 15000000000
+
+/// The model has no point with integral integer columns.
+@derive(Copy)
+pub struct MipInfeasible {}
+
+/// Probing found that `bin = val` implies `col <= bound` (`upper`) or `col >= bound`.
+@derive(Copy)
+pub struct Implication {
+    pub bin: u64
+    pub val: bool
+    pub col: u64
+    pub upper: bool
+    pub bound: f64
+}
+
+/// How much a run of the MIP presolve did.
+@derive(Copy)
+pub struct MipStats {
+    pub bounds: u64 = 0
+    pub coefs: u64 = 0
+    pub dual_fixed: u64 = 0
+    pub probed: u64 = 0
+}
+
+/// Outcome of one run on the model's own rows and columns.
+pub enum MipReduction {
+    Unchanged
+    Reduced { model: Problem, stats: MipStats }
+    Infeasible
+}
+
+/// The rows, by row and by column, and what does not change with the bounds.
+struct MpreRows {
+    rows: Vec<Vec<(u64, f64)>>
+    // Rows of each column, with the position of the column in the row.
+    cols: Vec<Vec<(u64, u64)>>
+    rl: Vec<f64>
+    ru: Vec<f64>
+    // Also true for continuous columns that are integral in every feasible point.
+    is_int: Vec<bool>
+    // Minimization costs.
+    cost: Vec<f64>
+}
+
+struct MipWork {
+    a: MpreRows
+    lb: Vec<f64>
+    ub: Vec<f64>
+}
+
+/// Rows waiting to be propagated, and the non-zeros visited so far.
+struct MpreQueue {
+    rows: Vec<u64>
+    queued: Vec<bool>
+    work: u64
+}
+
+/// Activity bounds of a row: finite parts and numbers of infinite terms. `mag` is the total size
+/// of the finite terms.
+@derive(Copy)
+struct MpreAct {
+    min: f64 = 0.0
+    max: f64 = 0.0
+    min_inf: u64 = 0
+    max_inf: u64 = 0
+    mag: f64 = 0.0
+}
+
+priv fn mpre_is_whole(v: f64) -> bool { v == std.f64.floor(v) }
+
+/// Tightens integer bounds and the sides of integral rows to integers, and scales tiny rows, before
+/// absolute tolerances apply. A power of two scales exactly while the result stays finite.
+/// `.None` if there is nothing to do.
+pub fn integer_units(p: Problem) -> Option<Problem> fails { MipInfeasible } {
+    let m = p.rows.len()
+    let round_columns = false
+    let scales: Vec<f64> = Vec.filled(m, 0.0)
+    let integral: Vec<bool> = Vec.filled(m, true)
+    for c in p.cols {
+        if c.integer {
+            let l = std.f64.ceil(c.lb)
+            let u = std.f64.floor(c.ub)
+            if l > u { fail MipInfeasible {} }
+            if l != c.lb || u != c.ub { round_columns = true }
+        }
+        for (i, a) in c.coefs {
+            scales[i] = std.f64.max(scales[i], a.abs())
+            if !c.integer || !mpre_is_whole(a) { integral[i] = false }
+        }
+    }
+    let any = round_columns
+    for i in 0..m {
+        let r = p.rows[i]
+        let s = scales[i]
+        scales[i] = 0.0
+        if integral[i] && (!mpre_is_whole(r.lb) || !mpre_is_whole(r.ub)) {
+            if std.f64.ceil(r.lb) > std.f64.floor(r.ub) { fail MipInfeasible {} }
+            // Marks a row to round; a scaled one has a factor above one.
+            scales[i] = 1.0
+        } else if s > 0.0 && s < 1.0 {
+            let f = std.f64.from_bits((2046u64 - (s.to_bits() >> 52u64)) << 52u64)
+            let over = (r.lb.is_finite() && !(r.lb * f).is_finite()) || (r.ub.is_finite() && !(r.ub * f).is_finite())
+            if !over { scales[i] = f }
+        }
+        if scales[i] != 0.0 { any = true }
+    }
+    if !any { return .None }
+    let out = p.clone()
+    for c in mut out.cols {
+        if c.integer {
+            c.lb = std.f64.ceil(c.lb)
+            c.ub = std.f64.floor(c.ub)
+        }
+        for k in 0..c.coefs.len() {
+            let (i, a) = c.coefs[k]
+            if scales[i] > 1.0 { c.coefs[k] = (i, a * scales[i]) }
+        }
+    }
+    for i in 0..m {
+        let r = out.rows[i]
+        if scales[i] > 1.0 {
+            out.rows[i] = Row { lb: r.lb * scales[i], ub: r.ub * scales[i] }
+        } else if scales[i] == 1.0 {
+            out.rows[i] = Row { lb: std.f64.ceil(r.lb), ub: std.f64.floor(r.ub) }
+        }
+    }
+    .Some(out)
+}
+
+priv fn mpre_activity(row: [(u64, f64)], lb: [f64], ub: [f64]) -> MpreAct {
+    let r = MpreAct {}
+    for (j, c) in row {
+        let t = term_range(c, lb[j], ub[j])
+        if t.0.is_finite() {
+            r.min += t.0
+            r.mag += t.0.abs()
+        } else {
+            r.min_inf += 1
+        }
+        if t.1.is_finite() {
+            r.max += t.1
+            r.mag += t.1.abs()
+        } else {
+            r.max_inf += 1
+        }
+    }
+    r
+}
+
+/// Bounds on a column with coefficient `a` and term range `t`, from the row sides `rl..ru` and the
+/// activity `act` of the whole row, padded by its rounding error `err`.
+priv fn mpre_term_bounds(act: MpreAct, t: (f64, f64), a: f64, rl: f64, ru: f64, err: f64) -> (f64, f64) {
+    let nl = std.f64.NEG_INFINITY
+    let nu = INF
+    if ru.is_finite() && act.min_inf == (if t.0.is_finite() { 0u64 } else { 1u64 }) {
+        let rest = if t.0.is_finite() { act.min - t.0 } else { act.min }
+        let v = (ru + err - rest) / a
+        if a > 0.0 { nu = v } else { nl = v }
+    }
+    if rl.is_finite() && act.max_inf == (if t.1.is_finite() { 0u64 } else { 1u64 }) {
+        let rest = if t.1.is_finite() { act.max - t.1 } else { act.max }
+        let v = (rl - err - rest) / a
+        if a > 0.0 { nl = std.f64.max(nl, v) } else { nu = std.f64.min(nu, v) }
+    }
+    (nl, nu)
+}
+
+/// The bounds `l..u` after the offer `nl..nu`, taken only where it is clearly tighter and of
+/// moderate size.
+priv fn mpre_narrow(integer: bool, l: f64, u: f64, offer: (f64, f64)) -> (f64, f64) {
+    let nl = if integer { std.f64.ceil(offer.0 - 1e-6) } else { offer.0 }
+    let nu = if integer { std.f64.floor(offer.1 + 1e-6) } else { offer.1 }
+    let take_l = (!l.is_finite() || nl > l + 1e-6 * (1.0 + l.abs())) && nl.is_finite() && nl.abs() < 1e9
+    let take_u = (!u.is_finite() || nu < u - 1e-6 * (1.0 + u.abs())) && nu.is_finite() && nu.abs() < 1e9
+    (if take_l { nl } else { l }, if take_u { nu } else { u })
+}
+
+/// Settles bounds that cross by rounding at their middle.
+priv fn mpre_settle(integer: bool, l: f64, u: f64) -> (f64, f64) fails { MipInfeasible } {
+    if l <= u { return (l, u) }
+    if integer || l > u + 1e-6 * (1.0 + u.abs()) { fail MipInfeasible {} }
+    let mid = 0.5 * (l + u)
+    (mid, mid)
+}
+
+/// The tolerance for calling a row with sides `rl..ru` infeasible.
+priv fn mpre_row_tol(rl: f64, ru: f64) -> f64 {
+    1e-6 * (1.0 + std.f64.min(std.f64.min(rl.abs(), ru.abs()), 1e6))
+}
+
+priv fn MpreQueue.new(m: u64) -> MpreQueue { MpreQueue { rows: [], queued: Vec.filled(m, false), work: 0 } }
+
+priv fn MpreQueue.push_column(mut q: MpreQueue, a: MpreRows, j: u64) {
+    for (r, _) in a.cols[j] {
+        if !q.queued[r] {
+            q.queued[r] = true
+            q.rows.push(r)
+        }
+    }
+}
+
+/// Propagates the queued rows on `lb..ub` until nothing moves or `limit` non-zeros were visited.
+/// Changed columns are appended to `changed`, also when this fails. The queue is empty after.
+priv fn MpreRows.propagate(a: MpreRows, mut lb: Vec<f64>, mut ub: Vec<f64>, mut q: MpreQueue, mut changed: Vec<u64>, limit: u64) fails { MipInfeasible } {
+    let head: u64 = 0
+    let empty = false
+    while head < q.rows.len() {
+        let i = q.rows[head]
+        head += 1
+        q.queued[i] = false
+        if empty || q.work > limit { continue }
+        q.work += 2 * a.rows[i].len()
+        let act = mpre_activity(a.rows[i], lb, ub)
+        let rl = a.rl[i]
+        let ru = a.ru[i]
+        let err = 1e-12 * act.mag
+        let tol = mpre_row_tol(rl, ru) + err
+        if (act.min_inf == 0 && act.min > ru + tol) || (act.max_inf == 0 && act.max < rl - tol) {
+            empty = true
+            continue
+        }
+        if (!ru.is_finite() || act.min_inf > 1) && (!rl.is_finite() || act.max_inf > 1) { continue }
+        for (j, c) in a.rows[i] {
+            if c.abs() < 1e-6 || err / c.abs() > 1e-3 { continue }
+            let offer = mpre_term_bounds(act, term_range(c, lb[j], ub[j]), c, rl, ru, err)
+            let next = mpre_narrow(a.is_int[j], lb[j], ub[j], offer)
+            if next.0 == lb[j] && next.1 == ub[j] { continue }
+            lb[j] = next.0
+            ub[j] = next.1
+            // Before the emptiness check: probing resets the bounds of every recorded column.
+            changed.push(j)
+            let done = mpre_settle(a.is_int[j], next.0, next.1) catch { MipInfeasible {} => {
+                empty = true
+                break
+            } }
+            lb[j] = done.0
+            ub[j] = done.1
+            q.push_column(a, j)
+        }
+    }
+    q.rows.clear()
+    if empty { fail MipInfeasible {} }
+}
+
+/// `.None` if a column has no value to take.
+fn MipWork.new(p: Problem) -> Option<MipWork> {
+    let m = p.rows.len()
+    let n = p.cols.len()
+    let rows: Vec<Vec<(u64, f64)>> = Vec.from_fn(m) { _ => Vec.new<(u64, f64)>() }
+    let cols: Vec<Vec<(u64, u64)>> = Vec.from_fn(n) { _ => Vec.new<(u64, u64)>() }
+    for j in 0..n {
+        for (i, a) in p.cols[j].coefs {
+            if a == 0.0 { continue }
+            cols[j].push((i, rows[i].len()))
+            rows[i].push((j, a))
+        }
+    }
+    let sign: f64 = if p.maximize { -1.0 } else { 1.0 }
+    let lb: Vec<f64> = Vec.with_capacity(n)
+    let ub: Vec<f64> = Vec.with_capacity(n)
+    for c in p.cols {
+        let l = if c.integer { std.f64.ceil(c.lb - 1e-6) } else { c.lb }
+        let u = if c.integer { std.f64.floor(c.ub + 1e-6) } else { c.ub }
+        if l > u {
+            if c.integer || l > u + 1e-9 * (1.0 + std.f64.min(l.abs(), u.abs())) { return .None }
+            l = 0.5 * (l + u)
+            u = l
+        }
+        lb.push(l)
+        ub.push(u)
+    }
+    let a = MpreRows {
+        rows, cols
+        rl: Vec.from_fn(m) { i => p.rows[i].lb }, ru: Vec.from_fn(m) { i => p.rows[i].ub }
+        is_int: Vec.from_fn(n) { j => p.cols[j].integer }, cost: Vec.from_fn(n) { j => sign * p.cols[j].obj }
+    }
+    .Some(MipWork { a, lb, ub })
+}
+
+fn MipWork.act(w: MipWork, i: u64) -> MpreAct { mpre_activity(w.a.rows[i], w.lb, w.ub) }
+
+fn MipWork.is_binary(w: MipWork, j: u64) -> bool { w.a.is_int[j] && w.lb[j] == 0.0 && w.ub[j] == 1.0 }
+
+/// Whether the activity sums of row `i` have no rounding: every product and partial sum is an
+/// integer well within 2^53.
+fn MipWork.exact_activity(w: MipWork, i: u64, act: MpreAct) -> bool {
+    if act.max_inf != 0 || act.min_inf != 0 || !(act.mag < 1e12) { return false }
+    for (j, a) in w.a.rows[i] {
+        if !mpre_is_whole(a) || !mpre_is_whole(w.lb[j]) || !mpre_is_whole(w.ub[j]) { return false }
+    }
+    true
+}
+
+/// How much to pad an activity when tightening. Padding exact sums would create fractional
+/// coefficients, which can survive cancellation and turn a redundant row into a wrong fixing.
+fn MipWork.tightening_error(w: MipWork, i: u64, act: MpreAct, rhs: f64) -> f64 {
+    if rhs.abs() < 1e12 && mpre_is_whole(rhs) && w.exact_activity(i, act) { 0.0 } else { 1e-12 * act.mag }
+}
+
+/// Marks continuous columns that are integral in every feasible point: those in an equality row
+/// whose other columns are integral with exact integer ratios. Their bounds are rounded; the
+/// model's own flags stay, so the search does not branch on them.
+fn MipWork.mark_implied(mut w: MipWork) fails { MipInfeasible } {
+    for round in 0..3u64 {
+        let found = false
+        for j in 0..w.a.cols.len() {
+            if w.a.is_int[j] || !w.implied_integral(j) { continue }
+            let l = std.f64.ceil(w.lb[j] - 1e-6)
+            let u = std.f64.floor(w.ub[j] + 1e-6)
+            if l > u { fail MipInfeasible {} }
+            w.a.is_int[j] = true
+            w.lb[j] = l
+            w.ub[j] = u
+            found = true
+        }
+        if !found { return }
+    }
+}
+
+fn MipWork.implied_integral(w: MipWork, j: u64) -> bool {
+    for (i, at) in w.a.cols[j] {
+        if w.a.rl[i] != w.a.ru[i] || !w.a.rl[i].is_finite() { continue }
+        let a = w.a.rows[i][at].1
+        if a.abs() < 1e-12 || !is_exact_int(w.a.rl[i] / a) { continue }
+        let ok = true
+        for (k, b) in w.a.rows[i] {
+            if k == j { continue }
+            if !w.a.is_int[k] || !is_exact_int_scaled(b / a, std.f64.max(w.lb[k].abs(), w.ub[k].abs())) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Tightens the bounds from every row.
+fn MipWork.tighten_all(mut w: MipWork) fails { MipInfeasible } {
+    let m = w.a.rows.len()
+    let q = MpreQueue { rows: Vec.from_fn(m) { i => i }, queued: Vec.filled(m, true), work: 0 }
+    let changed: Vec<u64> = []
+    w.a.propagate(mut w.lb, mut w.ub, mut q, mut changed, 50000000)?
+}
+
+/// Tightens the coefficients of binaries in one-sided rows. Returns how many changed.
+fn MipWork.tighten_coefficients(mut w: MipWork) -> u64 {
+    let count: u64 = 0
+    for i in 0..w.a.rows.len() {
+        if w.a.rl[i].is_finite() == w.a.ru[i].is_finite() { continue }
+        // As `sign * row <= rhs`.
+        let sign: f64 = if w.a.ru[i].is_finite() { 1.0 } else { -1.0 }
+        let rhs = if sign > 0.0 { w.a.ru[i] } else { -w.a.rl[i] }
+        let act = w.act(i)
+        if (sign > 0.0 && act.max_inf > 0) || (sign < 0.0 && act.min_inf > 0) { continue }
+        let err = w.tightening_error(i, act, rhs)
+        let top = if sign > 0.0 { act.max } else { -act.min }
+        for k in 0..w.a.rows[i].len() {
+            let (j, a0) = w.a.rows[i][k]
+            if !w.is_binary(j) { continue }
+            // A redundant row.
+            if top <= rhs + 1e-9 * (1.0 + rhs.abs()) + err { break }
+            let a = sign * a0
+            // The largest activity with this binary at the value that relaxes the row.
+            let rest = top - a.abs() + err
+            if rest >= rhs - 1e-7 * (1.0 + rhs.abs()) { continue }
+            let d = rhs - rest
+            let new = if a > 0.0 { a - d } else { a + d }
+            if a > 0.0 { rhs = rhs - d }
+            w.a.rows[i][k] = (j, sign * new)
+            count += 1
+            top = top - std.f64.max(a, 0.0) + std.f64.max(new, 0.0)
+        }
+        if sign > 0.0 { w.a.ru[i] = rhs } else { w.a.rl[i] = -rhs }
+    }
+    count
+}
+
+priv fn mpre_gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    x
+}
+
+/// How far a side may lie past an integer and still count as it. The Rust version has no cap, so
+/// from 1e9 on it moves even an integral side by whole units, which turns an equation into a range.
+priv fn mpre_side_slack(v: f64) -> f64 { std.f64.min(1e-9 * std.f64.max(v.abs(), 1.0), 1e-6) }
+
+/// Divides integral rows of integer columns by the greatest common divisor of their coefficients,
+/// and rounds their sides. Returns the numbers of rows scaled and of sides rounded.
+///
+/// A side that is an integer but for rounding becomes that integer, also when this loosens it. The
+/// Rust version then keeps the old side if the divisor is 1, so that the two sides of an equation
+/// `= -2.999999999999999`, left by a substitution, cross and a feasible model is called infeasible.
+fn MipWork.tighten_gcd_rows(mut w: MipWork) -> (u64, u64) fails { MipInfeasible } {
+    let scaled: u64 = 0
+    let rounded: u64 = 0
+    for i in 0..w.a.rows.len() {
+        let rl = w.a.rl[i]
+        let ru = w.a.ru[i]
+        if !rl.is_finite() && !ru.is_finite() { continue }
+        let g: u64 = 0
+        for (j, a) in w.a.rows[i] {
+            if !w.a.is_int[j] || !(a.abs() <= 1e12) || !mpre_is_whole(a) {
+                g = 0
+                break
+            }
+            g = mpre_gcd(g, a.abs().to_u64())
+        }
+        if g == 0 { continue }
+        let d = g.to_f64()
+        if g > 1 {
+            for k in 0..w.a.rows[i].len() {
+                let (j, a) = w.a.rows[i][k]
+                w.a.rows[i][k] = (j, a / d)
+            }
+            scaled += 1
+        }
+        if rl.is_finite() {
+            let v = rl / d
+            if v.abs() < 1e12 && !mpre_is_whole(v) {
+                v = std.f64.ceil(v - mpre_side_slack(v))
+                if g == 1 { rounded += 1 }
+            }
+            w.a.rl[i] = v
+        }
+        if ru.is_finite() {
+            let v = ru / d
+            if v.abs() < 1e12 && !mpre_is_whole(v) {
+                v = std.f64.floor(v + mpre_side_slack(v))
+                if g == 1 { rounded += 1 }
+            }
+            w.a.ru[i] = v
+        }
+        if w.a.rl[i] > w.a.ru[i] { fail MipInfeasible {} }
+    }
+    (scaled, rounded)
+}
+
+/// Drops row sides that the column bounds already guarantee, which frees locks for dual fixing.
+fn MipWork.drop_redundant_sides(mut w: MipWork) -> u64 {
+    let dropped: u64 = 0
+    for i in 0..w.a.rows.len() {
+        let rl = w.a.rl[i]
+        let ru = w.a.ru[i]
+        if !rl.is_finite() && !ru.is_finite() { continue }
+        let act = w.act(i)
+        let err = if w.exact_activity(i, act) { 0.0 } else { 1e-12 * act.mag }
+        if ru.is_finite() && act.max_inf == 0 && act.max <= ru - err {
+            w.a.ru[i] = INF
+            dropped += 1
+        }
+        if rl.is_finite() && act.min_inf == 0 && act.min >= rl + err {
+            w.a.rl[i] = std.f64.NEG_INFINITY
+            dropped += 1
+        }
+    }
+    dropped
+}
+
+/// Fixes columns that can move to a bound without hurting a row or the objective.
+fn MipWork.dual_fixing(mut w: MipWork) -> u64 fails { MipInfeasible } {
+    let count: u64 = 0
+    for j in 0..w.a.cols.len() {
+        if w.lb[j] > w.ub[j] { fail MipInfeasible {} }
+        if w.lb[j] == w.ub[j] { continue }
+        let down = true
+        let up = true
+        for (i, at) in w.a.cols[j] {
+            let a = w.a.rows[i][at].1
+            if (if a > 0.0 { w.a.rl[i] } else { w.a.ru[i] }).is_finite() { down = false }
+            if (if a > 0.0 { w.a.ru[i] } else { w.a.rl[i] }).is_finite() { up = false }
+        }
+        let c = w.a.cost[j]
+        if c >= 0.0 && down && w.lb[j].is_finite() {
+            w.ub[j] = w.lb[j]
+            count += 1
+        } else if c <= 0.0 && up && w.ub[j].is_finite() {
+            w.lb[j] = w.ub[j]
+            count += 1
+        }
+    }
+    count
+}
+
+/// Tries both values of the binaries, the ones in most rows first. A value that propagates to a
+/// contradiction fixes the binary, and bounds implied by both values are taken. Returns the number
+/// of changes. Pairs of literals that cannot both hold go to `conflicts` (`2k` is `x_k = 1`,
+/// `2k + 1` is `x_k = 0`), and with `learn` implied bounds on other columns to `implied`.
+fn MipWork.probe(mut w: MipWork, deadline: u64, limit: u64, mut conflicts: Vec<(u64, u64)>, learn: bool, mut implied: Vec<Implication>) -> u64 needs { std.sys.Clock } fails { MipInfeasible } {
+    let order: Vec<(u64, u64)> = []
+    for j in 0..w.a.cols.len() {
+        if w.is_binary(j) { order.push((NONE - w.a.cols[j].len(), j)) }
+    }
+    order.sort()
+    let q = MpreQueue.new(w.a.rows.len())
+    let count: u64 = 0
+    // The bounds under each value, equal to the global ones between probes.
+    let lo: Vec<Vec<f64>> = [w.lb.clone(), w.lb.clone()]
+    let hi: Vec<Vec<f64>> = [w.ub.clone(), w.ub.clone()]
+    let moved: Vec<Vec<u64>> = [[], []]
+    let tightened: Vec<u64> = []
+    for step in 0..order.len() {
+        if q.work > limit || (step % 16 == 0 && std.sys.Clock.now() >= deadline) { break }
+        let j = order[step].1
+        if !w.is_binary(j) { continue }
+        let open: Vec<bool> = [true, true]
+        for v in 0..2u64 {
+            lo[v][j] = v.to_f64()
+            hi[v][j] = v.to_f64()
+            moved[v].push(j)
+            q.push_column(w.a, j)
+            // The budget also bounds a single probe: on unbounded columns propagation can creep a
+            // bound by tiny steps. Stopping early only derives fewer bounds.
+            w.a.propagate(mut lo[v], mut hi[v], mut q, mut moved[v], limit) catch { MipInfeasible {} => open[v] = false }
+        }
+        if !open[0] && !open[1] { fail MipInfeasible {} }
+        tightened.clear()
+        if open[0] != open[1] {
+            let v: u64 = if open[0] { 0 } else { 1 }
+            for k in moved[v] {
+                w.lb[k] = std.f64.max(w.lb[k], lo[v][k])
+                w.ub[k] = std.f64.min(w.ub[k], hi[v][k])
+                tightened.push(k)
+            }
+            count += 1
+        } else {
+            for v in 0..2u64 {
+                for k in moved[v] {
+                    if k == j { continue }
+                    if w.is_binary(k) {
+                        // x_j = v and the other value of x_k conflict.
+                        if lo[v][k] == hi[v][k] { conflicts.push((2 * j + 1 - v, 2 * k + (if lo[v][k] == 1.0 { 1u64 } else { 0u64 }))) }
+                    } else if learn {
+                        let u = hi[v][k]
+                        let l = lo[v][k]
+                        if u.is_finite() && mpre_tighter(w.ub[k] - u, w.ub[k]) { implied.push(Implication { bin: j, val: v == 1, col: k, upper: true, bound: u }) }
+                        if l.is_finite() && mpre_tighter(l - w.lb[k], w.lb[k]) { implied.push(Implication { bin: j, val: v == 1, col: k, upper: false, bound: l }) }
+                    }
+                }
+            }
+            // Bounds implied by both values. A column only one of them moved has nothing to give.
+            for k in moved[0] {
+                if k == j { continue }
+                let l = std.f64.min(lo[0][k], lo[1][k])
+                let u = std.f64.max(hi[0][k], hi[1][k])
+                if l.is_finite() && mpre_tighter(l - w.lb[k], w.lb[k]) {
+                    w.lb[k] = l
+                    tightened.push(k)
+                }
+                if u.is_finite() && mpre_tighter(w.ub[k] - u, w.ub[k]) {
+                    w.ub[k] = u
+                    tightened.push(k)
+                }
+            }
+            count += tightened.len()
+        }
+        for v in 0..2u64 {
+            for k in moved[v] { mpre_reset(w, k, mut lo, mut hi) }
+        }
+        for k in tightened { mpre_reset(w, k, mut lo, mut hi) }
+        moved[0].clear()
+        moved[1].clear()
+        if tightened.is_empty() { continue }
+        for k in tightened { q.push_column(w.a, k) }
+        let changed: Vec<u64> = []
+        w.a.propagate(mut w.lb, mut w.ub, mut q, mut changed, limit)?
+        for k in changed { mpre_reset(w, k, mut lo, mut hi) }
+    }
+    count
+}
+
+/// Whether a bound moves inwards by `gain` far enough from `old`, which may be infinite.
+priv fn mpre_tighter(gain: f64, old: f64) -> bool { !old.is_finite() || gain > 1e-6 * (1.0 + old.abs()) }
+
+priv fn mpre_reset(w: MipWork, k: u64, mut lo: Vec<Vec<f64>>, mut hi: Vec<Vec<f64>>) {
+    for v in 0..2u64 {
+        lo[v][k] = w.lb[k]
+        hi[v][k] = w.ub[k]
+    }
+}
+
+/// What probing learns within a small budget: conflicts between binary literals, sorted, and
+/// implied bounds on other columns. Both are empty if it finds the model infeasible. For cuts.
+pub fn probing_info(p: Problem, deadline: u64) -> (Vec<(u64, u64)>, Vec<Implication>) needs { std.sys.Clock } {
+    let conflicts: Vec<(u64, u64)> = []
+    let implied: Vec<Implication> = []
+    let .Some(w) = MipWork.new(p) else { return ([], []) }
+    try {
+        w.tighten_all()?
+        let _ = w.probe(if deadline == 0 { NONE } else { deadline }, MPRE_PROBE_FIRST / 2, mut conflicts, true, mut implied)?
+    } catch { MipInfeasible {} => return ([], []) }
+    conflicts.sort()
+    conflicts.dedup()
+    (conflicts, implied)
+}
+
+/// Applies the MIP reductions. `deadline` (0: none) and `probe_work` limit the probing; at 0 work
+/// there is none.
+pub fn mip_reduce(p: Problem, deadline: u64, probe_work: u64) -> MipReduction needs { std.sys.Clock } {
+    if !p.has_integers() { return .Unchanged }
+    // Without a value for some column, the search is left to report it.
+    let .Some(w) = MipWork.new(p) else { return .Unchanged }
+    try { w.reduce(p, deadline, probe_work)? } catch { MipInfeasible {} => MipReduction.Infeasible }
+}
+
+fn MipWork.reduce(mut w: MipWork, p: Problem, deadline: u64, probe_work: u64) -> MipReduction needs { std.sys.Clock } fails { MipInfeasible } {
+    let stats = MipStats {}
+    w.mark_implied()?
+    let (scaled, rounded) = w.tighten_gcd_rows()?
+    let sides_changed = rounded > 0
+    let stop = std.sys.Clock.now() + MPRE_PROBE_NS
+    if deadline != 0 { stop = std.num.min(stop, deadline) }
+    let conflicts: Vec<(u64, u64)> = []
+    for round in 0..4u64 {
+        w.tighten_all()?
+        let paired: u64 = if round <= 1 { w.tighten_pairs(200000)? } else { 0 }
+        if w.drop_redundant_sides() > 0 { sides_changed = true }
+        let sets = w.reduce_set_rows()?
+        let (dropped, coefs) = w.tighten_with_cliques(sets.cliques)
+        if sets.dropped + dropped > 0 { sides_changed = true }
+        coefs += w.tighten_coefficients()
+        stats.coefs += coefs
+        let fixed = w.dual_fixing()?
+        stats.dual_fixed += fixed
+        if round == 0 {
+            w.pair_conflicts(mut conflicts)
+            if probe_work > 0 && std.sys.Clock.now() < stop {
+                let unused: Vec<Implication> = []
+                stats.probed += w.probe(stop, probe_work, mut conflicts, false, mut unused)?
+            }
+            stats.probed += w.fix_forced_literals(conflicts)?
+        } else if coefs + fixed + sets.dropped + sets.fixed + dropped + paired == 0 {
+            break
+        }
+    }
+    w.tighten_all()?
+    let equal = w.equal_literals(conflicts)?
+    w.build(p, stats, equal, stats.coefs > 0 || scaled > 0, sides_changed)?
+}
+
+/// The tightened model, with the equal binaries as two-entry equations that the LP presolve
+/// substitutes out.
+fn MipWork.build(w: MipWork, p: Problem, stats: MipStats, equal: [EqualBinaries], coefs_changed: bool, sides_changed: bool) -> MipReduction fails { MipInfeasible } {
+    let out = p.clone()
+    let s = stats
+    let changed = coefs_changed || sides_changed || equal.len() > 0
+    for j in 0..out.cols.len() {
+        if w.lb[j] > out.cols[j].lb || w.ub[j] < out.cols[j].ub {
+            let l = std.f64.max(out.cols[j].lb, w.lb[j])
+            let u = std.f64.min(out.cols[j].ub, w.ub[j])
+            if w.lb[j] > w.ub[j] || l > u { fail MipInfeasible {} }
+            s.bounds += 1
+            changed = true
+            out.cols[j].lb = l
+            out.cols[j].ub = u
+        }
+        if !coefs_changed { continue }
+        for (i, at) in w.a.cols[j] {
+            let (k, found) = find_entry(out.cols[j].coefs, i)
+            if found { out.cols[j].coefs[k] = (i, w.a.rows[i][at].1) }
+        }
+    }
+    if !changed { return .Unchanged }
+    for i in 0..out.rows.len() { out.rows[i] = Row { lb: w.a.rl[i], ub: w.a.ru[i] } }
+    for e in equal {
+        let i = out.rows.len()
+        out.cols[e.j].coefs.push((i, 1.0))
+        out.cols[e.k].coefs.push((i, if e.opposite { 1.0 } else { -1.0 }))
+        let b = if e.opposite { 1.0 } else { 0.0 }
+        out.rows.push(Row { lb: b, ub: b })
+    }
+    .Reduced { model: out, stats: s }
+}
+
+/// Marks as integer the continuous columns that take integral values in some optimal point, and
+/// returns how many. Meant for cuts and propagation; there is no need to branch on them.
+///
+/// * Primal: the column is in an equality row whose other columns are integer, with integral
+///   multiples of its own coefficient.
+/// * Dual: the column is in one row only, with the same integral ratios, and has integral or
+///   infinite bounds. With the integers fixed it is alone in an interval with integral ends.
+pub fn mark_implied_integers(mut p: Problem) -> u64 {
+    let rows: Vec<Vec<(u64, f64)>> = Vec.from_fn(p.rows.len()) { _ => Vec.new<(u64, f64)>() }
+    for j in 0..p.cols.len() {
+        for (i, a) in p.cols[j].coefs {
+            if a != 0.0 { rows[i].push((j, a)) }
+        }
+    }
+    let marked: u64 = 0
+    for round in 0..3u64 {
+        let found: u64 = 0
+        for j in 0..p.cols.len() {
+            if p.cols[j].integer || p.cols[j].coefs.is_empty() { continue }
+            let alone = p.cols[j].coefs.len() == 1 && mpre_open_or_whole(p.cols[j].lb) && mpre_open_or_whole(p.cols[j].ub)
+            let ok = false
+            for (i, a) in p.cols[j].coefs {
+                if a != 0.0 && (alone || p.rows[i].lb == p.rows[i].ub) && mpre_fits(p, rows[i], i, j, a) {
+                    ok = true
+                    break
+                }
+            }
+            if ok {
+                p.cols[j].integer = true
+                found += 1
+            }
+        }
+        marked += found
+        if found == 0 { break }
+    }
+    marked
+}
+
+priv fn mpre_open_or_whole(v: f64) -> bool { !v.is_finite() || is_exact_int(v) }
+
+/// Whether row `i` divided by the coefficient `a` of column `j` has integral data on its other,
+/// integer, columns and integral sides.
+priv fn mpre_fits(p: Problem, row: [(u64, f64)], i: u64, j: u64, a: f64) -> bool {
+    if !mpre_open_or_whole(p.rows[i].lb / a) || !mpre_open_or_whole(p.rows[i].ub / a) { return false }
+    for (k, b) in row {
+        if k == j { continue }
+        if !p.cols[k].integer || !(b / a).is_finite() || !is_exact_int_scaled(b / a, std.f64.max(p.cols[k].lb.abs(), p.cols[k].ub.abs())) { return false }
+    }
+    true
+}
+
+/// Bounds within this distance of each other the wrong way around count as equal.
+const MPRE_BOUND_TOL: f64 = 1e-7
+
+/// Tightens `lb..ub` by propagating `rows` (the rows of `p`) up to `passes` times, with integer
+/// rounding. False proves the box holds no point. As in Rust, an infinite bound stays infinite.
+/// For searches that keep their own rows.
+pub fn propagate_linear_rows(p: Problem, rows: [Vec<(u64, f64)>], mut lb: Vec<f64>, mut ub: Vec<f64>, passes: u64) -> bool {
+    for j in 0..p.cols.len() {
+        if p.cols[j].integer {
+            lb[j] = std.f64.ceil(lb[j] - 1e-9)
+            ub[j] = std.f64.floor(ub[j] + 1e-9)
+        }
+    }
+    if !mpre_collapse(p, mut lb, mut ub) { return false }
+    for pass in 0..passes {
+        let changed = false
+        for i in 0..rows.len() {
+            if !mpre_propagate_row(p, rows[i], p.rows[i], mut lb, mut ub, mut changed) { return false }
+        }
+        if !changed { break }
+    }
+    mpre_collapse(p, mut lb, mut ub)
+}
+
+/// Settles crossing bounds of continuous columns in the model's box. False if a box is empty.
+priv fn mpre_collapse(p: Problem, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
+    for j in 0..p.cols.len() {
+        if lb[j] <= ub[j] { continue }
+        if p.cols[j].integer || lb[j] - ub[j] > MPRE_BOUND_TOL { return false }
+        let mid = std.f64.min(std.f64.max(0.5 * (lb[j] + ub[j]), p.cols[j].lb), p.cols[j].ub)
+        lb[j] = mid
+        ub[j] = mid
+    }
+    true
+}
+
+priv fn mpre_propagate_row(p: Problem, row: [(u64, f64)], r: Row, mut lb: Vec<f64>, mut ub: Vec<f64>, mut changed: bool) -> bool {
+    if !r.lb.is_finite() && !r.ub.is_finite() { return true }
+    let act = mpre_activity(row, lb, ub)
+    let err = 64.0 * PRE_EPS * act.mag
+    if act.min_inf == 0 && r.ub.is_finite() && act.min > r.ub + 1e-7 * (1.0 + r.ub.abs()) + err { return false }
+    if act.max_inf == 0 && r.lb.is_finite() && act.max < r.lb - 1e-7 * (1.0 + r.lb.abs()) - err { return false }
+    for side in 0..2u64 {
+        let above = side == 0
+        let rhs = if above { r.ub } else { r.lb }
+        let open = if above { act.min_inf } else { act.max_inf }
+        if !rhs.is_finite() || open > 1 { continue }
+        for (j, a) in row {
+            if a.abs() < 1e-9 || err / a.abs() > 1e-3 { continue }
+            // Column j's own share of the activity. The bound the row tightens is the other one.
+            let own = a * (if (a > 0.0) == above { lb[j] } else { ub[j] })
+            if open == 1 && own.is_finite() { continue }
+            let total = if above { act.min } else { act.max }
+            let rest = if open == 0 { total - own } else { total }
+            let v = ((if above { rhs + err } else { rhs - err }) - rest) / a
+            if !v.is_finite() { continue }
+            let whole = p.cols[j].integer
+            if (a > 0.0) == above {
+                let new = if whole { std.f64.floor(v + 1e-9) } else { v }
+                if !(new < ub[j] - 1e-9 * (1.0 + ub[j].abs())) { continue }
+                ub[j] = new
+            } else {
+                let new = if whole { std.f64.ceil(v - 1e-9) } else { v }
+                if !(new > lb[j] + 1e-9 * (1.0 + lb[j].abs())) { continue }
+                lb[j] = new
+            }
+            changed = true
+            if lb[j] > ub[j] + MPRE_BOUND_TOL { return false }
+        }
+    }
+    true
+}

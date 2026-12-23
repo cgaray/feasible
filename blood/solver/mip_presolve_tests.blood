@@ -1,0 +1,725 @@
+/// Presolve of models with integer columns: the tests of `src/presolve/mip.rs`, and random small
+/// models against enumeration.
+namespace feasible.mip_presolve_tests
+
+/// xorshift64, as in the tests of the Rust crate.
+@derive(Copy)
+struct Rand { seed: u64 }
+
+fn Rand.unit(mut r: Rand) -> f64 {
+    let z = r.seed
+    z ^= z << 13u64
+    z ^= z >> 7u64
+    z ^= z << 17u64
+    r.seed = z
+    (z >> 11u64).to_f64() / 9007199254740992.0
+}
+
+fn Rand.chance(mut r: Rand, p: f64) -> bool { r.unit() < p }
+
+/// An integer in `lo..=hi`, as a float.
+fn Rand.int(mut r: Rand, lo: f64, hi: f64) -> f64 { lo + std.f64.floor(r.unit() * (hi - lo + 1.0)) }
+
+fn Rand.count(mut r: Rand, lo: u64, hi: u64) -> u64 { r.int(lo.to_f64(), hi.to_f64()).to_u64() }
+
+/// Appends a column, without checks.
+fn col(mut p: feasible.Problem, lb: f64, ub: f64, obj: f64, integer: bool) -> u64 {
+    p.cols.push(feasible.Column { lb, ub, obj, integer, coefs: [] })
+    p.cols.len() - 1
+}
+
+fn row(mut p: feasible.Problem, e: [(u64, f64)], lb: f64, ub: f64) {
+    let i = p.rows.len()
+    p.rows.push(feasible.Row { lb, ub })
+    for (j, a) in feasible.merge_terms(e) { p.cols[j].coefs.push((i, a)) }
+}
+
+/// Kinds of random model.
+const KINDS: u64 = 8
+
+fn random_mip(mut r: Rand, kind: u64) -> feasible.Problem {
+    match kind {
+        0 => knapsacks(mut r)
+        1 => fixed_charge(mut r)
+        2 => set_rows(mut r)
+        3 => parity(mut r)
+        4 => soft_bins(mut r)
+        5 => implied(mut r)
+        _ => mixture(mut r)
+    }
+}
+
+/// Knapsacks over binaries, a general integer and a continuous column.
+fn knapsacks(mut r: Rand) -> feasible.Problem {
+    let p = feasible.Problem.new(r.chance(0.5))
+    for _ in 0..r.count(3, 8) { let _ = col(mut p, 0.0, 1.0, r.int(-9.0, 9.0), true) }
+    if r.chance(0.5) { let _ = col(mut p, 0.0, r.int(1.0, 3.0), r.int(-5.0, 5.0), true) }
+    if r.chance(0.3) { let _ = col(mut p, 0.0, r.int(1.0, 4.0), r.int(-5.0, 5.0), false) }
+    for _ in 0..r.count(1, 3) {
+        let e: Vec<(u64, f64)> = []
+        let total = 0.0
+        for j in 0..p.cols.len() {
+            if !r.chance(0.8) { continue }
+            let a = if r.chance(0.2) { -r.int(1.0, 9.0) } else { r.int(1.0, 19.0) }
+            if r.chance(0.3) { a += 0.5 }
+            e.push((j, a))
+            total += a.abs()
+        }
+        let b = std.f64.round(total * r.unit() * 0.7)
+        if r.chance(0.8) { row(mut p, e, feasible.NEG_INF, b) } else {
+            for t in 0..e.len() { e[t] = (e[t].0, -e[t].1) }
+            row(mut p, e, -b, feasible.INF)
+        }
+    }
+    p
+}
+
+/// Flows `x_k <= u_k y_k` that meet a demand; some with a much larger big-M than needed.
+fn fixed_charge(mut r: Rand) -> feasible.Problem {
+    let p = feasible.Problem.new(r.chance(0.2))
+    let k = r.count(2, 6)
+    let e: Vec<(u64, f64)> = []
+    let total = 0.0
+    for _ in 0..k {
+        let u = r.int(1.0, 9.0)
+        let x = col(mut p, 0.0, if r.chance(0.5) { feasible.INF } else { r.int(1.0, 12.0) }, r.int(-3.0, 6.0), false)
+        let y = col(mut p, 0.0, 1.0, r.int(0.0, 15.0), true)
+        let m = if r.chance(0.3) { 100.0 } else { u }
+        if r.chance(0.5) { row(mut p, [(x, 1.0), (y, -m)], feasible.NEG_INF, 0.0) } else { row(mut p, [(y, m), (x, -1.0)], 0.0, feasible.INF) }
+        e.push((x, 1.0))
+        total += u
+    }
+    let d = std.f64.round(total * (0.2 + 0.6 * r.unit())) + 0.5 * r.int(0.0, 1.0)
+    row(mut p, e, d, if r.chance(0.5) { d } else { feasible.INF })
+    if k >= 3 && r.chance(0.5) { row(mut p, [e[0], e[1]], feasible.NEG_INF, r.int(1.0, 8.0)) }
+    p
+}
+
+/// Partitioning, packing and covering rows, some over negated literals, and pairs that make
+/// binaries equal, opposite or ordered.
+fn set_rows(mut r: Rand) -> feasible.Problem {
+    let p = feasible.Problem.new(r.chance(0.5))
+    let n = r.count(4, 9)
+    for _ in 0..n { let _ = col(mut p, 0.0, 1.0, r.int(-9.0, 9.0), true) }
+    let scale = if r.chance(0.2) { r.int(2.0, 6.0) } else { 1.0 }
+    for _ in 0..r.count(2, 6) {
+        let e: Vec<(u64, f64)> = []
+        let rhs = scale
+        for j in 0..n {
+            if !r.chance(0.4) { continue }
+            let negated = r.chance(0.15)
+            e.push((j, if negated { -scale } else { scale }))
+            if negated { rhs -= scale }
+        }
+        let kind = r.count(0, 2)
+        row(mut p, e, if kind == 1 { feasible.NEG_INF } else { rhs }, if kind == 2 { feasible.INF } else { rhs })
+    }
+    for _ in 0..r.count(0, 4) {
+        let j = r.count(0, n - 1)
+        let k = r.count(0, n - 1)
+        if j == k { continue }
+        match r.count(0, 3) {
+            0 => row(mut p, [(j, 1.0), (k, -1.0)], feasible.NEG_INF, 0.0)
+            1 => row(mut p, [(j, 1.0), (k, 1.0)], 1.0, 1.0)
+            2 => row(mut p, [(j, 1.0), (k, 1.0)], feasible.NEG_INF, 1.0)
+            _ => row(mut p, [(j, 3.0), (k, 2.0)], 2.0, feasible.INF)
+        }
+    }
+    let e: Vec<(u64, f64)> = []
+    for j in 0..n { if r.chance(0.6) { e.push((j, r.int(-4.0, 12.0))) } }
+    row(mut p, e, feasible.NEG_INF, r.int(4.0, 25.0))
+    p
+}
+
+/// Rows `sum x - 2 z = b` and an odd cycle of `x_i + x_j <= 1`.
+fn parity(mut r: Rand) -> feasible.Problem {
+    let p = feasible.Problem.new(r.chance(0.5))
+    let n = r.count(4, 7)
+    for _ in 0..n { let _ = col(mut p, 0.0, 1.0, r.int(-5.0, 9.0), true) }
+    for _ in 0..r.count(2, 3) {
+        let e: Vec<(u64, f64)> = []
+        for j in 0..n { if r.chance(0.5) { e.push((j, if r.chance(0.2) { 3.0 } else { 1.0 })) } }
+        let z = col(mut p, 0.0, (e.len() / 2 + 1).to_f64(), 0.0, true)
+        e.push((z, -2.0))
+        let b = r.int(0.0, 1.0)
+        row(mut p, e, if r.chance(0.7) { b } else { feasible.NEG_INF }, b)
+    }
+    let c = std.num.min(n, 5)
+    for k in 0..c { if r.chance(0.5) { row(mut p, [(k, 1.0), ((k + 1) % c, 1.0)], feasible.NEG_INF, 1.0) } }
+    p
+}
+
+/// Items assigned to two bins with a priced overflow.
+fn soft_bins(mut r: Rand) -> feasible.Problem {
+    let p = feasible.Problem.new(false)
+    let items = r.count(3, 4)
+    for _ in 0..items {
+        let a = col(mut p, 0.0, 1.0, r.int(0.0, 2.0), true)
+        let b = col(mut p, 0.0, 1.0, r.int(0.0, 2.0), true)
+        row(mut p, [(a, 1.0), (b, 1.0)], 1.0, 1.0)
+    }
+    for bin in 0..2u64 {
+        for _ in 0..r.count(1, 2) {
+            let s = col(mut p, r.int(0.0, 1.0), if r.chance(0.3) { 20.0 } else { feasible.INF }, r.int(1.0, 3.0), false)
+            let e: Vec<(u64, f64)> = [(s, -r.int(1.0, 2.0))]
+            for t in 0..items { e.push((2 * t + bin, r.int(1.0, 9.0) + (if r.chance(0.3) { 0.3 } else { 0.0 }))) }
+            row(mut p, e, feasible.NEG_INF, r.int(2.0, 12.0) + 0.5)
+        }
+    }
+    p
+}
+
+/// Continuous columns defined by equations over integers, used in other rows.
+fn implied(mut r: Rand) -> feasible.Problem {
+    let p = feasible.Problem.new(r.chance(0.5))
+    let n = r.count(2, 5)
+    for _ in 0..n {
+        let l = r.int(-2.0, 1.0)
+        let frac = if r.chance(0.2) { 0.5 } else { 0.0 }
+        let _ = col(mut p, l - frac, l + r.int(1.0, 3.0) + frac, r.int(-5.0, 5.0), true)
+    }
+    for _ in 0..r.count(1, 3) {
+        let e: Vec<(u64, f64)> = []
+        for j in 0..p.cols.len() { if r.chance(0.6) { e.push((j, r.int(-3.0, 3.0))) } }
+        let bounded = r.chance(0.5)
+        let l = r.int(-9.0, 0.0) + (if r.chance(0.5) { 0.4 } else { 0.0 })
+        let t = col(mut p, if bounded { l } else { feasible.NEG_INF }, if bounded || r.chance(0.3) { l + r.int(3.0, 12.0) } else { feasible.INF }, r.int(-3.0, 3.0), false)
+        e.push((t, if r.chance(0.8) { -1.0 } else { 2.0 }))
+        let b = r.int(-3.0, 3.0)
+        row(mut p, e, b, b)
+    }
+    for _ in 0..r.count(1, 3) {
+        let e: Vec<(u64, f64)> = []
+        for j in 0..p.cols.len() { if r.chance(0.5) { e.push((j, r.int(-6.0, 6.0))) } }
+        row(mut p, e, if r.chance(0.3) { r.int(-20.0, 0.0) } else { feasible.NEG_INF }, r.int(0.0, 15.0))
+    }
+    p
+}
+
+/// Everything at once: multiples of rows and columns, integer equations, common divisors,
+/// fractional sides, fixed and free columns.
+fn mixture(mut r: Rand) -> feasible.Problem {
+    let p = feasible.Problem.new(r.chance(0.5))
+    let share: Vec<f64> = [0.5, 0.8, 1.0, 1.0]
+    let whole = share[r.count(0, 3)]
+    let n = r.count(2, 6)
+    let m = r.count(1, 5)
+    for _ in 0..m { p.rows.push(feasible.Row { lb: 0.0, ub: 0.0 }) }
+    let act: Vec<f64> = Vec.filled(m, 0.0)
+    let density = 0.3 + 0.6 * r.unit()
+    for j in 0..n {
+        let v = r.int(-2.0, 3.0)
+        let coefs: Vec<(u64, f64)> = []
+        let obj = r.int(-6.0, 6.0)
+        if j > 0 && r.chance(0.25) {
+            let ts: Vec<f64> = [1.0, -1.0, 2.0, 0.5, 1.0]
+            let t = ts[r.count(0, 4)]
+            let from = r.count(0, j - 1)
+            for (i, a) in p.cols[from].coefs { coefs.push((i, a * t)) }
+            if r.chance(0.5) { obj = p.cols[from].obj * t }
+        } else {
+            for i in 0..m {
+                if !r.chance(density) { continue }
+                let a = r.int(-6.0, 6.0)
+                if i == 0 { a *= 3.0 }
+                if a != 0.0 { coefs.push((i, a)) }
+            }
+        }
+        for (i, a) in coefs { act[i] += a * v }
+        let integer = r.chance(whole)
+        let low = v - r.int(0.0, 2.0)
+        let high = v + r.int(0.0, 2.0)
+        if !integer {
+            if r.chance(0.3) { low = feasible.NEG_INF }
+            if r.chance(0.3) { high = feasible.INF }
+        } else if r.chance(0.1) {
+            low -= 0.5
+            high += 0.25
+        }
+        let k = col(mut p, low, high, obj, integer)
+        p.cols[k].coefs = coefs
+    }
+    for i in 0..m {
+        let b = act[i]
+        if r.chance(0.1) { b += r.int(-9.0, 9.0) }
+        if r.chance(0.1) { b += 0.5 }
+        p.rows[i] = match r.count(0, 5) {
+            0 | 1 => feasible.Row { lb: b, ub: b }
+            2 => feasible.Row { lb: b - r.int(0.0, 4.0), ub: feasible.INF }
+            3 => feasible.Row { lb: b - 1.0, ub: b + r.int(0.0, 3.0) }
+            _ => feasible.Row { lb: feasible.NEG_INF, ub: b + r.int(0.0, 4.0) }
+        }
+    }
+    if r.chance(0.4) {
+        let from = r.count(0, m - 1)
+        let t = if r.chance(0.5) { -2.0 } else { 1.0 }
+        let e: Vec<(u64, f64)> = []
+        for j in 0..p.cols.len() { e.push((j, t * p.coef(from, j))) }
+        let s = p.rows[from]
+        let w = r.int(-1.0, 2.0)
+        if t > 0.0 { row(mut p, e, s.lb, std.f64.max(s.lb, s.ub + w)) } else { row(mut p, e, std.f64.min(s.ub * t + w, s.lb * t), s.lb * t) }
+    }
+    p
+}
+
+/// The true answer, by trying every value of the integer columns and solving for the rest.
+struct Truth {
+    /// "optimal", "infeasible", "unbounded", or "large" when there are too many values.
+    status: str
+    z: f64
+    x: Vec<f64>
+}
+
+fn brute(p: feasible.Problem) -> Truth needs { std.sys.Clock } {
+    let best = Truth { status: "infeasible", z: 0.0, x: [] }
+    let ints: Vec<u64> = []
+    let lo: Vec<f64> = []
+    let hi: Vec<f64> = []
+    let size = 1.0
+    let q = p.clone()
+    for j in 0..p.cols.len() {
+        if !p.cols[j].integer { continue }
+        ints.push(j)
+        lo.push(std.f64.ceil(p.cols[j].lb))
+        hi.push(std.f64.floor(p.cols[j].ub))
+        size *= std.f64.max(hi[hi.len() - 1] - lo[lo.len() - 1] + 1.0, 0.0)
+        q.cols[j].integer = false
+    }
+    if size == 0.0 { return best }
+    let pure = ints.len() == p.cols.len()
+    if !(size <= (if pure { 200000.0 } else { 3000.0 })) { return Truth { status: "large", z: 0.0, x: [] } }
+    let v = lo.clone()
+    while true {
+        let status = "infeasible"
+        let x: Vec<f64> = []
+        if pure {
+            let act: Vec<f64> = Vec.filled(p.rows.len(), 0.0)
+            for j in 0..v.len() { for (i, a) in p.cols[j].coefs { act[i] += a * v[j] } }
+            let ok = true
+            for i in 0..act.len() {
+                if act[i] < p.rows[i].lb - 1e-9 || act[i] > p.rows[i].ub + 1e-9 { ok = false }
+            }
+            if ok {
+                status = "optimal"
+                x = v.clone()
+            }
+        } else {
+            for t in 0..ints.len() {
+                q.cols[ints[t]].lb = v[t]
+                q.cols[ints[t]].ub = v[t]
+            }
+            let a = feasible.solve_core(q.to_lp(), feasible.Limits {})
+            status = a.status.label()
+            x = a.x.clone()
+        }
+        if status == "unbounded" || status == "unproven" { return Truth { status, z: 0.0, x: [] } }
+        if status == "optimal" {
+            let z = p.eval_objective(x)
+            if best.status == "infeasible" || (if p.maximize { z > best.z } else { z < best.z }) { best = Truth { status, z, x } }
+        }
+        let k: u64 = 0
+        while k < v.len() && v[k] >= hi[k] {
+            v[k] = lo[k]
+            k += 1
+        }
+        if k == v.len() { break }
+        v[k] += 1.0
+    }
+    best
+}
+
+fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-6 * (1.0 + a.abs()) }
+
+/// How far `x` is from being a point of `p`.
+fn miss(p: feasible.Problem, x: [f64]) -> f64 {
+    feasible.Residuals.measure(p, feasible.Solution { objective: 0.0, x: x.to_vec(), activities: [] }, false).violations.max_primal()
+}
+
+/// What is wrong with a reduced model whose own answer is `got` with the point `x` in the original
+/// model, or nothing.
+fn compare(p: feasible.Problem, truth: Truth, got: Truth, x: [f64]) -> str {
+    if got.status == "large" || got.status == "unproven" { return "" }
+    if got.status != truth.status { return "${got.status} for ${truth.status}" }
+    if truth.status != "optimal" { return "" }
+    if !close(truth.z, p.eval_objective(x)) { return "objective ${p.eval_objective(x)} for ${truth.z}" }
+    if !(miss(p, x) <= 1e-6) { return "the point is off by ${miss(p, x)}" }
+    ""
+}
+
+/// Checks one run of the reductions, the whole presolve, and a full solve against enumeration.
+/// Returns what is wrong, or nothing, and whether anything was reduced.
+fn fault(p: feasible.Problem) -> (str, bool) needs { std.sys.Clock } {
+    let truth = brute(p)
+    if truth.status == "large" || truth.status == "unproven" { return ("", false) }
+    let reduced = false
+    match feasible.mip_reduce(p, 0, feasible.MPRE_PROBE_FIRST) {
+        .Unchanged => {}
+        .Infeasible => if truth.status != "infeasible" { return ("one run: infeasible for ${truth.status}", true) }
+        .Reduced { model, stats } => {
+            reduced = true
+            let got = brute(model)
+            let e = compare(p, truth, got, got.x)
+            if !e.is_empty() { return ("one run: $e", true) }
+        }
+    }
+    match feasible.presolve_mip(p, 0) {
+        .Unchanged => {}
+        .Infeasible => if truth.status != "infeasible" { return ("presolve: infeasible for ${truth.status}", true) }
+        .Reduced { pre } => {
+            reduced = true
+            let got = brute(pre.model)
+            let x = if got.status == "optimal" { pre.restore(p, got.x) } else { [] }
+            let e = compare(p, truth, got, x)
+            if !e.is_empty() { return ("presolve: $e", true) }
+            if got.status == "optimal" && !close(got.z, truth.z) { return ("reduced objective ${got.z} for ${truth.z}", true) }
+        }
+    }
+    let got = told(p, feasible.Options { mip_gap: 0.0 })
+    let e = compare(p, truth, got, got.x)
+    (if e.is_empty() { "" } else { "solve: $e" }, reduced)
+}
+
+fn told(p: feasible.Problem, opts: feasible.Options) -> Truth needs { std.sys.Clock } {
+    let out = p.solve(opts) catch { e => return Truth { status: "error ${e.message()}", z: 0.0, x: [] } }
+    match out {
+        .Infeasible => Truth { status: "infeasible", z: 0.0, x: [] }
+        .Unbounded => Truth { status: "unbounded", z: 0.0, x: [] }
+        .Stopped { .. } => Truth { status: "stopped", z: 0.0, x: [] }
+        .Optimal { sol } => Truth { status: "optimal", z: sol.objective, x: sol.x.clone() }
+    }
+}
+
+priv fn reduced(p: feasible.Problem, probe_work: u64) -> (feasible.Problem, feasible.MipStats) needs { std.sys.Clock } {
+    let .Reduced { model, stats } = feasible.mip_reduce(p, 0, probe_work) else { assert false; return (p.clone(), feasible.MipStats {}) }
+    (model, stats)
+}
+
+test "columns that take integral values in some optimum are marked" {
+    let p = feasible.Problem.new(false)
+    for _ in 0..3u64 { let _ = p.add_bin_var(0.0)? }
+    // s >= 3 x0 + 2 x1 + 4 x2 - 5: one row with integral data.
+    let s = p.add_var(0.0, feasible.INF, 1.0)?
+    row(mut p, [(0, 3.0), (1, 2.0), (2, 4.0), (s, -1.0)], feasible.NEG_INF, 5.0)
+    // t = 2 x0 + x2, which is also in another row.
+    let t = p.add_var(0.0, 10.0, 0.0)?
+    row(mut p, [(0, 2.0), (2, 1.0), (t, -1.0)], 0.0, 0.0)
+    row(mut p, [(t, 1.0), (1, 1.0)], feasible.NEG_INF, 20.0)
+    // A fractional coefficient, and a fractional bound.
+    let u = p.add_var(0.0, feasible.INF, 1.0)?
+    row(mut p, [(1, 1.5), (u, -1.0)], feasible.NEG_INF, 1.0)
+    let v = p.add_var(0.0, 2.5, 1.0)?
+    row(mut p, [(0, 1.0), (v, -1.0)], feasible.NEG_INF, 0.0)
+    assert feasible.mark_implied_integers(mut p) == 2
+    assert p.cols[s].integer && p.cols[t].integer && !p.cols[u].integer && !p.cols[v].integer
+}
+
+test "rows are divided by their common divisor and rounded" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let x = p.add_bin_var(1.0)?
+        let y = p.add_bin_var(1.0)?
+        row(mut p, [(x, 2.0), (y, 2.0)], 3.0, 3.0)
+        assert feasible.mip_reduce(p, 0, 1000) is .Infeasible
+        assert p.solve(feasible.Options {})? is .Infeasible
+
+        let q = feasible.Problem.new(false)
+        let a = q.add_int_var(0.0, 5.0, -1.0)?
+        let b = q.add_int_var(0.0, 5.0, -2.0)?
+        row(mut q, [(a, 4.0), (b, 6.0)], feasible.NEG_INF, 9.0)
+        let (r, _) = reduced(q, 1000)
+        assert r.rows[0].ub == 4.0 && r.coef(0, a) == 2.0 && r.coef(0, b) == 3.0
+    }
+}
+
+test "a large integral side is not rounded away" {
+    // With a tolerance relative to the side alone, x + y = 1e10 would become a range of width 20.
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let x = p.add_int_var(0.0, 2e10, 1.0)?
+        let y = p.add_int_var(0.0, 2e10, 1.0)?
+        row(mut p, [(x, 2.0), (y, 2.0)], 2e10, 2e10)
+        row(mut p, [(x, 1.0), (y, -3.0)], feasible.NEG_INF, 7.0)
+        let (r, _) = reduced(p, 0)
+        assert r.rows[0].lb == 1e10 && r.rows[0].ub == 1e10
+    }
+}
+
+test "both sides of an equation are rounded to the same integer" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        for _ in 0..2u64 { let _ = p.add_int_var(0.0, 5.0, 1.0)? }
+        for side in [2.9999999999999996f64, 3.0000000000000004, -2.999999999999999, -3.0000000000000004] {
+            let q = p.clone()
+            let c: f64 = if side > 0.0 { 1.0 } else { -1.0 }
+            row(mut q, [(0, c), (1, 2.0 * c)], side, side)
+            assert !(feasible.mip_reduce(q, 0, 1000) is .Infeasible)
+        }
+        // The model where this was found: the side comes from two rounds of substitution.
+        let m = feasible.Problem.new(false)
+        let ints: Vec<(f64, f64, f64)> = [(-1.0, feasible.INF, -2.0), (0.0, 2.0, 3.0), (1.0, 4.0, -3.0), (-1.0, 2.0, -1.0), (feasible.NEG_INF, 2.0, -2.0)]
+        for (l, u, c) in ints { let _ = col(mut m, l, u, c, true) }
+        let rest: Vec<(f64, f64, f64)> = [(-6.0, 2.0, 0.0), (0.0, 12.0, 2.0), (-1.6, 8.4, 3.0)]
+        for (l, u, c) in rest { let _ = col(mut m, l, u, c, false) }
+        row(mut m, [(1, 3.0), (4, 1.0), (5, -1.0)], 2.0, 2.0)
+        row(mut m, [(1, 2.0), (3, 2.0), (4, -2.0), (5, -3.0), (6, -1.0)], -3.0, -3.0)
+        row(mut m, [(0, 3.0), (1, -1.0), (2, 3.0), (4, 3.0), (5, -3.0), (6, 2.0), (7, -1.0)], -3.0, -3.0)
+        row(mut m, [(3, -1.0), (4, 4.0), (5, 5.0), (6, -4.0)], -6.0, 5.0)
+        let got = told(m, feasible.Options { mip_gap: 0.0 })
+        assert got.status == "optimal" && close(got.z, 15.0) && miss(m, got.x) <= 1e-6
+    }
+}
+
+test "a coefficient that is only rounding does not bound an integer column" {
+    // Coefficient tightening pads the third row by 4e-11. Substituting y with the equation leaves
+    // `-4e-11 x >= -4e-11`, which must not become x <= 0.
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let x = p.add_int_var(-1.0, feasible.INF, 3.0)?
+        let y = p.add_var(-3.0, -1.0, -3.0)?
+        let z = p.add_int_var(0.0, 0.0, 3.0)?
+        row(mut p, [(y, 3.0), (z, -3.0)], feasible.NEG_INF, 0.0)
+        row(mut p, [(x, -6.0), (y, 5.0), (z, -5.0)], -11.0, -11.0)
+        row(mut p, [(x, -5.0), (y, 4.0), (z, -4.0)], -9.0, feasible.INF)
+        let got = told(p, feasible.Options { mip_gap: 0.0 })
+        assert got.status == "optimal" && close(got.z, 6.0) && close(got.x[x], 1.0)
+    }
+}
+
+test "a row side that always holds is dropped and frees its columns" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let x = p.add_bin_var(1.0)?
+        let y = p.add_bin_var(2.0)?
+        row(mut p, [(x, 1.0), (y, 1.0)], feasible.NEG_INF, 2.0)
+        let (r, stats) = reduced(p, 1000)
+        assert stats.dual_fixed >= 2 && r.cols[x].ub == 0.0 && r.cols[y].ub == 0.0
+    }
+}
+
+test "a continuous column defined by integers gets integral bounds" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let x = p.add_bin_var(1.0)?
+        let y = p.add_bin_var(2.0)?
+        let t = p.add_var(0.2, 1.8, 0.0)?
+        row(mut p, [(x, 1.0), (y, 1.0), (t, -1.0)], 0.0, 0.0)
+        let (r, _) = reduced(p, 1000)
+        assert !r.cols[t].integer && r.cols[t].lb == 1.0 && r.cols[t].ub == 1.0
+    }
+}
+
+test "the MIP and LP presolves feed each other" {
+    // The LP presolve eliminates s = 2 x, and s + 2 y <= 3 becomes x + y <= 1.
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        let x = p.add_bin_var(3.0)?
+        let y = p.add_bin_var(2.0)?
+        let s = p.add_var(0.0, 10.0, 0.0)?
+        row(mut p, [(s, 1.0), (x, -2.0)], 0.0, 0.0)
+        row(mut p, [(s, 1.0), (y, 2.0)], feasible.NEG_INF, 3.0)
+        let got = told(p, feasible.Options {})
+        assert got.status == "optimal" && close(got.z, 3.0) && close(got.x[x], 1.0) && close(got.x[y], 0.0) && close(got.x[s], 2.0)
+    }
+}
+
+test "set rows, forced literals, cliques and pairs of rows" {
+    provide { std.sys.Clock.Fixed } {
+        // x0 + x1 = 1 and x0 + x1 + x2 <= 1 leave x2 = 0.
+        let p = feasible.Problem.new(false)
+        for c in [1.0f64, 2.0, -5.0] { let _ = p.add_bin_var(c)? }
+        row(mut p, [(0, 1.0), (1, 1.0)], 1.0, 1.0)
+        row(mut p, [(0, 1.0), (1, 1.0), (2, 1.0)], feasible.NEG_INF, 1.0)
+        assert reduced(p, 0).0.cols[2].ub == 0.0
+
+        // a => b, b => a and not both: both are 0, without probing.
+        let q = feasible.Problem.new(false)
+        let a = q.add_bin_var(-3.0)?
+        let b = q.add_bin_var(-4.0)?
+        row(mut q, [(a, 1.0), (b, -1.0)], feasible.NEG_INF, 0.0)
+        row(mut q, [(b, 1.0), (a, -1.0)], feasible.NEG_INF, 0.0)
+        row(mut q, [(a, 1.0), (b, 1.0)], feasible.NEG_INF, 1.0)
+        let r = reduced(q, 0).0
+        assert r.cols[a].ub == 0.0 && r.cols[b].ub == 0.0
+
+        // x0 + x1 <= 1 makes 10 x0 + 8 x1 <= 11 redundant and tightens the third row.
+        let s = feasible.Problem.new(false)
+        for _ in 0..3u64 { let _ = s.add_bin_var(-1.0)? }
+        row(mut s, [(0, 1.0), (1, 1.0)], feasible.NEG_INF, 1.0)
+        row(mut s, [(0, 10.0), (1, 8.0)], feasible.NEG_INF, 11.0)
+        row(mut s, [(0, 10.0), (1, 8.0), (2, 3.0)], feasible.NEG_INF, 12.0)
+        let (t, stats) = reduced(s, 0)
+        assert !t.rows[1].ub.is_finite() && stats.coefs > 0 && t.rows[2].ub < 12.0
+
+        // Cancelling y in x + y <= 10 and x - y <= 0 gives x <= 5.
+        let u = feasible.Problem.new(true)
+        let x = u.add_int_var(0.0, 10.0, 2.0)?
+        let y = u.add_int_var(0.0, 10.0, 0.0)?
+        row(mut u, [(x, 1.0), (y, 1.0)], feasible.NEG_INF, 10.0)
+        row(mut u, [(x, 1.0), (y, -1.0)], feasible.NEG_INF, 0.0)
+        assert reduced(u, 0).0.cols[x].ub == 5.0
+    }
+}
+
+test "equal and opposite binaries become equations" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        for j in 0..4u64 { let _ = p.add_bin_var(1.0)? }
+        // x0 = x1 by two implications, x2 = 1 - x0, and a row that keeps them all.
+        row(mut p, [(0, 1.0), (1, -1.0)], feasible.NEG_INF, 0.0)
+        row(mut p, [(0, 1.0), (1, -1.0)], 0.0, feasible.INF)
+        row(mut p, [(0, 1.0), (2, 1.0)], 1.0, 1.0)
+        row(mut p, [(0, 3.0), (1, 2.0), (2, 4.0), (3, 2.0)], feasible.NEG_INF, 6.0)
+        let r = reduced(p, 0).0
+        assert r.rows.len() == 6
+        assert r.rows[4].lb == 0.0 && r.coef(4, 0) == 1.0 && r.coef(4, 1) == -1.0
+        assert r.rows[5].lb == 1.0 && r.coef(5, 0) == 1.0 && r.coef(5, 2) == 1.0
+    }
+}
+
+test "integral sides are exact and tiny rows are scaled" {
+    let p = feasible.Problem.new(false)
+    let x = p.add_int_var(0.5, 4.5, 1.0)?
+    let y = p.add_var(0.0, 1.0, 1.0)?
+    row(mut p, [(x, 3.0)], 2.5, 7.5)
+    row(mut p, [(x, 1e-9), (y, 3e-9)], 2e-9, feasible.INF)
+    let .Some(q) = feasible.integer_units(p)? else { assert false; return }
+    assert q.cols[x].lb == 1.0 && q.cols[x].ub == 4.0 && q.rows[0].lb == 3.0 && q.rows[0].ub == 7.0
+    let f = q.coef(1, y) / 3e-9
+    assert q.coef(1, y) >= 1.0 && q.coef(1, y) < 2.0 && q.rows[1].lb == 2e-9 * f && q.coef(1, x) == 1e-9 * f
+    assert feasible.integer_units(q)? is .None
+    p.rows[0] = feasible.Row { lb: 4.1, ub: 4.9 }
+    assert try { let _ = feasible.integer_units(p)?; false } catch { feasible.MipInfeasible {} => true }
+}
+
+test "conflicts and implied bounds from probing hold in every feasible point" {
+    provide { std.sys.Clock.Fixed } {
+        let pairs: u64 = 0
+        let bounds: u64 = 0
+        for seed in 1..400u64 {
+            let r = Rand { seed: seed * 7919 + 88172645463325252 }
+            let p = random_mip(mut r, seed % KINDS)
+            let (conflicts, implied) = feasible.probing_info(p, 0)
+            pairs += conflicts.len()
+            bounds += implied.len()
+            // Force what must not be possible, and expect no point.
+            for (a, b) in conflicts {
+                let q = p.clone()
+                let same = a / 2 == b / 2
+                for l in [a, b] {
+                    let v = if l % 2 == 0 { 1.0 } else { 0.0 }
+                    q.cols[l / 2].lb = v
+                    q.cols[l / 2].ub = v
+                }
+                assert !same && brute(q).status == "infeasible"
+            }
+            for t in implied {
+                let q = p.clone()
+                let v = if t.val { 1.0 } else { 0.0 }
+                q.cols[t.bin].lb = v
+                q.cols[t.bin].ub = v
+                for c in mut q.cols { c.obj = 0.0 }
+                q.cols[t.col].obj = 1.0
+                q.maximize = t.upper
+                let best = brute(q)
+                if best.status == "infeasible" || best.status == "large" { continue }
+                assert best.status == "optimal"
+                assert if t.upper { best.z - p.obj_offset <= t.bound + 1e-6 } else { best.z >= t.bound - 1e-6 }
+            }
+        }
+        assert pairs > 1000 && bounds > 100
+    }
+}
+
+test "propagating rows keeps every feasible point" {
+    provide { std.sys.Clock.Fixed } {
+        let empty: u64 = 0
+        let moved: u64 = 0
+        for seed in 1..600u64 {
+            let r = Rand { seed: seed * 104729 + 88172645463325252 }
+            let p = random_mip(mut r, seed % KINDS)
+            let rows: Vec<Vec<(u64, f64)>> = Vec.from_fn(p.rows.len()) { _ => Vec.new<(u64, f64)>() }
+            for j in 0..p.cols.len() { for (i, a) in p.cols[j].coefs { rows[i].push((j, a)) } }
+            let lb: Vec<f64> = Vec.from_fn(p.cols.len()) { j => p.cols[j].lb }
+            let ub: Vec<f64> = Vec.from_fn(p.cols.len()) { j => p.cols[j].ub }
+            let truth = brute(p)
+            if !feasible.propagate_linear_rows(p, rows, mut lb, mut ub, 8) {
+                assert truth.status == "infeasible"
+                empty += 1
+                continue
+            }
+            for j in 0..lb.len() {
+                if lb[j] > p.cols[j].lb || ub[j] < p.cols[j].ub { moved += 1 }
+                if truth.status == "optimal" { assert truth.x[j] >= lb[j] - 1e-6 && truth.x[j] <= ub[j] + 1e-6 }
+            }
+        }
+        assert empty > 10 && moved > 100
+    }
+}
+
+test "an answer that does not hold in the original model is not used" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let x = p.add_int_var(0.0, 5.0, 1.0)?
+        let y = p.add_int_var(0.0, 5.0, 1.0)?
+        row(mut p, [(x, 1.0), (y, 1.0)], 3.0, feasible.INF)
+        let pre = feasible.MipPresolved { model: p.clone(), steps: [], stats: feasible.MipStats {} }
+        let good = feasible.solve_core(pre.model.to_lp(), feasible.Limits {})
+        assert p.settle(feasible.Options {}, pre, good, 0, 0) is .Some(.Optimal { .. })
+        // A reduced model that lost a row, and one with another objective.
+        pre.model.rows[0].lb = 1.0
+        let short = feasible.solve_core(pre.model.to_lp(), feasible.Limits {})
+        assert short.status == .Optimal && p.settle(feasible.Options {}, pre, short, 0, 0) is .None
+        pre.model.rows[0].lb = 3.0
+        pre.model.obj_offset = 0.5
+        let shifted = feasible.solve_core(pre.model.to_lp(), feasible.Limits {})
+        assert shifted.status == .Optimal && p.settle(feasible.Options {}, pre, shifted, 0, 0) is .None
+    }
+}
+
+test "the continuous columns are solved for again when undoing presolve moved them" {
+    provide { std.sys.Clock.Fixed } {
+        // x = 2 b + y, with b = 1 and y off by 1e-3.
+        let p = feasible.Problem.new(false)
+        let b = p.add_bin_var(1.0)?
+        let x = p.add_var(0.0, 10.0, 1.0)?
+        let y = p.add_var(0.5, 10.0, 1.0)?
+        row(mut p, [(x, 1.0), (b, -2.0), (y, -1.0)], 0.0, 0.0)
+        let fixed = p.polish(feasible.Options {}, [1.0, 2.5, 0.501], 0)
+        assert miss(p, fixed) <= 1e-9 && fixed[b] == 1.0
+        // Nothing to do, and nothing done, for a point that holds.
+        assert p.polish(feasible.Options {}, [1.0, 3.0, 1.0], 0) == [1.0, 3.0, 1.0]
+    }
+}
+
+test "random models keep their answer through presolve" {
+    provide { std.sys.Clock.Fixed } {
+        let changed: u64 = 0
+        for seed in 1..2400u64 {
+            let r = Rand { seed: seed * 7919 + 88172645463325252 }
+            let p = random_mip(mut r, seed % KINDS)
+            let (e, c) = fault(p)
+            if c { changed += 1 }
+            assert e.is_empty()
+        }
+        assert changed > 1200
+    }
+}
+
+// Models the Rust crate v0.5.4 answers wrongly with presolve. The answers here are the ones its
+// exact solver proves.
+const MPRE_KNOWN_0: str = "NAME r\nOBJSENSE\n MIN\nROWS\n N obj\n E r0\n E r1\n E r2\n L r3\nCOLUMNS\n M 'MARKER' 'INTORG'\n x0 obj -2.0\n x0 r2 3.0\n M 'MARKER' 'INTEND'\n M 'MARKER' 'INTORG'\n x1 obj 3.0\n x1 r0 3.0\n x1 r1 2.0\n x1 r2 -1.0\n M 'MARKER' 'INTEND'\n M 'MARKER' 'INTORG'\n x2 obj -3.0\n x2 r2 3.0\n M 'MARKER' 'INTEND'\n M 'MARKER' 'INTORG'\n x3 obj -1.0\n x3 r1 2.0\n x3 r3 -1.0\n M 'MARKER' 'INTEND'\n M 'MARKER' 'INTORG'\n x4 obj -2.0\n x4 r0 1.0\n x4 r1 -2.0\n x4 r2 3.0\n x4 r3 4.0\n M 'MARKER' 'INTEND'\n x5 obj 0.0\n x5 r0 -1.0\n x5 r1 -3.0\n x5 r2 -3.0\n x5 r3 5.0\n x6 obj 2.0\n x6 r1 -1.0\n x6 r2 2.0\n x6 r3 -4.0\n x7 obj 3.0\n x7 r2 -1.0\nRHS\n rhs r0 2.0\n rhs r1 -3.0\n rhs r2 -3.0\n rhs r3 5.0\nRANGES\n rng r3 11.0\nBOUNDS\n LO b x0 -1.0\n PL b x0\n LO b x1 0.0\n UP b x1 2.0\n LO b x2 1.0\n UP b x2 4.0\n LO b x3 -1.0\n UP b x3 2.0\n MI b x4\n UP b x4 2.0\n LO b x5 -6.0\n UP b x5 2.0\n LO b x6 0.0\n UP b x6 12.0\n LO b x7 -1.6\n UP b x7 8.4\nENDATA\n"
+const MPRE_KNOWN_1: str = "NAME r\nOBJSENSE\n    MAX\nROWS\n N obj\n G r0\n E r1\n G r2\n E r3\n G r4\nCOLUMNS\n x0 obj 4\n x0 r4 7\n M 'MARKER' 'INTORG'\n x1 obj -5\n x1 r0 3\n x1 r2 1\n x1 r3 -7\n x1 r4 3\n M 'MARKER' 'INTEND'\n M 'MARKER' 'INTORG'\n x2 obj -2\n x2 r1 -4\n x2 r2 -7\n x2 r3 -5\n x2 r4 5\n M 'MARKER' 'INTEND'\n M 'MARKER' 'INTORG'\n x3 obj 5\n x3 r1 -6\n x3 r2 -3\n x3 r3 -2\n M 'MARKER' 'INTEND'\n M 'MARKER' 'INTORG'\n x4 obj -5\n x4 r0 8\n x4 r2 2\n x4 r3 1\n x4 r4 -3\n M 'MARKER' 'INTEND'\n M 'MARKER' 'INTORG'\n x5 obj -5\n x5 r0 8\n x5 r2 4\n x5 r4 -9\n M 'MARKER' 'INTEND'\n x6 obj 1\n x6 r0 -4\n x6 r1 -6\n x6 r3 9\nRHS\n rhs r0 -3\n rhs r1 -2\n rhs r2 12\n rhs r3 18\n rhs r4 -10\nBOUNDS\n MI b x0\n UP b x0 8\n LO b x1 0\n UP b x1 5\n LO b x2 -6\n UP b x2 9\n LO b x3 -4\n UP b x3 7\n LO b x4 1\n UP b x4 9\n LO b x5 -4\n UP b x5 7\n FR b x6\nENDATA\n"
+const MPRE_KNOWN_2: str = "NAME r\nOBJSENSE\n MIN\nROWS\n N obj\n L r0\n E r1\n G r2\nCOLUMNS\n M 'MARKER' 'INTORG'\n x0 obj 3.0\n x0 r1 -6.0\n x0 r2 -5.0\n M 'MARKER' 'INTEND'\n x1 obj -3.0\n x1 r0 3.0\n x1 r1 5.0\n x1 r2 4.0\n M 'MARKER' 'INTORG'\n x2 obj 3.0\n x2 r0 -3.0\n x2 r1 -5.0\n x2 r2 -4.0\n M 'MARKER' 'INTEND'\nRHS\n rhs r0 0.0\n rhs r1 -11.0\n rhs r2 -9.0\nRANGES\nBOUNDS\n LO b x0 -1.0\n PL b x0\n LO b x1 -3.0\n UP b x1 -1.0\n LO b x2 0.0\n UP b x2 0.0\nENDATA\n"
+const MPRE_KNOWN_3: str = "NAME g\nROWS\n N obj\n E c\n L d\nCOLUMNS\n M 'MARKER' 'INTORG'\n x obj 1\n x c 2\n y obj 1\n y c 2\n M 'MARKER' 'INTEND'\nRHS\n rhs c 20000000000\nBOUNDS\n UP b x 20000000000\n UP b y 20000000000\nENDATA\n"
+
+test "presolve keeps the optimum of models that rounding got wrong" {
+    provide { std.sys.Clock.Fixed } {
+        let known: Vec<(str, f64)> = [(MPRE_KNOWN_0, 15.0), (MPRE_KNOWN_1, 205.0f64 / 3.0f64), (MPRE_KNOWN_2, 6.0), (MPRE_KNOWN_3, 10000000000.0)]
+        for (text, z) in known {
+            let m = feasible.parse_for_solve(text, .Some(.Free), false)?
+            let out = m.prob.solve(feasible.Options {})?
+            let .Optimal { sol } = out else { assert false; return }
+            assert (sol.objective - z).abs() <= 1e-9 * (1.0 + z.abs())
+        }
+    }
+}
