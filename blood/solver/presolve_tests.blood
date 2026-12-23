@@ -85,7 +85,7 @@ priv fn random_lp(mut r: Rand) -> feasible.Problem {
 }
 
 /// What a solve said: its status, with the objective of an optimum.
-priv fn told(p: feasible.Problem, presolved: bool) -> (str, f64) needs { std.sys.Clock } {
+priv fn told(p: feasible.Problem, presolved: bool) -> (str, f64) needs { std.sys.Clock, std.tasks.Tasks } {
     let out = p.solve_presolved(feasible.Options { presolve: presolved }) catch { e => return ("error ${e.message()}", 0.0) }
     match out {
         .Infeasible => ("infeasible", 0.0)
@@ -99,7 +99,7 @@ priv fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-6 * (1.0 + a.abs()) 
 
 /// Solves the reduced model and restores the answer, without the clean-up a full solve would make
 /// of a wrong reduction. What is wrong with the answer, or nothing.
-priv fn restored_fault(p: feasible.Problem, pre: feasible.Presolved, best: f64) -> str needs { std.sys.Clock } {
+priv fn restored_fault(p: feasible.Problem, pre: feasible.Presolved, best: f64) -> str needs { std.sys.Clock, std.tasks.Tasks } {
     let out = pre.model.solve_presolved(feasible.Options { presolve: false }) catch { e => return "reduced: ${e.message()}" }
     let .Optimal { sol } = out else { return "the reduced model has no optimum" }
     let back = pre.postsolve(p, sol.x, sol.duals, sol.basis)
@@ -130,7 +130,7 @@ priv struct Tally { optimal: u64 = 0, infeasible: u64 = 0, unbounded: u64 = 0, c
 /// are wrong, here as in the Rust crate: where coefficients cancel but for rounding, a row can be
 /// taken for a forcing one over what is left of them. `cleaned` counts those, and the full solve
 /// has to repair them.
-priv fn random_run(seed: u64, cases: u64) -> Tally needs { std.sys.Clock } {
+priv fn random_run(seed: u64, cases: u64) -> Tally needs { std.sys.Clock, std.tasks.Tasks } {
     let r = Rand { seed }
     let t = Tally {}
     for case in 0..cases {
@@ -192,7 +192,7 @@ test "a projection with too many or too few basic variables is repaired" {
 }
 
 test "an integer column that is implied free is eliminated" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // z = x + y with x, y binary, so z in [0, 5] never meets its bounds.
         let p = feasible.Problem.new(false)
         let x = p.add_bin_var(1.0)?
@@ -213,7 +213,7 @@ test "an integer column that is implied free is eliminated" {
 }
 
 test "bounds implied by one row free a singleton in another" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         let x1 = p.add_var(feasible.NEG_INF, 10.0, 0.0)?
         let x2 = p.add_var(0.0, 5.0, 1.0)?
@@ -234,7 +234,7 @@ test "bounds implied by one row free a singleton in another" {
 }
 
 test "a dominated column is fixed at its bound" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         let j = p.add_var(0.0, feasible.INF, 1.0)?
         let k = p.add_var(0.0, 5.0, 2.0)?
@@ -290,7 +290,7 @@ priv fn long_row(mut r: Rand) -> feasible.Problem fails { feasible.Error } {
 }
 
 test "presolve keeps the optimum of models with a long row" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let r = Rand { seed: 0x9e3779b97f4a7c15 }
         let solved: u64 = 0
         for _ in 0..60u64 {
@@ -337,7 +337,7 @@ test "a row's summed activity follows a fresh scan of the row" {
 }
 
 test "postsolve sees each column without the rows dropped before" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         let x = p.add_var(0.0, 5.0, 1.0)?
         let y = p.add_var(0.0, 5.0, 1.0)?
@@ -363,7 +363,7 @@ test "postsolve sees each column without the rows dropped before" {
 }
 
 test "redundant singletons leave the dual on the tightening row" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         let x = p.add_var(0.0, 10.0, 2.0)?
         let _ = p.add_constr(feasible.Expr.of([(x, 1.0)]), feasible.NEG_INF, 12.0)?
@@ -385,7 +385,7 @@ test "redundant singletons leave the dual on the tightening row" {
 }
 
 test "presolve proves small models infeasible and unbounded" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // x + y = 5 and 2x + 2y = 11.
         let p = feasible.Problem.new(false)
         let x = p.add_var(feasible.NEG_INF, feasible.INF, 1.0)?
@@ -415,7 +415,7 @@ test "tiny entries do not set the scale of a column" {
 }
 
 test "random LPs have the same answer with presolve, with every rule on and off" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let t = random_run(88172645463325252, 1000)
         assert t.fault == ""
         assert t.optimal > 300 && t.infeasible > 50 && t.unbounded > 100

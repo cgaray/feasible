@@ -21,20 +21,20 @@ pub struct Certified {
 /// that there is none. `opts.time_limit_ns` covers the solve and the proof, `opts.node_limit` also
 /// the nodes of the proof. Fails when either ends early, for any other outcome, and for quadratic
 /// models and those with indicators or SOS.
-pub fn Problem.write_certificate(p: Problem, opts: Options) -> Certified needs { std.sys.Clock } fails { Error } {
+pub fn Problem.write_certificate(p: Problem, opts: Options) -> Certified needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     p.certify_input(opts, std.Map.new<u64, Decimal>())?
 }
 
-pub fn Model.write_certificate(m: Model, opts: Options) -> Certified needs { std.sys.Clock } fails { Error } { m.prob.write_certificate(opts)? }
+pub fn Model.write_certificate(m: Model, opts: Options) -> Certified needs { std.sys.Clock, std.tasks.Tasks } fails { Error } { m.prob.write_certificate(opts)? }
 
 /// Certifies the model as its file states it: rows that were tightened on reading are tightened
 /// in the proof.
-pub fn DecimalModel.write_certificate(d: DecimalModel, opts: Options) -> Certified needs { std.sys.Clock } fails { Error } {
+pub fn DecimalModel.write_certificate(d: DecimalModel, opts: Options) -> Certified needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     d.check_options(opts)?
     d.model.prob.certify_input(opts, d.original)?
 }
 
-priv fn Problem.certify_input(p: Problem, opts: Options, original: Map<u64, Decimal>) -> Certified needs { std.sys.Clock } fails { Error } {
+priv fn Problem.certify_input(p: Problem, opts: Options, original: Map<u64, Decimal>) -> Certified needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     if p.has_quadratic() || p.has_extensions() { fail Error.Unsupported { msg: "certificates do not support quadratic, indicator, or SOS constraints" } }
     let t0 = std.sys.Clock.now()
     let outcome = p.solve(opts)?
@@ -71,7 +71,7 @@ priv fn Rational.abs(a: Rational) -> Rational { if a.signum() < 0 { a.neg() } el
 
 priv fn Rational.max(a: Rational, b: Rational) -> Rational { if a.cmp(b) == .Less { b.clone() } else { a.clone() } }
 
-priv fn Certifier.certify_optimal(mut c: Certifier, x0: [f64]) -> str needs { std.sys.Clock } fails { Error } {
+priv fn Certifier.certify_optimal(mut c: Certifier, x0: [f64]) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let x: Vec<Rational> = c.exact_solution(x0)?
     // The format has no constant term in the objective.
     let z = Rational.zero()
@@ -182,7 +182,7 @@ priv fn Certifier.objective_grid(c: Certifier) -> Option<ViprGrid> {
 
 /// An exactly feasible solution near `x0`: the point as it is, with its integers rounded, or else
 /// the best one with these integers.
-priv fn Certifier.exact_solution(c: Certifier, x0: [f64]) -> Vec<Rational> needs { std.sys.Clock } fails { Error } {
+priv fn Certifier.exact_solution(c: Certifier, x0: [f64]) -> Vec<Rational> needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let r: Vec<f64> = Vec.from_fn(c.p.n) { j => if c.p.integer[j] { std.f64.round(x0[j]) } else { x0[j] } }
     for v in r {
         if !v.is_finite() { fail Error.Numerical { msg: "certificate: non-finite primal value" } }

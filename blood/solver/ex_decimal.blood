@@ -35,7 +35,7 @@ priv fn scaled_bound(v: f64, k: u64) -> f64 fails { Error } {
 }
 
 /// Solves the model with its numbers read as decimals.
-pub fn ex_solve_decimal(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
+pub fn ex_solve_decimal(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let q = p.clone()
     q.offset = 0.0
     // Column j is counted in units of 10^-col[j], which make both its bounds integers. An integer

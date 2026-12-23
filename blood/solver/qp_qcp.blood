@@ -8,7 +8,7 @@ const QCP_BIG_M: f64 = 1e5
 
 /// Solves a model with indicators, ordered sets or quadratic constraints. Fails for one that is
 /// not convex apart from its discrete parts. The caller still has to check the answer.
-pub fn Problem.solve_extended(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
+pub fn Problem.solve_extended(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let deadline = qp_deadline(opts.time_limit_ns)
     let cons = qcp_canonical(p)?
     if p.has_quadratic() && !qp_is_psd(p.cols.len(), qp_hessian(p, 1.0), if p.maximize { -1.0 } else { 1.0 }) { fail qp_not_convex() }
@@ -450,7 +450,7 @@ priv enum QcpBranch {
 
 /// Relaxes a node. Indicators that are still open get a big-M row where a small one does; with
 /// quadratic constraints they are left out.
-priv fn Problem.qcp_node(p: Problem, cons: Vec<QuadConstr>, node: QcpNode, opts: Options, deadline: u64) -> Outcome needs { std.sys.Clock } fails { Error } {
+priv fn Problem.qcp_node(p: Problem, cons: Vec<QuadConstr>, node: QcpNode, opts: Options, deadline: u64) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     if !cons.is_empty() { return p.solve_qcp(cons, node.lb, node.ub, node.active, deadline, opts.iteration_limit)? }
     let q = p.qcp_relaxed(node.lb, node.ub)
     for k in node.active { let _ = q.add_constr(Expr.of(p.indicators[k].terms), p.indicators[k].lb, p.indicators[k].ub)? }
@@ -625,7 +625,7 @@ priv fn Problem.qcp_fix(p: Problem, mut node: QcpNode, x: Vec<f64>, tol: f64) ->
 }
 
 /// The optimum of a node with its choices fixed, with exact integers, or None.
-priv fn Problem.qcp_fixed_point(p: Problem, cons: Vec<QuadConstr>, node: QcpNode, opts: Options, deadline: u64) -> Option<Vec<f64>> needs { std.sys.Clock } {
+priv fn Problem.qcp_fixed_point(p: Problem, cons: Vec<QuadConstr>, node: QcpNode, opts: Options, deadline: u64) -> Option<Vec<f64>> needs { std.sys.Clock, std.tasks.Tasks } {
     // Only a source of candidates, which are checked: a failure means there is none from here.
     let out: Outcome = try { p.qcp_node(cons, node, opts, deadline)? } catch { Error.Io { .. } | Error.Parse { .. } | Error.Numerical { .. } | Error.Unsupported { .. } | Error.InvalidModel { .. } => .Infeasible }
     if out is .Optimal { sol } { return .Some(qp_rounded(p, sol.x)) }
@@ -679,7 +679,7 @@ pub fn qp_integer_box(p: Problem, mut lb: Vec<f64>, mut ub: Vec<f64>, tol: f64) 
 /// model is searched further, and when nothing is left to branch on the search fails at the end
 /// rather than claim an answer without that node. A feasibility check of an unbounded node that
 /// hits a limit also ends the search instead of counting as infeasible.
-priv fn Problem.qcp_search(p: Problem, cons: Vec<QuadConstr>, opts: Options, deadline: u64) -> Outcome needs { std.sys.Clock } fails { Error } {
+priv fn Problem.qcp_search(p: Problem, cons: Vec<QuadConstr>, opts: Options, deadline: u64) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let lb = qp_lower(p)
     let ub = qp_upper(p)
     if !qp_integer_box(p, mut lb, mut ub, opts.int_tol) { return .Infeasible }

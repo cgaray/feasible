@@ -6,7 +6,7 @@ namespace feasible
 
 /// Solves the LP `p` by the interior-point method, crossover and simplex. `deadline` is a
 /// `Clock` time, or 0. A model with integer columns goes to branch and bound instead.
-pub fn solve_barrier(p: Lp, deadline: u64) -> Answer needs { std.sys.Clock } {
+pub fn solve_barrier(p: Lp, deadline: u64) -> Answer needs { std.sys.Clock, std.tasks.Tasks } {
     if lp_direct(p, deadline) is .Some(r) { return r.clone() }
     let s = Simplex.new(p, true)
     s.deadline = deadline
@@ -34,7 +34,7 @@ pub fn solve_barrier(p: Lp, deadline: u64) -> Answer needs { std.sys.Clock } {
 }
 
 /// Answers without a method of this file: crossed bounds and integer columns.
-pub fn lp_direct(p: Lp, deadline: u64) -> Option<Answer> needs { std.sys.Clock } {
+pub fn lp_direct(p: Lp, deadline: u64) -> Option<Answer> needs { std.sys.Clock, std.tasks.Tasks } {
     for i in 0..p.m {
         if p.row_lb[i] > p.row_ub[i] { return .Some(Answer.none(.Infeasible, 0)) }
     }

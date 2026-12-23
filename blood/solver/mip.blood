@@ -1,4 +1,4 @@
-/// Branch and bound, as `src/mip/search.rs` and the driver in `src/mip/mod.rs`, for one thread.
+/// Branch and bound, as `src/mip/search.rs` and the driver in `src/mip/mod.rs`.
 namespace feasible
 
 const INT_TOL: f64 = 1e-6
@@ -27,6 +27,8 @@ struct MipTuning {
     restart: bool = false
     /// Keep what is learned, with the bounds of the whole tree at the end.
     record: bool = false
+    /// Nodes that one thread does before others join.
+    solo: u64 = 8
 }
 
 /// How to search a model with integer columns.
@@ -46,12 +48,14 @@ struct MipOptions {
     int_tol: f64 = INT_TOL
     /// Whether the search may start over on the model with the bounds it found.
     restarts: bool = true
+    /// Threads for the tree, 0 for one per core.
+    threads: u64 = 1
     tune: MipTuning = MipTuning {}
 }
 
 /// Bounds of a column set below the root, with the place of the one before it on the way up.
 @derive(Copy)
-priv struct Fork { col: u64, lb: f64, ub: f64, kind: u8, up: u64 }
+struct Fork { col: u64, lb: f64, ub: f64, kind: u8, up: u64 }
 
 /// An open subproblem.
 struct Node {
@@ -124,12 +128,15 @@ struct Tree {
     /// The answer of a model whose relaxation is unbounded.
     early: Option<Answer>
     learned: Vec<Learned>
+    /// Points kept since they were last shared, and how many of the shared ones are known here.
+    fresh: Vec<(f64, Vec<f64>)>
+    seen: u64
 }
 
 /// Solves `p`: an LP by simplex, a model with integer columns by branch and bound.
-pub fn solve_core(p: Lp, limits: Limits) -> Answer needs { std.sys.Clock } { solve_core_with(p, MipOptions { limits }) }
+pub fn solve_core(p: Lp, limits: Limits) -> Answer needs { std.sys.Clock, std.tasks.Tasks } { solve_core_with(p, MipOptions { limits }) }
 
-fn solve_core_with(p: Lp, opts: MipOptions) -> Answer needs { std.sys.Clock } {
+fn solve_core_with(p: Lp, opts: MipOptions) -> Answer needs { std.sys.Clock, std.tasks.Tasks } {
     let limits = opts.limits
     let deadline = if limits.time_ns == 0 { 0u64 } else { std.sys.Clock.now() + limits.time_ns }
     for i in 0..p.m {
@@ -334,7 +341,7 @@ fn Tree.target(w: Tree) -> f64 {
 fn Tree.out_of_time(w: Tree) -> bool needs { std.sys.Clock } { w.deadline != 0 && std.sys.Clock.now() >= w.deadline }
 
 /// Keeps a feasible point with objective `z`. Whether it is the best one.
-priv fn Tree.offer(mut w: Tree, z: f64, x: Vec<f64>) -> bool {
+fn Tree.offer(mut w: Tree, z: f64, x: Vec<f64>) -> bool {
     let most = w.opts.limits.pool_limit
     // As close to a cutoff from outside counts as equal, like a node's bound does.
     if w.goal < INF && z >= w.goal - 1e-9 * (1.0 + w.goal.abs()) { return false }
@@ -342,11 +349,13 @@ priv fn Tree.offer(mut w: Tree, z: f64, x: Vec<f64>) -> bool {
         w.pool.push((z, x.clone()))
         w.pool.sort_by { a, b => if a.0 < b.0 { .Less } else { if a.0 > b.0 { .Greater } else { .Equal } } }
         if w.pool.len() > most { w.pool.truncate(most) }
+        if z >= w.best { w.fresh.push((z, x.clone())) }
     }
     if z >= w.best { return false }
     w.best = z
     w.best_x = x.clone()
     w.has_best = true
+    w.fresh.push((z, x.clone()))
     w.heur.last = w.nodes
     w.fix_by_root_costs()
     w.g.settle_tree(w.first)
@@ -429,7 +438,7 @@ fn Tree.push(mut w: Tree, move node: Node) {
     }
 }
 
-priv fn Tree.pop(mut w: Tree) -> Option<Node> {
+fn Tree.pop(mut w: Tree) -> Option<Node> {
     if w.opts.node_selection == .DepthFirst { return w.open.try_pop() }
     if w.open.is_empty() { return .None }
     let last = w.open.len() - 1
@@ -448,7 +457,7 @@ priv fn Tree.pop(mut w: Tree) -> Option<Node> {
 }
 
 /// Drops the forks that no open node nor `cur` is below.
-priv fn Tree.sweep_forks(mut w: Tree, mut cur: Node) {
+fn Tree.sweep_forks(mut w: Tree, mut cur: Node) {
     let to: Vec<u64> = Vec.filled(w.forks.len(), 0)
     for k in 0..w.open.len() + 1 {
         let f = if k < w.open.len() { w.open[k].fork } else { cur.fork }
@@ -512,22 +521,18 @@ priv fn Tree.count_tight(w: Tree, lb: Vec<f64>, ub: Vec<f64>) -> u64 {
 }
 
 /// Adds a bound under fork `up`.
-priv fn Tree.fork(mut w: Tree, up: u64, col: u64, lb: f64, ub: f64, kind: u8) -> u64 {
+fn Tree.fork(mut w: Tree, up: u64, col: u64, lb: f64, ub: f64, kind: u8) -> u64 {
     w.forks.push(Fork { col, lb, ub, kind, up })
     w.forks.len() - 1
 }
 
 /// Solves `p` by branch and bound. Also returns what was learned when that is recorded.
-fn solve_mip(p: Lp, opts: MipOptions, deadline: u64) -> (Answer, Vec<Learned>) needs { std.sys.Clock } {
+fn solve_mip(p: Lp, opts: MipOptions, deadline: u64) -> (Answer, Vec<Learned>) needs { std.sys.Clock, std.tasks.Tasks } {
     let .Some((w, stat)) = Tree.of(p, opts, deadline) else { return (Answer.none(.Infeasible, 0), []) }
     w.search(stat)
     if w.early is .Some(a) { return (a.clone(), []) }
     let a = w.answer()
-    if opts.tune.record {
-        for j in 0..p.n {
-            if w.changed(j) { w.learned.push(.Row { idx: [j], val: [1.0], lo: w.g.lb[j], hi: w.g.ub[j], below: w.target() }) }
-        }
-    }
+    if opts.tune.record { w.record_bounds() }
     (a, w.learned.clone())
 }
 
@@ -621,7 +626,7 @@ fn Tree.of(p: Lp, opts: MipOptions, deadline: u64) -> Option<(Tree, Vec<u8>)> ne
         p: p.clone(), sign, opts: opts.clone(), ints, whole, num_whole, zero_obj, first: (q.col_lb.clone(), q.col_ub.clone())
         g: move g, trail: Trail.new(p.n), scratch: Trail.new(p.n), pc: PseudoCosts.new(p.n, sym), l: move l, store: move store, sepr: move sepr, fix: move fix
         open: [], forks: [], best: goal, goal, best_x: [], has_best: false, pool: [], grid, root: .None, heur: Heuristics.new(q), lost: INF, nodes: 0
-        root_iters: iters, probe_iters: 0, other_iters: 0, start, deadline, stop: .Optimal, fixed_before: 0, early: .None, learned: []
+        root_iters: iters, probe_iters: 0, other_iters: 0, start, deadline, stop: .Optimal, fixed_before: 0, early: .None, learned: [], fresh: [], seen: 0
     }
     w.fixed_before = w.count_fixed()
     w.add_conflicts()
@@ -657,12 +662,20 @@ priv fn Tree.add_conflicts(mut w: Tree) {
 /// What denies the literal `l`, which is `x = 1` for even and `x = 0` for odd numbers.
 priv fn not_literal(l: u64) -> Lit { if l % 2 == 0 { Lit { col: l / 2, ge: false, v: 0.0 } } else { Lit { col: l / 2, ge: true, v: 1.0 } } }
 
+/// Keeps the bounds of the whole tree with what was learned.
+fn Tree.record_bounds(mut w: Tree) {
+    for j in 0..w.p.n {
+        if w.changed(j) { w.learned.push(.Row { idx: [j], val: [1.0], lo: w.g.lb[j], hi: w.g.ub[j], below: w.target() }) }
+    }
+}
+
 priv fn Tree.changed(w: Tree, j: u64) -> bool { w.g.lb[j] > w.first.0[j] || w.g.ub[j] < w.first.1[j] }
 
 /// Works through the tree from the root, whose LP starts from the basis `stat`.
-priv fn Tree.search(mut w: Tree, stat: Vec<u8>) needs { std.sys.Clock } {
+priv fn Tree.search(mut w: Tree, stat: Vec<u8>) needs { std.sys.Clock, std.tasks.Tasks } {
     let next: Option<Node> = .Some(Node { bound: NEG_INF, fork: NONE, stat: stat.clone(), cuts: [], depth: 0, col: NONE, up: false, dist: 0.0, from: 0.0, tight: 0 })
     let sweep_at: u64 = 100000
+    let threads = if w.opts.depth == 0 { threads_for(w.opts.threads) } else { 1 }
     if w.opts.tune.heuristics && w.opts.depth == 0 && (w.p.n >= 30 || w.p.m >= 30 || w.opts.tune.force) { w.jump(if w.p.n < 300 { 0.03 } else { 0.15 }) }
     while true {
         if next.is_none() { next = w.pop() }
@@ -687,6 +700,10 @@ priv fn Tree.search(mut w: Tree, stat: Vec<u8>) needs { std.sys.Clock } {
             if std.mem.take(mut next) is .Some(rest) { w.push(rest.clone()) }
             break
         }
+        if threads > 1 && w.nodes >= w.opts.tune.solo && (next.is_some() || !w.open.is_empty()) {
+            w.search_together(threads, std.mem.take(mut next))
+            break
+        }
     }
 }
 
@@ -706,7 +723,7 @@ priv fn Tree.should_restart(w: Tree, z: f64) -> bool {
 /// than the best point. The bounds can leave out that point, so there being none proves it is the best.
 /// `z` bounds what is left of the current subtree. False if the answer can't be used: then the search
 /// goes on.
-priv fn Tree.restart(mut w: Tree, z: f64) -> bool needs { std.sys.Clock } {
+priv fn Tree.restart(mut w: Tree, z: f64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
     w.opts.restarts = false
     let q = w.l.base.clone()
     q.integer = w.p.integer.clone()
@@ -768,7 +785,7 @@ priv fn Tree.answer(mut w: Tree) -> Answer needs { std.sys.Clock } {
 
 /// The model's relaxation is unbounded. The data is rational, so a ray has an integer multiple: the
 /// model is unbounded if it has any integer point, and infeasible if not.
-priv fn Tree.unbounded(mut w: Tree) needs { std.sys.Clock } {
+priv fn Tree.unbounded(mut w: Tree) needs { std.sys.Clock, std.tasks.Tasks } {
     let zero = w.p.clone()
     for j in 0..zero.n { zero.obj[j] = 0.0 }
     let opts = w.opts.clone()
@@ -810,7 +827,7 @@ priv fn Tree.split_blind(mut w: Tree, node: Node, lb: Vec<f64>, ub: Vec<f64>) {
 }
 
 /// Bounds a node and closes or splits it. Returns the child to go on with, if any.
-priv fn Tree.visit(mut w: Tree, move node: Node) -> Option<Node> needs { std.sys.Clock } {
+fn Tree.visit(mut w: Tree, move node: Node) -> Option<Node> needs { std.sys.Clock, std.tasks.Tasks } {
     w.nodes += 1
     let root = node.depth == 0
     let lb = w.g.lb.clone()

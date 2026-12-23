@@ -139,6 +139,19 @@ fn CutStore.add(mut s: CutStore, c: Cut, local: bool) -> Option<u64> {
     .None
 }
 
+/// The number of a cut from another store, which this one can have already.
+fn CutStore.place(mut s: CutStore, c: Cut, local: bool) -> Option<u64> {
+    if !local && c.normalized(s.scale) is .Some(n) {
+        let digest = n.digest()
+        if s.seen.contains(digest) {
+            for id in 0..s.cuts.len() {
+                if s.cuts[id].pooled && s.cuts[id].digest == digest { return .Some(id) }
+            }
+        }
+    }
+    s.add(c, local)
+}
+
 /// Takes old cuts out of the pool: those over the age limit, and the older half when that leaves
 /// it more than half full. LPs and nodes that use them keep them until `sweep`.
 priv fn CutStore.purge(mut s: CutStore) {

@@ -15,7 +15,7 @@ priv fn Problem.lp_sizes(p: Problem) -> (u64, u64, u64) { (p.num_constrs(), p.nu
 /// Solves a linear model, through presolve unless the options say otherwise; a warm start skips
 /// presolve without `presolve_warm_start`. The LP path of `Problem.solve`, which has checked
 /// that `p` is one; integrality is ignored. Fails when no trustworthy answer was found.
-fn Problem.solve_presolved(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
+fn Problem.solve_presolved(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let q = p.clone()
     for c in mut q.cols { c.integer = false }
     let start = std.sys.Clock.now()
@@ -41,7 +41,7 @@ priv fn time_left(deadline: u64) -> u64 needs { std.sys.Clock } {
     if now < deadline { deadline - now } else { 1 }
 }
 
-priv fn Problem.solve_linear(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
+priv fn Problem.solve_linear(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let start = std.sys.Clock.now()
     let deadline: u64 = 0
     if opts.time_limit_ns is .Some(t) { deadline = if t > NONE - start { NONE } else { std.num.max(start + t, 1) } }
@@ -87,7 +87,7 @@ priv fn Problem.solve_linear(p: Problem, opts: Options) -> Outcome needs { std.s
 /// Solves an LP from `warm` if it is given, and from the rows' basis if not or if that fails:
 /// scaled, and then in the model's own units if the answer does not hold there. The interior-
 /// point and first-order methods only apply without `warm`.
-priv fn solve_reduced(p: Lp, warm: Option<Basis>, method: Method, deadline: u64) -> Answer needs { std.sys.Clock } {
+priv fn solve_reduced(p: Lp, warm: Option<Basis>, method: Method, deadline: u64) -> Answer needs { std.sys.Clock, std.tasks.Tasks } {
     let used: u64 = 0
     if warm is .Some(b) {
         let r = solve_from_basis(p, b, true, deadline)

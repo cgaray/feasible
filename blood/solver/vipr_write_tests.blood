@@ -57,7 +57,7 @@ priv fn range_of(text: str) -> Option<(feasible.Rational, feasible.Rational)> fa
 priv fn frac(n: i64, d: i64) -> feasible.Rational { feasible.Rational.frac(n, d) }
 
 /// Certifies random models; counts optimal and infeasible ones.
-priv fn random_certificates(seed: u64, count: u64, gap: f64) -> (u64, u64) needs { std.sys.Clock } fails { feasible.Error } {
+priv fn random_certificates(seed: u64, count: u64, gap: f64) -> (u64, u64) needs { std.sys.Clock, std.tasks.Tasks } fails { feasible.Error } {
     let r = Rng { s: seed }
     let optimal: u64 = 0
     let infeasible: u64 = 0
@@ -89,21 +89,21 @@ priv fn random_certificates(seed: u64, count: u64, gap: f64) -> (u64, u64) needs
 }
 
 test "random certificates hold and claim the optimum" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let (a, b) = random_certificates(0x2545F4914F6CDD1D, 120, 1e-6)?
         assert a > 30 && b > 15
     }
 }
 
 test "random certificates without a gap" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let (a, b) = random_certificates(0x5DEECE66D1234567, 120, 0.0)?
         assert a > 30 && b > 15
     }
 }
 
 test "the relaxation is certified on request" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         let x = p.add_int_var(0.0, 10.0, 1.0)?
         let _ = p.add_constr(feasible.Expr.of([(x, 2.0)]), -FREE, 7.0)?
@@ -115,7 +115,7 @@ test "the relaxation is certified on request" {
 }
 
 test "no solution although the relaxation is unbounded" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         let x = p.add_bin_var(0.0)?
         let _ = p.add_var(0.0, FREE, -1.0)?
@@ -129,7 +129,7 @@ test "no solution although the relaxation is unbounded" {
 }
 
 test "a wide gap is claimed as such" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         let e = feasible.Expr.new()
         for c in [10.0f64, 12.0, 15.0] { e.add_term(p.add_bin_var(c)?, 1.0) }
@@ -140,7 +140,7 @@ test "a wide gap is claimed as such" {
 }
 
 test "probing fixes a binary" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // y = 1 forces w >= 4 and w <= 2.
         let p = feasible.Problem.new(false)
         let y = p.add_bin_var(-5.0)?
@@ -156,7 +156,7 @@ test "probing fixes a binary" {
 }
 
 test "cuts and tighter rows shorten the proof" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // Lot sizing: demands from stock and production, which costs a setup.
         let p = feasible.Problem.new(false)
         let stock = p.add_var(0.0, 0.0, 0.0)?
@@ -177,7 +177,7 @@ test "cuts and tighter rows shorten the proof" {
 }
 
 test "a row tightened on reading is tightened in the proof" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // No binary64 is the right side as written, but 3 x is an integer, so 10 does.
         let text = "ROWS\n N obj\n L r\nCOLUMNS\n M1 'MARKER' 'INTORG'\n x obj -1\n x r 3\n M2 'MARKER' 'INTEND'\nRHS\n RHS r 10.4999999999999999999\nBOUNDS\n UP BND x 9\nENDATA\n"
         let d = feasible.DecimalModel.parse(text, .Some(.Free), false)?
@@ -189,7 +189,7 @@ test "a row tightened on reading is tightened in the proof" {
 }
 
 test "an objective defined by an equation lies on a grid" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // max z = 3/2 a + 1/2 b - 1/4 with a, b in 0..5 and 2 a + 2 b <= 7.
         let p = feasible.Problem.new(true)
         let z = p.add_var(-FREE, FREE, 1.0)?
@@ -202,7 +202,7 @@ test "an objective defined by an equation lies on a grid" {
 }
 
 test "without a full proof there is an error" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         let _ = p.add_int_var(0.0, FREE, 1.0)?
         assert try { let _ = p.write_certificate(feasible.Options {})?; false } catch { feasible.Error.Unsupported { .. } => true, _ => false }

@@ -1,0 +1,217 @@
+/// The search on several threads. Each worker has a tree of its own, a copy of the one that did the
+/// first nodes, and they share only what is kept here: points, open nodes handed over, and counts.
+/// What a worker learns stays with it, so nothing it derives can depend on another's state.
+namespace feasible
+
+const MAX_THREADS: u64 = 16
+
+/// Why the workers stop before the tree is done.
+const HALT_NO: u64 = 0
+const HALT_TIME: u64 = 1
+const HALT_NODES: u64 = 2
+const HALT_EARLY: u64 = 3
+
+/// An open node with all that a tree of another worker needs to go on with it.
+priv struct Gift {
+    node: Node
+    /// Its bounds, the ones from nearest the root first.
+    forks: Vec<Fork>
+    /// The cuts its basis goes with, and whether each holds only below the node.
+    cuts: Vec<(Cut, bool)>
+}
+
+priv struct GiftBox {
+    gifts: Vec<Gift>
+    /// Workers that run. The machine may not start them all until others end.
+    started: u64
+    /// Those of them without a node.
+    waiting: u64
+    done: bool
+}
+
+/// What the workers share.
+priv linear struct Hub {
+    gifts: std.sync.Mutex<GiftBox>
+    points: std.sync.Mutex<Vec<(f64, Vec<f64>)>>
+    num_points: std.sync.Atomic<u64>
+    /// Waiting workers that no gift is there for.
+    hungry: std.sync.Atomic<u64>
+    nodes: std.sync.Atomic<u64>
+    halt: std.sync.Atomic<u64>
+}
+
+/// The threads to use when `asked` for that many, 0 for one per core.
+fn threads_for(asked: u64) -> u64 needs { std.tasks.Tasks } {
+    if asked == 1 { return 1 }
+    if asked != 0 { return std.num.min(asked, MAX_THREADS) }
+    std.num.clamp(std.tasks.Tasks.width(), 1, MAX_THREADS)
+}
+
+/// The node of `w` for another tree.
+priv fn Tree.pack(w: Tree, move node: Node) -> Gift {
+    let forks: Vec<Fork> = []
+    let f = node.fork
+    while f != NONE {
+        forks.push(w.forks[f])
+        f = w.forks[f].up
+    }
+    forks.reverse()
+    let cuts: Vec<(Cut, bool)> = []
+    for id in node.cuts { cuts.push((w.store.cuts[id].cut.clone(), w.store.cuts[id].local)) }
+    node.cuts = []
+    node.fork = NONE
+    Gift { node, forks, cuts }
+}
+
+priv fn Tree.unpack(mut w: Tree, move g: Gift) -> Node {
+    let node = g.node.clone()
+    for f in g.forks { node.fork = w.fork(node.fork, f.col, f.lb, f.ub, f.kind) }
+    for (c, local) in g.cuts {
+        let .Some(id) = w.store.place(c, local) else {
+            // The basis is of no use without it.
+            node.cuts = []
+            node.stat = []
+            break
+        }
+        node.cuts.push(id)
+    }
+    node
+}
+
+/// Hands over open nodes for as many workers as wait for one: those with the lowest bounds, or the
+/// oldest ones when going depth first. Keeps one if there is no node to go on with.
+priv fn Tree.give(mut w: Tree, h: Hub, busy: bool) {
+    let most = std.num.min(h.hungry.load(.Acquire), if busy { w.open.len() } else { w.open.len() - std.num.min(w.open.len(), 1) })
+    if most == 0 { return }
+    let out: Vec<Gift> = []
+    for _ in 0..most {
+        let node: Option<Node> = if w.opts.node_selection == .DepthFirst { .Some(w.open.remove(0) catch { std.NotFound { .. } => break }) } else { w.pop() }
+        let .Some(n) = node else { break }
+        if n.bound < w.target() { out.push(w.pack(move n)) }
+    }
+    h.gifts.with { mut b =>
+        for g in out { b.gifts.push(g.clone()) }
+        h.hungry.store(b.waiting - std.num.min(b.waiting, b.gifts.len()), .Release)
+    }
+}
+
+/// Waits for a node; none when no worker has one left, or when all have to stop. A worker that has
+/// not started has none, and must not be waited for: those that wait can hold the threads it needs.
+priv fn Tree.await_node(mut w: Tree, h: Hub) -> Option<Node> needs { std.sys.Clock } {
+    let first = true
+    let pause: i64 = 5
+    while true {
+        let got: Option<Gift> = .None
+        let over = false
+        h.gifts.with { mut b =>
+            if first { b.waiting += 1 }
+            got = b.gifts.try_pop()
+            if got.is_some() { b.waiting -= 1 } else if b.waiting == b.started { b.done = true }
+            over = b.done
+            h.hungry.store(b.waiting - std.num.min(b.waiting, b.gifts.len()), .Release)
+        }
+        first = false
+        if std.mem.take(mut got) is .Some(g) { return .Some(w.unpack(move g)) }
+        if over || h.halt.load(.Acquire) != HALT_NO { return .None }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000 * pause })
+        pause = std.num.min(2 * pause, 500)
+    }
+    .None
+}
+
+/// Tells the others of the points found here, and takes theirs.
+priv fn Tree.trade_points(mut w: Tree, h: Hub) {
+    if w.fresh.is_empty() && h.num_points.load(.Acquire) == w.seen { return }
+    let news: Vec<(f64, Vec<f64>)> = []
+    h.points.with { mut all =>
+        for k in w.seen..all.len() { news.push(all[k].clone()) }
+        for e in w.fresh { all.push(e.clone()) }
+        w.seen = all.len()
+        h.num_points.store(all.len(), .Release)
+    }
+    for (z, x) in news { w.offer(z, x) }
+    // What `offer` just kept is known to all.
+    w.fresh = []
+}
+
+priv fn Hub.stop(h: Hub, why: u64) { let _ = h.halt.compare_exchange(HALT_NO, why, .AcqRel, .Acquire) }
+
+/// Works on nodes until no worker has any.
+priv fn Tree.work(mut w: Tree, h: Hub) needs { std.sys.Clock, std.tasks.Tasks } {
+    h.gifts.with { mut b => b.started += 1 }
+    let next: Option<Node> = .None
+    let sweep_at = std.num.max(100000, 2 * w.forks.len())
+    while true {
+        w.trade_points(h)
+        if next.is_none() { next = w.pop() }
+        if next.is_none() { next = w.await_node(h) }
+        let .Some(node) = std.mem.take(mut next) else { break }
+        // Points can have come while waiting.
+        w.trade_points(h)
+        if node.bound >= w.target() { continue }
+        if w.out_of_time() { h.stop(HALT_TIME) }
+        if h.halt.load(.Acquire) == HALT_NO {
+            let done = h.nodes.fetch_add(1, .AcqRel)
+            if w.opts.limits.nodes != 0 && done >= w.opts.limits.nodes { h.stop(HALT_NODES) }
+        }
+        if h.halt.load(.Acquire) != HALT_NO {
+            w.push(move node)
+            break
+        }
+        if w.forks.len() >= sweep_at {
+            w.sweep_forks(mut node)
+            sweep_at = std.num.max(100000, 2 * w.forks.len())
+        }
+        next = w.visit(move node)
+        if w.early.is_some() { h.stop(HALT_EARLY) }
+        if w.stop != .Optimal { h.stop(HALT_TIME) }
+        if h.halt.load(.Acquire) != HALT_NO {
+            if std.mem.take(mut next) is .Some(rest) { w.push(rest.clone()) }
+            break
+        }
+        if h.hungry.load(.Relaxed) != 0 { w.give(h, next.is_some()) }
+    }
+    w.trade_points(h)
+}
+
+priv fn Tree.all_iters(w: Tree) -> u64 { w.l.s.iters + w.fix.iters + w.other_iters }
+
+/// Goes on with `next` and the open nodes on `threads` threads, to the end of the search.
+fn Tree.search_together(mut w: Tree, threads: u64, move next: Option<Node>) needs { std.sys.Clock, std.tasks.Tasks } {
+    if next is .Some(n) { w.push(n.clone()) }
+    let gifts: Vec<Gift> = []
+    while w.pop() is .Some(n) { gifts.push(w.pack(move n)) }
+    // The last comes out first.
+    gifts.reverse()
+    w.forks = []
+    w.fresh = []
+    let h = Hub {
+        gifts: std.sync.Mutex.new(GiftBox { gifts: move gifts, started: 0, waiting: 0, done: false }), points: std.sync.Mutex.new([])
+        num_points: std.sync.Atomic.new(0u64), hungry: std.sync.Atomic.new(0u64), nodes: std.sync.Atomic.new(w.nodes), halt: std.sync.Atomic.new(HALT_NO)
+    }
+    let ids: Vec<u64> = Vec.from_fn(threads) { k => k }
+    let trees = std.tasks.par_map_dynamic(ids, 1) { k =>
+        let t = w.clone()
+        // Ties break in another way in each tree.
+        t.l.s.seed = w.l.s.seed ^ (k << 32u64)
+        t.seen = 0
+        t.work(h)
+        if t.opts.tune.record { t.record_bounds() }
+        t
+    }
+    let Hub { gifts: left, points, num_points: _, hungry: _, nodes: _, halt } = move h
+    for (z, x) in std.sync.Mutex.into_inner(move points) { w.offer(z, x) }
+    for g in std.sync.Mutex.into_inner(move left).gifts { w.lost = std.f64.min(w.lost, g.node.bound) }
+    let (nodes, iters, items) = (w.nodes, w.all_iters(), w.learned.len())
+    for t in trees {
+        w.nodes += t.nodes - nodes
+        w.other_iters += t.all_iters() - iters
+        w.lost = std.f64.min(w.lost, t.lost)
+        for n in t.open { w.lost = std.f64.min(w.lost, n.bound) }
+        for k in items..t.learned.len() { w.learned.push(t.learned[k].clone()) }
+        if t.early.is_some() && w.early.is_none() { w.early = t.early.clone() }
+    }
+    let why = std.sync.Atomic.into_inner(move halt)
+    if why == HALT_TIME { w.stop = .TimeLimit }
+    if why == HALT_NODES { w.stop = .NodeLimit }
+}

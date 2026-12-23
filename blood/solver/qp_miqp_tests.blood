@@ -1,11 +1,11 @@
 /// Convex quadratic programs with integer columns, against enumeration of the integers.
 namespace feasible.qp_miqp_tests
 
-priv fn best(p: feasible.Problem) -> feasible.Solution needs { std.sys.Clock } fails { feasible.Error } { feasible.qp_tests.best(p, feasible.Options {})? }
+priv fn best(p: feasible.Problem) -> feasible.Solution needs { std.sys.Clock, std.tasks.Tasks } fails { feasible.Error } { feasible.qp_tests.best(p, feasible.Options {})? }
 
 priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
 
-priv fn verdict(p: feasible.Problem) -> str needs { std.sys.Clock } { feasible.qp_tests.verdict(p, feasible.Options {}) }
+priv fn verdict(p: feasible.Problem) -> str needs { std.sys.Clock, std.tasks.Tasks } { feasible.qp_tests.verdict(p, feasible.Options {}) }
 
 priv fn holds(p: feasible.Problem, s: feasible.Solution) -> bool {
     let v = feasible.Residuals.measure(p, s, false).violations
@@ -14,7 +14,7 @@ priv fn holds(p: feasible.Problem, s: feasible.Solution) -> bool {
 
 /// The best objective over every choice of the integer columns `0..n`, which start at zero. The
 /// others are left to the continuous solver. NaN when no choice has a point.
-priv fn enumerate(p: feasible.Problem, n: u64) -> f64 needs { std.sys.Clock } fails { feasible.Error } {
+priv fn enumerate(p: feasible.Problem, n: u64) -> f64 needs { std.sys.Clock, std.tasks.Tasks } fails { feasible.Error } {
     let sub = p.clone()
     let v: Vec<f64> = Vec.filled(n, 0.0)
     let best = std.f64.NAN
@@ -37,7 +37,7 @@ priv fn enumerate(p: feasible.Problem, n: u64) -> f64 needs { std.sys.Clock } fa
 }
 
 test "random models agree with enumeration" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let rng = feasible.qp_tests.Rng { s: 0x91a73c55d20144ef }
         let solved: u64 = 0
         for trial in 0..120u64 {
@@ -81,7 +81,7 @@ test "random models agree with enumeration" {
 }
 
 test "a model whose optimum Rust misses" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // Found by comparing random models: Rust reports -11.5926. The value here is from exact
         // enumeration of the integers.
         let inf = feasible.INF
@@ -130,7 +130,7 @@ priv fn portfolio(ret: Vec<f64>, lo: f64, hi: f64, most: f64) -> feasible.Proble
 }
 
 test "portfolios with few assets" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let ret: Vec<f64> = [0.12, 0.10, 0.14, 0.08, 0.11, 0.13, 0.09, 0.15]
         let diag: Vec<f64> = [0.20, 0.15, 0.30, 0.10, 0.18, 0.25, 0.12, 0.35]
         let m = portfolio(ret, 0.1, 0.6, 3.0)?
@@ -159,7 +159,7 @@ test "portfolios with few assets" {
 }
 
 test "weights of either sign" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let lin: Vec<f64> = [-0.15, 0.12, -0.18, 0.14, -0.10, 0.16, -0.13, 0.11]
         let qd: Vec<f64> = [0.40, 0.30, 0.50, 0.35, 0.25, 0.45, 0.28, 0.32]
         let m = feasible.Problem.new(false)
@@ -182,7 +182,7 @@ test "weights of either sign" {
 }
 
 test "integers, relaxed integers and nonconvex objectives" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // x^2 - 3x is least at 1.5, and -2 at the whole numbers next to it.
         let m = feasible.Problem.new(false)
         let x = m.add_int_var(0.0, 10.0, -3.0)?
@@ -200,7 +200,7 @@ test "integers, relaxed integers and nonconvex objectives" {
 }
 
 test "unbounded relaxations" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // The first column falls forever, and 2z = 1 has no whole answer; 2z = 2 has one.
         for rhs in [1.0f64, 2.0] {
             let m = feasible.Problem.new(false)
@@ -238,7 +238,7 @@ test "unbounded relaxations" {
 }
 
 test "tolerances and starts that could cut off the optimum" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let inf = feasible.INF
         // 2e-12 x - 10 z <= 1e-12 is no indicator: x = 0.5 at z = 0.
         let m = feasible.Problem.new(false)
@@ -275,7 +275,7 @@ const MIQP_POLISH: str = "NAME r\nOBJSENSE\n    MAX\nROWS\n N obj\n G r0\n G r1\
 const MIQP_LIMIT: str = "NAME r\nOBJSENSE\n    MIN\nROWS\n N obj\n G r0\n G r1\n L r2\n L r3\n L r4\nCOLUMNS\n M 'MARKER' 'INTORG'\n x0 obj 5\n x0 r1 -6\n x0 r2 -3\n x0 r4 5\n M 'MARKER' 'INTEND'\n x1 obj 3\n x1 r1 4\n x1 r2 5\n x1 r3 1\n x1 r4 -7\n x2 obj -5\n x2 r3 -1\n x2 r4 -3\n x3 obj -5\n x3 r3 8\n x4 obj -5\n x4 r0 -1\n x4 r2 -1\n x5 obj -4\n x5 r0 -3\n x5 r3 7\nRHS\n rhs r0 -15\n rhs r1 -39\n rhs r2 -23\n rhs r3 47\n rhs r4 30\nRANGES\n rng r3 -1\nBOUNDS\n LO b x0 3\n UP b x0 4\n FR b x1\n LO b x2 1\n LO b x3 -6\n UP b x3 7\n LO b x4 -2\n MI b x5\n UP b x5 4\nQUADOBJ\n x0 x0 10\n x0 x2 -5\n x0 x3 5\n x0 x4 1\n x1 x1 5\n x1 x2 -1\n x1 x4 -2\n x2 x2 3\n x2 x3 -3\n x3 x3 5\n x4 x4 1\nENDATA\n"
 
 test "the best point is kept when its outer approximation is loose" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let m = feasible.parse_for_solve(MIQP_POLISH, .Some(.Free), false)?
         let out = m.prob.solve(feasible.Options {})?
         let .Optimal { sol } = out else { assert false; return }
@@ -285,7 +285,7 @@ test "the best point is kept when its outer approximation is loose" {
 }
 
 test "a model with a point well inside is not infeasible" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let m = feasible.parse_for_solve(MIQP_LIMIT, .Some(.Free), false)?
         // This point leaves 0.45 in every row.
         let x: Vec<f64> = [3.0, -5.0, 7.0, 7.0, 0.0, 0.35]

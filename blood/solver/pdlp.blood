@@ -32,7 +32,7 @@ priv struct Pdlp {
 
 /// Solves the LP `p` by first-order steps, crossover and simplex. `deadline` is a `Clock` time,
 /// or 0. A model with integer columns goes to branch and bound instead.
-pub fn solve_pdlp(p: Lp, deadline: u64) -> Answer needs { std.sys.Clock } {
+pub fn solve_pdlp(p: Lp, deadline: u64) -> Answer needs { std.sys.Clock, std.tasks.Tasks } {
     if lp_direct(p, deadline) is .Some(r) { return r.clone() }
     let s = Simplex.new(p, true)
     s.deadline = deadline

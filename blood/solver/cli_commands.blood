@@ -153,7 +153,7 @@ priv fn cli_convert(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env 
     cli_out("${s.green("✓")} ${cli_label(input)} → $output  ${s.dim(ModelSummary.of(m.prob).line(Style { on: false }))}\n")?
 }
 
-priv fn cli_iis(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { CliError } {
+priv fn cli_iis(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let opts = Options {}
     let file = ""
     if args.len() == 1 { file = args[0].clone() } else {

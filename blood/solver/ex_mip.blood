@@ -294,7 +294,7 @@ priv fn Lp.as_problem(p: Lp) -> Problem {
 /// The multipliers of an infeasible outcome are those of its LP relaxation, with the bounds of
 /// integer columns rounded inwards, or missing when only branching proves it. The duals and the basis of an optimum belong to the LP it was found in,
 /// whose bounds are tighter than the model's.
-pub fn ex_solve_mip(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
+pub fn ex_solve_mip(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let t0 = std.sys.Clock.now()
     for i in 0..p.m { validate_bounds(p.row_lb[i], p.row_ub[i])? }
     for j in 0..p.n { validate_bounds(p.col_lb[j], p.col_ub[j])? }
@@ -342,7 +342,7 @@ pub fn ex_solve_mip(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Clock 
 }
 
 /// The search. `p` is the model as given, `s.lp` its relaxation over integral bounds.
-priv fn ExSearch.run(mut s: ExSearch, p: Lp) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
+priv fn ExSearch.run(mut s: ExSearch, p: Lp) -> ExactOutcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let lb = s.lp.col_lb.clone()
     let ub = s.lp.col_ub.clone()
     let warm: Vec<u8> = warm_basis(p.m, p.n, s.opts.warm_start)

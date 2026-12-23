@@ -93,7 +93,7 @@ priv fn badly_scaled(p: feasible.Problem, mut r: feasible.ex_num_tests.Rng) -> f
 }
 
 test "certified bounds never pass the exact optimum" (seed: u64) {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let r = feasible.ex_num_tests.Rng { s: seed * 7919 + 12345 }
         let optimal: u64 = 0
         let tight: u64 = 0

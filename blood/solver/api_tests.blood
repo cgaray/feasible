@@ -9,7 +9,7 @@ priv fn accepts(p: feasible.Problem, s: feasible.Solution, optimal: bool) -> boo
 }
 
 test "an LP comes back with a basis, duals and reduced costs that check out" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // maximize 3x + 2y; x + y <= 4, x + 3y <= 6, x <= 3: (3, 1) with value 11.
         let p = feasible.Problem.new(true)
         let x = p.add_var(0.0, 3.0, 3.0)?
@@ -77,7 +77,7 @@ test "ordered sets and indicators count towards the violation" {
 }
 
 test "a warm start of the wrong size is an error" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         let o = feasible.Options { warm_start: .Some(feasible.Basis { constrs: [.Basic], vars: [] }) }
         assert try { let _ = p.solve(o)?; false } catch { feasible.Error.InvalidModel { .. } => true, _ => false }
@@ -85,7 +85,7 @@ test "a warm start of the wrong size is an error" {
 }
 
 test "each LP method gives the same optimum, and an unported one is an error" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         let x = p.add_var(0.0, 3.0, 3.0)?
         let y = p.add_var(0.0, feasible.INF, 2.0)?
@@ -119,7 +119,7 @@ priv fn looping_model() -> feasible.Problem fails { feasible.Error } {
 }
 
 test "a badly scaled infeasible model does not loop" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // The clock stands still, so only the solver itself can stop this.
         for scale in [true, false] {
             let p = looping_model()?.to_lp()
@@ -143,7 +143,7 @@ test "a tiny coefficient on a free column is not ignored in a proof of infeasibi
     let _ = p.add_constr(feasible.Expr.of([(1, -7e-12), (2, -0.16249999999999998)]), 4.135177294001914e-05, 4.135177294001914e-05)?
     let _ = p.add_constr(feasible.Expr.of([(1, 2.375)]), -16625000.0, feasible.INF)?
     let _ = p.add_constr(feasible.Expr.of([(0, 1.625e-07), (4, -1.3750000000000002e-06)]), 0.00010375000000000001, feasible.INF)?
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let r = feasible.solve_core(p.to_lp(), feasible.Limits {})
         assert r.status != .Infeasible && r.status != .Optimal
         let e = p.solve_exact(feasible.Options {})?
@@ -152,7 +152,7 @@ test "a tiny coefficient on a free column is not ignored in a proof of infeasibi
 }
 
 test "a corrupted optimum is settled exactly, within the original limits" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         let x = p.add_var(0.0, 2.0, 1.0)?
         let _ = p.add_constr(feasible.Expr.of([(x, 1.0)]), 1.0, 1.0)?
@@ -172,7 +172,7 @@ test "a corrupted optimum is settled exactly, within the original limits" {
 }
 
 test "the cut and pool options reach the search" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // maximize 5a + 4b + 3c with 2a + 3b + c <= 4 over binaries: 8 (a, c), 7 (b, c), 5 (a).
         let p = feasible.Problem.new(true)
         let v = [p.add_int_var(0.0, 1.0, 5.0)?, p.add_int_var(0.0, 1.0, 4.0)?, p.add_int_var(0.0, 1.0, 3.0)?]

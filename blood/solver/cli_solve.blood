@@ -93,7 +93,6 @@ pub fn SolveArgs.parse(args: [str]) -> SolveArgs fails { CliError } {
             "--no-presolve" => a.opts.presolve = false
             "--no-concurrent" => a.opts.concurrent = false
             "--no-symmetry" => a.opts.symmetry = false
-            // Every solve runs on one thread, which any number of threads allows.
             "-j" | "--threads" => a.opts.threads = count_of(opt, v)?
             "--cutoff" => {
                 let c = number_of(opt, v)?
@@ -177,13 +176,13 @@ priv layer CliClock(skip: std.sync.Atomic<u64>): std.sys.Clock needs { std.sys.C
 
 /// Solves, exactly or not, or with a proof of `prove`, the model as its file states it. The one
 /// place that calls the solver, for the MCP server too.
-pub fn cli_answer(p: Problem, opts: Options, exact: bool, prove: Option<DecimalModel>) -> CliAnswer needs { std.sys.Clock } {
+pub fn cli_answer(p: Problem, opts: Options, exact: bool, prove: Option<DecimalModel>) -> CliAnswer needs { std.sys.Clock, std.tasks.Tasks } {
     try {
         if prove is .Some(d) { CliAnswer.Certified { proof: d.write_certificate(opts)? } } else if exact { CliAnswer.Exact { out: p.solve_exact(opts)? } } else { CliAnswer.Float { out: p.solve(opts)? } }
     } catch { e => .Failed { e } }
 }
 
-priv fn cli_answer_until(p: Problem, opts: Options, exact: bool, prove: Option<DecimalModel>, skip: std.sync.Atomic<u64>) -> CliAnswer needs { std.sys.Clock } {
+priv fn cli_answer_until(p: Problem, opts: Options, exact: bool, prove: Option<DecimalModel>, skip: std.sync.Atomic<u64>) -> CliAnswer needs { std.sys.Clock, std.tasks.Tasks } {
     provide { CliClock(skip) } { cli_answer(p, opts, exact, prove) }
 }
 

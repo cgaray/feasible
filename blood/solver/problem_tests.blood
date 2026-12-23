@@ -62,7 +62,7 @@ test "ordered sets, indicators and quadratic rows are checked" {
 }
 
 test "the packed form solves to the model's own objective" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         let x = p.add_int_var(0.0, 10.0, 5.0)?
         let y = p.add_int_var(0.0, 10.0, 4.0)?

@@ -96,7 +96,7 @@ pub fn check_unbounded(p: feasible.Problem, point: [feasible.Rational], ray: [fe
 }
 
 /// Solves, checks whatever comes back and returns it.
-priv fn solved_with(p: feasible.Problem, o: feasible.Options) -> feasible.ExactOutcome needs { std.sys.Clock } fails { feasible.Error } {
+priv fn solved_with(p: feasible.Problem, o: feasible.Options) -> feasible.ExactOutcome needs { std.sys.Clock, std.tasks.Tasks } fails { feasible.Error } {
     let out = p.solve_exact(o)?
     match out {
         .Optimal { sol } => check_optimal(p, sol, o.exact_decimal)
@@ -107,12 +107,12 @@ priv fn solved_with(p: feasible.Problem, o: feasible.Options) -> feasible.ExactO
     out
 }
 
-priv fn optimum_with(p: feasible.Problem, o: feasible.Options) -> feasible.ExactSolution needs { std.sys.Clock } fails { feasible.Error } {
+priv fn optimum_with(p: feasible.Problem, o: feasible.Options) -> feasible.ExactSolution needs { std.sys.Clock, std.tasks.Tasks } fails { feasible.Error } {
     let .Optimal { sol } = solved_with(p, o)? else { assert false; fail feasible.Error.Numerical { msg: "not optimal" } }
     sol.clone()
 }
 
-priv fn optimum(p: feasible.Problem) -> feasible.ExactSolution needs { std.sys.Clock } fails { feasible.Error } { optimum_with(p, feasible.Options {})? }
+priv fn optimum(p: feasible.Problem) -> feasible.ExactSolution needs { std.sys.Clock, std.tasks.Tasks } fails { feasible.Error } { optimum_with(p, feasible.Options {})? }
 
 priv fn row(mut p: feasible.Problem, terms: [(u64, f64)], l: f64, u: f64) fails { feasible.Error } { let _ = p.add_constr(feasible.Expr.of(terms), l, u)? }
 
@@ -127,7 +127,7 @@ priv fn verdict(o: feasible.ExactOutcome) -> str {
 }
 
 test "a textbook LP" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         for c in [10.0f64, 6.0, 4.0] { let _ = p.add_var(0.0, feasible.INF, c)? }
         row(mut p, [(0, 1.0), (1, 1.0), (2, 1.0)], FREE_LO, 100.0)?
@@ -141,7 +141,7 @@ test "a textbook LP" {
 }
 
 test "an integral vertex" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         let _ = p.add_var(0.0, 3.0, 3.0)?
         let _ = p.add_var(0.0, feasible.INF, 2.0)?
@@ -153,7 +153,7 @@ test "an integral vertex" {
 }
 
 test "binary data is taken exactly" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // The number nearest 1/3 is 6004799503160661 / 2^54.
         let p = feasible.Problem.new(false)
         let _ = p.add_var(0.0, feasible.INF, 1.0)?
@@ -173,7 +173,7 @@ test "binary data is taken exactly" {
 }
 
 test "degenerate vertices" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         for c in [-1.0f64, -1.0] { let _ = p.add_var(0.0, feasible.INF, c)? }
         row(mut p, [(0, 1.0), (1, 1.0)], FREE_LO, 1.0)?
@@ -194,7 +194,7 @@ test "degenerate vertices" {
 }
 
 test "coefficients across sixteen orders of magnitude" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         let _ = p.add_var(0.0, feasible.INF, 1e8)?
         let _ = p.add_var(0.0, feasible.INF, 1e-8)?
@@ -209,7 +209,7 @@ test "coefficients across sixteen orders of magnitude" {
 }
 
 test "ranged rows, free and fixed variables" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         let _ = p.add_var(FREE_LO, feasible.INF, 1.0)?
         let _ = p.add_var(-2.0, 5.0, -1.0)?
@@ -232,7 +232,7 @@ priv fn corner(lb: f64, u: f64) -> feasible.Problem fails { feasible.Error } {
 }
 
 test "infeasible LPs, one by 2^-40 only" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         for c in [1.0f64, 1.0] { let _ = p.add_var(0.0, feasible.INF, c)? }
         row(mut p, [(0, 1.0), (1, 1.0)], 3.0, feasible.INF)?
@@ -248,7 +248,7 @@ test "infeasible LPs, one by 2^-40 only" {
 }
 
 test "infeasible by the bounds or an empty row alone" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         let _ = p.add_var(0.0, 1.0, 1.0)?
         row(mut p, [], 1.0, feasible.INF)?
@@ -264,7 +264,7 @@ test "infeasible by the bounds or an empty row alone" {
 }
 
 test "feasible at a single point" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let t = std.f64.exp2(-45.0)
         let s = optimum(corner(2.0 + t, 1.0 + t)?)?
         assert s.value(0) == frac(1, 1) && s.value(1) == q(1.0 + t, false)
@@ -272,7 +272,7 @@ test "feasible at a single point" {
 }
 
 test "unbounded LPs" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         for c in [1.0f64, 1.0] { let _ = p.add_var(0.0, feasible.INF, c)? }
         row(mut p, [(0, 1.0), (1, -1.0)], FREE_LO, 1.0)?
@@ -295,7 +295,7 @@ test "unbounded LPs" {
 }
 
 test "integrality can be relaxed" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         let _ = p.add_int_var(0.0, 10.0, 1.0)?
         row(mut p, [(0, 2.0)], FREE_LO, 7.0)?
@@ -305,7 +305,7 @@ test "integrality can be relaxed" {
 }
 
 test "a tie broken by 2^-42" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         let _ = p.add_var(0.0, feasible.INF, -1.0)?
         let _ = p.add_var(0.0, feasible.INF, -(1.0 + std.f64.exp2(-42.0)))?
@@ -315,7 +315,7 @@ test "a tie broken by 2^-42" {
 }
 
 test "Hilbert systems" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         for n in 7..13u64 {
             // H x = H 1 with free variables, against Gaussian elimination in rationals.
             let p = feasible.Problem.new(false)
@@ -351,7 +351,7 @@ test "Hilbert systems" {
 }
 
 test "a basis divisible by the first primes" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         for v in [2147483647.0f64, 2147483629.0, 2147483587.0] {
             let j = p.add_var(0.0, feasible.INF, 1.0)?
@@ -440,7 +440,7 @@ pub fn random_lp(seed: u64) -> feasible.Problem fails { feasible.Error } {
 }
 
 test "random LPs, checked in rationals and against floating point" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let counts: Vec<u64> = [0, 0, 0]
         for seed in 1..401u64 {
             let p = random_lp(mixed(seed))?
@@ -461,7 +461,7 @@ test "random LPs, checked in rationals and against floating point" {
 }
 
 test "warm starts give the same answers, and an optimal basis costs no floating point" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let optimal: u64 = 0
         let cheaper: u64 = 0
         let changed_optimal: u64 = 0
@@ -516,7 +516,7 @@ test "warm starts give the same answers, and an optimal basis costs no floating 
 }
 
 test "a warm start of the wrong size is refused" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = corner(1.0, 1.0)?
         let b = feasible.Basis { constrs: [], vars: [] }
         assert try { let _ = p.solve_exact(feasible.Options { warm_start: .Some(b) })?; false } catch { feasible.Error.InvalidModel { .. } => true, _ => false }
@@ -524,7 +524,7 @@ test "a warm start of the wrong size is refused" {
 }
 
 test "decimal coefficients that cancel" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // 0.1 + 0.2 - 0.3 is 0 as written and 5.6e-17 as stored, which pins p at 0.
         let p = feasible.Problem.new(true)
         let _ = p.add_var(0.0, 10.0, 1.0)?
@@ -592,7 +592,7 @@ priv fn random_decimal_lp(seed: u64) -> feasible.Problem fails { feasible.Error 
 }
 
 test "random decimal LPs" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let counts: Vec<u64> = [0, 0, 0]
         for seed in 1..301u64 {
             let p = random_decimal_lp(mixed(seed))?
@@ -617,7 +617,7 @@ test "random decimal LPs" {
 }
 
 test "decimal and binary readings agree on halves" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         for seed in 1..61u64 {
             let r = feasible.ex_num_tests.Rng { s: mixed(seed) }
             let p = feasible.Problem.new(true)
@@ -636,7 +636,7 @@ test "decimal and binary readings agree on halves" {
 }
 
 test "decimals that need more than 2^53 are refused" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         for c in [1.0f64, 1.0] { let _ = p.add_var(0.0, 1.0, c)? }
         row(mut p, [(0, 1e-12), (1, 1e9)], FREE_LO, 1.0)?
@@ -666,7 +666,7 @@ test "the verifiers refuse wrong claims" {
 }
 
 test "recovery from a wrong solution" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let done: u64 = 0
         for seed in 1..101u64 {
             let p = random_lp(mixed(seed))?

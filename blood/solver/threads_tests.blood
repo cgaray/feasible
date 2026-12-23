@@ -1,0 +1,66 @@
+/// The search on several threads gives the answers of the search on one.
+namespace feasible.threads_tests
+
+test "answers on several threads match enumeration" (seed: u64) {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for threads in [2u64, 4] {
+            let (bad, models, _, _) = feasible.mip_tests.check_answers(seed + 7000 + threads, 40, threads)
+            assert bad == "" && models > 20
+        }
+    }
+}
+
+test "what each thread learns holds at every better point" (seed: u64) {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let (bad, clauses, rows, _) = feasible.mip_tests.check_lessons(seed + 7100, 80, 3)
+        assert bad == "" && clauses > 0 && rows > 0
+    }
+}
+
+test "the pool of several threads holds the best points" (seed: u64) {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let r = feasible.cuts_tests.Rng.new(seed + 7200)
+        for trial in 0..60u64 {
+            let p = feasible.cuts_tests.structured(mut r, [0u64, 2, 3, 7, 8][trial % 5])
+            if !feasible.cuts_tests.is_pure(p) { continue }
+            let want = feasible.cuts_tests.values(p) ?? []
+            let k = 2 + trial % 7
+            let opts = feasible.MipOptions { limits: feasible.Limits { cuts: trial % 2 == 0, pool_limit: k }, threads: 4, tune: feasible.MipTuning { solo: 1 } }
+            let a = feasible.solve_core_with(p, opts)
+            assert a.pool.len() == std.num.min(k, want.len())
+            for i in 0..a.pool.len() {
+                assert feasible.cuts_tests.near(a.pool[i].0, want[i]) && feasible.violation(p, a.pool[i].1, true) <= 1e-6
+                for h in 0..i { assert a.pool[h].1 != a.pool[i].1 }
+            }
+        }
+    }
+}
+
+test "a limit stops all threads with a bound that holds" (seed: u64) {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let r = feasible.cuts_tests.Rng.new(seed + 7300)
+        let stopped: u64 = 0
+        for trial in 0..200u64 {
+            let p = feasible.mip_tests.knapsacks(mut r, trial % 2)
+            if p.col_ub.view_of().any({ u => u == feasible.INF }) { continue }
+            let want = feasible.cuts_tests.values(p) ?? []
+            if want.is_empty() { continue }
+            let most = 1 + trial % 12
+            let opts = feasible.MipOptions { limits: feasible.Limits { gap: 0.0, cuts: false, nodes: most }, threads: 4, branching: .FirstFractional, tune: feasible.MipTuning { heuristics: false, solo: 1 } }
+            let a = feasible.solve_core_with(p, opts)
+            assert a.nodes <= most
+            let sign = if p.maximize { -1.0 } else { 1.0 }
+            assert sign * (a.bound - want[0]) <= 1e-6 * (1.0 + want[0].abs())
+            if a.has_point { assert sign * (want[0] - a.objective) <= 1e-6 * (1.0 + want[0].abs()) }
+            if a.status == .NodeLimit { stopped += 1 } else { assert a.status == .Optimal && feasible.cuts_tests.near(a.objective, want[0]) }
+        }
+        assert stopped > 5
+    }
+}
+
+test "more threads than the machine runs at once still end" (seed: u64) {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let (bad, models, _, _) = feasible.mip_tests.check_answers(seed + 7400, 40, 16)
+        assert bad == "" && models > 20
+    }
+}

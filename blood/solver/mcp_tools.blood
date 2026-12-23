@@ -61,7 +61,7 @@ pub fn mcp_tools() -> Vec<McpTool> {
 }
 
 /// Runs a tool on checked arguments.
-pub fn mcp_run(name: str, args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+pub fn mcp_run(name: str, args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     match name {
         "solve_model" => mcp_solve(args)?
         "analyze_sensitivity" => mcp_sensitivity(args)?
@@ -298,13 +298,13 @@ priv fn weighted(names: [str], x: [f64]) -> Vec<(str, Json, f64)> {
 // ----- the tools -----
 
 /// Solves, with the time it took.
-priv fn mcp_timed(p: Problem, opts: Options, exact: bool) -> (CliAnswer, f64) needs { std.sys.Clock } {
+priv fn mcp_timed(p: Problem, opts: Options, exact: bool) -> (CliAnswer, f64) needs { std.sys.Clock, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
     let a = cli_answer(p, opts, exact, .None)
     (a, (std.sys.Clock.now() - t0).to_f64() / 1e9)
 }
 
-priv fn mcp_solve(args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+priv fn mcp_solve(args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let (text, format) = mcp_input(args)?
     let exact = args.flag_of("exact", false)
     let opts = Options {
@@ -414,7 +414,7 @@ priv fn mcp_converted(args: JsonObject) -> (str, str) needs { std.sys.Fs } fails
     (text, name)
 }
 
-priv fn mcp_iis(args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+priv fn mcp_iis(args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let m = mcp_model(args)?
     let opts = Options { time_limit_ns: .Some(mcp_limit(args)?) }
     let t0 = std.sys.Clock.now()
@@ -448,7 +448,7 @@ priv fn mcp_bound(kind: str, m: Model, col: u64, v: f64) -> Json {
     JsonObject.of([("kind", json_str(kind)), ("name", json_str(m.var_name(col) ?? "x$col")), ("bound", json_num(v))]).value()
 }
 
-priv fn mcp_sensitivity(args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+priv fn mcp_sensitivity(args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let m = mcp_model(args)?
     let opts = Options { time_limit_ns: .Some(mcp_limit(args)?), relax_integrality: true }
     let (answer, secs) = mcp_timed(m.prob, opts, false)

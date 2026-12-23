@@ -85,12 +85,13 @@ def main():
     ap.add_argument("--random", type=int, default=0, metavar="N")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--time-limit", type=float, default=20.0)
+    ap.add_argument("--threads", type=int, default=1, help="threads for the Blood solver")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     args = ap.parse_args()
 
     def one(path):
         limit = str(args.time_limit)
-        a = solve([args.blood, path, "-t", limit], args.time_limit)
+        a = solve([args.blood, path, "-t", limit, "-j", str(args.threads)], args.time_limit)
         b = solve([args.rust, path, "-t", limit, "-f", "kv", "-j", "1"], args.time_limit)
         return path, a, b, verdict(a, b)
 

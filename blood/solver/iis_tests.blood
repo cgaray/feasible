@@ -61,7 +61,7 @@ priv fn enumerate(p: feasible.Problem) -> Option<bool> {
 
 /// Whether the model is feasible: integer ones by enumeration when their boxes are finite, the
 /// rest by the exact LP solver; `.None` when neither can tell.
-priv fn feasible_model(p: feasible.Problem, integer: bool) -> Option<bool> needs { std.sys.Clock } fails { feasible.Error } {
+priv fn feasible_model(p: feasible.Problem, integer: bool) -> Option<bool> needs { std.sys.Clock, std.tasks.Tasks } fails { feasible.Error } {
     if integer {
         if enumerate(p) is .Some(b) { return .Some(b) }
         let out = p.solve(feasible.Options { time_limit_ns: .Some(300000000) })?
@@ -77,7 +77,7 @@ priv fn feasible_model(p: feasible.Problem, integer: bool) -> Option<bool> needs
 
 /// Checks every subsystem of `trials` random models: infeasible, and feasible without any one
 /// member. Returns how many it checked in full.
-priv fn check(integer: bool, seed: u64, trials: u64) -> u64 needs { std.sys.Clock, std.test.Asserts } fails { feasible.Error } {
+priv fn check(integer: bool, seed: u64, trials: u64) -> u64 needs { std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { feasible.Error } {
     let r = Rng { s: seed }
     let checked: u64 = 0
     for t in 0..trials {
@@ -105,11 +105,11 @@ priv fn check(integer: bool, seed: u64, trials: u64) -> u64 needs { std.sys.Cloc
 }
 
 test "subsystems of random infeasible LPs are infeasible and minimal" {
-    provide { std.sys.Clock.Live } { assert check(false, 0x9e3779b97f4a7c15, 400)? >= 40 }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } { assert check(false, 0x9e3779b97f4a7c15, 400)? >= 40 }
 }
 
 test "subsystems of random infeasible integer models are infeasible and minimal" {
-    provide { std.sys.Clock.Live } { assert check(true, 0x2545f4914f6cdd1d, 100)? >= 10 }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } { assert check(true, 0x2545f4914f6cdd1d, 100)? >= 10 }
 }
 
 /// Like the model of the crate's documentation: `x + y <= 5` and `x + 2 y >= 12` cannot both hold
@@ -125,7 +125,7 @@ priv fn docs_model() -> feasible.Model fails { feasible.Error } {
 }
 
 test "the irrelevant row is left out" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
         let .Some(s) = docs_model()?.compute_iis(feasible.Options {})? else { fail feasible.Error.Io { msg: "no subsystem" } }
         assert s.minimal && s.constrs() == [0, 2]
         // x >= 0 is needed: x = -2, y = 7 meets both rows.
@@ -134,7 +134,7 @@ test "the irrelevant row is left out" {
 }
 
 test "a feasible model has none, and no time decides nothing" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
         let m = docs_model()?
         m.set_constr_bounds(2, 9.0, feasible.INF)?
         assert m.compute_iis(feasible.Options {})? is .None
@@ -147,7 +147,7 @@ test "a feasible model has none, and no time decides nothing" {
 }
 
 test "integrality alone can make a model infeasible" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
         // 2 x = 1 with x in 0..3: no bound is to blame.
         let m = feasible.Model.new(false)
         let x = m.add_int_var(0.0, 3.0, 0.0)?

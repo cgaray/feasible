@@ -65,7 +65,7 @@ priv fn Tree.lp_in(mut w: Tree, lb: Vec<f64>, ub: Vec<f64>, stat: Vec<u8>, max: 
 
 /// The heuristics of a node with the LP point `x` and bound `z`, where `frac` holds the fractional
 /// columns. The node's LP is left with other bounds and another basis.
-fn Tree.run_heuristics(mut w: Tree, root: bool, z: f64, x: Vec<f64>, frac: Vec<u64>, stat: Vec<u8>, lb: Vec<f64>, ub: Vec<f64>) needs { std.sys.Clock } {
+fn Tree.run_heuristics(mut w: Tree, root: bool, z: f64, x: Vec<f64>, frac: Vec<u64>, stat: Vec<u8>, lb: Vec<f64>, ub: Vec<f64>) needs { std.sys.Clock, std.tasks.Tasks } {
     if !w.opts.tune.heuristics { return }
     let top = w.opts.depth == 0
     w.round_simply(x, frac)
@@ -304,7 +304,7 @@ priv fn Tree.round_and_propagate(mut w: Tree, x: Vec<f64>, lb: Vec<f64>, ub: Vec
 /// The feasibility pump (Fischetti and Salvagnin 2009; Achterberg and Berthold 2007): rounds with
 /// propagation, then solves an LP for the closest point to that, with a share of the objective that
 /// decays. A cycle is left by moving the columns farthest from their goals.
-fn Tree.pump(mut w: Tree, lb: Vec<f64>, ub: Vec<f64>, stat: Vec<u8>, x0: Vec<f64>, seconds: f64, most: u64) needs { std.sys.Clock } {
+fn Tree.pump(mut w: Tree, lb: Vec<f64>, ub: Vec<f64>, stat: Vec<u8>, x0: Vec<f64>, seconds: f64, most: u64) needs { std.sys.Clock, std.tasks.Tasks } {
     let limit = std.f64.min(seconds, 0.2 * w.left())
     if limit < 0.05 { return }
     let end = w.after(limit)
@@ -404,7 +404,7 @@ priv fn Tree.stall(w: Tree) -> f64 { std.f64.min((w.nodes - w.heur.last).to_f64(
 
 /// Searches the model with the integer columns in the given box, if at least the share `least` of them
 /// is fixed there, and with `some` not all.
-priv fn Tree.fix_and_search(mut w: Tree, least: f64, some: bool, nodes: u64, seconds: f64, box: Vec<(f64, f64)>) -> bool needs { std.sys.Clock } {
+priv fn Tree.fix_and_search(mut w: Tree, least: f64, some: bool, nodes: u64, seconds: f64, box: Vec<(f64, f64)>) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
     if w.opts.depth > 0 { return false }
     let sub = w.neighbours()
     let fixed: u64 = 0
@@ -439,7 +439,7 @@ priv fn Tree.neighbours(w: Tree) -> Lp {
 
 /// Searches `sub`, the model with more rows or tighter bounds, for a better point. The time grows with
 /// that spent so far: a small model must not spend most of it here.
-priv fn Tree.search_model(mut w: Tree, sub: Lp, nodes: u64, seconds: f64) -> bool needs { std.sys.Clock } {
+priv fn Tree.search_model(mut w: Tree, sub: Lp, nodes: u64, seconds: f64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
     let limit = std.f64.min(std.f64.clamp(0.25 * w.elapsed(), seconds, 5.0), 0.5 * w.left())
     if w.opts.tune.force { limit = 1.0 }
     if limit < 0.05 { return false }
@@ -460,7 +460,7 @@ priv fn Tree.search_model(mut w: Tree, sub: Lp, nodes: u64, seconds: f64) -> boo
 
 /// Solves `p` through presolve, with the point of the answer in the columns of `p`, which it need not
 /// satisfy exactly. None if no time is left after presolve.
-fn solve_presolving(p: Lp, opts: MipOptions) -> Option<Answer> needs { std.sys.Clock } {
+fn solve_presolving(p: Lp, opts: MipOptions) -> Option<Answer> needs { std.sys.Clock, std.tasks.Tasks } {
     let model = p.to_problem()
     // Presolve gets a tenth of the time.
     let now = std.sys.Clock.now()
@@ -484,7 +484,7 @@ fn solve_presolving(p: Lp, opts: MipOptions) -> Option<Answer> needs { std.sys.C
 /// Searches one neighbourhood of the best point: RINS (columns where it agrees with the LP point), DINS
 /// (Ghosh 2007: with the root's too), or local branching (Fischetti and Lodi 2003: few binaries
 /// changed). Which one goes by their successes so far (UCB1). Whether that found a better point.
-priv fn Tree.search_around(mut w: Tree, x: Vec<f64>) -> bool needs { std.sys.Clock } {
+priv fn Tree.search_around(mut w: Tree, x: Vec<f64>) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
     let arm = w.heur.turns
     if arm >= 3 {
         let total = w.heur.turns.to_f64()
@@ -516,7 +516,7 @@ priv fn Tree.search_around(mut w: Tree, x: Vec<f64>) -> bool needs { std.sys.Clo
 }
 
 /// Local branching: a row lets few binaries differ from the best point.
-priv fn Tree.search_near(mut w: Tree, s: f64) -> bool needs { std.sys.Clock } {
+priv fn Tree.search_near(mut w: Tree, s: f64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
     let bins: Vec<u64> = []
     let ones: f64 = 0.0
     for j in w.ints {

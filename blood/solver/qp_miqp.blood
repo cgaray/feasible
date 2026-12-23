@@ -129,7 +129,7 @@ priv fn Miqp.steps_left(m: Miqp) -> Option<u64> {
 
 /// Rounds the integers of `x`, solves for the continuous columns and records the point. False
 /// when that gives no point that holds.
-priv fn Miqp.round(mut m: Miqp, p: Problem, x: Vec<f64>, lb: Vec<f64>, ub: Vec<f64>) -> bool needs { std.sys.Clock } {
+priv fn Miqp.round(mut m: Miqp, p: Problem, x: Vec<f64>, lb: Vec<f64>, ub: Vec<f64>) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
     let cand = x.clone()
     for j in m.ints { cand[j] = std.f64.clamp(std.f64.round(x[j]), lb[j], ub[j]) }
     if m.has_cont {
@@ -220,7 +220,7 @@ priv fn miqp_child(lb: Vec<f64>, ub: Vec<f64>, j: u64, v: f64, bound: f64, up: b
 ///
 /// Unlike Rust, a node with all integers fixed whose rounded point does not hold makes the search
 /// fail at the end instead of counting as infeasible.
-pub fn Problem.solve_miqp(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
+pub fn Problem.solve_miqp(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let deadline = qp_deadline(opts.time_limit_ns)
     let sign = if p.maximize { -1.0 } else { 1.0 }
     let n = p.cols.len()

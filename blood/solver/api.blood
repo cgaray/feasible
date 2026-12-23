@@ -10,7 +10,7 @@ const CHECK_OBJ: f64 = 1e-6
 
 /// Solves the model. Fails only when no trustworthy answer was found, or for a model kind or
 /// option that is not ported yet; infeasible and unbounded models and limits are outcomes.
-pub fn Problem.solve(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
+pub fn Problem.solve(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     if opts.warm_start is .Some(b) { b.check_dimensions(p.rows.len(), p.cols.len())? }
     if p.has_extensions() { return checked(p, opts, p.solve_extended(opts)?)? }
     if p.has_quadratic() { return checked(p, opts, p.solve_quadratic(opts)?)? }

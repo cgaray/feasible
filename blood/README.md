@@ -21,7 +21,8 @@ build/feasible ../bench/fixtures/afiro.mps
 It reads MPS (free or fixed) and CPLEX LP files, gzipped or not, from a file or standard input. The
 command line is the Rust one: `solve`, `info`, `iis`, `convert`, `completions` and `mcp`, with the
 same options, output (human, `key: value` or JSON) and exit codes. `build/feasible --help` lists them.
-Every solve runs on one thread, whatever `-j` says.
+The tree search for linear models with integers runs on `-j` threads (default: all cores, at most 16);
+everything else runs on one.
 
 - **LP**: presolve and postsolve (`presolve.blood`), bounded dual and primal simplex
   (`simplex.blood`, `lu.blood`), interior point (`ipm.blood`) and PDLP (`pdlp.blood`) with crossover,
@@ -37,6 +38,8 @@ Every solve runs on one thread, whatever `-j` says.
 - **Quadratic and conic** (`qp*.blood`): convex QP, quadratic and second-order cone constraints,
   indicators, ordered sets, and all of these with integers. MIQPs use branch and bound only, without
   the crate's outer approximation, so portfolio models with a cardinality limit are much slower.
+- **Threads** (`mip_threads.blood`): after the first nodes each thread searches with its own copy of
+  the tree. They share points and hand open nodes to threads that have none.
 - **Infeasible models** (`iis.blood`, `feasible iis`): a minimal set of constraints and bounds that
   cannot all hold.
 - **MCP server** (`mcp_*.blood`, `feasible mcp`): the Rust server's tools.
@@ -49,13 +52,14 @@ Every solve runs on one thread, whatever `-j` says.
   that fails its check is an error, not an answer. For conic models `infeasible` and `unbounded` rest
   on certificates that hold to a tolerance, as in Rust.
 
-Not ported yet: threads; an iteration limit for MIPs; the progress table and the solver log of
+Not ported yet: threads outside the tree search; an iteration limit for MIPs; the progress table and the solver log of
 `--verbose`; and the Python and WebAssembly bindings. What isn't supported is refused, never answered
 as something else: on the command line also `--barrier`, `--pdlp` and a `--node-limit` of 0 for linear
 models with integers, and `--seed` for all other models.
 
 On the Netlib LPs it agrees with the Rust solver. Of the 20 MIPLIB instances in the `mip` set it
-finishes 14 or 15 in 20 seconds, against 15 for the Rust solver on one thread.
+finishes 14 or 15 in 20 seconds on one thread, as the Rust solver does with 15, and 15 on four
+threads, against 16.
 
 `compare.py` checks it against the Rust binary, on model files or on random small models:
 

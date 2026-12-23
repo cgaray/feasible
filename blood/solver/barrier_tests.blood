@@ -121,7 +121,7 @@ priv fn kkt(p: feasible.Lp, r: feasible.Answer) -> bool {
 priv fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-6 * (1.0 + b.abs()) }
 
 /// Solves with the interior-point method, or with PDLP.
-priv fn solve(p: feasible.Lp, pdlp: bool) -> feasible.Answer needs { std.sys.Clock } {
+priv fn solve(p: feasible.Lp, pdlp: bool) -> feasible.Answer needs { std.sys.Clock, std.tasks.Tasks } {
     if pdlp { feasible.solve_pdlp(p, 0) } else { feasible.solve_barrier(p, 0) }
 }
 
@@ -231,7 +231,7 @@ priv fn every_kind(maximize: bool) -> feasible.Lp {
 }
 
 test "the interior-point method agrees on the primal and the dual form" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         for pass in 0..2u64 {
             let p = every_kind(pass == 1)
             let s = feasible.Simplex.new(p, true)
@@ -271,7 +271,7 @@ test "the interior-point method agrees on the primal and the dual form" {
 }
 
 test "dense linking columns" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let m: u64 = 240
         let p = feasible.Lp.new(m)
         for i in 0..m {
@@ -304,7 +304,7 @@ test "dense linking columns" {
 }
 
 /// Compares both methods with the simplex method on `trials` random models.
-priv fn random_models(seed: u64, trials: u64, pdlp: bool) -> u64 needs { std.sys.Clock } {
+priv fn random_models(seed: u64, trials: u64, pdlp: bool) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
     let r = Rng { s: seed }
     let solved: u64 = 0
     for trial in 0..trials {
@@ -326,15 +326,15 @@ priv fn random_models(seed: u64, trials: u64, pdlp: bool) -> u64 needs { std.sys
 }
 
 test "random models: interior-point method" {
-    provide { std.sys.Clock.Fixed } { assert random_models(0x5DEECE66D1234567, 300, false) > 100 }
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert random_models(0x5DEECE66D1234567, 300, false) > 100 }
 }
 
 test "random models: PDLP" {
-    provide { std.sys.Clock.Fixed } { assert random_models(0x0DDB1A5E5BAD5EED, 200, true) > 75 }
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert random_models(0x0DDB1A5E5BAD5EED, 200, true) > 75 }
 }
 
 test "infeasible and unbounded models, by both methods" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         for k in 0..2u64 {
             let pdlp = k == 1
             // x >= 2 and x <= 1 as rows.
@@ -359,7 +359,7 @@ test "infeasible and unbounded models, by both methods" {
 }
 
 test "dependent rows, empty rows and columns, by both methods" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         for k in 0..2u64 {
             let pdlp = k == 1
             // u + v = 4 twice, the second time doubled: 2u + 3v is least at u = 4.
@@ -390,7 +390,7 @@ test "dependent rows, empty rows and columns, by both methods" {
 }
 
 test "large and touching bounds" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         for k in 0..2u64 {
             let pdlp = k == 1
             let a = model([(2.0, INF)], [(1.0, 1.0, feasible.ipm_next_up(1.0)), (2.0, 0.0, 5.0)], [1.0, 1.0])
@@ -407,7 +407,7 @@ test "large and touching bounds" {
 }
 
 test "integer columns go to branch and bound" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = model([(FREE, 7.0)], [(-1.0, 0.0, 10.0), (-1.0, 0.0, 10.0)], [2.0, 2.0])
         p.integer[0] = true
         p.integer[1] = true
@@ -419,7 +419,7 @@ test "integer columns go to branch and bound" {
 }
 
 test "a passed deadline claims nothing" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
         std.sys.Clock.Test.advance(std.time.nanos(5))
         let p = every_kind(false)
         assert feasible.solve_barrier(p, 5).status == .TimeLimit

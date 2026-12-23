@@ -2,14 +2,14 @@
 /// enumeration.
 namespace feasible.qp_qcp_tests
 
-priv fn best(p: feasible.Problem) -> feasible.Solution needs { std.sys.Clock } fails { feasible.Error } { feasible.qp_tests.best(p, feasible.Options {})? }
+priv fn best(p: feasible.Problem) -> feasible.Solution needs { std.sys.Clock, std.tasks.Tasks } fails { feasible.Error } { feasible.qp_tests.best(p, feasible.Options {})? }
 
 priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
 
 priv fn holds(p: feasible.Problem, s: feasible.Solution) -> bool { feasible.Residuals.measure(p, s, false).violations.max_primal() < 1e-6 }
 
 test "a disk and a cone" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let inf = feasible.INF
         // -x - 2y over x^2 + y^2 <= 5 is least at (1, 2).
         let m = feasible.Problem.new(false)
@@ -56,7 +56,7 @@ test "a disk and a cone" {
 }
 
 test "the least of a linear function over a shifted ball" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         for n in [2u64, 5, 20, 80, 1000] {
             let m = feasible.Problem.new(false)
             let q: Vec<(u64, u64, f64)> = []
@@ -85,7 +85,7 @@ test "the least of a linear function over a shifted ball" {
 }
 
 test "infeasible and nonconvex constraints" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let inf = feasible.INF
         let o = feasible.Options {}
         // x^2 + y^2 <= 1 with x + y >= 2; at x + y >= 1.4 it has points.
@@ -124,7 +124,7 @@ test "infeasible and nonconvex constraints" {
 }
 
 test "indicators and sets without a big M" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let inf = feasible.INF
         // z = 0 => x >= 3 and z = 1 => x >= -20 with x free: -20 + 10.
         let m = feasible.Problem.new(false)
@@ -159,7 +159,7 @@ test "indicators and sets without a big M" {
 }
 
 test "a set with two members apart is still open" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // The relaxation is unbounded in the free x2 until the set is branched on, also after x3 = 0.
         let inf = feasible.INF
         let m = feasible.Problem.new(false)
@@ -177,7 +177,7 @@ test "a set with two members apart is still open" {
 }
 
 test "an indicator that the bounds imply, and one with its own binary in the row" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let inf = feasible.INF
         let options = [feasible.Options { pool_limit: 3 }, feasible.Options { presolve: false }]
         for o in options {
@@ -200,7 +200,7 @@ test "an indicator that the bounds imply, and one with its own binary in the row
 }
 
 test "a cone survives a round trip through a file" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // |(x, y)| <= t says t >= 0, which x^2 + y^2 - t^2 <= 0 does not.
         let inf = feasible.INF
         let p = feasible.Problem.new(false)
@@ -219,7 +219,7 @@ test "a cone survives a round trip through a file" {
 }
 
 test "proven bounds hold on random convex models" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let r = feasible.qp_tests.Rng { s: 0x2545f4914f6cdd1d }
         let solved: u64 = 0
         let proven: u64 = 0
@@ -262,7 +262,7 @@ test "proven bounds hold on random convex models" {
 /// The best objective over all choices: every value of the integer columns, and for each set
 /// which members may be nonzero. The rest is a linear program, solved without this file's code.
 /// NaN when nothing is feasible.
-priv fn enumerate(p: feasible.Problem, set: u64) -> f64 needs { std.sys.Clock } fails { feasible.Error } {
+priv fn enumerate(p: feasible.Problem, set: u64) -> f64 needs { std.sys.Clock, std.tasks.Tasks } fails { feasible.Error } {
     if set < p.sos.len() {
         let width: u64 = if p.sos[set].kind == .Sos1 { 1 } else { 2 }
         let len = p.sos[set].members.len()
@@ -314,7 +314,7 @@ priv fn better(p: feasible.Problem, a: f64, b: f64) -> f64 {
 }
 
 test "indicators and sets match enumeration" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let r = feasible.qp_tests.Rng { s: 0x51ed270b27b4f3cf }
         let infeasible: u64 = 0
         for trial in 0..250u64 {
@@ -360,7 +360,7 @@ test "indicators and sets match enumeration" {
 }
 
 test "integer points in a random ellipsoid match enumeration" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let r = feasible.qp_tests.Rng { s: 0x91a73c55d20144ef }
         let infeasible: u64 = 0
         for trial in 0..60u64 {

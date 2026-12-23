@@ -77,7 +77,7 @@ pub fn wrong_lesson(p: feasible.Lp, learned: [feasible.Learned]) -> str {
 
 /// Solves random models with everything learned checked, and the answer too where the points can be
 /// enumerated. Returns what went wrong, and the clauses, rows and nodes seen.
-pub fn check_lessons(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std.sys.Clock } {
+pub fn check_lessons(seed: u64, trials: u64, threads: u64) -> (str, u64, u64, u64) needs { std.sys.Clock, std.tasks.Tasks } {
     let r = feasible.cuts_tests.Rng.new(seed)
     let clauses: u64 = 0
     let rows: u64 = 0
@@ -88,7 +88,7 @@ pub fn check_lessons(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std
         for j in 0..p.n {
             if p.col_ub[j] == INF { bounded = false }
         }
-        let opts = feasible.MipOptions { limits: feasible.Limits { gap: 0.0, cuts: trial % 4 == 0, nodes: 3000 }, symmetry: false, tune: feasible.MipTuning { record: true, heuristics: trial % 5 == 0 } }
+        let opts = feasible.MipOptions { limits: feasible.Limits { gap: 0.0, cuts: trial % 4 == 0, nodes: 3000 }, symmetry: false, tune: feasible.MipTuning { record: true, heuristics: trial % 5 == 0, solo: trial % 3 }, threads }
         // Without probes the trees get larger.
         opts.branching = [feasible.Branching.Pseudocost, .FirstFractional, .MostFractional, .LastFractional][trial % 7 % 4]
         opts.node_selection = [feasible.NodeSelection.Hybrid, .DepthFirst, .BestBound][trial % 11 % 3]
@@ -126,7 +126,7 @@ pub fn any_options(mut r: feasible.cuts_tests.Rng) -> feasible.MipOptions {
 
 /// What is wrong with the answer of `p` for these options, given the objectives of its points, best
 /// first; or "".
-pub fn wrong_result(p: feasible.Lp, want: Vec<f64>, opts: feasible.MipOptions) -> str needs { std.sys.Clock } {
+pub fn wrong_result(p: feasible.Lp, want: Vec<f64>, opts: feasible.MipOptions) -> str needs { std.sys.Clock, std.tasks.Tasks } {
     let a = feasible.solve_core_with(p, opts)
     let left: Vec<f64> = []
     for z in want {
@@ -167,7 +167,7 @@ fn with_decimals(p: feasible.Lp, mut r: feasible.cuts_tests.Rng) -> feasible.Lp 
 }
 
 /// Random models with random options and cutoffs. Returns what went wrong, and the models and nodes.
-pub fn check_answers(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std.sys.Clock } {
+pub fn check_answers(seed: u64, trials: u64, threads: u64) -> (str, u64, u64, u64) needs { std.sys.Clock, std.tasks.Tasks } {
     let r = feasible.cuts_tests.Rng.new(seed)
     let models: u64 = 0
     for trial in 0..trials {
@@ -192,6 +192,8 @@ pub fn check_answers(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std
         for z in mut want { z += p.offset }
         for _ in 0..3u64 {
             let opts = any_options(mut r)
+            opts.threads = threads
+            opts.tune.solo = r.count(0, 2)
             if !want.is_empty() && r.chance(40) { opts.cutoff = .Some(want[std.num.min(r.count(0, 4), want.len() - 1)] + 0.5 * r.int(-1, 1)) }
             let bad = wrong_result(p, want, opts)
             if bad != "" { return ("seed $seed trial $trial: $bad", models, 0, 0) }
@@ -202,15 +204,15 @@ pub fn check_answers(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std
 }
 
 test "answers match enumeration whatever is on" (seed: u64) {
-    provide { std.sys.Clock.Fixed } {
-        let (bad, models, _, _) = check_answers(seed + 300, 60)
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let (bad, models, _, _) = check_answers(seed + 300, 60, 1)
         assert bad == "" && models > 40
     }
 }
 
 test "what the search learns holds at every better point" (seed: u64) {
-    provide { std.sys.Clock.Fixed } {
-        let (bad, clauses, rows, nodes) = check_lessons(seed + 100, 150)
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let (bad, clauses, rows, nodes) = check_lessons(seed + 100, 150, 1)
         assert bad == ""
         assert clauses >= 5 && rows >= 20 && nodes >= 150
     }
@@ -270,7 +272,7 @@ test "the points of the jump satisfy the model" (seed: u64) {
 }
 
 /// Whether dives and pumps alone, from the root's LP, find points on models where rounding fails.
-fn points_found(which: u64, seed: u64) -> (u64, u64) needs { std.sys.Clock } {
+fn points_found(which: u64, seed: u64) -> (u64, u64) needs { std.sys.Clock, std.tasks.Tasks } {
     let r = feasible.cuts_tests.Rng.new(seed)
     let found: u64 = 0
     let tried: u64 = 0
@@ -291,7 +293,7 @@ fn points_found(which: u64, seed: u64) -> (u64, u64) needs { std.sys.Clock } {
 }
 
 test "dives and the pump find points" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         for which in 0..4u64 {
             let (found, tried) = points_found(which, 5)
             assert tried > 20 && 4 * found > 3 * tried
@@ -330,7 +332,7 @@ fn outcome_name(o: feasible.Outcome) -> (str, f64, f64) {
 
 /// Models through `Problem.solve` with random options, starts and cutoffs. Returns what went wrong and
 /// the numbers of models, of starts that are points, and of those that are optimal.
-pub fn check_options(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std.sys.Clock } {
+pub fn check_options(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std.sys.Clock, std.tasks.Tasks } {
     let r = feasible.cuts_tests.Rng.new(seed)
     let models: u64 = 0
     let starts: u64 = 0
@@ -368,14 +370,14 @@ pub fn check_options(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std
 }
 
 test "options, starts and cutoffs match enumeration" (seed: u64) {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let (bad, models, starts, best) = check_options(seed + 40, 60)
         assert bad == "" && models > 30 && starts > 5 && best > 0
     }
 }
 
 test "an equation that no integers satisfy" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let b = feasible.cuts_tests.Build { cols: [], rows: [] }
         for _ in 0..3u64 { b.col(1.0, -1000000.0, 1000000.0, true) }
         b.row([(0, 6.0), (1, 10.0), (2, -14.0)], 7.0, 7.0)
@@ -385,7 +387,7 @@ test "an equation that no integers satisfy" {
 }
 
 test "rows of only large entries keep their optimum" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // At 1e6 the first LP stopped at 15.875, which was taken for the optimum.
         for k in [1.0f64, 1e6, 3e8] {
             let b = feasible.cuts_tests.Build { cols: [], rows: [] }

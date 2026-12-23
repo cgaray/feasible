@@ -33,22 +33,22 @@ priv fn at(j: feasible.Json, path: str) -> feasible.Json {
 
 priv fn text_at(j: feasible.Json, path: str) -> str { at(j, path).text() }
 
-priv fn answer(scope: feasible.McpScope, line: str) -> feasible.Json needs { std.sys.Fs, std.sys.Clock } {
+priv fn answer(scope: feasible.McpScope, line: str) -> feasible.Json needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     feasible.Json.parse(feasible.mcp_answer(scope, line) ?? "null") catch { _ => .Null }
 }
 
-priv fn request(scope: feasible.McpScope, method: str, params: feasible.Json) -> feasible.Json needs { std.sys.Fs, std.sys.Clock } {
+priv fn request(scope: feasible.McpScope, method: str, params: feasible.Json) -> feasible.Json needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let m = feasible.JsonObject.of([("jsonrpc", feasible.json_str("2.0")), ("id", feasible.json_u64(1)), ("method", feasible.json_str(method)), ("params", params.clone())])
     answer(scope, (move m).value().text())
 }
 
-priv fn call_raw(scope: feasible.McpScope, tool: str, args: str) -> feasible.Json needs { std.sys.Fs, std.sys.Clock } {
+priv fn call_raw(scope: feasible.McpScope, tool: str, args: str) -> feasible.Json needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let given = feasible.Json.parse(args) catch { _ => .Null }
     request(scope, "tools/call", feasible.JsonObject.of([("name", feasible.json_str(tool)), ("arguments", given)]).value())
 }
 
 /// A call's payload, or its error text as a string.
-priv fn call(scope: feasible.McpScope, tool: str, args: str) -> feasible.Json needs { std.sys.Fs, std.sys.Clock } {
+priv fn call(scope: feasible.McpScope, tool: str, args: str) -> feasible.Json needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let r = call_raw(scope, tool, args)
     let text = at(r, "result.content.0.text")
     if text_at(r, "result.isError") != "false" { return text }
@@ -61,7 +61,7 @@ priv fn with_model(text: str, more: str) -> str { "{\"model\":${feasible.json_st
 priv fn err(j: feasible.Json) -> str { j.as_str() ?? "" }
 
 test "each tool works" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } {
         let s = scope_of([])
         std.sys.write_text("m.lp", MIP)?
         assert text_at(call(s, "solve_model", with_model(MIP, "")), "objective") == "40.0"
@@ -95,7 +95,7 @@ test "each tool works" {
 }
 
 test "a scope shows its tools, names only them and refuses the rest" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } {
         for (args, want) in [
             ("", TOOLS), ("--read-only", "solve_model,analyze_sensitivity,inspect_model,explain_infeasibility,convert_model,verify_certificate")
             ("--toolsets solve", "solve_model,analyze_sensitivity"), ("--toolsets=diagnose", "inspect_model,explain_infeasibility")
@@ -134,7 +134,7 @@ test "schemas are strict, flat and annotated" {
 }
 
 test "bad arguments fail before any file is touched" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } {
         let s = scope_of([])
         for t in feasible.mcp_tools() {
             let more = if t.required.is_empty() { "" } else { ",\"output_format\":\"lp\"" }
@@ -158,7 +158,7 @@ test "bad arguments fail before any file is touched" {
 }
 
 test "large results are cut to a bounded size" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } {
         let n: u64 = 5000
         let terms: Vec<str> = Vec.from_fn(n) { i => "x$i" }
         let rows = ""
@@ -180,7 +180,7 @@ test "large results are cut to a bounded size" {
 }
 
 test "old tool names still work" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } {
         let s = scope_of([])
         std.sys.write_text("m.lp", MIP)?
         assert text_at(call(s, "solve_lp_text", with_model(MIP, ",\"format\":\"lp\"")), "objective") == "40.0"
@@ -199,7 +199,7 @@ test "old tool names still work" {
 }
 
 test "versions, ids and invalid requests" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } {
         let s = scope_of([])
         for (asked, got) in [("2024-11-05", "2024-11-05"), ("2025-03-26", "2025-03-26"), ("2099-01-01", "2025-06-18")] {
             assert text_at(answer(s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$asked\"}}"), "result.protocolVersion") == "\"$got\""
@@ -235,7 +235,7 @@ test "an oversized line takes nothing of the next one" {
 }
 
 test "the server answers bad input and keeps running" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Live } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } {
         let ping = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}"
         let pong = "{\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{}}\n"
         std.sys.Stdio.Capture.feed_text("$ping\n\n  \n{oops\n${std.text.repeat("x", 200)}\n")

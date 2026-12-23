@@ -7,7 +7,7 @@ priv fn near(r: (f64, f64), lo: f64, hi: f64) -> bool {
 }
 
 test "ranges of a textbook LP" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         for c in [10.0f64, 6.0, 4.0] { let _ = p.add_var(0.0, feasible.INF, c)? }
         let _ = p.add_constr(feasible.Expr.of([(0, 1.0), (1, 1.0), (2, 1.0)]), NO_LO, 100.0)?
@@ -31,7 +31,7 @@ test "ranges of a textbook LP" {
 }
 
 /// Whether the basis is exactly optimal for the model: the exact solver accepts it as it is.
-priv fn stays(p: feasible.Problem, b: feasible.Basis) -> bool needs { std.sys.Clock } fails { feasible.Error } {
+priv fn stays(p: feasible.Problem, b: feasible.Basis) -> bool needs { std.sys.Clock, std.tasks.Tasks } fails { feasible.Error } {
     match p.solve_exact(feasible.Options { warm_start: .Some(b.clone()) })? {
         .Optimal { sol } => sol.stats.refinement_rounds == 1 && sol.stats.float_solves == 0
         _ => false
@@ -53,7 +53,7 @@ priv fn probes(r: (f64, f64), v: f64) -> Vec<(f64, bool)> {
 }
 
 test "random ranges are exactly where the basis stops being optimal" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let inside: u64 = 0
         let outside: u64 = 0
         for seed in 1..121u64 {

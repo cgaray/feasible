@@ -19,7 +19,7 @@ pub fn Rng.int(mut r: Rng, lo: i64, hi: i64) -> f64 { (lo + (r.next() % (hi - lo
 pub fn Rng.chance(mut r: Rng, p: f64) -> bool { (r.next() >> 11).to_f64() / 9007199254740992.0 < p }
 
 /// The optimal solution, or one without values for any other outcome.
-pub fn best(p: feasible.Problem, o: feasible.Options) -> feasible.Solution needs { std.sys.Clock } fails { feasible.Error } {
+pub fn best(p: feasible.Problem, o: feasible.Options) -> feasible.Solution needs { std.sys.Clock, std.tasks.Tasks } fails { feasible.Error } {
     let out = p.solve(o)?
     if out is .Optimal { sol } { return sol }
     feasible.Solution { objective: std.f64.NAN, x: [], activities: [] }
@@ -71,7 +71,7 @@ pub fn kkt(p: feasible.Problem, s: feasible.Solution, tol: f64) -> bool {
 }
 
 test "closed forms" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let inf = feasible.INF
         let o = feasible.Options {}
         // (x - 3)^2 + (y + 2)^2
@@ -186,7 +186,7 @@ priv fn power(b: f64, e: f64) -> f64 {
 }
 
 test "random convex models meet the KKT conditions" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let r = Rng { s: 0x9e3779b97f4a7c15 }
         let bounds: u64 = 0
         for trial in 0..200u64 {
@@ -216,7 +216,7 @@ test "random convex models meet the KKT conditions" {
 }
 
 test "a factor model of 150 assets" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let r = Rng { s: 0x5eed123456789abc }
         let m = feasible.Problem.new(false)
         for j in 0..150u64 { let _ = m.add_var(0.0, 0.05, -r.int(1, 20) / 100.0)? }
@@ -243,7 +243,7 @@ test "a factor model of 150 assets" {
 }
 
 test "rows that fix their columns get multipliers too" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // z0 + z1 = 0 with both nonnegative leaves no interior; z2 = 2 follows from it.
         let inf = feasible.INF
         let m = feasible.Problem.new(false)
@@ -269,7 +269,7 @@ test "rows that fix their columns get multipliers too" {
 }
 
 /// The outcome's name, with refusals and failures.
-pub fn verdict(p: feasible.Problem, o: feasible.Options) -> str needs { std.sys.Clock } {
+pub fn verdict(p: feasible.Problem, o: feasible.Options) -> str needs { std.sys.Clock, std.tasks.Tasks } {
     try {
         match p.solve(o)? {
             .Optimal { .. } => "optimal"
@@ -284,7 +284,7 @@ pub fn verdict(p: feasible.Problem, o: feasible.Options) -> str needs { std.sys.
 }
 
 test "infeasible, unbounded and nonconvex models" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let inf = feasible.INF
         let o = feasible.Options {}
         // x + y <= 1 and x + y >= 3
@@ -351,7 +351,7 @@ test "infeasible, unbounded and nonconvex models" {
 }
 
 test "limits stop the method" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
         let m = random_qp(mut Rng { s: 5 }, false, 0)?
         assert verdict(m, feasible.Options { time_limit_ns: .Some(0) }) == "time"
         assert verdict(m, feasible.Options { iteration_limit: .Some(1) }) == "stopped"
@@ -359,7 +359,7 @@ test "limits stop the method" {
 }
 
 test "the same optimum after a round trip through each file format" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         let x = p.add_var(0.0, 10.0, -4.0)?
         let y = p.add_var(0.0, 10.0, -2.0)?
@@ -379,7 +379,7 @@ test "the same optimum after a round trip through each file format" {
 }
 
 test "models on which the method cycles or drifts away" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // Found by comparing random models. Mehrotra's steps cycle on the first two, where Rust gives
         // up; the third is unbounded, and the method runs into its step limit there.
         for text in [

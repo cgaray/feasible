@@ -52,13 +52,13 @@ pub fn McpScope.parse(args: [str]) -> McpScope fails { CliError } {
 priv fn McpScope.allows(s: McpScope, t: McpTool) -> bool { s.sets.contains(t.set) && !(s.read_only && t.writes) }
 
 /// `feasible mcp [--read-only] [--toolsets LIST]`: serves until the input ends.
-pub fn mcp_command(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+pub fn mcp_command(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let scope = McpScope.parse(args) catch { e => fail CliError.Args { msg: "${e.message()}\nusage: feasible mcp [--read-only] [--toolsets LIST]" } }
     mcp_serve(scope, MCP_LINE) catch { std.sys.IoError { kind, .. } => fail CliError.Runtime { msg: cli_io_text(kind) } }
 }
 
 /// Answers the requests on standard input, one a line, of at most `max` bytes each.
-pub fn mcp_serve(scope: McpScope, max: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+pub fn mcp_serve(scope: McpScope, max: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let reader = LineReader.new()
     while true {
         let reply: Option<str> = .None
@@ -78,7 +78,7 @@ pub fn mcp_serve(scope: McpScope, max: u64) needs { std.sys.Fs, std.sys.Stdio, s
 }
 
 /// Answers one message; `.None` for a notification.
-pub fn mcp_answer(scope: McpScope, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+pub fn mcp_answer(scope: McpScope, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     match rpc_read(line) {
         .Nothing => .None
         .Reply { text } => .Some(text)
@@ -86,7 +86,7 @@ pub fn mcp_answer(scope: McpScope, line: str) -> Option<str> needs { std.sys.Fs,
     }
 }
 
-priv fn mcp_dispatch(scope: McpScope, c: RpcCall) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn mcp_dispatch(scope: McpScope, c: RpcCall) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let params: Option<JsonObject> = .None
     if c.params is .Some(v) && v is .Object { o } { params = .Some(o.clone()) }
     match c.method {
@@ -168,7 +168,7 @@ priv fn mcp_text(text: str, is_error: bool) -> Json {
 
 /// Checks the arguments against the tool's schema and runs it. Nothing is read or solved until
 /// every argument is known and well typed.
-priv fn mcp_call(scope: McpScope, t: McpTool, args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock } {
+priv fn mcp_call(scope: McpScope, t: McpTool, args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let payload = try {
         t.validate(args)?
         mcp_run(t.name, args)?

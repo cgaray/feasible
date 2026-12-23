@@ -63,7 +63,7 @@ pub fn MipPresolved.summary(pre: MipPresolved, p: Problem) -> str {
 }
 
 /// Solves a linear model with integer columns. The MIP path of `Problem.solve`.
-fn Problem.solve_integer(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
+fn Problem.solve_integer(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let bound = NAN
     let .Some(x) = opts.mip_start else { return p.solve_below(opts, mut bound)? }
     let begin = std.sys.Clock.now()
@@ -98,7 +98,7 @@ fn Problem.solve_integer(p: Problem, opts: Options) -> Outcome needs { std.sys.C
 priv fn Problem.beats(p: Problem, z: f64, c: f64) -> bool { if p.maximize { z > c } else { z < c } }
 
 /// The best point with the integers of `x`, rounded into their bounds. None if there is no such point.
-priv fn Problem.complete_start(p: Problem, opts: Options, x: Vec<f64>) -> Option<Solution> needs { std.sys.Clock } {
+priv fn Problem.complete_start(p: Problem, opts: Options, x: Vec<f64>) -> Option<Solution> needs { std.sys.Clock, std.tasks.Tasks } {
     if x.len() != p.cols.len() { return .None }
     let fixed = p.clone()
     for j in 0..x.len() {
@@ -122,7 +122,7 @@ priv fn Problem.complete_start(p: Problem, opts: Options, x: Vec<f64>) -> Option
 
 /// Solves the model for points better than `opts.objective_cutoff`; `Infeasible` when there are none.
 /// `bound` gets the bound of a search that a limit stopped.
-priv fn Problem.solve_below(p: Problem, opts: Options, mut bound: f64) -> Outcome needs { std.sys.Clock } fails { Error } {
+priv fn Problem.solve_below(p: Problem, opts: Options, mut bound: f64) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let start = std.sys.Clock.now()
     let units = integer_units(p) catch { MipInfeasible {} => return .Infeasible }
     let work = units ?? p.clone()
@@ -164,7 +164,7 @@ priv fn mpre_after(start: u64, ns: u64) -> u64 {
     if ns == 0 { 0 } else if ns >= NONE - start { NONE } else { start + ns }
 }
 
-priv fn Problem.search(p: Problem, opts: Options, end: u64) -> Answer needs { std.sys.Clock } {
+priv fn Problem.search(p: Problem, opts: Options, end: u64) -> Answer needs { std.sys.Clock, std.tasks.Tasks } {
     let left: u64 = 0
     if end != 0 {
         let now = std.sys.Clock.now()
@@ -172,7 +172,7 @@ priv fn Problem.search(p: Problem, opts: Options, end: u64) -> Answer needs { st
     }
     solve_core_with(p.to_lp(), MipOptions {
         limits: Limits { time_ns: left, nodes: opts.node_limit ?? 0, gap: opts.mip_gap, cuts: opts.cuts, pool_limit: opts.pool_limit }
-        branching: opts.branching, node_selection: opts.node_selection, cutoff: opts.objective_cutoff, seed: opts.seed, symmetry: opts.symmetry, int_tol: opts.int_tol
+        branching: opts.branching, node_selection: opts.node_selection, cutoff: opts.objective_cutoff, seed: opts.seed, symmetry: opts.symmetry, int_tol: opts.int_tol, threads: opts.threads
     })
 }
 
@@ -203,7 +203,7 @@ priv fn Problem.outcome(p: Problem, r: Answer, x: [f64], start: u64) -> Outcome 
 
 /// Maps the answer of the reduced model back and checks it. `.None` when it has to be found
 /// again on the original model.
-fn Problem.settle(p: Problem, opts: Options, pre: MipPresolved, r: Answer, start: u64, end: u64) -> Option<Outcome> needs { std.sys.Clock } {
+fn Problem.settle(p: Problem, opts: Options, pre: MipPresolved, r: Answer, start: u64, end: u64) -> Option<Outcome> needs { std.sys.Clock, std.tasks.Tasks } {
     let x: Vec<f64> = if r.has_point { pre.restore(p, r.x) } else { [] }
     if r.has_point { x = p.polish(opts, x, end) }
     if r.status == .Optimal {
@@ -221,7 +221,7 @@ priv fn Problem.primal_error(p: Problem, x: [f64]) -> f64 {
 
 /// Undoing several rounds can magnify small violations. Then the integers are held and the
 /// continuous columns solved for again in the original model. Returns the better point.
-fn Problem.polish(p: Problem, opts: Options, move x: Vec<f64>, end: u64) -> Vec<f64> needs { std.sys.Clock } {
+fn Problem.polish(p: Problem, opts: Options, move x: Vec<f64>, end: u64) -> Vec<f64> needs { std.sys.Clock, std.tasks.Tasks } {
     let before = p.primal_error(x)
     if before <= 10.0 * opts.primal_tol || !(p.cols.view_of().any { c => !c.integer }) { return x }
     // The integers rounded, and failing that where they are, within their bounds: under a big-M of

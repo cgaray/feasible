@@ -1,6 +1,6 @@
 namespace feasible.tests
 
-priv fn answer(p: feasible.Lp) -> feasible.Answer needs { std.sys.Clock } { feasible.solve_core(p, feasible.Limits {}) }
+priv fn answer(p: feasible.Lp) -> feasible.Answer needs { std.sys.Clock, std.tasks.Tasks } { feasible.solve_core(p, feasible.Limits {}) }
 
 priv fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-7 * (1.0 + b.abs()) }
 
@@ -18,7 +18,7 @@ priv fn docs_model(integer: bool) -> feasible.Lp {
 }
 
 test "an LP with known primal and dual values" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let r = answer(docs_model(false))
         assert r.status == .Optimal
         assert close(r.objective, 2200.0 / 3.0) && close(r.x[0], 100.0 / 3.0)
@@ -27,7 +27,7 @@ test "an LP with known primal and dual values" {
 }
 
 test "the same model over the integers" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let r = answer(docs_model(true))
         assert r.status == .Optimal && close(r.objective, 732.0)
         assert close(r.x[0], 33.0) && close(r.x[1], 67.0) && close(r.x[2], 0.0)
@@ -35,7 +35,7 @@ test "the same model over the integers" {
 }
 
 test "infeasible and unbounded models" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // x + y >= 5 with x, y in 0..2.
         let p = feasible.Lp.new(1)
         p.set_row(0, 5.0, feasible.INF)
@@ -93,7 +93,7 @@ priv fn enumerate(p: feasible.Lp) -> f64 {
 }
 
 test "random integer programs match enumeration" (seed: u64) {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let z: u64 = seed * 104729 + 17
         for round in 0..60u64 {
             z = (z * 48271) % 2147483647

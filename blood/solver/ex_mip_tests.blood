@@ -57,7 +57,7 @@ priv fn enumerate(p: feasible.Problem, dec: bool) -> Option<feasible.Rational> {
     }
 }
 
-priv fn solve(p: feasible.Problem, dec: bool) -> feasible.ExactOutcome needs { std.sys.Clock } fails { feasible.Error } {
+priv fn solve(p: feasible.Problem, dec: bool) -> feasible.ExactOutcome needs { std.sys.Clock, std.tasks.Tasks } fails { feasible.Error } {
     p.solve_exact(feasible.Options { exact_decimal: dec })?
 }
 
@@ -90,7 +90,7 @@ priv fn random_model(mut r: Rng, unit: f64) -> feasible.Problem fails { feasible
 }
 
 test "random integer programs match enumeration, in binary and in decimal" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let r = Rng { s: 0x9e3779b97f4a7c15 }
         let optimal: u64 = 0
         let infeasible: u64 = 0
@@ -115,7 +115,7 @@ test "random integer programs match enumeration, in binary and in decimal" {
 }
 
 test "an optimum that tolerances would get wrong" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // x integer, 3x <= 3 - 1e-9: 1 passes every float tolerance, 0 is right.
         let p = feasible.Problem.new(true)
         let x = p.add_int_var(0.0, 5.0, 1.0)?
@@ -131,7 +131,7 @@ test "an optimum that tolerances would get wrong" {
 }
 
 test "decimals are read as written" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // 0.1 x + 0.2 y = 0.3 z holds for ones in decimal only.
         let p = feasible.Problem.new(true)
         for _ in 0..3u64 { let _ = p.add_int_var(0.0, 1.0, 0.1)? }
@@ -142,7 +142,7 @@ test "decimals are read as written" {
 }
 
 test "mixed models have an exact continuous part" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // max 3x + y, 2x + 3y <= 7, x integer in 0..2.5: x = 2, y = 1.
         let p = feasible.Problem.new(true)
         let x = p.add_int_var(0.0, 2.5, 3.0)?
@@ -154,7 +154,7 @@ test "mixed models have an exact continuous part" {
 }
 
 test "infeasible for lack of integers" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(false)
         let x = p.add_int_var(0.3, 0.7, 1.0)?
         assert solve(p, false)? is .Infeasible { .. } && solve(p, true)? is .Infeasible { .. }
@@ -166,7 +166,7 @@ test "infeasible for lack of integers" {
 }
 
 test "unbounded needs an integer point and a ray between integers" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         // max x + y, x - 2/4 y <= 0.5, both integer: any multiple of the ray stays feasible.
         let p = feasible.Problem.new(true)
         let x = p.add_int_var(0.0, FREE, 1.0)?
@@ -188,7 +188,7 @@ test "unbounded needs an integer point and a ray between integers" {
 }
 
 test "limits stop the search and huge integers are refused" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
         let p = feasible.Problem.new(true)
         let e = feasible.Expr.new()
         for j in 0..20u64 {

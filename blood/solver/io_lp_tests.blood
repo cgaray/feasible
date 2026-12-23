@@ -33,7 +33,7 @@ priv fn same_by_index(a: feasible.Model, b: feasible.Model) -> bool {
     true
 }
 
-priv fn optimum(m: feasible.Model) -> f64 needs { std.sys.Clock } fails { feasible.Error } {
+priv fn optimum(m: feasible.Model) -> f64 needs { std.sys.Clock, std.tasks.Tasks } fails { feasible.Error } {
     let out = m.prob.solve(feasible.Options {})?
     if out is .Optimal { sol } { sol.objective } else { std.f64.NAN }
 }
@@ -53,7 +53,7 @@ test "the sample reads as written" {
 }
 
 test "a round trip preserves the optimum" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = feasible.parse_lp(SAMPLE)?
         let q = feasible.parse_lp(p.to_lp())?
         // c5 gives x2 = 4 - 2 x1. x1 = 0 breaks c2, x1 = 1 gives 3 + 4 + 0.5 + 4 = 11.5 with
@@ -182,7 +182,7 @@ test "indices are kept whatever the order of first mention" {
 }
 
 test "the slack of a ranged row comes after the model's variables" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let m = feasible.Model.new(false)
         let x = m.add_var(0.0, 4.0, 1.0)?
         let y = m.add_var(0.0, feasible.INF, 0.0)?

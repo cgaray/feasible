@@ -179,7 +179,7 @@ priv fn ExContext.find_ray(mut c: ExContext, lp: ExLp, start: [u8]) -> RaySearch
 /// Solves a linear model, with or without integer columns, exactly. Every number is the exact value of its
 /// binary64, or with `Options.exact_decimal` its shortest decimal. A basis in
 /// `Options.warm_start` is checked before anything else.
-pub fn Problem.solve_exact(p: Problem, opts: Options) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
+pub fn Problem.solve_exact(p: Problem, opts: Options) -> ExactOutcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     if opts.warm_start is .Some(b) { b.check_dimensions(p.rows.len(), p.cols.len())? }
     if p.has_quadratic() || p.has_extensions() {
         fail Error.Unsupported { msg: "exact solver does not support quadratic, indicator, or SOS constraints" }
@@ -188,12 +188,12 @@ pub fn Problem.solve_exact(p: Problem, opts: Options) -> ExactOutcome needs { st
 }
 
 /// The same for a packed model.
-pub fn Lp.solve_exact(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
+pub fn Lp.solve_exact(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     if opts.exact_decimal { ex_solve_decimal(p, opts)? } else { ex_solve_binary(p, opts)? }
 }
 
 /// Solves the model with every number as the binary64 it is.
-fn ex_solve_binary(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
+fn ex_solve_binary(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     if p.num_int() > 0 && !opts.relax_integrality { ex_solve_mip(p, opts)? } else { ex_solve_lp(p, opts)? }
 }
 

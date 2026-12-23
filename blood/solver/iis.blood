@@ -61,7 +61,7 @@ priv fn IisMember.rank(m: IisMember) -> (u64, u64) {
 /// that, or `.None` if the model is feasible. `opts.time_limit_ns` bounds the whole search;
 /// without it each check gets five seconds, as an integer model with a bound relaxed can have an
 /// endless search tree. Fails when it cannot decide whether the model is feasible at all.
-pub fn Problem.compute_iis(p: Problem, opts: Options) -> Option<Iis> needs { std.sys.Clock } fails { Error } {
+pub fn Problem.compute_iis(p: Problem, opts: Options) -> Option<Iis> needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let start = std.sys.Clock.now()
     let o = IisOracle { deadline: .None, undecided: false, checks: 0 }
     if opts.time_limit_ns is .Some(t) { o.deadline = .Some(if t > NONE - start { NONE } else { start + t }) }
@@ -80,7 +80,7 @@ pub fn Problem.compute_iis(p: Problem, opts: Options) -> Option<Iis> needs { std
     .Some(Iis { members, minimal: !o.undecided, checks: o.checks })
 }
 
-pub fn Model.compute_iis(m: Model, opts: Options) -> Option<Iis> needs { std.sys.Clock } fails { Error } { m.prob.compute_iis(opts)? }
+pub fn Model.compute_iis(m: Model, opts: Options) -> Option<Iis> needs { std.sys.Clock, std.tasks.Tasks } fails { Error } { m.prob.compute_iis(opts)? }
 
 /// Every constraint and finite variable bound.
 pub fn iis_all_members(p: Problem) -> Vec<IisMember> {
@@ -126,7 +126,7 @@ priv fn iis_check_options(opts: Options, limit: Option<u64>) -> Options {
 
 /// The members with nonzero duals in the elastic LP if the LP relaxation is infeasible, `.None`
 /// if it is feasible or the LP was not solved.
-priv fn iis_elastic_support(p: Problem, opts: Options) -> Option<Vec<IisMember>> needs { std.sys.Clock } fails { Error } {
+priv fn iis_elastic_support(p: Problem, opts: Options) -> Option<Vec<IisMember>> needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let e = Problem.new(false)
     let owner = iis_all_members(p)
     for c in p.cols { e.cols.push(Column { lb: NEG_INF, ub: INF, obj: 0.0, integer: false, coefs: c.coefs.clone() }) }
@@ -167,7 +167,7 @@ priv struct IisOracle {
     checks: u64
 }
 
-priv fn IisOracle.feasible(mut o: IisOracle, p: Problem, opts: Options, keep: [IisMember]) -> bool needs { std.sys.Clock } fails { Error } {
+priv fn IisOracle.feasible(mut o: IisOracle, p: Problem, opts: Options, keep: [IisMember]) -> bool needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let limit = IIS_CHECK_NS
     if o.deadline is .Some(d) {
         let now = std.sys.Clock.now()
@@ -190,7 +190,7 @@ priv fn IisOracle.feasible(mut o: IisOracle, p: Problem, opts: Options, keep: [I
 
 /// A minimal subset of `cands` that is infeasible together with `base`, given that all of
 /// `cands` is. `grown` says whether `base` changed since it was last known to be feasible.
-priv fn IisOracle.quickxplain(mut o: IisOracle, p: Problem, opts: Options, base: [IisMember], cands: [IisMember], grown: bool) -> Vec<IisMember> needs { std.sys.Clock } fails { Error } {
+priv fn IisOracle.quickxplain(mut o: IisOracle, p: Problem, opts: Options, base: [IisMember], cands: [IisMember], grown: bool) -> Vec<IisMember> needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     if grown && !o.feasible(p, opts, base)? { return [] }
     if cands.len() <= 1 { return cands.to_vec() }
     let half = cands.len() / 2
