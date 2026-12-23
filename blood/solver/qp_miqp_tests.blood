@@ -210,6 +210,30 @@ test "unbounded relaxations" {
             let _ = m.add_constr(feasible.Expr.of([(z, 2.0)]), rhs, rhs)?
             assert verdict(m) == (if rhs == 1.0 { "infeasible" } else { "unbounded" })
         }
+        // Three binaries add up to 1.5 only with fractions, which the bounds do not show.
+        for rhs in [3.0f64, 4.0] {
+            for sets in [false, true] {
+                let m = feasible.Problem.new(false)
+                let _ = m.add_var(0.0, feasible.INF, -1.0)?
+                let sum = feasible.Expr.new()
+                for _ in 0..3u64 {
+                    let z = m.add_bin_var(0.0)?
+                    m.add_quad_term(z, z, 0.5)?
+                    sum.add_term(z, 2.0)
+                }
+                let _ = m.add_constr(sum, rhs, rhs)?
+                if sets { m.add_sos(.Sos2, [(1, 1.0), (2, 2.0), (3, 3.0)])? }
+                assert verdict(m) == (if rhs == 3.0 { "infeasible" } else { "unbounded" })
+            }
+        }
+        // An integer column without bounds behind an ordered set: splitting it would never end.
+        let m = feasible.Problem.new(true)
+        let y = m.add_int_var(feasible.NEG_INF, feasible.INF, 1.0)?
+        let a = m.add_var(0.0, 1.0, 1.0)?
+        let b = m.add_var(0.0, 1.0, 1.0)?
+        m.add_sos(.Sos1, [(a, 1.0), (b, 2.0)])?
+        let _ = m.add_constr(feasible.Expr.of([(y, 1.0), (a, -1.0)]), 0.0, feasible.INF)?
+        assert feasible.qp_tests.verdict(m, feasible.Options { node_limit: .Some(1000) }) == "unbounded"
     }
 }
 
