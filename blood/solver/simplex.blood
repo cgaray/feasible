@@ -150,7 +150,8 @@ priv fn scale_factors(p: Lp, mut r: Vec<f64>, mut s: Vec<f64>) {
         lo = std.f64.min(lo, p.vals[e].abs())
         hi = std.f64.max(hi, p.vals[e].abs())
     }
-    if hi == 0.0 || (hi / lo < 10.0 && hi < 1e7) { return }
+    // Rows of only large entries make a row dual within the tolerance worth much of the objective.
+    if hi == 0.0 || (hi / lo < 10.0 && hi < 1e5) { return }
     let rmin: Vec<f64> = Vec.filled(p.m, INF)
     let rmax: Vec<f64> = Vec.filled(p.m, 0.0)
     for pass in 0..7u64 {

@@ -383,3 +383,21 @@ test "an equation that no integers satisfy" {
         assert a.status == .Infeasible && a.nodes == 0
     }
 }
+
+test "rows of only large entries keep their optimum" {
+    provide { std.sys.Clock.Fixed } {
+        // At 1e6 the first LP stopped at 15.875, which was taken for the optimum.
+        for k in [1.0f64, 1e6, 3e8] {
+            let b = feasible.cuts_tests.Build { cols: [], rows: [] }
+            b.col(2.0, -4.0, 2.0, true)
+            b.col(1.0, 1.0, 6.0, false)
+            b.col(1.0, -2.0, 2.0, true)
+            b.col(0.0, -2.0, 5.0, true)
+            b.col(-2.0, -2.0, 0.0, false)
+            b.row([(0, 3.0 * k), (1, -2.0 * k), (2, 4.0 * k), (3, -k)], feasible.NEG_INF, 5.0 * k)
+            b.row([(0, 8.0 * k), (1, 8.0 * k), (2, -4.0 * k), (3, -5.0 * k), (4, -2.0 * k)], feasible.NEG_INF, 39.0 * k)
+            let a = feasible.solve_core(b.lp(true), feasible.Limits {})
+            assert a.status == .Optimal && feasible.cuts_tests.near(a.objective, 16.0)
+        }
+    }
+}

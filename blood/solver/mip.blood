@@ -915,11 +915,12 @@ priv fn Tree.visit(mut w: Tree, move node: Node) -> Option<Node> needs { std.sys
         let basis = w.plain_basis(stat)
         let got = w.complete(x, basis)
         if z >= w.target() { return .None }
-        // The first is the optimum of the box unless rounding cost something. Other points of the
-        // box can be wanted too.
-        let obj = std.f64.max(z, w.l.s.obj())
-        if got <= obj + 1e-9 * (1.0 + obj.abs()) && w.opts.limits.pool_limit <= 1 { return .None }
-        if got > obj + 1e-9 * (1.0 + obj.abs()) {
+        // The point is the optimum of the box only if the proven bound reaches it: rounding can
+        // cost something, and the LP can stop at a vertex that is not its optimum. Other points
+        // of the box can be wanted too.
+        let slack = 1e-6 * (1.0 + z.abs())
+        if got <= z + slack && w.opts.limits.pool_limit <= 1 { return .None }
+        if got > z + slack {
             for j in w.fractional(x, 1e-12) {
                 if lb[j] < ub[j] { frac.push(j) }
             }
