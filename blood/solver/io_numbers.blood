@@ -1,0 +1,380 @@
+/// Decimal numbers as written in a model file, checked before the solver loses the original
+/// tokens. As in `src/io/decimal.rs` and `src/io/numbers.rs`.
+namespace feasible
+
+/// The number `digits / 10^places`, exactly.
+pub struct Decimal {
+    pub digits: std.bigint.BigInt
+    pub places: u64
+}
+
+fn pow_ten(k: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(10).pow(k.to_u32()) }
+
+/// Reads a decimal literal. `.None` for one whose exponent or length is beyond 4096, which
+/// bounds the work for literals such as `1e-999999999`.
+pub fn Decimal.parse(text: str) -> Option<Decimal> {
+    let b: [u8] = text
+    let e: u64 = 0
+    while e < b.len() && b[e] != 'e' && b[e] != 'E' { e += 1 }
+    let exp: i64 = 0
+    if e < b.len() {
+        let from = if e + 1 < b.len() && b[e + 1] == '+' { e + 2 } else { e + 1 }
+        exp = std.num.parse_i64(text[from..]) catch { _ => return .None }
+    }
+    if exp > 4096 || exp < -4096 || e > 4096 { return .None }
+    let digits = ""
+    let after: i64 = 0
+    let point = false
+    let neg = e > 0 && b[0] == '-'
+    let from: u64 = if e > 0 && (b[0] == '-' || b[0] == '+') { 1 } else { 0 }
+    for k in from..e {
+        if b[k] == '.' && !point { point = true } else {
+            if b[k] < '0' || b[k] > '9' { return .None }
+            digits.push_byte(b[k])
+            if point { after += 1 }
+        }
+    }
+    let n = std.bigint.BigInt.parse(digits) catch { _ => return .None }
+    if neg { n = n.neg() }
+    let shift = exp - after
+    if n.is_zero() { return .Some(Decimal { digits: n, places: 0 }) }
+    if shift >= 0 { return .Some(Decimal { digits: n.mul(pow_ten(shift.to_u64())), places: 0 }) }
+    .Some(Decimal { digits: n, places: (0 - shift).to_u64() })
+}
+
+/// The shortest decimal that rounds to `v`, which must be finite.
+pub fn Decimal.of(v: f64) -> Decimal {
+    let s = ""
+    s.push_f64_shortest_compact(v)
+    let .Some(d) = Decimal.parse(s) else { return Decimal { digits: std.bigint.BigInt.zero(), places: 0 } }
+    d
+}
+
+pub fn Decimal.neg(d: Decimal) -> Decimal { Decimal { digits: d.digits.neg(), places: d.places } }
+
+/// `d * 10^k` as an integer, for `k >= d.places`.
+pub fn Decimal.times_pow10(d: Decimal, k: u64) -> std.bigint.BigInt {
+    if k == d.places { d.digits.clone() } else { d.digits.mul(pow_ten(k - d.places)) }
+}
+
+pub fn Decimal.add(a: Decimal, b: Decimal) -> Decimal {
+    let places = std.num.max(a.places, b.places)
+    Decimal { digits: a.times_pow10(places).add(b.times_pow10(places)), places }
+}
+
+pub fn Decimal.same(a: Decimal, b: Decimal) -> bool {
+    let places = std.num.max(a.places, b.places)
+    a.times_pow10(places) == b.times_pow10(places)
+}
+
+/// The nearest binary64 number.
+pub fn Decimal.to_f64(d: Decimal) -> f64 {
+    let n = Dy { m: d.digits.clone(), e: 0 }
+    n.round_div(pow_ten(d.places))
+}
+
+/// Rounds up (`up`) or down to an integer.
+pub fn Decimal.to_integer(d: Decimal, up: bool) -> std.bigint.BigInt {
+    let (q, r) = d.digits.div_rem(pow_ten(d.places)) catch { _ => return d.digits.clone() }
+    let one = std.bigint.BigInt.one()
+    // The division truncates towards zero.
+    if up && r.is_pos() { return q.add(one) }
+    if !up && r.is_neg() { return q.sub(one) }
+    q
+}
+
+/// The first integer whose successor is not a binary64 number.
+const TWO_53: f64 = 9007199254740992.0
+
+fn decimal_loss() -> Error { Error.Unsupported { msg: "exact input would lose decimal precision" } }
+
+fn decimal_literal(text: str) -> Decimal fails { Error } {
+    let .Some(d) = Decimal.parse(text) else { fail Error.Unsupported { msg: "exact decimal literal exceeds input limits" } }
+    d
+}
+
+/// A literal that its binary64 value doesn't fully describe. For one below the smallest
+/// subnormal the sign alone settles which integers it allows, so its power of ten is never
+/// expanded.
+enum Source {
+    Exact { q: Decimal }
+    Tiny { negative: bool }
+}
+
+fn Source.signed(s: Source, negative: bool) -> Source {
+    if !negative { return s.clone() }
+    match s {
+        .Exact { q } => Source.Exact { q: q.neg() }
+        .Tiny { negative: n } => Source.Tiny { negative: !n }
+    }
+}
+
+fn Source.decimal(s: Source) -> Decimal fails { Error } {
+    match s {
+        .Exact { q } => q.clone()
+        .Tiny { .. } => fail decimal_loss()
+    }
+}
+
+fn Source.underflows(s: Source) -> bool {
+    match s {
+        .Exact { q } => !q.digits.is_zero() && q.to_f64() == 0.0
+        .Tiny { .. } => true
+    }
+}
+
+/// The tightest integer bound the literal allows.
+fn Source.limit(s: Source, lower: bool) -> f64 fails { Error } {
+    match s {
+        .Exact { q } => integer_limit(q, lower)?
+        .Tiny { negative } => if negative { if lower { 0.0 } else { -1.0 } } else { if lower { 1.0 } else { 0.0 } }
+    }
+}
+
+// Above 2^53 some integers are still representable, so the value itself is checked instead of
+// a magnitude cutoff.
+priv fn integer_limit(q: Decimal, lower: bool) -> f64 fails { Error } {
+    let n = q.to_integer(lower)
+    let d = Dy { m: n.clone(), e: 0 }
+    let v = d.round_div(std.bigint.BigInt.one())
+    if !v.is_finite() { fail decimal_loss() }
+    // The first unrepresentable integer, 2^53 + 1, rounds back to 2^53.
+    if v.abs() >= TWO_53 {
+        let back = Dy.from_f64(v)
+        if back.e < 0 || back.m.shl(back.e.to_u64()) != n { fail decimal_loss() }
+    }
+    v
+}
+
+/// What the readers remember of the source literals. `Numbers.plain()` only refuses a nonzero
+/// literal that underflows. With `preserve`, integer bounds are later tightened from the
+/// decimals; with `strict`, every number must survive the conversion exactly.
+pub struct Numbers {
+    pub strict: bool = false
+    priv preserve: bool = false
+    // By token position in LP files, by row in MPS files.
+    priv tokens: Map<u64, Source> = Map.new()
+    // By `2 * index`, plus 1 for a lower bound.
+    priv rows: Map<u64, Source> = Map.new()
+    priv columns: Map<u64, Source> = Map.new()
+    priv ranges: Map<u64, Decimal> = Map.new()
+}
+
+priv fn side(index: u64, lower: bool) -> u64 { 2 * index + (if lower { 1 } else { 0 }) }
+
+pub fn Numbers.plain() -> Numbers { Numbers {} }
+
+pub fn Numbers.new(strict: bool, relaxed: bool) -> Numbers { Numbers { strict, preserve: !relaxed } }
+
+/// Whether the literal's digits, not its exponent, make it nonzero.
+priv fn nonzero_literal(s: str) -> bool {
+    let b: [u8] = s
+    for k in 0..b.len() {
+        if b[k] == 'e' || b[k] == 'E' { return false }
+        if b[k] >= '1' && b[k] <= '9' { return true }
+    }
+    false
+}
+
+/// Refuses a nonzero literal read as zero and, if `strict`, any rounding.
+pub fn Numbers.check(n: Numbers, s: str, v: f64) fails { Error } {
+    if v == 0.0 && nonzero_literal(s) { fail decimal_loss() }
+    if n.strict {
+        let q = decimal_literal(s)?
+        if !q.same(Decimal.of(v)) { fail decimal_loss() }
+    }
+}
+
+/// The literal `s`, read as `v`, if `v` alone would lose something a bound may need.
+fn Numbers.source(n: Numbers, s: str, v: f64) -> Option<Source> fails { Error } {
+    if !n.strict && !n.preserve {
+        n.check(s, v)?
+        return .None
+    }
+    if !n.strict && s.len() <= 15 && !s.contains("e") && !s.contains("E") { return .None }
+    let .Some(q) = Decimal.parse(s) else {
+        if n.strict || v != 0.0 { let _ = decimal_literal(s)? }
+        if !nonzero_literal(s) { return .None }
+        return .Some(Source.Tiny { negative: s.starts_with("-") })
+    }
+    if !q.same(Decimal.of(v)) || (!n.strict && v.abs() > TWO_53) { return .Some(Source.Exact { q }) }
+    .None
+}
+
+pub fn Numbers.token(mut n: Numbers, index: u64, s: str, v: f64) fails { Error } {
+    if n.source(s, v)? is .Some(q) { n.tokens.insert(index, q.clone()) } else {
+        if !n.tokens.is_empty() { let _ = n.tokens.remove(index) }
+    }
+}
+
+pub fn Numbers.consumed(mut n: Numbers, index: u64) {
+    if !n.strict && !n.tokens.is_empty() { let _ = n.tokens.remove(index) }
+}
+
+/// The source of the LP token at `index`, with the sign its value `v` was given.
+fn Numbers.lp_source(mut n: Numbers, index: u64, v: f64) -> Option<Source> {
+    if n.tokens.is_empty() { return .None }
+    let s = if n.strict { n.tokens.remove(index) } else { n.tokens.lookup(index) }
+    let .Some(q) = s else { return .None }
+    .Some(q.signed(v.to_bits() >> 63 == 1))
+}
+
+/// Records one bound of an LP row, from the number `v` at token `index` and the constants on
+/// the left side.
+pub fn Numbers.lp_row(mut n: Numbers, row: u64, lower: bool, index: u64, v: f64, constants: [(u64, f64)]) fails { Error } {
+    if !v.is_finite() || (!n.preserve && !n.strict) { return }
+    let source = n.lp_source(index, v)
+    if constants.is_empty() {
+        if source is .Some(q) { n.rows.insert(side(row, lower), q.clone()) }
+        return
+    }
+    let inexact = !n.strict || source.is_some()
+    for (i, _) in constants {
+        if n.tokens.contains(i) { inexact = true }
+    }
+    if !inexact { return }
+    // Shift before rounding, including constants that underflowed to zero.
+    let rhs = if source is .Some(q) { q.decimal()? } else { Decimal.of(v) }
+    for (i, c) in constants {
+        let d = if n.lp_source(i, c) is .Some(q) { q.decimal()? } else { Decimal.of(c) }
+        rhs = rhs.add(d.neg())
+    }
+    n.rows.insert(side(row, lower), Source.Exact { q: rhs })
+}
+
+pub fn Numbers.range(mut n: Numbers, index: u64, s: str, v: f64) fails { Error } {
+    if n.preserve && !n.strict { n.ranges.insert(index, decimal_literal(s)?) } else { n.check(s, v)? }
+}
+
+/// Moves the literals of MPS row `index` to the bounds of the model's row `row`.
+pub fn Numbers.mps_row(mut n: Numbers, index: u64, row: u64, kind: u8, rhs: f64, ranged: bool) fails { Error } {
+    if !n.ranges.is_empty() {
+        if n.ranges.remove(index) is .Some(width) {
+            let value = if n.tokens.remove(index) is .Some(q) { q.decimal()? } else { Decimal.of(rhs) }
+            let negative = width.digits.is_neg()
+            let size = if negative { width.neg() } else { width.clone() }
+            let lower = kind == 'G' || (kind == 'E' && !negative)
+            let other = value.add(if lower { size.clone() } else { size.neg() })
+            n.rows.insert(side(row, lower), Source.Exact { q: value })
+            n.rows.insert(side(row, !lower), Source.Exact { q: other })
+            return
+        }
+    }
+    if ranged || n.tokens.is_empty() { return }
+    if n.tokens.remove(index) is .Some(value) {
+        if kind == 'E' { n.rows.insert(side(row, false), value.clone()) }
+        n.rows.insert(side(row, kind != 'L'), value.clone())
+    }
+}
+
+/// Records (or forgets) the source of a variable's bound; the last one in the file counts.
+fn Numbers.column(mut n: Numbers, j: u64, lower: bool, source: Option<Source>) {
+    if source is .Some(q) { n.columns.insert(side(j, lower), q.clone()) } else {
+        if !n.columns.is_empty() { let _ = n.columns.remove(side(j, lower)) }
+    }
+}
+
+/// The sum of file numbers, which in strict mode must be exact.
+pub fn Numbers.sum(n: Numbers, terms: [f64]) -> Sum fails { Error } {
+    let s = Sum.zero()
+    if !n.strict {
+        for v in terms { s.add(v) }
+        return s
+    }
+    let q = Decimal { digits: std.bigint.BigInt.zero(), places: 0 }
+    for v in terms {
+        if !v.is_finite() { fail decimal_loss() }
+        q = q.add(Decimal.of(v))
+    }
+    let v = q.to_f64()
+    if !v.is_finite() || !q.same(Decimal.of(v)) { fail decimal_loss() }
+    s.add(v)
+    s
+}
+
+pub fn Numbers.add(n: Numbers, a: f64, b: f64) -> f64 fails { Error } {
+    let v = n.sum([a, b])?.value()
+    if !v.is_finite() { fail decimal_loss() }
+    v
+}
+
+/// `b - c`, for a bound with a constant on its other side.
+pub fn Numbers.shift(n: Numbers, b: f64, c: Sum) -> f64 fails { Error } {
+    if n.strict { return n.add(b, -c.value())? }
+    let v = c.shift(b)
+    if v.is_nan() { fail invalid("constraint bound overflow") }
+    v
+}
+
+/// In strict mode, adds up repeated variables exactly or refuses.
+pub fn Numbers.group(n: Numbers, mut e: Expr) fails { Error } {
+    if !n.strict { return }
+    e.terms.sort_by_key { t => t.0 }
+    let out: Vec<(u64, f64)> = []
+    let k: u64 = 0
+    while k < e.terms.len() {
+        let j = e.terms[k].0
+        let same: Vec<f64> = []
+        while k < e.terms.len() && e.terms[k].0 == j {
+            same.push(e.terms[k].1)
+            k += 1
+        }
+        out.push((j, if same.len() == 1 { same[0] } else { n.sum(same)?.value() }))
+    }
+    e.terms = out
+}
+
+/// Tightens the bounds of integer variables and of integer-valued rows from their decimals.
+/// Returns, in strict mode, the original bound of every one-sided row that was tightened.
+pub fn Numbers.finish(mut n: Numbers, mut p: Problem) -> Map<u64, Decimal> fails { Error } {
+    let original: Map<u64, Decimal> = Map.new()
+    for k in n.columns.keys() {
+        let .Some(q) = n.columns.lookup(k) else { continue }
+        let j = k / 2
+        let lower = k % 2 == 1
+        if !p.cols[j].integer {
+            if q.underflows() { fail decimal_loss() }
+            continue
+        }
+        let v = q.limit(lower)?
+        if lower { p.cols[j].lb = std.f64.max(p.cols[j].lb, v) } else { p.cols[j].ub = std.f64.min(p.cols[j].ub, v) }
+        if p.cols[j].lb > p.cols[j].ub { fail decimal_loss() }
+    }
+    for q in n.tokens.values_view() {
+        if q.underflows() { fail decimal_loss() }
+    }
+    if !n.strict && n.rows.is_empty() { return original }
+    if n.strict && !n.tokens.is_empty() { fail decimal_loss() }
+    let integral: Vec<bool> = Vec.filled(p.rows.len(), n.preserve)
+    for c in p.cols {
+        for (i, a) in c.coefs {
+            if !c.integer || std.f64.trunc(a) != a { integral[i] = false }
+        }
+    }
+    for i in 0..p.rows.len() {
+        // The certificate format records one original inequality per row.
+        if n.strict && p.rows[i].lb.is_finite() == p.rows[i].ub.is_finite() { continue }
+        for lower in [true, false] {
+            let bound = if lower { p.rows[i].lb } else { p.rows[i].ub }
+            if !bound.is_finite() { continue }
+            let source = n.rows.remove(side(i, lower))
+            if !integral[i] {
+                if source is .Some(q) {
+                    if n.strict || q.underflows() { fail decimal_loss() }
+                }
+                continue
+            }
+            if source.is_none() && (!n.strict || std.f64.trunc(bound) == bound) { continue }
+            let value = if source is .Some(q) { q.clone() } else { Source.Exact { q: Decimal.of(bound) } }
+            let v = value.limit(lower)?
+            if lower { p.rows[i].lb = v } else { p.rows[i].ub = v }
+            if n.strict {
+                if v.abs() > TWO_53 { fail decimal_loss() }
+                original.insert(i, value.decimal()?)
+            }
+        }
+        if p.rows[i].lb > p.rows[i].ub { fail decimal_loss() }
+    }
+    if n.strict && !n.rows.is_empty() { fail decimal_loss() }
+    original
+}

@@ -1,0 +1,216 @@
+/// A problem with its names: what a model file holds and what a caller builds, as in
+/// `src/model.rs`. Variables and constraints are their indices.
+namespace feasible
+
+/// Optional names, used when writing files. Nothing in the solver depends on them.
+pub struct Names {
+    pub name: Option<str> = .None
+    pub obj_name: Option<str> = .None
+    pub var_names: Map<u64, str> = Map.new()
+    pub constr_names: Map<u64, str> = Map.new()
+}
+
+pub struct Model {
+    pub prob: Problem
+    pub names: Names
+}
+
+pub fn Model.new(maximize: bool) -> Model { Model { prob: Problem.new(maximize), names: Names {} } }
+
+pub fn Model.from_problem(move prob: Problem) -> Model { Model { prob: move prob, names: Names {} } }
+
+priv fn Model.check_var(m: Model, j: u64) fails { Error } {
+    if j >= m.prob.cols.len() { fail invalid("variable does not belong to this model") }
+}
+
+priv fn Model.check_constr(m: Model, i: u64) fails { Error } {
+    if i >= m.prob.rows.len() { fail invalid("constraint does not belong to this model") }
+}
+
+// ----- variables -----
+
+pub fn Model.num_vars(m: Model) -> u64 { m.prob.cols.len() }
+
+pub fn Model.add_var(mut m: Model, lb: f64, ub: f64, obj: f64) -> u64 fails { Error } { m.prob.add_var(lb, ub, obj)? }
+
+pub fn Model.add_int_var(mut m: Model, lb: f64, ub: f64, obj: f64) -> u64 fails { Error } { m.prob.add_int_var(lb, ub, obj)? }
+
+pub fn Model.add_bin_var(mut m: Model, obj: f64) -> u64 fails { Error } { m.prob.add_bin_var(obj)? }
+
+pub fn Model.set_bounds(mut m: Model, j: u64, lb: f64, ub: f64) fails { Error } {
+    m.check_var(j)?
+    m.prob.set_bounds(j, lb, ub)?
+}
+
+pub fn Model.bounds(m: Model, j: u64) -> (f64, f64) { (m.prob.cols[j].lb, m.prob.cols[j].ub) }
+
+pub fn Model.set_obj(mut m: Model, j: u64, coef: f64) fails { Error } {
+    m.check_var(j)?
+    check_finite(coef, "objective coefficient must be finite")?
+    m.prob.cols[j].obj = coef
+}
+
+pub fn Model.obj(m: Model, j: u64) -> f64 { m.prob.cols[j].obj }
+
+pub fn Model.set_integer(mut m: Model, j: u64, integer: bool) fails { Error } {
+    m.check_var(j)?
+    m.prob.cols[j].integer = integer
+}
+
+pub fn Model.is_integer(m: Model, j: u64) -> bool { m.prob.cols[j].integer }
+
+/// The variable's entries as `(constraint, coefficient)`, sorted by constraint.
+pub fn Model.column(m: Model, j: u64) -> Vec<(u64, f64)> { m.prob.cols[j].coefs.clone() }
+
+pub fn Model.set_var_name(mut m: Model, j: u64, move name: str) fails { Error } {
+    m.check_var(j)?
+    m.names.var_names.insert(j, move name)
+}
+
+pub fn Model.var_name(m: Model, j: u64) -> Option<str> { m.names.var_names.lookup(j) }
+
+priv fn index_of_name(names: Map<u64, str>, name: str) -> Option<u64> {
+    let v = names.values_view()
+    for k in 0..v.len() {
+        if v[k] == name { return .Some(names.keys_view()[k]) }
+    }
+    .None
+}
+
+/// The first variable given this name (linear scan).
+pub fn Model.var_by_name(m: Model, name: str) -> Option<u64> { index_of_name(m.names.var_names, name) }
+
+// ----- constraints -----
+
+pub fn Model.num_constrs(m: Model) -> u64 { m.prob.rows.len() }
+
+/// Adds `lb <= e <= ub`; a constant in `e` moves into the bounds.
+pub fn Model.add_constr(mut m: Model, e: Expr, lb: f64, ub: f64) -> u64 fails { Error } { m.prob.add_constr(e, lb, ub)? }
+
+pub fn Model.set_constr_bounds(mut m: Model, i: u64, lb: f64, ub: f64) fails { Error } {
+    m.check_constr(i)?
+    m.prob.set_constr_bounds(i, lb, ub)?
+}
+
+pub fn Model.constr_bounds(m: Model, i: u64) -> (f64, f64) { (m.prob.rows[i].lb, m.prob.rows[i].ub) }
+
+/// Sets one coefficient, or removes it with 0.
+pub fn Model.set_coef(mut m: Model, i: u64, j: u64, value: f64) fails { Error } {
+    m.check_constr(i)?
+    m.check_var(j)?
+    m.prob.set_coef(i, j, value)?
+}
+
+pub fn Model.coef(m: Model, i: u64, j: u64) -> f64 { m.prob.coef(i, j) }
+
+pub fn Model.set_constr_name(mut m: Model, i: u64, move name: str) fails { Error } {
+    m.check_constr(i)?
+    m.names.constr_names.insert(i, move name)
+}
+
+pub fn Model.constr_name(m: Model, i: u64) -> Option<str> { m.names.constr_names.lookup(i) }
+
+/// The first constraint given this name (linear scan).
+pub fn Model.constr_by_name(m: Model, name: str) -> Option<u64> { index_of_name(m.names.constr_names, name) }
+
+pub fn Model.num_nonzeros(m: Model) -> u64 { m.prob.num_nonzeros() }
+
+// ----- objective and attributes -----
+
+pub fn Model.maximize(m: Model) -> bool { m.prob.maximize }
+
+pub fn Model.set_maximize(mut m: Model, maximize: bool) { m.prob.maximize = maximize }
+
+/// Replaces the objective by `e`, dropping quadratic terms; the constant becomes the offset.
+pub fn Model.set_objective(mut m: Model, e: Expr) fails { Error } { m.prob.set_objective(e)? }
+
+pub fn Model.obj_offset(m: Model) -> f64 { m.prob.obj_offset }
+
+pub fn Model.set_obj_offset(mut m: Model, offset: f64) fails { Error } {
+    check_finite(offset, "objective offset must be finite")?
+    m.prob.obj_offset = offset
+}
+
+/// Adds `coef * x_u * x_v` to the objective.
+pub fn Model.add_quad_term(mut m: Model, u: u64, v: u64, coef: f64) fails { Error } { m.prob.add_quad_term(u, v, coef)? }
+
+/// Adds `q` to `Q[u, v] = Q[v, u]` of the objective `1/2 x'Qx`.
+pub fn Model.add_hessian_entry(mut m: Model, u: u64, v: u64, q: f64) fails { Error } { m.prob.add_hessian_entry(u, v, q)? }
+
+pub fn Model.clear_quadratic(mut m: Model) { m.prob.quad.clear() }
+
+pub fn Model.has_quadratic(m: Model) -> bool { m.prob.has_quadratic() }
+
+/// The entries `(u, v, Q[u, v])`, `u <= v`, of the objective's Hessian.
+pub fn Model.hessian_entries(m: Model) -> Vec<(u64, u64, f64)> { m.prob.quad.map { h => (h.i, h.j, h.sum.value()) } }
+
+pub fn Model.name(m: Model) -> Option<str> { m.names.name.clone() }
+
+pub fn Model.set_name(mut m: Model, move name: str) { m.names.name = .Some(move name) }
+
+pub fn Model.obj_name(m: Model) -> Option<str> { m.names.obj_name.clone() }
+
+pub fn Model.set_obj_name(mut m: Model, move name: str) { m.names.obj_name = .Some(move name) }
+
+pub fn Model.has_integers(m: Model) -> bool { m.prob.has_integers() }
+
+// ----- indicators, ordered sets, quadratic constraints -----
+
+/// Requires `lb <= e <= ub` while the binary variable `bin` equals `active_val`.
+pub fn Model.add_indicator(mut m: Model, bin: u64, active_val: bool, e: Expr, lb: f64, ub: f64) fails { Error } {
+    m.prob.add_indicator(bin, active_val, e, lb, ub)?
+}
+
+pub fn Model.num_indicators(m: Model) -> u64 { m.prob.indicators.len() }
+
+/// At most one of the variables may be nonzero. Members are `(variable, weight)`.
+pub fn Model.add_sos1(mut m: Model, members: [(u64, f64)]) fails { Error } { m.prob.add_sos(.Sos1, members)? }
+
+/// At most two of the variables may be nonzero, and those must be neighbours by weight.
+pub fn Model.add_sos2(mut m: Model, members: [(u64, f64)]) fails { Error } { m.prob.add_sos(.Sos2, members)? }
+
+pub fn Model.num_sos(m: Model) -> u64 { m.prob.sos.len() }
+
+/// Adds `sum coef * x_u * x_v + lin <= ub`.
+pub fn Model.add_quad_constr(mut m: Model, terms: [(u64, u64, f64)], lin: Expr, ub: f64) fails { Error } {
+    m.prob.add_quad_constr(terms, lin, ub)?
+}
+
+/// Adds the cone `|(alpha_1 x_1, ..., alpha_k x_k)| <= x_rhs`.
+pub fn Model.add_soc_constr(mut m: Model, terms: [(u64, f64)], rhs: u64) fails { Error } { m.prob.add_soc_constr(terms, rhs, 1.0)? }
+
+pub fn Model.num_quad_constrs(m: Model) -> u64 { m.prob.qconstrs.len() }
+
+// ----- evaluation -----
+
+pub fn Model.eval_objective(m: Model, x: [f64]) -> f64 { m.prob.eval_objective(x) }
+
+pub fn Model.eval_activities(m: Model, x: [f64]) -> Vec<f64> { m.prob.eval_activities(x) }
+
+/// The violations of `sol`, measured in this model.
+pub fn Model.violations(m: Model, sol: Solution, relax_integrality: bool) -> Violations {
+    let r = Residuals.measure(m.prob, sol, relax_integrality)
+    r.violations
+}
+
+/// Checks that bounds are consistent and every coefficient finite and in range, for a model
+/// whose fields were written directly.
+pub fn Model.validate(m: Model) fails { Error } {
+    let p = m.prob
+    check_finite(p.obj_offset, "objective offset must be finite")?
+    for j in 0..p.cols.len() {
+        validate_bounds(p.cols[j].lb, p.cols[j].ub) catch { e => fail invalid("variable $j: ${e.message()}") }
+        check_finite(p.cols[j].obj, "objective coefficient must be finite")?
+        for (i, a) in p.cols[j].coefs {
+            if i >= p.rows.len() { fail invalid("variable $j: row index $i out of range") }
+            check_finite(a, "matrix coefficient must be finite")?
+        }
+    }
+    for i in 0..p.rows.len() {
+        validate_bounds(p.rows[i].lb, p.rows[i].ub) catch { e => fail invalid("constraint $i: ${e.message()}") }
+    }
+    for h in p.quad {
+        if h.i >= p.cols.len() || h.j >= p.cols.len() { fail invalid("quadratic entry (${h.i}, ${h.j}) out of range") }
+        check_finite(h.sum.value(), "quadratic coefficient must be finite")?
+    }
+}

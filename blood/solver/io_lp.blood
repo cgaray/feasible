@@ -1,0 +1,918 @@
+/// The CPLEX LP reader and writer, as in `src/io/lp.rs`. Comments start with `\`. Section
+/// keywords count only at the start of a line, in any case: `Minimize`/`Maximize`,
+/// `Subject To`, `Bounds`, `Generals`, `Binaries`, `SOS`, `Indicators` and `End`.
+///
+/// The writer keeps the indices of rows and variables: where a reader, numbering variables as
+/// it meets them, would end up with another order, the objective names every variable. A ranged
+/// row gets a slack column `~r_i`, read back after the model's own columns. Variables and rows
+/// without a usable name are written as `x_j` and `r_i`.
+namespace feasible
+
+@derive(Copy, Eq)
+priv enum LpKind { End, Name, Num, Plus, Minus, Colon, LBracket, RBracket, Slash, Star, Caret, Arrow, Le, Ge, Eq }
+
+priv struct LpTok {
+    kind: LpKind
+    s: str
+    num: f64
+    line: u64
+    first: bool
+}
+
+@derive(Copy, Eq)
+priv enum LpKey { None, Minimize, Maximize, SubjectTo, Bounds, General, Binary, Sos, Indicators, End }
+
+/// A signed number and its token, kept together until it is known whether it limits an integer.
+@derive(Copy)
+priv struct LpLit { v: f64, at: u64 }
+
+/// A comparison with a number on one side.
+@derive(Copy)
+priv struct LpSide { op: LpKind, lit: LpLit }
+
+priv struct LpIndicator { line: u64, bin: u64, active: bool, e: Expr, lb: f64, ub: f64 }
+
+priv struct LpParser {
+    toks: Vec<LpTok>
+    pos: u64 = 0
+    m: Model
+    cols: Map<str, u64> = Map.new()
+    /// The names given to rows so far: a name names one row.
+    row_names: Set<str> = Set.new()
+    col_lb: Vec<Option<f64>> = []
+    col_ub: Vec<Option<f64>> = []
+    col_bin: Vec<bool> = []
+    seen_obj: bool = false
+    pending: Vec<LpIndicator> = []
+}
+
+/// Parses a CPLEX LP document.
+pub fn parse_lp(text: str) -> Model fails { Error } {
+    let n = Numbers.plain()
+    read_lp(text, mut n)?
+}
+
+priv fn lp_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn lp_name_start(c: u8) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { return true }
+    // !"#$%&()/,;?@_`'{}|~
+    (c >= 33 && c <= 41) || c == 44 || c == 47 || c == 59 || c == 63 || c == 64 || c == 95 || c == 96 || (c >= 123 && c <= 126)
+}
+
+priv fn lp_name_char(c: u8) -> bool { lp_name_start(c) || lp_digit(c) || c == '.' }
+
+priv fn lp_tokens(text: str, mut n: Numbers) -> Vec<LpTok> fails { Error } {
+    let b: [u8] = text
+    let out: Vec<LpTok> = []
+    let line: u64 = 1
+    let first = true
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\n' {
+            line += 1
+            first = true
+            i += 1
+            continue
+        }
+        if c == '\\' {
+            while i < b.len() && b[i] != '\n' { i += 1 }
+            continue
+        }
+        let w = space_at(b, i)
+        if w > 0 {
+            i += w
+            continue
+        }
+        let from = i
+        let next: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        let t = LpTok { kind: .Name, s: "", num: 0.0, line, first }
+        if lp_digit(c) || (c == '.' && lp_digit(next)) {
+            while i < b.len() && (lp_digit(b[i]) || b[i] == '.') { i += 1 }
+            // An exponent only if digits follow.
+            if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+                let k = i + 1
+                if k < b.len() && (b[k] == '+' || b[k] == '-') { k += 1 }
+                if k < b.len() && lp_digit(b[k]) {
+                    i = k
+                    while i < b.len() && lp_digit(b[i]) { i += 1 }
+                }
+            }
+            let s = text[from..i].clone()
+            let v = std.num.parse_f64(s) catch { _ => fail parse_error(line, "invalid number '$s'") }
+            if !v.is_finite() { fail parse_error(line, "invalid number '$s'") }
+            n.token(out.len(), s, v)?
+            t.kind = .Num
+            t.num = v
+        } else {
+            let after = !out.is_empty() && out[out.len() - 1].kind == .RBracket
+            if lp_name_start(c) && !(c == '/' && after) {
+                while i < b.len() && lp_name_char(b[i]) { i += 1 }
+                t.s = text[from..i].clone()
+            } else {
+                i += 1
+                t.kind = match c {
+                    '/' => .Slash
+                    '+' => .Plus
+                    '-' => if next == '>' { .Arrow } else { .Minus }
+                    ':' => .Colon
+                    '<' => .Le
+                    '>' => .Ge
+                    '=' => if next == '<' { .Le } else { if next == '>' { .Ge } else { .Eq } }
+                    '[' => .LBracket
+                    ']' => .RBracket
+                    '*' => .Star
+                    '^' => .Caret
+                    _ => fail parse_error(line, "unexpected character '${text[from..from + char_len(c)]}'")
+                }
+                // The two-character operators: -> <= =< >= =>
+                if t.kind == .Arrow || ((c == '<' || c == '>') && next == '=') || (c == '=' && t.kind != .Eq) { i += 1 }
+            }
+        }
+        out.push(t)
+        first = false
+    }
+    out
+}
+
+priv fn LpParser.at(p: LpParser, k: u64) -> LpKind { if p.pos + k < p.toks.len() { p.toks[p.pos + k].kind } else { .End } }
+
+/// The name at token `pos + k`, or an empty one.
+priv fn LpParser.name_at(p: LpParser, k: u64) -> str { if p.at(k) == .Name { p.toks[p.pos + k].s.clone() } else { "" } }
+
+priv fn LpParser.line(p: LpParser) -> u64 {
+    if p.toks.is_empty() { return 0 }
+    p.toks[std.num.min(p.pos, p.toks.len() - 1)].line
+}
+
+priv fn LpParser.done(p: LpParser) -> bool { p.pos >= p.toks.len() || p.key().0 != .None }
+
+/// The section keyword that starts here, and its length in tokens.
+priv fn LpParser.key(p: LpParser) -> (LpKey, u64) {
+    if p.at(0) != .Name || !p.toks[p.pos].first { return (.None, 0) }
+    let line = p.toks[p.pos].line
+    let len: u64 = 1
+    let k: LpKey = .None
+    match std.text.ascii_lower_str(p.toks[p.pos].s) {
+        "minimize" | "minimum" | "min" => k = .Minimize
+        "maximize" | "maximum" | "max" => k = .Maximize
+        "subject" | "such" => {
+            let want = if std.text.eq_ignore_ascii_case(p.toks[p.pos].s, "subject") { "to" } else { "that" }
+            if p.at(1) == .Name && p.toks[p.pos + 1].line == line && std.text.eq_ignore_ascii_case(p.toks[p.pos + 1].s, want) {
+                k = .SubjectTo
+                len = 2
+            }
+        }
+        "st" | "s.t." | "st." => k = .SubjectTo
+        "bounds" | "bound" => k = .Bounds
+        "general" | "generals" | "gen" | "integer" | "integers" => k = .General
+        "binary" | "binaries" | "bin" => k = .Binary
+        "sos" => k = .Sos
+        "indicators" | "indicator" => k = .Indicators
+        "end" => k = .End
+        _ => {}
+    }
+    if k == .None { return (.None, 0) }
+    if p.at(len) == .Colon && p.toks[p.pos + len].line == line {
+        // With more on the line, `min: x + y` is a label; `Subject To:` alone is a header.
+        let more = p.pos + len + 1 < p.toks.len() && p.toks[p.pos + len + 1].line == line
+        if more || (p.seen_obj && (k == .Minimize || k == .Maximize)) { return (.None, 0) }
+        return (k, len + 1)
+    }
+    (k, len)
+}
+
+priv fn lp_is_inf(s: str) -> bool { std.text.eq_ignore_ascii_case(s, "inf") || std.text.eq_ignore_ascii_case(s, "infinity") }
+
+priv fn lp_reserved(s: str) -> bool {
+    lp_is_inf(s) || std.text.eq_ignore_ascii_case(s, "free") || std.text.eq_ignore_ascii_case(s, "end")
+}
+
+/// The column named `name`, added if it is new.
+priv fn LpParser.col(mut p: LpParser, name: str) -> u64 {
+    if p.cols.lookup(name) is .Some(j) { return j }
+    let j = p.m.prob.cols.len()
+    p.m.prob.cols.push(Column { lb: 0.0, ub: INF, obj: 0.0, integer: false, coefs: [] })
+    p.m.names.var_names.insert(j, name.clone())
+    p.cols.insert(name.clone(), j)
+    p.col_lb.push(.None)
+    p.col_ub.push(.None)
+    p.col_bin.push(false)
+    j
+}
+
+/// Skips `+` and `-` and returns their product.
+priv fn LpParser.signs(mut p: LpParser) -> f64 {
+    let sign = 1.0
+    while p.at(0) == .Plus || p.at(0) == .Minus {
+        if p.at(0) == .Minus { sign = -sign }
+        p.pos += 1
+    }
+    sign
+}
+
+/// Reads `[sign] (number | inf)`, or nothing.
+priv fn LpParser.try_number(mut p: LpParser) -> Option<f64> {
+    let save = p.pos
+    let sign = p.signs()
+    let v = 0.0
+    if p.at(0) == .Num { v = p.toks[p.pos].num } else {
+        if !lp_is_inf(p.name_at(0)) {
+            p.pos = save
+            return .None
+        }
+        v = INF
+    }
+    p.pos += 1
+    .Some(sign * v)
+}
+
+priv fn LpParser.number(mut p: LpParser) -> f64 fails { Error } {
+    let .Some(v) = p.try_number() else { fail parse_error(p.line(), "number expected") }
+    v
+}
+
+priv fn lp_is_cmp(k: LpKind) -> bool { k == .Le || k == .Ge || k == .Eq }
+
+priv fn LpParser.cmp(mut p: LpParser) -> LpKind fails { Error } {
+    let k = p.at(0)
+    if !lp_is_cmp(k) { fail parse_error(p.line(), "comparison operator expected") }
+    p.pos += 1
+    k
+}
+
+/// A variable name, or an error with `msg`.
+priv fn LpParser.variable(mut p: LpParser, line: u64, msg: str) -> str fails { Error } {
+    if p.at(0) != .Name { fail parse_error(line, msg.clone()) }
+    let s = p.name_at(0)
+    if lp_reserved(s) { fail parse_error(line, "reserved word '$s' cannot be used as a variable name") }
+    p.pos += 1
+    s
+}
+
+/// The lower and upper number of `lead op ... op tail`.
+priv fn lp_limits(lead: Option<LpSide>, tail: Option<LpSide>, line: u64) -> (Option<LpLit>, Option<LpLit>) fails { Error } {
+    if lead is .Some(a) {
+        if tail is .Some(t) {
+            if a.op == .Le && t.op == .Le { return (.Some(a.lit), .Some(t.lit)) }
+            if a.op == .Ge && t.op == .Ge { return (.Some(t.lit), .Some(a.lit)) }
+            fail parse_error(line, "invalid chained constraint")
+        }
+        if a.op == .Le { return (.Some(a.lit), .None) }
+        if a.op == .Ge { return (.None, .Some(a.lit)) }
+        return (.Some(a.lit), .Some(a.lit))
+    }
+    let .Some(t) = tail else { fail parse_error(line, "comparison operator expected") }
+    if t.op == .Ge { return (.Some(t.lit), .None) }
+    if t.op == .Le { return (.None, .Some(t.lit)) }
+    (.Some(t.lit), .Some(t.lit))
+}
+
+/// Reads linear terms into `terms` and constants, with their tokens, into `constants`.
+priv fn LpParser.expr(mut p: LpParser, mut terms: Vec<(u64, f64)>, mut constants: Vec<(u64, f64)>) fails { Error } {
+    let start = terms.len()
+    loop {
+        if terms.len() > start && p.key().0 != .None { return }
+        let save = p.pos
+        let coef = p.signs()
+        let saw_sign = p.pos > save
+        let saw_num = p.at(0) == .Num
+        if saw_num {
+            coef *= p.toks[p.pos].num
+            p.pos += 1
+        }
+        let name = p.name_at(0)
+        // A name at the start of a line that opens a section ends the expression.
+        if !name.is_empty() && !lp_reserved(name) && p.at(1) != .Colon && p.key().0 == .None {
+            p.pos += 1
+            terms.push((p.col(name), coef))
+            continue
+        }
+        if p.at(0) == .LBracket || (saw_num && p.at(0) == .Star && p.at(1) == .LBracket) {
+            p.pos = save
+            return
+        }
+        if saw_num {
+            constants.push((p.pos - 1, coef))
+            continue
+        }
+        if saw_sign { fail parse_error(p.line(), "term expected after sign") }
+        p.pos = save
+        return
+    }
+}
+
+priv fn LpParser.label(mut p: LpParser) -> Option<str> {
+    if p.at(0) != .Name || p.at(1) != .Colon || p.at(2) == .Colon { return .None }
+    let s = p.name_at(0)
+    p.pos += 2
+    .Some(s)
+}
+
+/// The factor in front of a `[`, or `.None` (and nothing read) if no block follows.
+priv fn LpParser.block_factor(mut p: LpParser) -> Option<f64> {
+    let save = p.pos
+    let f = p.signs()
+    if p.at(0) == .Num {
+        f *= p.toks[p.pos].num
+        p.pos += 1
+        if p.at(0) == .Star { p.pos += 1 }
+    }
+    if p.at(0) == .LBracket { return .Some(f) }
+    p.pos = save
+    .None
+}
+
+/// Reads `[ ... ] [/ divisor]` into `(column, column, coefficient)` terms.
+priv fn LpParser.block(mut p: LpParser, factor: f64, mut out: Vec<(u64, u64, f64)>) fails { Error } {
+    let open = p.line()
+    p.pos += 1
+    let terms: Vec<(u64, u64, f64)> = []
+    while p.at(0) != .RBracket {
+        if p.pos >= p.toks.len() { fail parse_error(open, "unclosed '[' in quadratic objective") }
+        let line = p.line()
+        let coef = p.signs()
+        if p.at(0) == .Num {
+            coef *= p.toks[p.pos].num
+            p.pos += 1
+        }
+        let j1 = p.col(p.variable(line, "variable name expected in quadratic term")?)
+        let j2 = j1
+        if p.at(0) == .Caret {
+            p.pos += 1
+            if p.at(0) != .Num || p.toks[p.pos].num != 2.0 {
+                fail parse_error(p.line(), "only exponent '^ 2' is supported in quadratic objective")
+            }
+            p.pos += 1
+        } else {
+            if p.at(0) != .Star { fail parse_error(p.line(), "'^ 2' or '* var' expected in quadratic term") }
+            p.pos += 1
+            j2 = p.col(p.variable(p.line(), "variable name expected after '*'")?)
+        }
+        if !coef.is_finite() { fail parse_error(line, "non-finite quadratic objective coefficient") }
+        terms.push((j1, j2, coef))
+    }
+    p.pos += 1
+    let divisor = 1.0
+    let glued = p.name_at(0)
+    if p.at(0) == .Slash || glued.starts_with("/") {
+        p.pos += 1
+        if glued.len() > 1 {
+            let rest = glued[1..].clone()
+            divisor = std.num.parse_f64(rest) catch { _ => fail parse_error(p.line(), "invalid quadratic divisor '$rest'") }
+            if !divisor.is_finite() { fail parse_error(p.line(), "invalid quadratic divisor '$rest'") }
+        } else {
+            divisor = p.number()?
+        }
+        if !divisor.is_finite() || divisor == 0.0 { fail parse_error(p.line(), "invalid quadratic divisor") }
+    }
+    for (a, b, c) in terms { out.push((a, b, factor * c / divisor)) }
+}
+
+priv fn constants_sum(n: Numbers, constants: [(u64, f64)]) -> Sum fails { Error } {
+    let v: Vec<f64> = []
+    for (_, c) in constants { v.push(c) }
+    n.sum(v)?
+}
+
+priv fn LpParser.objective(mut p: LpParser, n: Numbers) fails { Error } {
+    let line = p.line()
+    if p.label() is .Some(s) { p.m.names.obj_name = .Some(s.clone()) }
+    let e = Expr.new()
+    let constants: Vec<(u64, f64)> = []
+    loop {
+        p.expr(mut e.terms, mut constants)?
+        let .Some(f) = p.block_factor() else { break }
+        if !f.is_finite() { fail parse_error(p.line(), "non-finite quadratic multiplier") }
+        let open = p.line()
+        let terms: Vec<(u64, u64, f64)> = []
+        p.block(f, mut terms)?
+        for (i, j, c) in terms {
+            p.m.prob.add_hessian_entry(i, j, if i == j { 2.0 * c } else { c }) catch { x => fail parse_error(open, bare_message(x)) }
+        }
+    }
+    e.constant = constants_sum(n, constants)?
+    n.group(mut e)?
+    if !e.constant.value().is_finite() { fail parse_error(line, "invalid model: constant must be finite") }
+    let merged = merge_terms(e.terms)
+    for (_, a) in merged {
+        if !a.is_finite() { fail parse_error(line, "invalid model: coefficient must be finite") }
+    }
+    for (j, a) in merged { p.m.prob.cols[j].obj = a }
+    p.m.prob.obj_offset = e.constant.value()
+}
+
+/// Reads `binary = 0|1 ->`, or nothing.
+priv fn LpParser.indicator(mut p: LpParser) -> Option<(u64, bool)> fails { Error } {
+    let name = p.name_at(0)
+    if name.is_empty() || lp_reserved(name) || p.at(1) != .Eq { return .None }
+    let save = p.pos
+    p.pos += 2
+    let v = p.try_number()
+    if v.is_none() || p.at(0) != .Arrow {
+        p.pos = save
+        return .None
+    }
+    p.pos += 1
+    let a = v ?? 0.0
+    if a != 1.0 && a != 0.0 { fail parse_error(p.line(), "indicator value must be 0 or 1") }
+    .Some((p.col(name), a == 1.0))
+}
+
+/// Reads a leading `number op`, or nothing.
+priv fn LpParser.lead(mut p: LpParser) -> Option<LpSide> {
+    let save = p.pos
+    if p.try_number() is .Some(v) {
+        let op = p.at(0)
+        if lp_is_cmp(op) {
+            p.pos += 1
+            return .Some(LpSide { op, lit: LpLit { v, at: p.pos - 2 } })
+        }
+    }
+    p.pos = save
+    .None
+}
+
+/// Reads a trailing `op number`, or nothing.
+priv fn LpParser.tail(mut p: LpParser) -> Option<LpSide> fails { Error } {
+    let op = p.at(0)
+    if !lp_is_cmp(op) { return .None }
+    p.pos += 1
+    let v = p.number()?
+    .Some(LpSide { op, lit: LpLit { v, at: p.pos - 1 } })
+}
+
+priv fn LpParser.constraints(mut p: LpParser, mut n: Numbers) fails { Error } {
+    while !p.done() {
+        let line = p.line()
+        let name = p.label()
+        if name is .Some(s) {
+            if !p.row_names.insert(s.clone()) { fail parse_error(line, "duplicate constraint name '$s'") }
+        }
+        let ind = p.indicator()?
+        let lead = p.lead()
+        let e = Expr.new()
+        let constants: Vec<(u64, f64)> = []
+        let quad: Vec<(u64, u64, f64)> = []
+        p.expr(mut e.terms, mut constants)?
+        loop {
+            let .Some(f) = p.block_factor() else { break }
+            p.block(f, mut quad)?
+            p.expr(mut e.terms, mut constants)?
+        }
+        let constant = constants_sum(n, constants)?
+        if !constant.value().is_finite() { fail parse_error(line, "non-finite constraint constant") }
+        if e.terms.is_empty() && quad.is_empty() { fail parse_error(line, "constraint has no variables") }
+        let tail = p.tail()?
+        let (lower, upper) = lp_limits(lead, tail, line)?
+        let lo = if lower is .Some(t) { n.shift(t.v, constant)? } else { std.f64.NEG_INFINITY }
+        let hi = if upper is .Some(t) { n.shift(t.v, constant)? } else { INF }
+        if lp_is_cmp(p.at(0)) { fail parse_error(line, "unexpected extra comparison operator") }
+        if lo == INF || hi == std.f64.NEG_INFINITY || !(lo <= hi) { fail parse_error(line, "inconsistent constraint bounds") }
+        n.group(mut e)?
+        if !quad.is_empty() {
+            if ind.is_some() { fail parse_error(line, "indicator constraint cannot contain quadratic terms") }
+            if lo.is_finite() && hi.is_finite() { fail parse_error(line, "quadratic equality/ranged constraints are not convex") }
+            p.m.prob.add_one_sided(quad, e.terms, lo, hi) catch { x => fail parse_error(line, bare_message(x)) }
+            continue
+        }
+        if ind is .Some(t) {
+            p.pending.push(LpIndicator { line, bin: t.0, active: t.1, e: e.clone(), lb: lo, ub: hi })
+            continue
+        }
+        let c = p.m.prob.add_constr(e, lo, hi) catch { x => fail parse_error(line, x.message()) }
+        if lower is .Some(t) { n.lp_row(c, true, t.at, t.v, constants)? }
+        if upper is .Some(t) { n.lp_row(c, false, t.at, t.v, constants)? }
+        if lower is .Some(t) { n.consumed(t.at) }
+        if upper is .Some(t) { n.consumed(t.at) }
+        for (i, _) in constants { n.consumed(i) }
+        if name is .Some(s) { p.m.names.constr_names.insert(c, s.clone()) }
+    }
+}
+
+priv fn LpParser.bounds(mut p: LpParser, mut n: Numbers) fails { Error } {
+    while !p.done() {
+        let line = p.line()
+        let lead: Option<LpSide> = .None
+        if p.try_number() is .Some(v) {
+            let lit = LpLit { v, at: p.pos - 1 }
+            lead = .Some(LpSide { op: p.cmp()?, lit })
+        }
+        let j = p.col(p.variable(line, "variable name expected")?)
+        let lb: Option<LpLit> = .None
+        let ub: Option<LpLit> = .None
+        if lead.is_none() && std.text.eq_ignore_ascii_case(p.name_at(0), "free") {
+            lb = .Some(LpLit { v: std.f64.NEG_INFINITY, at: p.pos })
+            ub = .Some(LpLit { v: INF, at: p.pos })
+            p.pos += 1
+        } else {
+            let tail = p.tail()?
+            if lp_is_cmp(p.at(0)) { fail parse_error(line, "invalid bound") }
+            let both = lp_limits(lead, tail, line)?
+            lb = both.0
+            ub = both.1
+        }
+        if lb is .Some(t) {
+            if t.v == INF { fail parse_error(line, "inconsistent bounds") }
+            if !n.strict { n.column(j, true, n.lp_source(t.at, t.v)) }
+            p.col_lb[j] = .Some(t.v)
+        }
+        if ub is .Some(t) {
+            if t.v == std.f64.NEG_INFINITY { fail parse_error(line, "inconsistent bounds") }
+            if !n.strict { n.column(j, false, n.lp_source(t.at, t.v)) }
+            p.col_ub[j] = .Some(t.v)
+        }
+        if lb is .Some(t) { n.consumed(t.at) }
+        if ub is .Some(t) { n.consumed(t.at) }
+        if lb is .Some(l) {
+            if ub is .Some(u) {
+                if l.v > u.v { fail parse_error(line, "inconsistent bounds") }
+            }
+        }
+    }
+}
+
+priv fn LpParser.integers(mut p: LpParser, binary: bool) fails { Error } {
+    while !p.done() {
+        let j = p.col(p.variable(p.line(), "variable name expected")?)
+        p.m.prob.cols[j].integer = true
+        if binary { p.col_bin[j] = true }
+    }
+}
+
+/// Whether `S1 ::` or `S2 ::` starts at `pos + k`.
+priv fn LpParser.sos_header(p: LpParser, k: u64) -> bool {
+    let s = p.name_at(k)
+    (std.text.eq_ignore_ascii_case(s, "S1") || std.text.eq_ignore_ascii_case(s, "S2")) && p.at(k + 1) == .Colon && p.at(k + 2) == .Colon
+}
+
+priv fn LpParser.sets(mut p: LpParser) fails { Error } {
+    while !p.done() {
+        let line = p.line()
+        let _ = p.label()
+        if p.at(0) != .Name { fail parse_error(line, "SOS type ('S1' or 'S2') expected") }
+        let typ = std.text.ascii_upper_str(p.name_at(0))
+        if typ != "S1" && typ != "S2" { fail parse_error(line, "invalid SOS type '$typ' (expected S1 or S2)") }
+        p.pos += 1
+        if p.at(0) != .Colon || p.at(1) != .Colon { fail parse_error(line, "'::' expected after SOS type") }
+        p.pos += 2
+        let members: Vec<(u64, f64)> = []
+        let auto_weight = 1.0
+        while !p.done() && p.at(0) == .Name {
+            if p.sos_header(0) || (p.at(1) == .Colon && p.sos_header(2)) { break }
+            let at = p.line()
+            let name = p.variable(at, "")?
+            // A set orders variables the model already has: a new name here is a typo.
+            let .Some(j) = p.cols.lookup(name) else { fail parse_error(at, "SOS member '$name' does not appear earlier in the model") }
+            let w = auto_weight
+            if p.at(0) == .Colon {
+                p.pos += 1
+                w = p.number()?
+            } else {
+                auto_weight += 1.0
+            }
+            members.push((j, w))
+        }
+        p.m.prob.add_sos(if typ == "S1" { .Sos1 } else { .Sos2 }, members) catch { x => fail parse_error(line, bare_message(x)) }
+    }
+}
+
+/// Reads an LP document into a model, passing each number through `n`.
+fn read_lp(text: str, mut n: Numbers) -> Model fails { Error } {
+    let p = LpParser { toks: lp_tokens(text, mut n)?, m: Model.new(false) }
+    while p.pos < p.toks.len() {
+        let (k, len) = p.key()
+        if k == .None {
+            let w = std.text.ascii_lower_str(p.name_at(0))
+            if p.toks[p.pos].first && w.starts_with("semi") { fail parse_error(p.line(), "section '$w' is not supported") }
+            fail parse_error(p.line(), "section keyword expected")
+        }
+        p.pos += len
+        match k {
+            .Minimize | .Maximize => {
+                if p.seen_obj { fail parse_error(p.line(), "duplicate objective section") }
+                p.seen_obj = true
+                p.m.prob.maximize = k == .Maximize
+                p.objective(n)?
+            }
+            .SubjectTo | .Indicators => p.constraints(mut n)?
+            .Bounds => p.bounds(mut n)?
+            .General => p.integers(false)?
+            .Binary => p.integers(true)?
+            .Sos => p.sets()?
+            .End | .None => break
+        }
+    }
+    if !p.seen_obj { fail parse_error(1, "objective section missing") }
+    for j in 0..p.m.prob.cols.len() {
+        let l = p.col_lb[j] ?? 0.0
+        let u = p.col_ub[j] ?? INF
+        if p.col_bin[j] {
+            l = std.f64.max(l, 0.0)
+            u = std.f64.min(u, 1.0)
+        } else {
+            // A negative upper bound alone opens the lower one.
+            if p.col_lb[j].is_none() && u < 0.0 { l = std.f64.NEG_INFINITY }
+        }
+        if l == INF || u == std.f64.NEG_INFINITY || !(l <= u) {
+            fail parse_error(p.line(), "inconsistent bounds for variable '${p.m.names.var_names.lookup(j) ?? "?"}'")
+        }
+        p.m.prob.cols[j].lb = l
+        p.m.prob.cols[j].ub = u
+    }
+    for k in 0..p.pending.len() {
+        let t = p.pending[k].clone()
+        p.m.prob.add_indicator(t.bin, t.active, t.e, t.lb, t.ub) catch { x => fail parse_error(t.line, bare_message(x)) }
+    }
+    p.m.clone()
+}
+
+// ----- writing -----
+
+/// Whether `s` can be written as a name: not a keyword, infinity, or the start of a number.
+fn lp_name_ok(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 255 || !lp_name_start(b[0]) { return false }
+    for k in 0..b.len() {
+        if !lp_name_char(b[k]) { return false }
+    }
+    match std.text.ascii_lower_str(s) {
+        "inf" | "infinity" | "free" | "st" | "s.t." | "st." | "bounds" | "bound" | "end" | "subject" | "such" => false
+        "minimize" | "maximize" | "min" | "max" | "minimum" | "maximum" | "general" | "generals" | "gen" => false
+        "binary" | "binaries" | "bin" | "integer" | "integers" | "sos" | "indicator" | "indicators" => false
+        _ => true
+    }
+}
+
+/// The names to write: the stored one if usable and not taken, else `prefix` and a number.
+priv fn lp_names(stored: Map<u64, str>, count: u64, prefix: str, mut used: Set<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(count)
+    let next: u64 = 1
+    for i in 0..count {
+        let s = stored.lookup(i) ?? ""
+        if !lp_name_ok(s) || !used.insert(s.clone()) {
+            s = "$prefix${i + 1}"
+            while !used.insert(s.clone()) {
+                s = "$prefix$next"
+                next += 1
+            }
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// The text written so far and the line being filled.
+priv struct LpWriter { out: str, line: str }
+
+/// Appends a piece to the line, wrapping long lines.
+priv fn LpWriter.piece(mut w: LpWriter, s: str) {
+    if w.line.len() + s.len() > 72 {
+        let t = std.text.trim(w.line)
+        if !t.is_empty() && !t.ends_with(":") {
+            w.out.push(w.line)
+            w.out.push("\n")
+            w.line = ""
+        }
+    }
+    w.line.push(" ")
+    w.line.push(s)
+}
+
+priv fn LpWriter.end_line(mut w: LpWriter) {
+    w.out.push(w.line)
+    w.out.push("\n")
+    w.line = ""
+}
+
+priv fn lp_signed(v: f64) -> str { if v < 0.0 { "- ${fmt_num(-v)}" } else { "+ ${fmt_num(v)}" } }
+
+/// Writes linear terms, or zero times `fallback` if there are none.
+priv fn LpWriter.terms(mut w: LpWriter, terms: [(u64, f64)], names: [str], fallback: bool) {
+    if terms.is_empty() && fallback && names.len() > 0 { w.piece("0 ${names[0]}") }
+    for (j, a) in terms {
+        if a == 1.0 { w.piece("+ ${names[j]}") } else {
+            if a == -1.0 { w.piece("- ${names[j]}") } else { w.piece("${lp_signed(a)} ${names[j]}") }
+        }
+    }
+}
+
+/// Writes one term of a `[ ... ]` block.
+priv fn LpWriter.quad_term(mut w: LpWriter, mut first: bool, v: f64, term: str) {
+    let sign = if v < 0.0 { "- " } else { if first { "" } else { "+ " } }
+    first = false
+    let coef = if v.abs() == 1.0 { "" } else { "${fmt_num(v.abs())} " }
+    w.piece("$sign$coef$term")
+}
+
+/// The model as a CPLEX LP document, every number exact.
+pub fn Model.to_lp(m: Model) -> str {
+    if m.prob.with_cone_signs_as_bounds() is .Some(p) { write_lp_problem(p, m.names) } else { write_lp_problem(m.prob, m.names) }
+}
+
+priv fn write_lp_problem(p: Problem, nm: Names) -> str {
+    let m = p.rows.len()
+    let n = p.cols.len()
+    let used_rows: Set<str> = Set.new()
+    let rn = lp_names(nm.constr_names, m, "r_", mut used_rows)
+    let used: Set<str> = Set.new()
+    let cn = lp_names(nm.var_names, n, "x_", mut used)
+    let w = LpWriter { out: "\\* Problem: ${one_line(nm.name.clone() ?? "Unknown")} *\\\n\n", line: "" }
+    w.out.push(if p.maximize { "Maximize\n" } else { "Minimize\n" })
+    let obj_name = nm.obj_name.clone() ?? ""
+    if !lp_name_ok(obj_name) { obj_name = "obj" }
+    // When a reader would number the variables in another order, the objective names them all,
+    // the absent ones with a coefficient of zero.
+    let name_all = !lp_keeps_order(p)
+    let obj: Vec<(u64, f64)> = []
+    // Variables the reader meets before the bounds; the others need a line there.
+    let met: Vec<bool> = Vec.filled(n, name_all)
+    for j in 0..n {
+        if name_all || p.cols[j].obj != 0.0 { obj.push((j, p.cols[j].obj)) }
+        if p.cols[j].obj != 0.0 || p.cols[j].integer || !p.cols[j].coefs.is_empty() { met[j] = true }
+    }
+    for h in p.quad {
+        met[h.i] = true
+        met[h.j] = true
+    }
+    for c in p.qconstrs {
+        for (i, j, _) in c.q {
+            met[i] = true
+            met[j] = true
+        }
+        for (j, _) in c.lin { met[j] = true }
+        if c.soc_rhs is .Some(t) { met[t.0] = true }
+    }
+    for t in p.indicators {
+        met[t.bin] = true
+        for (j, _) in t.terms { met[j] = true }
+    }
+    for s in p.sos {
+        for (j, _) in s.members { met[j] = true }
+    }
+    if obj.is_empty() && n > 0 { met[0] = true }
+    w.line = " $obj_name:"
+    w.terms(obj, cn, true)
+    if p.obj_offset != 0.0 { w.piece(lp_signed(p.obj_offset)) }
+    if p.has_quadratic() {
+        w.piece("+ [")
+        let first = true
+        for h in p.quad {
+            let q = h.sum.value()
+            // In `[ ... ] / 2` an off-diagonal entry counts twice.
+            if h.i == h.j { w.quad_term(mut first, q, "${cn[h.i]} ^ 2") } else {
+                let term = "${cn[h.i]} * ${cn[h.j]}"
+                if (2.0 * q).is_finite() { w.quad_term(mut first, 2.0 * q, term) } else {
+                    // Two terms, so that the double never overflows.
+                    w.quad_term(mut first, q, term)
+                    w.quad_term(mut first, q, term)
+                }
+            }
+        }
+        w.piece("] / 2")
+    }
+    w.end_line()
+    w.out.push("\nSubject To\n")
+
+    let rows: Vec<Vec<(u64, f64)>> = Vec.filled(m, [])
+    for j in 0..n {
+        for (i, a) in p.cols[j].coefs { rows[i].push((j, a)) }
+    }
+    let slacks: Vec<(str, f64, f64)> = []
+    let next: u64 = 1
+    for i in 0..m {
+        let l = p.rows[i].lb
+        let u = p.rows[i].ub
+        if rows[i].is_empty() {
+            if n == 0 && l <= 0.0 && 0.0 <= u { continue }
+            if n > 0 { met[0] = true }
+        }
+        w.line = " ${rn[i]}:"
+        let kind = classify(l, u)
+        w.terms(rows[i], cn, kind != .Double)
+        match kind {
+            // A free row is written all the same: leaving it out would move every later row.
+            .Free => w.piece(">= -inf")
+            .Lower => w.piece(">= ${fmt_num(l)}")
+            .Upper => w.piece("<= ${fmt_num(u)}")
+            .Fixed => w.piece("= ${fmt_num(l)}")
+            .Double => {
+                let s = "~r_${i + 1}"
+                while !used.insert(s.clone()) {
+                    s = "~r_$next"
+                    next += 1
+                }
+                w.piece("- $s")
+                w.piece("= 0")
+                slacks.push((s, l, u))
+            }
+        }
+        w.end_line()
+    }
+    for k in 0..p.qconstrs.len() {
+        let c = p.qconstrs[k]
+        w.line = " ~qc_${k + 1}:"
+        w.terms(c.lin, cn, false)
+        w.piece("+ [")
+        let first = true
+        for (i, j, q) in c.q {
+            if i == j { w.quad_term(mut first, 0.5 * q, "${cn[i]} ^ 2") } else { w.quad_term(mut first, q, "${cn[i]} * ${cn[j]}") }
+        }
+        if c.soc_rhs is .Some(t) { w.quad_term(mut first, -(t.1 * t.1), "${cn[t.0]} ^ 2") }
+        w.piece("] <= ${fmt_num(if c.soc_rhs.is_some() { 0.0 } else { c.ub })}")
+        w.end_line()
+    }
+    for k in 0..p.indicators.len() {
+        let t = p.indicators[k]
+        let tag = "~ind_${k + 1}"
+        match classify(t.lb, t.ub) {
+            .Free => {}
+            .Lower => w.indicator(t, tag, ">=", t.lb, cn)
+            .Upper => w.indicator(t, tag, "<=", t.ub, cn)
+            .Fixed => w.indicator(t, tag, "=", t.lb, cn)
+            .Double => {
+                w.indicator(t, "${tag}_l", ">=", t.lb, cn)
+                w.indicator(t, "${tag}_u", "<=", t.ub, cn)
+            }
+        }
+    }
+
+    let bounds = ""
+    for t in slacks { bounds.push(" ${fmt_num(t.1)} <= ${t.0} <= ${fmt_num(t.2)}\n") }
+    for j in 0..n {
+        let l = p.cols[j].lb
+        let u = p.cols[j].ub
+        match classify(l, u) {
+            .Lower => { if l != 0.0 || !met[j] { bounds.push(" ${cn[j]} >= ${fmt_num(l)}\n") } }
+            .Upper => bounds.push(" -inf <= ${cn[j]} <= ${fmt_num(u)}\n")
+            .Double => bounds.push(" ${fmt_num(l)} <= ${cn[j]} <= ${fmt_num(u)}\n")
+            .Fixed => bounds.push(" ${cn[j]} = ${fmt_num(l)}\n")
+            .Free => bounds.push(" ${cn[j]} free\n")
+        }
+    }
+    if !bounds.is_empty() {
+        w.out.push("\nBounds\n")
+        w.out.push(bounds)
+    }
+    if p.has_integers() {
+        w.out.push("\nGenerals\n")
+        for j in 0..n {
+            if p.cols[j].integer { w.piece(cn[j]) }
+        }
+        w.end_line()
+    }
+    if !p.sos.is_empty() {
+        w.out.push("\nSOS\n")
+        for k in 0..p.sos.len() {
+            w.line = " s${k + 1}: ${if p.sos[k].kind == .Sos1 { "S1" } else { "S2" }} ::"
+            for (j, a) in p.sos[k].members { w.piece("${cn[j]} : ${fmt_num(a)}") }
+            w.end_line()
+        }
+    }
+    w.out.push("\nEnd\n")
+    w.out
+}
+
+/// Writes one side of an indicator row.
+priv fn LpWriter.indicator(mut w: LpWriter, t: Indicator, tag: str, op: str, rhs: f64, names: [str]) {
+    w.line = " $tag: ${names[t.bin]} = ${if t.active_val { "1" } else { "0" }} ->"
+    w.terms(t.terms, names, true)
+    w.piece("$op ${fmt_num(rhs)}")
+    w.end_line()
+}
+
+/// Whether a reader that numbers variables as it meets them gives each one its index in `p`.
+/// It meets the objective's first, then each row's, then those the bounds name. Anything
+/// else (quadratic terms, indicators, sets, the slack of a ranged row) names variables in
+/// between, so such a model is taken not to keep its order.
+priv fn lp_keeps_order(p: Problem) -> bool {
+    let n = p.cols.len()
+    if n == 0 { return true }
+    if p.has_quadratic() || p.has_extensions() { return false }
+    for r in p.rows {
+        if classify(r.lb, r.ub) == .Double { return false }
+    }
+    // The objective is line 0, row `i` is line `i + 1`.
+    let lines: Vec<Vec<u64>> = Vec.filled(p.rows.len() + 1, [])
+    for j in 0..n {
+        if p.cols[j].obj != 0.0 { lines[0].push(j) }
+        for (i, _) in p.cols[j].coefs { lines[i + 1].push(j) }
+    }
+    // The variables met so far are always `0..next`.
+    let next: u64 = 0
+    for line in lines {
+        // An objective or a row without terms is written as zero times the first variable.
+        if line.is_empty() && next == 0 { next = 1 }
+        for j in line {
+            if j > next { return false }
+            if j == next { next += 1 }
+        }
+    }
+    // The rest are met in the bounds, in order, if each has a line there: all do but an integer
+    // variable with the default bounds, which is first named among the generals.
+    for j in next..n {
+        if p.cols[j].integer && classify(p.cols[j].lb, p.cols[j].ub) == .Lower && p.cols[j].lb == 0.0 { return false }
+    }
+    true
+}
