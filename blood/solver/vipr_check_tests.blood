@@ -1,0 +1,175 @@
+/// Tests of the certificate checker on hand-written certificates: what is valid passes, and
+/// every way to be wrong is refused.
+namespace feasible.vipr_check_tests
+
+/// `min x + y` over integers with `2x + 2y >= 3` and `0 <= x, y <= 2`: the optimum is 2, by
+/// rounding `x + y >= 3/2`.
+const ROUNDED: str = "% a comment\nVER 1.0\nVAR 2\nx y\nINT 2\n0 1\nOBJ min\n2 0 1 1 1\nCON 5 4\nlx G 0 1 0 1\nux L 2 1 0 1\nly G 0 1 1 1\nuy L 2 1 1 1\nr G 3 2 0 2 1 2\nRTP range 2 2\nSOL 1\nbest 2 0 1 1 1\nDER 2\nhalf G 3/2 OBJ { lin 1 4 1/2 } 6\nup G 2 OBJ { rnd 1 5 1 } -1\n"
+
+/// `max x + y` over integers with `2x + 2y <= 3` and `x, y` in 0..1, plus a continuous
+/// `z <= 1/2` with cost 1: 1.5. Proven by branching on `x`.
+const BRANCHED: str = "VER 1.0\nVAR 3\nx y z\nINT 2\n0 1\nOBJ max\n3 0 1 1 1 2 1\nCON 7 6\nlx G 0 1 0 1\nux L 1 1 0 1\nly G 0 1 1 1\nuy L 1 1 1 1\nlz G 0 1 2 1\nuz L 0.5 1 2 1\nr L 3 2 0 2 1 2\nRTP range 3/2 1.5\nSOL 2\nzero 0\nbest 2 0 1 2 1/2\nDER 7\na1 L 0 1 0 1 { asm } 13\nc1 L 1.5 OBJ { lin 3 7 1 3 1 5 1 } 13\na2 G 1 1 0 1 { asm } 13\nc2 L 1/2 1 1 1 { lin 2 6 1/2 9 -1 } 11\nc3 L 0 1 1 1 { rnd 1 10 1 } 12\nc4 L 3/2 OBJ { lin 3 1 1 11 1 5 1 } 13\nu L 3/2 OBJ { uns 8 7 12 9 } -1\n"
+
+/// Integers `x` in 0..1 with `2x = 1`: no solution.
+const INFEASIBLE: str = "VER 1.0\nVAR 1\nx\nINT 1\n0\nOBJ min\n0\nCON 3 2\nl G 0 1 0 1\nu L 1 1 0 1\nr E 1 1 0 2\nRTP infeas\nSOL 0\nDER 5\na L 0 1 0 1 { asm } 7\nd G 1 0 { lin 2 2 1 3 -2 } 7\nb G 1 1 0 1 { asm } 7\ne G 1 0 { lin 2 2 -1 5 2 } 7\nf G 1 0 { uns 4 3 6 5 } -1\n"
+
+priv fn accepted(text: str) -> bool {
+    let _ = feasible.verify_vipr(text) catch { _ => return false }
+    true
+}
+
+/// `text` with its only `old` replaced.
+priv fn changed(text: str, old: str, new: str) -> str {
+    assert text.split(old).len() == 2
+    text.replace(old, new)
+}
+
+priv fn refuse(text: str, old: str, new: str) {
+    if accepted(changed(text, old, new)) {
+        dbg("accepted: $old -> $new")
+        assert false
+    }
+}
+
+test "valid certificates are accepted with what they prove" {
+    let a = feasible.verify_vipr(ROUNDED)?
+    let two = feasible.ViprNumber { num: std.bigint.BigInt.from_u64(2), den: std.bigint.BigInt.one() }
+    assert a.version == "1.0" && a.derivations == 2 && a.best_objective == .Some(two.clone())
+    assert a.claim == .Range { lower: .Some(two.clone()), upper: .Some(two) }
+    let b = feasible.verify_vipr(BRANCHED)?
+    let best = b.best_objective
+    assert best is .Some(z) && z.text() == "3/2"
+    assert feasible.verify_vipr(INFEASIBLE)?.claim is .Infeasible
+}
+
+test "a stronger claim than the proof is refused" {
+    refuse(ROUNDED, "range 2 2", "range 3 3")
+    refuse(ROUNDED, "range 2 2", "range 2001/1000 3")
+    refuse(ROUNDED, "range 2 2", "range 2 1")
+    refuse(ROUNDED, "range 2 2", "range 1 3/2")
+    refuse(ROUNDED, "range 2 2", "range -inf 1")
+    refuse(ROUNDED, "range 2 2", "range inf inf")
+    refuse(ROUNDED, "range 2 2", "range -inf -inf")
+    refuse(BRANCHED, "range 3/2 1.5", "range 1 1.4")
+    refuse(BRANCHED, "range 3/2 1.5", "range 2 2")
+    refuse(BRANCHED, "range 3/2 1.5", "range 1.6 inf")
+    refuse(ROUNDED, "RTP range 2 2\nSOL 1\nbest 2 0 1 1 1", "RTP infeas\nSOL 0")
+    refuse(ROUNDED, "SOL 1\nbest 2 0 1 1 1", "SOL 0")
+    // Weaker claims hold.
+    assert accepted(changed(ROUNDED, "range 2 2", "range 1 5"))
+    assert accepted(changed(ROUNDED, "range 2 2", "range 2 5"))
+    assert accepted(changed(ROUNDED, "range 2 2", "range -inf 2"))
+    assert accepted(changed(BRANCHED, "range 3/2 1.5", "range -inf 1.5"))
+}
+
+test "solutions have to be feasible and integral" {
+    for bad in ["0", "1 0 1", "2 0 3 1 1", "2 0 -1 1 3", "2 0 1/2 1 3/2", "2 0 1 0 1", "2 0 1 2 1", "3 0 1 1 1"] { refuse(ROUNDED, "best 2 0 1 1 1", "best $bad") }
+    refuse(BRANCHED, "best 2 0 1 2 1/2", "best 2 0 1 2 0.51")
+    refuse(BRANCHED, "zero 0", "zero 1 2 -1")
+    refuse(INFEASIBLE, "SOL 0", "SOL 1\ns 1 0 1")
+    // A continuous variable may be fractional, and 0 may be written.
+    assert accepted(changed(BRANCHED, "zero 0", "zero 2 2 0.25 0 0"))
+}
+
+test "a combination has to have the right signs, sides and sums" {
+    refuse(ROUNDED, "lin 1 4 1/2", "lin 1 4 1/3")
+    refuse(ROUNDED, "lin 1 4 1/2", "lin 1 4 -1/2")
+    refuse(ROUNDED, "lin 1 4 1/2", "lin 1 3 1/2")
+    refuse(ROUNDED, "lin 1 4 1/2", "lin 0")
+    refuse(ROUNDED, "lin 1 4 1/2", "lin 1 4 inf")
+    refuse(ROUNDED, "lin 1 4 1/2", "lin 1 4 nan")
+    refuse(ROUNDED, "half G 3/2", "half G 1.6")
+    refuse(ROUNDED, "half G 3/2", "half L 3/2")
+    refuse(ROUNDED, "half G 3/2", "half E 3/2")
+    // The terms cancel to 2x + 2y >= 3 - 3, which is no bound of the objective.
+    refuse(ROUNDED, "lin 1 4 1/2", "lin 2 4 1/2 4 1/2")
+    // An upper bound with a positive multiplier in a sum of lower ones.
+    refuse(ROUNDED, "lin 1 4 1/2", "lin 2 0 1 3 1")
+    refuse(BRANCHED, "lin 3 7 1 3 1 5 1", "lin 3 7 1 3 1 5 -1")
+    refuse(BRANCHED, "lin 3 7 1 3 1 5 1", "lin 2 7 1 3 1")
+    refuse(INFEASIBLE, "lin 2 2 1 3 -2", "lin 2 2 1 3 2")
+    // From a contradiction everything follows, but only from one.
+    assert accepted(changed(INFEASIBLE, "d G 1 0 { lin 2 2 1 3 -2 }", "d G 2 0 { lin 2 2 1 3 -2 }"))
+    refuse(INFEASIBLE, "d G 1 0 { lin 2 2 1 3 -2 }", "d G 1 0 { lin 2 2 1 1 -2 }")
+}
+
+test "rounding needs an inequality with integers only" {
+    refuse(ROUNDED, "up G 2 OBJ", "up G 5/2 OBJ")
+    refuse(ROUNDED, "INT 2\n0 1", "INT 1\n0")
+    refuse(ROUNDED, "INT 2\n0 1", "INT 0\n")
+    // Fractional coefficients: x/2 + y/2 >= 3/4.
+    refuse(ROUNDED, "up G 2 OBJ { rnd 1 5 1 } -1", "up G 1 2 0 1/2 1 1/2 { rnd 1 5 1/2 } -1")
+    refuse(ROUNDED, "rnd 1 5 1", "lin 1 5 1")
+    // An equality of integers with a fractional right side is refused rather than rounded.
+    refuse(INFEASIBLE, "d G 1 0 { lin 2 2 1 3 -2 }", "d G 1 0 { rnd 1 2 1/2 }")
+    // Rounding down for <=.
+    refuse(BRANCHED, "c3 L 0 1 1 1", "c3 L -1 1 1 1")
+}
+
+test "branches have to cover every integer and both have to prove the result" {
+    refuse(BRANCHED, "a2 G 1 1 0 1", "a2 G 2 1 0 1")
+    refuse(BRANCHED, "a2 G 1 1 0 1", "a2 G 1 1 1 1")
+    refuse(BRANCHED, "a2 G 1 1 0 1", "a2 L 1 1 0 1")
+    refuse(BRANCHED, "a1 L 0 1 0 1", "a1 L -1 1 0 1")
+    refuse(BRANCHED, "a1 L 0 1 0 1", "a1 L 0 1 0 1/2")
+    refuse(BRANCHED, "uns 8 7 12 9", "uns 8 7 8 7")
+    refuse(BRANCHED, "uns 8 7 12 9", "uns 8 9 12 7")
+    refuse(BRANCHED, "uns 8 7 12 9", "uns 11 7 12 9")
+    refuse(BRANCHED, "uns 8 7 12 9", "uns 8 7 12 13")
+    refuse(BRANCHED, "u L 3/2 OBJ", "u L 1 OBJ")
+    // A split of a continuous variable, at 0 | 1.
+    let z = "VER 1.0\nVAR 1\nx\nINT 1\n0\nOBJ min\n1 0 1\nCON 1 0\nr G 1 1 0 2\nRTP range 1 1\nSOL 1\ns 1 0 1\nDER 5\na L 0 1 0 1 { asm } 5\nb G 1 0 { lin 2 0 1 1 -2 } 5\nc G 1 1 0 1 { asm } 5\nd G 1 OBJ { lin 1 3 1 } 5\nu G 1 OBJ { uns 2 1 4 3 } -1\n"
+    assert accepted(z)
+    refuse(z, "INT 1\n0", "INT 0\n")
+    // A split at a fraction leaves out nothing here, but is not one.
+    refuse(changed(z, "c G 1 1", "c G 3/2 1"), "a L 0 1", "a L 1/2 1")
+}
+
+test "assumptions have to be gone at the end" {
+    refuse(BRANCHED, "u L 3/2 OBJ { uns 8 7 12 9 } -1", "u L 3/2 OBJ { lin 1 8 1 } -1")
+    refuse(INFEASIBLE, "f G 1 0 { uns 4 3 6 5 } -1", "f G 1 0 { lin 1 4 1 } -1")
+    refuse(INFEASIBLE, "DER 5", "DER 2")
+    refuse(ROUNDED, "up G 2 OBJ { rnd 1 5 1 }", "up G 2 OBJ { asm }")
+    // Assumptions stay with everything built on them, even at multiplier 0.
+    refuse(INFEASIBLE, "f G 1 0 { uns 4 3 6 5 } -1", "f G 1 0 { uns 4 5 6 3 } -1")
+    refuse(ROUNDED, "DER 2\n", "DER 3\nq G 9 OBJ { asm } 7\n")
+}
+
+test "references go back, to constraints that are still there, once each" {
+    refuse(ROUNDED, "rnd 1 5 1", "rnd 1 6 1")
+    refuse(ROUNDED, "rnd 1 5 1", "rnd 1 99999999999 1")
+    refuse(ROUNDED, "rnd 1 5 1", "rnd 1 -1 1")
+    refuse(ROUNDED, "rnd 1 5 1", "rnd 2 5 1/2 5 1/2")
+    refuse(ROUNDED, "{ lin 1 4 1/2 } 6", "{ lin 1 4 1/2 } -1")
+    refuse(ROUNDED, "{ lin 1 4 1/2 } 6", "{ lin 1 4 1/2 } 5")
+    refuse(BRANCHED, "{ asm } 13\nc1", "{ asm } 8\nc1")
+    refuse(BRANCHED, "{ rnd 1 10 1 } 12", "{ rnd 1 10 1 } 11")
+}
+
+test "the reason sol only bounds the objective by a listed solution" {
+    let s = changed(ROUNDED, "DER 2\nhalf", "DER 3\ns L 2 OBJ { sol } -1\nhalf").replace("rnd 1 5 1", "rnd 1 6 1").replace("} 6\nup", "} 7\nup")
+    assert accepted(s)
+    refuse(s, "s L 2 OBJ", "s L 1 OBJ")
+    refuse(s, "s L 2 OBJ", "s G 2 OBJ")
+    refuse(s, "s L 2 OBJ", "s E 2 OBJ")
+    refuse(s, "s L 2 OBJ", "s L 2 1 0 1")
+    refuse(s, "SOL 1\nbest 2 0 1 1 1", "SOL 0")
+    // Written out it is the same left side.
+    assert accepted(changed(s, "s L 2 OBJ", "s L 5 2 1 1 0 1"))
+}
+
+test "text that is not a certificate is refused" {
+    for (old, new) in [("VER 1.0", "VER 2.0"), ("VER 1.0", ""), ("OBJ min", "OBJ mix"), ("VAR 2", "VAR 3"), ("VAR 2", "VAR -2"), ("INT 2", "INT 1"), ("INT 2\n0 1", "INT 2\n0 2"), ("2 0 1 1 1\nCON", "2 0 1 2 1\nCON"), ("CON 5 4", "CON 4 4"), ("CON 5 4", "CON 6 4"), ("lx G", "lx X"), ("lx G 0 1 0 1", "lx G 0 1 7 1"), ("lx G 0 1 0 1", "lx G 0 2 0 1"), ("RTP range", "RTP maybe"), ("SOL 1", "SOL 2"), ("DER 2", "DER 0"), ("DER 2", "DER 1"), ("DER 2", "DER 3"), ("{ rnd 1 5 1 } -1", "rnd 1 5 1 -1"), ("{ rnd 1 5 1 } -1", "{ rnd 1 5 1 }"), ("{ rnd 1 5 1 } -1", "{ rnd 1 5 1 1 } -1"), ("{ rnd 1 5 1 } -1", "{ guess } -1"), ("{ rnd 1 5 1 } -1", "{ rnd 1 5 1 } x")] {
+        refuse(ROUNDED, old, new)
+    }
+    assert !accepted("") && !accepted("VER") && !accepted("$ROUNDED again")
+    // Every prefix that ends before the last token.
+    let whole = ROUNDED.trim()
+    for k in 0..whole.len() - 2 { assert !accepted(whole[0..k].clone()) }
+}
+
+test "numbers are read exactly or refused" {
+    for (same, ok) in [("1.5", true), ("+15e-1", true), ("0.0150E2", true), ("150e-2", true), ("3/2", true), ("6/4", true), ("1.5000000000000000000000001", false), ("3/-2", false), ("3/0", false), ("-3/-2", false), ("1..5", false), (".", false), ("1.5e", false), ("1_5e-1", false), ("0x1", false), ("1.5e99999999", false), ("1.5e4294967296", false), ("--1", false), ("inf", false), ("NaN", false)] {
+        assert accepted(changed(ROUNDED, "half G 3/2", "half G $same")) == ok
+    }
+}
