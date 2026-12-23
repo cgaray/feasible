@@ -100,8 +100,8 @@ fn inv(msg: impl Into<String>) -> Error {
     Error::Parse { line: 0, msg: format!("invalid VIPR certificate: {}", msg.into()) }
 }
 
-/// The largest power of ten a decimal token may need. Beyond this, writing the number out
-/// would take most of the memory; it must never wrap around to a small one.
+/// The largest power of ten accepted in a decimal token. No certificate needs a larger one,
+/// and one too large for `BigInt::pow` must never wrap around to a small one.
 const MAX_POW10: u64 = 1_000_000;
 
 /// Parse an exact rational token (`p/q`, integer, or decimal/scientific notation).
