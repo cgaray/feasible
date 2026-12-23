@@ -1,0 +1,206 @@
+/// Irreducible infeasible subsystems, as in `src/api/iis.rs`: a set of an infeasible model's
+/// constraints and variable bounds that is infeasible by itself and becomes feasible when any one
+/// of them is dropped.
+///
+/// 1. An elastic LP lets every constraint and finite bound be violated at unit cost. A positive
+///    optimum means the LP relaxation is infeasible, and the constraints and bounds with nonzero
+///    duals carry a proof: a subsystem lies among them. When the relaxation is feasible, every
+///    constraint and bound is a candidate.
+/// 2. QuickXplain (Junker 2004) shrinks the candidates with `O(k log n)` feasibility checks (`k`
+///    the size of the result), each a solve of the model restricted to a subset.
+///
+/// When a check cannot decide in its time the element is kept, so the result is still infeasible
+/// but not proven minimal.
+namespace feasible
+
+/// One member of an infeasible subsystem.
+@derive(Copy, Eq)
+pub enum IisMember {
+    /// A constraint, both of its sides for a ranged row.
+    Constr { row: u64 }
+    /// The lower bound of a variable.
+    Lower { col: u64 }
+    /// The upper bound of a variable.
+    Upper { col: u64 }
+}
+
+pub struct Iis {
+    /// Constraints first, then lower and upper bounds. Integrality, indicators, ordered sets and
+    /// quadratic constraints always count as part of the subsystem.
+    pub members: Vec<IisMember>
+    /// Whether every member was proven necessary.
+    pub minimal: bool
+    /// The feasibility checks it took.
+    pub checks: u64
+}
+
+/// Time limit of one feasibility check when the search has no overall limit.
+const IIS_CHECK_NS: u64 = 5000000000
+
+/// A constraint or bound whose elastic dual is larger takes part in the proof.
+const IIS_DUAL_TOL: f64 = 1e-9
+
+pub fn Iis.constrs(s: Iis) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for m in s.members {
+        if m is .Constr { row } { out.push(row) }
+    }
+    out
+}
+
+/// Constraints, then lower bounds, then upper bounds, each by index.
+priv fn IisMember.rank(m: IisMember) -> (u64, u64) {
+    match m {
+        .Constr { row } => (0, row)
+        .Lower { col } => (1, col)
+        .Upper { col } => (2, col)
+    }
+}
+
+/// Constraints and bounds of an infeasible model that cannot hold together, each one needed for
+/// that, or `.None` if the model is feasible. `opts.time_limit_ns` bounds the whole search;
+/// without it each check gets five seconds, as an integer model with a bound relaxed can have an
+/// endless search tree. Fails when it cannot decide whether the model is feasible at all.
+pub fn Problem.compute_iis(p: Problem, opts: Options) -> Option<Iis> needs { std.sys.Clock } fails { Error } {
+    let start = std.sys.Clock.now()
+    let o = IisOracle { deadline: .None, undecided: false, checks: 0 }
+    if opts.time_limit_ns is .Some(t) { o.deadline = .Some(if t > NONE - start { NONE } else { start + t }) }
+    let all = iis_all_members(p)
+    if o.feasible(p, opts, all)? {
+        if o.undecided { fail Error.Unsupported { msg: "iis: limit reached before feasibility could be decided" } }
+        return .None
+    }
+    let cands = all.clone()
+    if iis_elastic_support(p, opts)? is .Some(support) {
+        if !o.feasible(p, opts, support)? { cands = support.clone() }
+    }
+    o.undecided = false
+    let members = o.quickxplain(p, opts, [], cands, false)?
+    members.sort_by_key { m => m.rank() }
+    .Some(Iis { members, minimal: !o.undecided, checks: o.checks })
+}
+
+pub fn Model.compute_iis(m: Model, opts: Options) -> Option<Iis> needs { std.sys.Clock } fails { Error } { m.prob.compute_iis(opts)? }
+
+/// Every constraint and finite variable bound.
+pub fn iis_all_members(p: Problem) -> Vec<IisMember> {
+    let all: Vec<IisMember> = Vec.from_fn(p.rows.len()) { row => IisMember.Constr { row } }
+    for j in 0..p.cols.len() {
+        if p.cols[j].lb.is_finite() { all.push(.Lower { col: j }) }
+        if p.cols[j].ub.is_finite() { all.push(.Upper { col: j }) }
+    }
+    all
+}
+
+/// The model with only the constraints and bounds in `keep`, and nothing to optimize.
+pub fn iis_restricted(p: Problem, keep: [IisMember]) -> Problem {
+    let q = p.clone()
+    for r in mut q.rows { r = Row { lb: NEG_INF, ub: INF } }
+    for c in mut q.cols {
+        c.lb = NEG_INF
+        c.ub = INF
+        c.obj = 0.0
+    }
+    q.obj_offset = 0.0
+    q.quad = []
+    for k in keep {
+        match k {
+            .Constr { row } => q.rows[row] = p.rows[row]
+            .Lower { col } => q.cols[col].lb = p.cols[col].lb
+            .Upper { col } => q.cols[col].ub = p.cols[col].ub
+        }
+    }
+    q
+}
+
+/// `opts` for a solve that only asks whether a model is feasible.
+priv fn iis_check_options(opts: Options, limit: Option<u64>) -> Options {
+    let o = opts.clone()
+    o.time_limit_ns = limit
+    o.objective_cutoff = .None
+    o.mip_start = .None
+    o.warm_start = .None
+    o.verbose = false
+    o
+}
+
+/// The members with nonzero duals in the elastic LP if the LP relaxation is infeasible, `.None`
+/// if it is feasible or the LP was not solved.
+priv fn iis_elastic_support(p: Problem, opts: Options) -> Option<Vec<IisMember>> needs { std.sys.Clock } fails { Error } {
+    let n = p.cols.len()
+    let e = Problem.new(false)
+    let owner = iis_all_members(p)
+    for c in p.cols { e.cols.push(Column { lb: NEG_INF, ub: INF, obj: 0.0, integer: false, coefs: c.coefs.clone() }) }
+    for m in owner {
+        let i = e.rows.len()
+        let (lb, ub) = match m {
+            .Constr { row } => (p.rows[row].lb, p.rows[row].ub)
+            .Lower { col } => {
+                e.cols[col].coefs.push((i, 1.0))
+                (p.cols[col].lb, INF)
+            }
+            .Upper { col } => {
+                e.cols[col].coefs.push((i, 1.0))
+                (NEG_INF, p.cols[col].ub)
+            }
+        }
+        e.rows.push(Row { lb, ub })
+        if lb.is_finite() { e.cols.push(Column { lb: 0.0, ub: INF, obj: 1.0, integer: false, coefs: [(i, 1.0)] }) }
+        if ub.is_finite() { e.cols.push(Column { lb: 0.0, ub: INF, obj: 1.0, integer: false, coefs: [(i, -1.0)] }) }
+    }
+    let o = iis_check_options(opts, opts.time_limit_ns)
+    o.relax_integrality = true
+    let .Optimal { sol } = e.solve(o)? else { return .None }
+    if sol.objective <= 1e-7 { return .None }
+    let .Some(y) = sol.duals else { return .None }
+    let support: Vec<IisMember> = []
+    for i in 0..owner.len() {
+        if y[i].abs() > IIS_DUAL_TOL { support.push(owner[i]) }
+    }
+    .Some(support)
+}
+
+/// Feasibility checks of restricted models.
+priv struct IisOracle {
+    deadline: Option<u64>
+    /// Set when a check could not decide, which counts as feasible.
+    undecided: bool
+    checks: u64
+}
+
+priv fn IisOracle.feasible(mut o: IisOracle, p: Problem, opts: Options, keep: [IisMember]) -> bool needs { std.sys.Clock } fails { Error } {
+    let limit = IIS_CHECK_NS
+    if o.deadline is .Some(d) {
+        let now = std.sys.Clock.now()
+        if now >= d {
+            o.undecided = true
+            return true
+        }
+        limit = d - now
+    }
+    o.checks += 1
+    match iis_restricted(p, keep).solve(iis_check_options(opts, .Some(limit)))? {
+        .Infeasible => false
+        .Optimal { .. } | .Unbounded => true
+        .Stopped { best, .. } => {
+            if best.is_none() { o.undecided = true }
+            true
+        }
+    }
+}
+
+/// A minimal subset of `cands` that is infeasible together with `base`, given that all of
+/// `cands` is. `grown` says whether `base` changed since it was last known to be feasible.
+priv fn IisOracle.quickxplain(mut o: IisOracle, p: Problem, opts: Options, base: [IisMember], cands: [IisMember], grown: bool) -> Vec<IisMember> needs { std.sys.Clock } fails { Error } {
+    if grown && !o.feasible(p, opts, base)? { return [] }
+    if cands.len() <= 1 { return cands.to_vec() }
+    let half = cands.len() / 2
+    let b1 = base.to_vec()
+    for k in 0..half { b1.push(cands[k]) }
+    let d2 = o.quickxplain(p, opts, b1, cands[half..], true)?
+    let b2 = base.to_vec()
+    for m in d2 { b2.push(m) }
+    let d1 = o.quickxplain(p, opts, b2, cands[..half], !d2.is_empty())?
+    for m in d2 { d1.push(m) }
+    d1
+}
