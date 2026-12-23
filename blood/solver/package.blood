@@ -1,0 +1,6 @@
+/// feasible, written in Blood: an LP and MIP solver with an MPS reader and a command line.
+Package {
+    name: "feasible"
+    version: "0.1.0"
+    entry: "feasible.main"
+}

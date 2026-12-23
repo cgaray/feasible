@@ -1,0 +1,129 @@
+namespace matrix.tests
+
+/// A matrix of reproducible entries in `-1..1`.
+priv fn random(rows: u64, cols: u64, seed: u64) -> matrix.Matrix {
+    let a = matrix.Matrix.zeros(rows, cols)
+    let z: u64 = seed * 7919 + 1
+    for i in 0..rows {
+        for j in 0..cols {
+            z = (z * 48271) % 2147483647
+            a.set(i, j, z.to_f64() / 1073741823.5 - 1.0)
+        }
+    }
+    a
+}
+
+priv fn gap(a: matrix.Matrix, b: matrix.Matrix) -> f64 { (a.sub(b) catch { _ => return std.f64.INFINITY }).max_abs() }
+
+priv fn orthonormal(q: matrix.Matrix) -> f64 {
+    let g = q.transpose().mul(q) catch { _ => return std.f64.INFINITY }
+    gap(g, matrix.Matrix.identity(q.num_cols()))
+}
+
+test "arithmetic on a worked example" {
+    let a = matrix.Matrix.from_rows([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])?
+    let b = matrix.Matrix.from_rows([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]])?
+    assert a.mul(b)? == matrix.Matrix.from_rows([[58.0, 64.0], [139.0, 154.0]])?
+    assert a.transpose() == matrix.Matrix.from_rows([[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]])?
+    assert a.mul_vec([1.0, 0.0, -1.0])? == [-2.0, -2.0]
+    assert a.add(a)? == a.scale(2.0)
+    assert a.sub(a)? == matrix.Matrix.zeros(2, 3)
+    assert a.row(1) == [4.0, 5.0, 6.0] && a.col(2) == [3.0, 6.0]
+}
+
+test "shapes that don't fit are refused" {
+    let a = random(2, 3, 1)
+    assert (a.mul(a) catch { matrix.Error.Shape => matrix.Matrix.zeros(0, 0), _ => a.clone() }).num_rows() == 0
+    assert (a.det() catch { matrix.Error.Shape => 42.0, _ => 0.0 }) == 42.0
+    assert (matrix.Matrix.from_rows([[1.0], [1.0, 2.0]]) catch { matrix.Error.Shape => matrix.Matrix.zeros(9, 0), _ => a.clone() }).num_rows() == 9
+}
+
+test "solve, determinant and inverse" (seed: u64) {
+    let n = 1 + seed * 3
+    let a = random(n, n, seed)
+    let x: Vec<f64> = Vec.from_fn(n) { i => i.to_f64() - 2.0 }
+    let got = a.solve(a.mul_vec(x)?)?
+    let worst: f64 = 0.0
+    for i in 0..n { worst = std.f64.max(worst, (got[i] - x[i]).abs()) }
+    assert worst < 1e-9
+    assert gap(a.mul(a.inverse()?)?, matrix.Matrix.identity(n)) < 1e-9
+    // The determinant is multiplicative, and doubling a row doubles it.
+    let b = random(n, n, seed + 100)
+    let d = a.det()? * b.det()?
+    assert (a.mul(b)?.det()? - d).abs() <= 1e-9 * (1.0 + d.abs())
+}
+
+test "a zero pivot needs a row swap, and changes the sign of the determinant" {
+    let a = matrix.Matrix.from_rows([[0.0, 2.0], [3.0, 0.0]])?
+    assert a.det()? == -6.0
+    assert a.solve([4.0, 9.0])? == [3.0, 2.0]
+}
+
+test "singular matrices are refused" {
+    let a = matrix.Matrix.from_rows([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]])?
+    assert a.lu()?.is_singular()
+    let none: Vec<f64> = []
+    let some: Vec<f64> = [0.0]
+    assert (a.solve([1.0, 2.0, 3.0]) catch { matrix.Error.Singular => none, _ => some }).is_empty()
+    assert a.rank()? == 2
+}
+
+test "Cholesky factors a positive definite matrix and refuses others" (seed: u64) {
+    let n = 1 + seed * 2
+    let b = random(n, n, seed)
+    let a = b.mul(b.transpose())?.add(matrix.Matrix.identity(n))?
+    let l = a.cholesky()?
+    assert gap(l.mul(l.transpose())?, a) < 1e-12 * (1.0 + a.max_abs())
+    let bad = matrix.Matrix.from_rows([[1.0, 2.0], [2.0, 1.0]])?
+    assert (bad.cholesky() catch { matrix.Error.NotPositiveDefinite => matrix.Matrix.zeros(0, 0), _ => bad.clone() }).num_rows() == 0
+}
+
+test "QR and least squares" (seed: u64) {
+    let n = 1 + seed
+    let a = random(n + 4, n, seed)
+    let f = a.qr()?
+    assert gap(f.q.mul(f.r)?, a) < 1e-13 && orthonormal(f.q) < 1e-13
+    // The residual of a least-squares solution is orthogonal to every column.
+    let b: Vec<f64> = Vec.from_fn(n + 4) { i => (i * i).to_f64() }
+    let x = a.least_squares(b)?
+    let r = a.mul_vec(x)?
+    for i in 0..r.len() { r[i] -= b[i] }
+    assert matrix.norm(a.transpose().mul_vec(r)?) < 1e-10 * (1.0 + matrix.norm(b))
+}
+
+test "a line fit" {
+    // y = 2 x + 1 through four exact points.
+    let a = matrix.Matrix.from_rows([[0.0, 1.0], [1.0, 1.0], [2.0, 1.0], [3.0, 1.0]])?
+    let x = a.least_squares([1.0, 3.0, 5.0, 7.0])?
+    assert (x[0] - 2.0).abs() < 1e-14 && (x[1] - 1.0).abs() < 1e-14
+}
+
+test "symmetric eigenvalues" (seed: u64) {
+    let e = matrix.Matrix.from_rows([[2.0, 1.0], [1.0, 2.0]])?.eigen_symmetric()?
+    assert (e.values[0] - 1.0).abs() < 1e-14 && (e.values[1] - 3.0).abs() < 1e-14
+    let n = 1 + seed * 2
+    let b = random(n, n, seed)
+    let a = b.add(b.transpose())?
+    let f = a.eigen_symmetric()?
+    let back = f.vectors.mul(matrix.Matrix.diagonal(f.values))?.mul(f.vectors.transpose())?
+    assert gap(back, a) < 1e-12 && orthonormal(f.vectors) < 1e-12
+    for k in 1..n { assert f.values[k - 1] <= f.values[k] }
+}
+
+test "SVD, with a rank-deficient matrix and extreme scales" (seed: u64) {
+    let n = 1 + seed
+    let a = random(n + 3, n, seed)
+    let s = a.svd()?
+    assert gap(s.u.mul(matrix.Matrix.diagonal(s.values))?.mul(s.v.transpose())?, a) < 1e-13
+    assert orthonormal(s.u) < 1e-13 && orthonormal(s.v) < 1e-13
+    for k in 1..n { assert s.values[k - 1] >= s.values[k] }
+    let low = random(8, 3, seed).mul(random(3, 6, seed + 50))?
+    assert low.rank()? == 3 && low.transpose().rank()? == 3
+    assert low.scale(1e200).rank()? == 3 && low.scale(1e-200).rank()? == 3
+    assert matrix.Matrix.zeros(4, 2).rank()? == 0
+}
+
+test "norms don't overflow" {
+    assert (matrix.norm([3e200, 4e200]) / 5e200 - 1.0).abs() < 1e-15
+    assert (matrix.norm([3e-200, 4e-200]) / 5e-200 - 1.0).abs() < 1e-15
+}

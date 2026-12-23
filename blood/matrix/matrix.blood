@@ -1,0 +1,177 @@
+namespace matrix
+
+/// A dense matrix, stored by row: entry `(i, j)` is `data[i * cols + j]`.
+@derive(Eq)
+pub struct Matrix {
+    priv rows: u64
+    priv cols: u64
+    priv data: Vec<f64>
+}
+
+/// Why an operation has no answer.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The shapes don't fit the operation.
+    Shape
+    /// The matrix is singular, or rank deficient for a least-squares solve.
+    Singular
+    /// A Cholesky factorization met a pivot that isn't positive.
+    NotPositiveDefinite
+    /// The matrix must be symmetric.
+    NotSymmetric
+    /// The iteration did not converge (the input may hold NaN or infinity).
+    NoConvergence
+}
+
+const EPS: f64 = std.f64.EPSILON
+
+pub fn Matrix.zeros(rows: u64, cols: u64) -> Matrix {
+    Matrix { rows, cols, data: Vec.filled(rows * cols, 0.0) }
+}
+
+pub fn Matrix.identity(n: u64) -> Matrix {
+    let a = Matrix.zeros(n, n)
+    for i in 0..n { a.data[i * n + i] = 1.0 }
+    a
+}
+
+/// Takes `rows * cols` entries, row by row.
+pub fn Matrix.from_vec(rows: u64, cols: u64, move data: Vec<f64>) -> Matrix fails { Error } {
+    if data.len() != rows * cols { fail .Shape }
+    Matrix { rows, cols, data }
+}
+
+/// Builds a matrix from its rows, which must have equal lengths.
+pub fn Matrix.from_rows(rows: Vec<Vec<f64>>) -> Matrix fails { Error } {
+    let cols: u64 = if rows.is_empty() { 0 } else { rows[0].len() }
+    let data: Vec<f64> = []
+    for i in 0..rows.len() {
+        if rows[i].len() != cols { fail .Shape }
+        data.append_copy(rows[i])
+    }
+    Matrix { rows: rows.len(), cols, data }
+}
+
+/// A square matrix with `d` on its diagonal.
+pub fn Matrix.diagonal(d: Vec<f64>) -> Matrix {
+    let n = d.len()
+    let a = Matrix.zeros(n, n)
+    for i in 0..n { a.data[i * n + i] = d[i] }
+    a
+}
+
+pub fn Matrix.num_rows(a: Matrix) -> u64 { a.rows }
+
+pub fn Matrix.num_cols(a: Matrix) -> u64 { a.cols }
+
+/// The entry at row `i`, column `j`. Traps outside the matrix.
+pub fn Matrix.at(a: Matrix, i: u64, j: u64) -> f64 requires i < a.rows && j < a.cols {
+    a.data[i * a.cols + j]
+}
+
+/// Sets the entry at row `i`, column `j`. Traps outside the matrix.
+pub fn Matrix.set(mut a: Matrix, i: u64, j: u64, v: f64) requires i < a.rows && j < a.cols {
+    a.data[i * a.cols + j] = v
+}
+
+/// The entries, row by row.
+pub fn Matrix.entries(a: Matrix) -> [f64] { a.data.view_of() }
+
+pub fn Matrix.row(a: Matrix, i: u64) -> Vec<f64> requires i < a.rows {
+    Vec.from_fn(a.cols) { j => a.data[i * a.cols + j] }
+}
+
+pub fn Matrix.col(a: Matrix, j: u64) -> Vec<f64> requires j < a.cols {
+    Vec.from_fn(a.rows) { i => a.data[i * a.cols + j] }
+}
+
+pub fn Matrix.transpose(a: Matrix) -> Matrix {
+    let t = Matrix.zeros(a.cols, a.rows)
+    for i in 0..a.rows {
+        for j in 0..a.cols { t.data[j * a.rows + i] = a.data[i * a.cols + j] }
+    }
+    t
+}
+
+/// `a + t * b`: a sum at `t = 1`, a difference at `t = -1`.
+pub fn Matrix.add_scaled(a: Matrix, t: f64, b: Matrix) -> Matrix fails { Error } {
+    if a.rows != b.rows || a.cols != b.cols { fail .Shape }
+    let c = a.clone()
+    for k in 0..c.data.len() { c.data[k] += t * b.data[k] }
+    c
+}
+
+pub fn Matrix.add(a: Matrix, b: Matrix) -> Matrix fails { Error } { a.add_scaled(1.0, b)? }
+
+pub fn Matrix.sub(a: Matrix, b: Matrix) -> Matrix fails { Error } { a.add_scaled(-1.0, b)? }
+
+pub fn Matrix.scale(a: Matrix, t: f64) -> Matrix {
+    let c = a.clone()
+    for k in 0..c.data.len() { c.data[k] *= t }
+    c
+}
+
+/// The matrix product `a b`.
+pub fn Matrix.mul(a: Matrix, b: Matrix) -> Matrix fails { Error } {
+    if a.cols != b.rows { fail .Shape }
+    let c = Matrix.zeros(a.rows, b.cols)
+    let n = b.cols
+    // Row by row, in the order that walks all three matrices along their storage.
+    for i in 0..a.rows {
+        for k in 0..a.cols {
+            let t = a.data[i * a.cols + k]
+            for j in 0..n { c.data[i * n + j] += t * b.data[k * n + j] }
+        }
+    }
+    c
+}
+
+/// The matrix-vector product `a x`.
+pub fn Matrix.mul_vec(a: Matrix, x: Vec<f64>) -> Vec<f64> fails { Error } {
+    if a.cols != x.len() { fail .Shape }
+    let y: Vec<f64> = Vec.filled(a.rows, 0.0)
+    for i in 0..a.rows {
+        for j in 0..a.cols { y[i] += a.data[i * a.cols + j] * x[j] }
+    }
+    y
+}
+
+pub fn dot(x: Vec<f64>, y: Vec<f64>) -> f64 fails { Error } {
+    if x.len() != y.len() { fail .Shape }
+    let t = 0.0
+    for i in 0..x.len() { t += x[i] * y[i] }
+    t
+}
+
+/// The Euclidean length of `x`, without overflow or underflow in the squares.
+pub fn norm(x: [f64]) -> f64 {
+    let big = 0.0
+    for i in 0..x.len() {
+        if x[i].is_nan() { return x[i] }
+        big = std.f64.max(big, x[i].abs())
+    }
+    if big == 0.0 || !big.is_finite() { return big }
+    let t = 0.0
+    for i in 0..x.len() {
+        let r = x[i] / big
+        t += r * r
+    }
+    big * t.sqrt()
+}
+
+/// The Frobenius norm: the Euclidean length of all entries.
+pub fn Matrix.norm(a: Matrix) -> f64 { matrix.norm(a.data) }
+
+/// The largest absolute entry.
+pub fn Matrix.max_abs(a: Matrix) -> f64 {
+    let big = 0.0
+    for k in 0..a.data.len() { big = std.f64.max(big, a.data[k].abs()) }
+    big
+}
+
+pub fn Matrix.trace(a: Matrix) -> f64 fails { Error } {
+    if a.rows != a.cols { fail .Shape }
+    let t = 0.0
+    for i in 0..a.rows { t += a.data[i * a.cols + i] }
+    t
+}

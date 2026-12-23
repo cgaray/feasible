@@ -1,0 +1,130 @@
+namespace feasible
+
+/// A linear or mixed-integer model, with the constraint matrix stored by column.
+/// Infinite bounds mean "unbounded". Minimizes unless `maximize` is set.
+pub struct Problem {
+    pub name: str
+    pub maximize: bool
+    pub offset: f64
+    pub m: u64
+    pub n: u64
+    pub obj: Vec<f64>
+    pub col_lb: Vec<f64>
+    pub col_ub: Vec<f64>
+    pub integer: Vec<bool>
+    pub row_lb: Vec<f64>
+    pub row_ub: Vec<f64>
+    pub col_start: Vec<u64>
+    pub row_idx: Vec<u64>
+    pub vals: Vec<f64>
+    pub col_names: Vec<str>
+    pub row_names: Vec<str>
+}
+
+/// How a solve ended. Only `Optimal`, `Infeasible` and `Unbounded` claim something about the
+/// model, and each is checked against the unscaled model before it is reported.
+@derive(Copy, Eq)
+pub enum Status {
+    Optimal
+    Infeasible
+    Unbounded
+    TimeLimit
+    NodeLimit
+    /// The solver could not prove its answer within the tolerances.
+    Unproven
+}
+
+/// The result of a solve, in the model's own units and sense.
+pub struct Solution {
+    pub status: Status
+    /// Whether `x` and `objective` hold a feasible point.
+    pub has_point: bool
+    pub objective: f64
+    /// The proven bound on the objective (the objective itself for an LP).
+    pub bound: f64
+    pub x: Vec<f64>
+    pub y: Vec<f64>
+    pub iterations: u64
+    pub nodes: u64
+}
+
+/// Limits of a solve. `time_ns` and `nodes` are off at 0.
+@derive(Copy)
+pub struct Limits {
+    pub time_ns: u64 = 0
+    pub nodes: u64 = 0
+    pub gap: f64 = 0.000001
+}
+
+pub const INF: f64 = std.f64.INFINITY
+pub const NONE: u64 = std.u64.MAX
+
+pub fn Problem.new(m: u64) -> Problem {
+    Problem {
+        name: ""
+        maximize: false
+        offset: 0.0
+        m: m
+        n: 0
+        obj: []
+        col_lb: []
+        col_ub: []
+        integer: []
+        row_lb: Vec.filled(m, std.f64.NEG_INFINITY)
+        row_ub: Vec.filled(m, std.f64.INFINITY)
+        col_start: [0]
+        row_idx: []
+        vals: []
+        col_names: []
+        row_names: []
+    }
+}
+
+/// Appends a column with the given entries and returns its index.
+pub fn Problem.add_col(mut p: Problem, obj: f64, lb: f64, ub: f64, integer: bool, rows: [u64], vals: [f64]) -> u64 {
+    p.obj.push(obj)
+    p.col_lb.push(lb)
+    p.col_ub.push(ub)
+    p.integer.push(integer)
+    for k in 0..rows.len() {
+        if vals[k] != 0.0 {
+            p.row_idx.push(rows[k])
+            p.vals.push(vals[k])
+        }
+    }
+    p.col_start.push(p.row_idx.len())
+    p.n += 1
+    p.n - 1
+}
+
+pub fn Problem.set_row(mut p: Problem, i: u64, lb: f64, ub: f64) {
+    p.row_lb[i] = lb
+    p.row_ub[i] = ub
+}
+
+pub fn Problem.num_int(p: Problem) -> u64 {
+    let c: u64 = 0
+    for j in 0..p.n {
+        if p.integer[j] { c += 1 }
+    }
+    c
+}
+
+/// The objective at `x`, with the constant term.
+pub fn Problem.objective(p: Problem, x: Vec<f64>) -> f64 {
+    let z = p.offset
+    for j in 0..p.n { z += p.obj[j] * x[j] }
+    z
+}
+
+/// The label the Rust command line prints for `s`.
+pub fn Status.label(s: Status) -> str {
+    match s {
+        .Optimal => "optimal"
+        .Infeasible => "infeasible"
+        .Unbounded => "unbounded"
+        .TimeLimit => "time_limit"
+        .NodeLimit => "node_limit"
+        .Unproven => "unproven"
+    }
+}

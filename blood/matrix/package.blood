@@ -1,0 +1,6 @@
+/// Dense `f64` matrices: arithmetic, linear systems, least squares, eigenvalues and SVD.
+Package {
+    name: "matrix"
+    version: "0.1.0"
+    caps: []
+}

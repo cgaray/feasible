@@ -1,0 +1,159 @@
+namespace matrix
+
+/// `A = V diag(values) V^T`. The values ascend; column `k` of `vectors` belongs to `values[k]`.
+pub struct Eigen {
+    pub values: Vec<f64>
+    pub vectors: Matrix
+}
+
+/// Eigenvalues and eigenvectors of a symmetric matrix, by cyclic Jacobi rotations.
+pub fn Matrix.eigen_symmetric(a: Matrix) -> Eigen fails { Error } {
+    if a.rows != a.cols { fail .Shape }
+    if !a.is_symmetric(1e-12) { fail .NotSymmetric }
+    let n = a.rows
+    let w = a.clone()
+    let v = Matrix.identity(n)
+    let total = a.norm()
+    if !total.is_finite() { fail .NoConvergence }
+    let done = false
+    for sweep in 0..60u64 {
+        let off = 0.0
+        for i in 0..n {
+            for j in 0..i { off = std.f64.max(off, w.data[i * n + j].abs()) }
+        }
+        if off <= 1e-16 * total {
+            done = true
+            break
+        }
+        for p in 0..n {
+            for q in p + 1..n {
+                let apq = w.data[p * n + q]
+                if apq == 0.0 { continue }
+                let (c, s) = rotation(w.data[p * n + p], w.data[q * n + q], apq)
+                for k in 0..n {
+                    let x = w.data[k * n + p]
+                    let y = w.data[k * n + q]
+                    w.data[k * n + p] = c * x - s * y
+                    w.data[k * n + q] = s * x + c * y
+                }
+                for k in 0..n {
+                    let x = w.data[p * n + k]
+                    let y = w.data[q * n + k]
+                    w.data[p * n + k] = c * x - s * y
+                    w.data[q * n + k] = s * x + c * y
+                }
+                w.data[p * n + q] = 0.0
+                w.data[q * n + p] = 0.0
+                rotate_cols(mut v, p, q, c, s)
+            }
+        }
+    }
+    if !done { fail .NoConvergence }
+    let order: Vec<u64> = Vec.from_fn(n) { i => i }
+    order.sort_by { i, j => by_value(w.data[i * n + i], w.data[j * n + j], i, j) }
+    let vectors = Matrix.zeros(n, n)
+    for k in 0..n {
+        for i in 0..n { vectors.data[i * n + k] = v.data[i * n + order[k]] }
+    }
+    Eigen { values: Vec.from_fn(n) { k => w.data[order[k] * n + order[k]] }, vectors }
+}
+
+/// The rotation `(cos, sin)` that zeroes the off-diagonal entry `b` of `[[a, b], [b, d]]`.
+priv fn rotation(a: f64, d: f64, b: f64) -> (f64, f64) {
+    let h = (d - a) / (2.0 * b)
+    let t = std.f64.copysign(1.0, h) / (h.abs() + std.f64.hypot(1.0, h))
+    let c = 1.0 / std.f64.hypot(1.0, t)
+    (c, t * c)
+}
+
+priv fn rotate_cols(mut v: Matrix, p: u64, q: u64, c: f64, s: f64) {
+    let n = v.cols
+    for k in 0..v.rows {
+        let x = v.data[k * n + p]
+        let y = v.data[k * n + q]
+        v.data[k * n + p] = c * x - s * y
+        v.data[k * n + q] = s * x + c * y
+    }
+}
+
+priv fn by_value(a: f64, b: f64, i: u64, j: u64) -> Ordering {
+    if a < b { return Ordering.Less }
+    if a > b { return Ordering.Greater }
+    i.cmp(j)
+}
+
+/// `A = U diag(values) V^T` for a matrix with at least as many rows as columns. The values
+/// descend and are never negative. `u` has the shape of `A`; its columns for zero singular
+/// values are zero.
+pub struct Svd {
+    pub u: Matrix
+    pub values: Vec<f64>
+    pub v: Matrix
+}
+
+/// The singular value decomposition, by one-sided Jacobi rotations. For a wide matrix, take
+/// the decomposition of its transpose and swap `u` and `v`.
+pub fn Matrix.svd(a: Matrix) -> Svd fails { Error } {
+    let m = a.rows
+    let n = a.cols
+    if m < n { fail .Shape }
+    // Scaled so the squares below can't overflow or vanish.
+    let big = a.max_abs()
+    if !a.norm().is_finite() && !big.is_finite() { fail .NoConvergence }
+    let w = if big > 0.0 { a.scale(1.0 / big) } else { a.clone() }
+    let v = Matrix.identity(n)
+    let done = false
+    for sweep in 0..60u64 {
+        let moved = false
+        for p in 0..n {
+            for q in p + 1..n {
+                let x = 0.0
+                let y = 0.0
+                let z = 0.0
+                for k in 0..m {
+                    let s = w.data[k * n + p]
+                    let t = w.data[k * n + q]
+                    x += s * s
+                    y += t * t
+                    z += s * t
+                }
+                // Columns down at rounding level count as zero and need no rotation.
+                if z == 0.0 || !(z.abs() > 1e-15 * x.sqrt() * y.sqrt()) || std.f64.min(x, y) <= 1e-34 * std.f64.max(x, y) { continue }
+                moved = true
+                let (c, s) = rotation(x, y, z)
+                rotate_cols(mut w, p, q, c, s)
+                rotate_cols(mut v, p, q, c, s)
+            }
+        }
+        if !moved {
+            done = true
+            break
+        }
+    }
+    if !done { fail .NoConvergence }
+    let len: Vec<f64> = Vec.from_fn(n) { j => norm(w.col(j)) }
+    let order: Vec<u64> = Vec.from_fn(n) { j => j }
+    order.sort_by { i, j => by_value(len[j], len[i], i, j) }
+    let top = if n == 0 { 0.0 } else { len[order[0]] }
+    let u = Matrix.zeros(m, n)
+    let vv = Matrix.zeros(n, n)
+    let values: Vec<f64> = Vec.filled(n, 0.0)
+    for k in 0..n {
+        let j = order[k]
+        for i in 0..n { vv.data[i * n + k] = v.data[i * n + j] }
+        if len[j] <= top * EPS * m.to_f64() { continue }
+        values[k] = len[j] * big
+        for i in 0..m { u.data[i * n + k] = w.data[i * n + j] / len[j] }
+    }
+    Svd { u, values, v: vv }
+}
+
+/// The number of singular values above rounding level.
+pub fn Matrix.rank(a: Matrix) -> u64 fails { Error } {
+    let s = if a.rows >= a.cols { a.svd()? } else { a.transpose().svd()? }
+    let r: u64 = 0
+    for k in 0..s.values.len() {
+        if s.values[k] > 0.0 { r += 1 }
+    }
+    r
+}

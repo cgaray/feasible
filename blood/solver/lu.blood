@@ -1,0 +1,397 @@
+namespace feasible
+
+/// A sparse LU factorization of a basis, kept current between refactorizations by
+/// product-form updates. Vectors on the left are indexed by row, on the right by position.
+pub struct Lu {
+    pub m: u64
+    // The basis matrix to factorize, by position.
+    pub bs: Vec<u64>
+    pub bi: Vec<u64>
+    pub bv: Vec<f64>
+    // Pivots in elimination order.
+    prow: Vec<u64>
+    pcol: Vec<u64>
+    diag: Vec<f64>
+    // L by step, only for steps with entries.
+    lstep: Vec<u64>
+    ls: Vec<u64>
+    li: Vec<u64>
+    lv: Vec<f64>
+    // U by step, without the diagonal; indices are rows.
+    us: Vec<u64>
+    ui: Vec<u64>
+    uv: Vec<f64>
+    // Updates.
+    ep: Vec<u64>
+    ea: Vec<f64>
+    es: Vec<u64>
+    ei: Vec<u64>
+    ev: Vec<f64>
+    // Positions and rows left without a pivot by the last factorization.
+    pub bad_pos: Vec<u64>
+    pub bad_row: Vec<u64>
+    w: Vec<f64>
+}
+
+pub fn Lu.new(m: u64) -> Lu {
+    Lu {
+        m: m, bs: [], bi: [], bv: [], prow: [], pcol: [], diag: [], lstep: [], ls: [], li: [], lv: [], us: [], ui: [], uv: []
+        ep: [], ea: [], es: [], ei: [], ev: [], bad_pos: [], bad_row: [], w: Vec.filled(m, 0.0)
+    }
+}
+
+/// How many updates sit on top of the factorization.
+pub fn Lu.updates(f: Lu) -> u64 { f.ep.len() }
+
+/// Whether the updates have outgrown the factors.
+pub fn Lu.stale(f: Lu) -> bool {
+    f.ep.len() >= 100 || (f.ep.len() >= 20 && f.ei.len() > 3 * (f.ui.len() + f.li.len() + f.m))
+}
+
+priv fn Lu.take_pivot(mut f: Lu, r: u64, c: u64, d: f64) {
+    f.prow.push(r)
+    f.pcol.push(c)
+    f.diag.push(d)
+    f.us.push(f.ui.len())
+}
+
+/// Factorizes the matrix in `bs`, `bi`, `bv`. Returns false when it is singular, with the
+/// unpivoted positions and rows in `bad_pos` and `bad_row`.
+pub fn Lu.factorize(mut f: Lu) -> bool {
+    let m = f.m
+    f.prow.clear()
+    f.pcol.clear()
+    f.diag.clear()
+    f.lstep.clear()
+    f.ls.clear()
+    f.ls.push(0)
+    f.li.clear()
+    f.lv.clear()
+    f.us.clear()
+    f.us.push(0)
+    f.ui.clear()
+    f.uv.clear()
+    f.ep.clear()
+    f.ea.clear()
+    f.es.clear()
+    f.es.push(0)
+    f.ei.clear()
+    f.ev.clear()
+    f.bad_pos.clear()
+    f.bad_row.clear()
+
+    // Row-wise pattern of the basis.
+    let rcount: Vec<u64> = Vec.filled(m, 0)
+    let ccount: Vec<u64> = Vec.filled(m, 0)
+    let rs: Vec<u64> = Vec.filled(m + 1, 0)
+    for e in 0..f.bi.len() { rs[f.bi[e] + 1] += 1 }
+    for i in 0..m {
+        rcount[i] = rs[i + 1]
+        rs[i + 1] += rs[i]
+    }
+    let next = rs.clone()
+    let rc: Vec<u64> = Vec.filled(f.bi.len(), 0)
+    for c in 0..m {
+        ccount[c] = f.bs[c + 1] - f.bs[c]
+        for e in f.bs[c]..f.bs[c + 1] {
+            let i = f.bi[e]
+            rc[next[i]] = c
+            next[i] += 1
+        }
+    }
+    // The step at which a row was pivoted, and whether a column is done.
+    let rstep: Vec<u64> = Vec.filled(m, NONE)
+    let cdone: Vec<bool> = Vec.filled(m, false)
+
+    // Columns with one entry left need no elimination.
+    let stack: Vec<u64> = []
+    for c in 0..m {
+        if ccount[c] == 1 { stack.push(c) }
+    }
+    let at: u64 = 0
+    while at < stack.len() {
+        let c = stack[at]
+        at += 1
+        if cdone[c] || ccount[c] != 1 { continue }
+        let r = NONE
+        let v = 0.0
+        for e in f.bs[c]..f.bs[c + 1] {
+            if rstep[f.bi[e]] == NONE {
+                r = f.bi[e]
+                v = f.bv[e]
+            }
+        }
+        if r == NONE || v.abs() < 0.0000000001 { continue }
+        for e in f.bs[c]..f.bs[c + 1] {
+            if f.bi[e] != r {
+                f.ui.push(f.bi[e])
+                f.uv.push(f.bv[e])
+            }
+        }
+        rstep[r] = f.prow.len()
+        cdone[c] = true
+        f.take_pivot(r, c, v)
+        for e in rs[r]..rs[r + 1] {
+            let c2 = rc[e]
+            if !cdone[c2] {
+                ccount[c2] -= 1
+                if ccount[c2] == 1 { stack.push(c2) }
+            }
+        }
+    }
+    // Rows with one entry left: their multipliers never touch a later column.
+    for i in 0..m { rcount[i] = 0 }
+    for c in 0..m {
+        if cdone[c] { continue }
+        for e in f.bs[c]..f.bs[c + 1] { rcount[f.bi[e]] += 1 }
+    }
+    stack.clear()
+    for i in 0..m {
+        if rstep[i] == NONE && rcount[i] == 1 { stack.push(i) }
+    }
+    at = 0
+    while at < stack.len() {
+        let r = stack[at]
+        at += 1
+        if rstep[r] != NONE || rcount[r] != 1 { continue }
+        let c = NONE
+        for e in rs[r]..rs[r + 1] {
+            if !cdone[rc[e]] { c = rc[e] }
+        }
+        if c == NONE { continue }
+        let v = 0.0
+        let big = 0.0
+        for e in f.bs[c]..f.bs[c + 1] {
+            if rstep[f.bi[e]] == NONE { big = std.f64.max(big, f.bv[e].abs()) }
+            if f.bi[e] == r { v = f.bv[e] }
+        }
+        if v.abs() < 0.0000000001 || v.abs() < 0.01 * big { continue }
+        let step = f.prow.len()
+        let had = f.li.len()
+        for e in f.bs[c]..f.bs[c + 1] {
+            let i = f.bi[e]
+            if i == r { continue }
+            if rstep[i] == NONE {
+                f.li.push(i)
+                f.lv.push(f.bv[e] / v)
+                rcount[i] -= 1
+                if rcount[i] == 1 { stack.push(i) }
+            } else {
+                f.ui.push(i)
+                f.uv.push(f.bv[e])
+            }
+        }
+        if f.li.len() > had {
+            f.lstep.push(step)
+            f.ls.push(f.li.len())
+        }
+        rstep[r] = step
+        cdone[c] = true
+        f.take_pivot(r, c, v)
+    }
+    // The rest, column by column, sparsest first, with threshold pivoting.
+    let order: Vec<u64> = []
+    for c in 0..m {
+        if !cdone[c] {
+            order.push(c)
+            let live: u64 = 0
+            for e in f.bs[c]..f.bs[c + 1] {
+                if rstep[f.bi[e]] == NONE { live += 1 }
+            }
+            ccount[c] = live
+        }
+    }
+    order.sort_by { a, b =>
+        if ccount[a] != ccount[b] { ccount[a].cmp(ccount[b]) } else { a.cmp(b) }
+    }
+    let lfirst = f.lstep.len()
+    let seen: Vec<bool> = Vec.filled(m, false)
+    let touched: Vec<u64> = []
+    for o in 0..order.len() {
+        let c = order[o]
+        touched.clear()
+        let cmax = 0.0
+        for e in f.bs[c]..f.bs[c + 1] {
+            let i = f.bi[e]
+            f.w[i] = f.bv[e]
+            cmax = std.f64.max(cmax, f.bv[e].abs())
+            seen[i] = true
+            touched.push(i)
+        }
+        for q in lfirst..f.lstep.len() {
+            let t = f.w[f.prow[f.lstep[q]]]
+            if t == 0.0 { continue }
+            for e in f.ls[q]..f.ls[q + 1] {
+                let i = f.li[e]
+                if !seen[i] {
+                    seen[i] = true
+                    touched.push(i)
+                }
+                f.w[i] -= f.lv[e] * t
+            }
+        }
+        let big = 0.0
+        for q in 0..touched.len() {
+            if rstep[touched[q]] == NONE { big = std.f64.max(big, f.w[touched[q]].abs()) }
+        }
+        let r = NONE
+        if big > 0.000000001 * std.f64.max(1.0, cmax) {
+            for q in 0..touched.len() {
+                let i = touched[q]
+                if rstep[i] != NONE || f.w[i].abs() < 0.1 * big { continue }
+                if r == NONE || rcount[i] < rcount[r] || (rcount[i] == rcount[r] && f.w[i].abs() > f.w[r].abs()) { r = i }
+            }
+        }
+        if r != NONE {
+            let v = f.w[r]
+            let step = f.prow.len()
+            let had = f.li.len()
+            for q in 0..touched.len() {
+                let i = touched[q]
+                let a = f.w[i]
+                if i == r || a.abs() < 0.00000000000001 { continue }
+                if rstep[i] == NONE {
+                    f.li.push(i)
+                    f.lv.push(a / v)
+                } else {
+                    f.ui.push(i)
+                    f.uv.push(a)
+                }
+            }
+            if f.li.len() > had {
+                f.lstep.push(step)
+                f.ls.push(f.li.len())
+            }
+            rstep[r] = step
+            cdone[c] = true
+            f.take_pivot(r, c, v)
+        }
+        for q in 0..touched.len() {
+            f.w[touched[q]] = 0.0
+            seen[touched[q]] = false
+        }
+    }
+    if f.prow.len() == m { return true }
+    for c in 0..m {
+        if !cdone[c] { f.bad_pos.push(c) }
+    }
+    for i in 0..m {
+        if rstep[i] == NONE { f.bad_row.push(i) }
+    }
+    false
+}
+
+/// Solves `B x = a`. `a` is by row and comes back zeroed; `x` is by position.
+pub fn Lu.ftran(f: Lu, mut a: Vec<f64>, mut x: Vec<f64>) {
+    for q in 0..f.lstep.len() {
+        let t = a[f.prow[f.lstep[q]]]
+        if t == 0.0 { continue }
+        for e in f.ls[q]..f.ls[q + 1] { a[f.li[e]] -= f.lv[e] * t }
+    }
+    let k = f.m
+    while k > 0 {
+        k -= 1
+        let r = f.prow[k]
+        let t = a[r]
+        a[r] = 0.0
+        if t.abs() < 0.00000000000001 {
+            x[f.pcol[k]] = 0.0
+            continue
+        }
+        t /= f.diag[k]
+        x[f.pcol[k]] = t
+        for e in f.us[k]..f.us[k + 1] { a[f.ui[e]] -= f.uv[e] * t }
+    }
+    for q in 0..f.ep.len() {
+        let t = x[f.ep[q]]
+        if t == 0.0 { continue }
+        t /= f.ea[q]
+        x[f.ep[q]] = t
+        for e in f.es[q]..f.es[q + 1] { x[f.ei[e]] -= f.ev[e] * t }
+    }
+}
+
+/// Solves `y^T B = c^T`. `c` is by position and is overwritten; `y` is by row.
+pub fn Lu.btran(f: Lu, mut c: Vec<f64>, mut y: Vec<f64>) {
+    let q = f.ep.len()
+    while q > 0 {
+        q -= 1
+        let t = c[f.ep[q]]
+        for e in f.es[q]..f.es[q + 1] { t -= f.ev[e] * c[f.ei[e]] }
+        c[f.ep[q]] = t / f.ea[q]
+    }
+    for k in 0..f.m {
+        let t = c[f.pcol[k]]
+        for e in f.us[k]..f.us[k + 1] { t -= f.uv[e] * y[f.ui[e]] }
+        y[f.prow[k]] = if t == 0.0 { 0.0 } else { t / f.diag[k] }
+    }
+    q = f.lstep.len()
+    while q > 0 {
+        q -= 1
+        let r = f.prow[f.lstep[q]]
+        let t = y[r]
+        for e in f.ls[q]..f.ls[q + 1] { t -= f.lv[e] * y[f.li[e]] }
+        y[r] = if t.abs() < 0.00000000000001 { 0.0 } else { t }
+    }
+}
+
+/// Replaces the column at position `p`, given `alpha = B^-1 a` for the new column.
+pub fn Lu.update(mut f: Lu, p: u64, alpha: Vec<f64>) {
+    f.ep.push(p)
+    f.ea.push(alpha[p])
+    for i in 0..f.m {
+        if i != p && alpha[i].abs() > 0.00000000000001 {
+            f.ei.push(i)
+            f.ev.push(alpha[i])
+        }
+    }
+    f.es.push(f.ei.len())
+}
+
+priv fn residual(cols: Vec<Vec<f64>>, seed: u64) -> f64 {
+    // B x = b, then y B = c, checked against the matrix itself.
+    let m = cols.len()
+    let f = Lu.new(m)
+    f.bs.push(0)
+    for c in 0..m {
+        for i in 0..m {
+            if cols[c][i] != 0.0 {
+                f.bi.push(i)
+                f.bv.push(cols[c][i])
+            }
+        }
+        f.bs.push(f.bi.len())
+    }
+    if !f.factorize() { return INF }
+    let want: Vec<f64> = Vec.from_fn(m) { k => ((k * 7 + seed) % 5).to_f64() - 2.0 }
+    let a: Vec<f64> = Vec.filled(m, 0.0)
+    for c in 0..m {
+        for i in 0..m { a[i] += cols[c][i] * want[c] }
+    }
+    let x: Vec<f64> = Vec.filled(m, 0.0)
+    f.ftran(mut a, mut x)
+    let worst = 0.0
+    for c in 0..m { worst = std.f64.max(worst, (x[c] - want[c]).abs()) }
+    let c2: Vec<f64> = Vec.filled(m, 0.0)
+    for c in 0..m {
+        for i in 0..m { c2[c] += cols[c][i] * want[i] }
+    }
+    f.btran(mut c2, mut x)
+    for i in 0..m { worst = std.f64.max(worst, (x[i] - want[i]).abs()) }
+    worst
+}
+
+test "LU solves both ways, with a dense nucleus and singletons" {
+    assert residual([[2.0, 1.0, 0.0, 0.0], [1.0, 3.0, 1.0, 0.0], [0.0, 1.0, 4.0, 0.0], [5.0, 0.0, 1.0, 2.0]], 3) < 0.000000000001
+    assert residual([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]], 1) < 0.000000000001
+    assert residual([[1.0, 1.0, 1.0], [1.0, 2.0, 4.0], [1.0, 3.0, 9.0]], 2) < 0.000000000001
+}
+
+test "a singular basis names what it could not pivot" {
+    let f = Lu.new(2)
+    f.bs = [0, 2, 4]
+    f.bi = [0, 1, 0, 1]
+    f.bv = [1.0, 2.0, 2.0, 4.0]
+    assert !f.factorize()
+    assert f.bad_pos.len() == 1 && f.bad_row.len() == 1
+}

@@ -13,6 +13,7 @@ exclude = [
     "/.agents",
     "/.claude",
     "/bench",
+    "/blood",
     "/book",
     "/.github",
     "/.githooks",

@@ -1,0 +1,128 @@
+namespace feasible
+
+/// Whether the row multipliers `y` prove that no point meets the bounds `lb..ub` (rows first,
+/// then columns). Every solution satisfies `sum_k g_k x_k = 0` with `g = y^T [I -A]`, so the
+/// model is infeasible when that sum can't reach zero. This is the check of
+/// `farkas_proves_infeasible` in `src/lp/engine/mod.rs`, with the same margins.
+pub fn farkas_proves_infeasible(p: Problem, lb: [f64], ub: [f64], y: [f64], tol_bnd: f64, tol_ray: f64) -> bool {
+    let ymax = 0.0
+    for i in 0..p.m { ymax = std.f64.max(ymax, y[i].abs()) }
+    if ymax == 0.0 || !ymax.is_finite() { return false }
+    let yc: Vec<f64> = Vec.filled(p.m, 0.0)
+    for pass in 0..2u64 {
+        let s = if pass == 0 { 1.0 } else { -1.0 }
+        let any = false
+        for i in 0..p.m {
+            let yi = s * y[i]
+            let bad = (yi > 0.0 && !ub[i].is_finite()) || (yi < 0.0 && !lb[i].is_finite())
+            yc[i] = if bad && yi.abs() <= 0.000000000001 * ymax { 0.0 } else { yi }
+            if yc[i] != 0.0 { any = true }
+        }
+        if !any { continue }
+        let hi = 0.0
+        let mag = 0.0
+        let ok = true
+        for k in 0..p.m + p.n {
+            let g = 0.0
+            let cm = 0.0
+            if k < p.m {
+                g = yc[k]
+                cm = g.abs()
+            } else {
+                for e in p.col_start[k - p.m]..p.col_start[k - p.m + 1] {
+                    let t = 0.0 - yc[p.row_idx[e]] * p.vals[e]
+                    g += t
+                    cm += t.abs()
+                }
+            }
+            let l = lb[k]
+            let u = ub[k]
+            // Cancellation noise of a dot product, never a lone small entry.
+            if g == 0.0 || g.abs() <= 0.0000000000001 * cm {
+                if l.is_finite() && u.is_finite() {
+                    let err = 0.0000000000001 * cm * std.f64.max(l.abs(), u.abs())
+                    hi += err
+                    mag = std.f64.max(mag, err)
+                }
+                continue
+            }
+            let b = if g > 0.0 { g * u } else { g * l }
+            if !b.is_finite() {
+                if b < 0.0 {
+                    hi = b
+                    continue
+                }
+                if g.abs() <= tol_ray * ymax { continue }
+                ok = false
+                break
+            }
+            hi += b + 0.0000000000001 * cm * (if g > 0.0 { u.abs() } else { l.abs() })
+            if l.is_finite() { mag = std.f64.max(mag, (g * l).abs()) }
+            if u.is_finite() { mag = std.f64.max(mag, (g * u).abs()) }
+        }
+        if ok && hi < 0.0 - tol_bnd * (1.0 + 0.01 * mag) { return true }
+    }
+    false
+}
+
+/// The largest violation of a row, a bound or integrality at `x`, each relative to
+/// `1 + |bound|`, with every column held to `lb..ub`.
+pub fn violation(p: Problem, x: [f64], check_int: bool) -> f64 {
+    let act: Vec<f64> = Vec.filled(p.m, 0.0)
+    let mag: Vec<f64> = Vec.filled(p.m, 0.0)
+    let worst = 0.0
+    for j in 0..p.n {
+        let v = x[j]
+        if !v.is_finite() { return INF }
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            act[p.row_idx[e]] += p.vals[e] * v
+            mag[p.row_idx[e]] = std.f64.max(mag[p.row_idx[e]], (p.vals[e] * v).abs())
+        }
+        worst = std.f64.max(worst, outside(v, p.col_lb[j], p.col_ub[j]))
+        if check_int && p.integer[j] { worst = std.f64.max(worst, (v - std.f64.round(v)).abs()) }
+    }
+    for i in 0..p.m {
+        // Rounding of the activity itself is not a violation.
+        let noise = 0.0000000000001 * mag[i]
+        worst = std.f64.max(worst, outside(act[i], p.row_lb[i] - noise, p.row_ub[i] + noise))
+    }
+    worst
+}
+
+priv fn outside(v: f64, l: f64, u: f64) -> f64 {
+    if v < l { return (l - v) / (1.0 + l.abs()) }
+    if v > u { return (v - u) / (1.0 + u.abs()) }
+    0.0
+}
+
+/// A lower bound on the minimum of `sign * obj` (without the offset) from row multipliers `y`,
+/// by weak duality. A reduced cost no larger than `tol` in the direction of a missing bound
+/// counts as zero; any other makes the bound minus infinity.
+pub fn dual_bound(p: Problem, lb: [f64], ub: [f64], y: [f64], tol: f64) -> f64 {
+    let sign = if p.maximize { -1.0 } else { 1.0 }
+    let z = 0.0
+    for k in 0..p.m + p.n {
+        let d = 0.0
+        let mag = 1.0
+        if k < p.m {
+            d = y[k]
+        } else {
+            let j = k - p.m
+            d = sign * p.obj[j]
+            mag = std.f64.max(1.0, d.abs())
+            for e in p.col_start[j]..p.col_start[j + 1] {
+                let t = y[p.row_idx[e]] * p.vals[e]
+                d -= t
+                mag = std.f64.max(mag, t.abs())
+            }
+        }
+        if d == 0.0 { continue }
+        let b = if d > 0.0 { lb[k] } else { ub[k] }
+        if b.is_finite() {
+            z += d * b
+        } else {
+            if d.abs() > tol * mag { return std.f64.NEG_INFINITY }
+        }
+    }
+    z
+}

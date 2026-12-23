@@ -1,0 +1,2 @@
+/// `matrix` is a dense matrix library; `solver` is feasible's LP and MIP solver.
+Workspace { members: ["matrix", "solver"] }

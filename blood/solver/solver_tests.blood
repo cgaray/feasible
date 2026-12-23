@@ -1,0 +1,164 @@
+namespace feasible.tests
+
+priv fn answer(p: feasible.Problem) -> feasible.Solution needs { std.sys.Clock } { feasible.solve(p, feasible.Limits {}) }
+
+priv fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-7 * (1.0 + b.abs()) }
+
+/// The model of the crate's documentation: maximize 10x + 6y + 4z under three limits.
+priv fn docs_model(integer: bool) -> feasible.Problem {
+    let p = feasible.Problem.new(3)
+    p.maximize = true
+    p.set_row(0, std.f64.NEG_INFINITY, 100.0)
+    p.set_row(1, std.f64.NEG_INFINITY, 600.0)
+    p.set_row(2, std.f64.NEG_INFINITY, 300.0)
+    let _ = p.add_col(10.0, 0.0, feasible.INF, integer, [0, 1, 2], [1.0, 10.0, 2.0])
+    let _ = p.add_col(6.0, 0.0, feasible.INF, integer, [0, 1, 2], [1.0, 4.0, 2.0])
+    let _ = p.add_col(4.0, 0.0, feasible.INF, integer, [0, 1, 2], [1.0, 5.0, 6.0])
+    p
+}
+
+test "an LP with known primal and dual values" {
+    provide { std.sys.Clock.Fixed } {
+        let r = answer(docs_model(false))
+        assert r.status == .Optimal
+        assert close(r.objective, 2200.0 / 3.0) && close(r.x[0], 100.0 / 3.0)
+        assert close(r.y[0], 10.0 / 3.0)
+    }
+}
+
+test "the same model over the integers" {
+    provide { std.sys.Clock.Fixed } {
+        let r = answer(docs_model(true))
+        assert r.status == .Optimal && close(r.objective, 732.0)
+        assert close(r.x[0], 33.0) && close(r.x[1], 67.0) && close(r.x[2], 0.0)
+    }
+}
+
+test "infeasible and unbounded models" {
+    provide { std.sys.Clock.Fixed } {
+        // x + y >= 5 with x, y in 0..2.
+        let p = feasible.Problem.new(1)
+        p.set_row(0, 5.0, feasible.INF)
+        let _ = p.add_col(1.0, 0.0, 2.0, false, [0], [1.0])
+        let _ = p.add_col(1.0, 0.0, 2.0, false, [0], [1.0])
+        assert answer(p).status == .Infeasible
+        // Minimize -x - y with x - y = 0.
+        let q = feasible.Problem.new(1)
+        q.set_row(0, 0.0, 0.0)
+        let _ = q.add_col(-1.0, 0.0, feasible.INF, false, [0], [1.0])
+        let _ = q.add_col(-1.0, 0.0, feasible.INF, false, [0], [-1.0])
+        assert answer(q).status == .Unbounded
+        // 2x = 1 has a solution, but no integer one.
+        let i = feasible.Problem.new(1)
+        i.set_row(0, 1.0, 1.0)
+        let _ = i.add_col(0.0, -5.0, 5.0, true, [0], [2.0])
+        assert answer(i).status == .Infeasible
+        // Integer columns with an unbounded relaxation: 2x - 2y = 0 holds integer points, 2x - 2y = 1 none.
+        for rhs in 0..2u64 {
+            let u = feasible.Problem.new(1)
+            u.set_row(0, rhs.to_f64(), rhs.to_f64())
+            let _ = u.add_col(-1.0, -50.0, feasible.INF, true, [0], [2.0])
+            let _ = u.add_col(0.0, -50.0, feasible.INF, true, [0], [-2.0])
+            let r = feasible.solve(u, feasible.Limits { nodes: 2000 })
+            if rhs == 0 { assert r.status == .Unbounded } else { assert r.status != .Unbounded && r.status != .Optimal }
+        }
+    }
+}
+
+test "a certificate must exclude every point" {
+    // x in 0..2 with x >= 5: the multiplier 1 proves it; with x >= 1 it proves nothing.
+    let p = feasible.Problem.new(1)
+    let _ = p.add_col(0.0, 0.0, 2.0, false, [0], [1.0])
+    assert feasible.farkas_proves_infeasible(p, [5.0, 0.0], [feasible.INF, 2.0], [1.0], 1e-7, 0.0)
+    assert !feasible.farkas_proves_infeasible(p, [1.0, 0.0], [feasible.INF, 2.0], [1.0], 1e-7, 0.0)
+    assert !feasible.farkas_proves_infeasible(p, [5.0, 0.0], [feasible.INF, 2.0], [0.0], 1e-7, 0.0)
+}
+
+/// The best objective over every integer point of the box, or infinity.
+priv fn enumerate(p: feasible.Problem) -> f64 {
+    let x: Vec<f64> = p.col_lb.clone()
+    let sign = if p.maximize { -1.0 } else { 1.0 }
+    let best = feasible.INF
+    while true {
+        if feasible.violation(p, x, true) <= 1e-9 { best = std.f64.min(best, sign * p.objective(x)) }
+        let j: u64 = 0
+        while j < p.n && x[j] >= p.col_ub[j] {
+            x[j] = p.col_lb[j]
+            j += 1
+        }
+        if j == p.n { return best }
+        x[j] += 1.0
+    }
+    best
+}
+
+test "random integer programs match enumeration" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let z: u64 = seed * 104729 + 17
+        for round in 0..60u64 {
+            z = (z * 48271) % 2147483647
+            let m = 1 + z % 4
+            let p = feasible.Problem.new(m)
+            p.maximize = z % 3 == 0
+            for i in 0..m {
+                z = (z * 48271) % 2147483647
+                let b = (z % 25).to_f64() - 8.0
+                let kind = (z / 100) % 4
+                p.set_row(i, if kind == 0 { std.f64.NEG_INFINITY } else { b }, if kind == 1 { feasible.INF } else { b + (if kind == 3 { 3.0 } else { 0.0 }) })
+            }
+            for j in 0..4u64 {
+                let rows: Vec<u64> = []
+                let vals: Vec<f64> = []
+                for i in 0..m {
+                    z = (z * 48271) % 2147483647
+                    if z % 10 < 7 {
+                        rows.push(i)
+                        vals.push(((z / 10) % 13).to_f64() - 6.0)
+                    }
+                }
+                z = (z * 48271) % 2147483647
+                let _ = p.add_col((z % 11).to_f64() - 5.0, 0.0 - ((z / 20) % 3).to_f64(), 1.0 + ((z / 70) % 4).to_f64(), true, rows, vals)
+            }
+            let want = enumerate(p)
+            let r = answer(p)
+            if want == feasible.INF {
+                assert r.status == .Infeasible
+            } else {
+                assert r.status == .Optimal
+                assert close(r.objective, if p.maximize { 0.0 - want } else { want })
+            }
+        }
+    }
+}
+
+const SAMPLE: str = "* comment\nNAME demo\nOBJSENSE\n    MAX\nROWS\n N obj\n L cap\n G floor\n E tie\n N spare\nCOLUMNS\n x obj 3 cap 1\n x tie 1 floor 1\n M1 'MARKER' 'INTORG'\n k obj 2 cap 2\n b obj 1 tie -1\n M2 'MARKER' 'INTEND'\n y cap 1 $ trailing comment\nRHS\n rhs cap 10 floor 1\n rhs obj -5\n other cap 99\nRANGES\n rng cap 4 tie -2\nBOUNDS\n UP bnd y -3\n UP bnd k 7\n FR bnd x\nENDATA\n"
+
+test "MPS: sections, defaults and signs" {
+    let p = feasible.mps.parse(SAMPLE)?
+    assert p.maximize && p.m == 4 && p.n == 4 && p.name == "demo"
+    // A right-hand side on the objective is the negated constant; the second set is ignored.
+    assert p.offset == 5.0
+    assert p.row_lb[0] == 6.0 && p.row_ub[0] == 10.0
+    assert p.row_lb[1] == 1.0 && p.row_ub[1] == feasible.INF
+    assert p.row_lb[2] == -2.0 && p.row_ub[2] == 0.0
+    assert p.row_lb[3] == std.f64.NEG_INFINITY && p.row_ub[3] == feasible.INF
+    assert p.col_lb[0] == std.f64.NEG_INFINITY && !p.integer[0]
+    assert p.integer[1] && p.col_ub[1] == 7.0
+    // An integer column with no bounds is binary; a negative upper bound opens the lower one.
+    assert p.integer[2] && p.col_ub[2] == 1.0
+    assert p.col_ub[3] == -3.0 && p.col_lb[3] == std.f64.NEG_INFINITY
+}
+
+priv fn refused_at(text: str) -> u64 {
+    let p = feasible.mps.parse(text) catch { feasible.mps.Error { line, .. } => return line }
+    1000 + p.n
+}
+
+test "MPS: what can't be honored is refused, with its line" {
+    assert refused_at("ROWS\n N obj\n L c\nCOLUMNS\n x c 1\nQUADOBJ\n x x 1\nENDATA\n") == 6
+    assert refused_at("ROWS\n N obj\n L c\nCOLUMNS\n x nosuch 1\nENDATA\n") == 5
+    assert refused_at("ROWS\n N obj\n L c\nCOLUMNS\n x c 1 c 2\nENDATA\n") == 5
+    assert refused_at("ROWS\n N obj\n L c\nCOLUMNS\n x c 1x\nENDATA\n") == 5
+    assert refused_at("ROWS\n N obj\n L c\nCOLUMNS\n x c 1\n") == 5
+    assert refused_at("ROWS\n N obj\n L c\nCOLUMNS\n x c 1\nENDATA\n") == 1001
+}

@@ -1,0 +1,127 @@
+namespace feasible
+
+const USAGE: str = "feasible (Blood): solve linear and mixed-integer programs\n\nUSAGE:\n    feasible FILE [OPTIONS]\n\nFILE is a free-format MPS file, optionally gzip-compressed.\n\nOPTIONS:\n    -t, --time-limit SECS   stop after SECS seconds and report the best solution\n        --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)\n        --node-limit N      stop the MIP search after N nodes\n    -o, --output FILE       write the solution to FILE (`name value` lines)\n        --relax             ignore integrality (solve the LP relaxation)\n    -h, --help              print this help\n"
+
+pub struct UsageError { pub message: str }
+
+pub struct Args {
+    pub file: str = ""
+    pub output: str = ""
+    pub relax: bool = false
+    pub help: bool = false
+    pub time: f64 = 0.0
+    pub nodes: u64 = 0
+    pub gap: f64 = 1e-6
+}
+
+/// Reads the command line.
+pub fn Args.parse(argv: Vec<str>) -> Args fails { UsageError } {
+    let a = Args {}
+    let i: u64 = 0
+    while i < argv.len() {
+        let opt = argv[i].clone()
+        i += 1
+        match opt {
+            "-h" | "--help" => a.help = true
+            "--relax" => a.relax = true
+            "-t" | "--time-limit" | "--mip-gap" | "--node-limit" | "-o" | "--output" => {
+                if i >= argv.len() { fail UsageError { message: "$opt needs a value" } }
+                let v = argv[i].clone()
+                i += 1
+                if opt == "-o" || opt == "--output" {
+                    a.output = v
+                    continue
+                }
+                let x = std.num.parse_f64(v) catch { std.Malformed { .. } => fail UsageError { message: "invalid value '$v' for $opt" } }
+                if !(x >= 0.0) || !x.is_finite() { fail UsageError { message: "invalid value '$v' for $opt" } }
+                if opt == "--mip-gap" { a.gap = x } else { if opt == "--node-limit" { a.nodes = x.to_u64() } else { a.time = std.f64.max(x, 1e-9) } }
+            }
+            _ => {
+                if opt.starts_with("-") || !a.file.is_empty() { fail UsageError { message: "unexpected argument '$opt'" } }
+                a.file = opt
+            }
+        }
+    }
+    if a.file.is_empty() && !a.help { fail UsageError { message: "no input file" } }
+    a
+}
+
+/// The text of a model file, unpacked if it is gzip.
+priv fn read_model(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.compress.gzip.Error } {
+    let raw = std.sys.Fs.read(path)?
+    if raw.len() > 2 && raw[0] == 31 && raw[1] == 139 {
+        let out: Vec<u8> = []
+        let d = std.compress.gzip.Decoder.new()
+        let at: u64 = 0
+        while at < raw.len() {
+            let (used, made) = d.push_bounded(raw[at..], 1048576, mut out)?
+            at += used
+            if used == 0 && made == 0 { break }
+        }
+        let _ = d.finish(mut out)?
+        return Vec.into_str(move out)?
+    }
+    Vec.into_str(move raw)?
+}
+
+priv fn seconds(ns: u64) -> f64 { ns.to_f64() / 1e9 }
+
+priv fn say(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => {} }
+}
+
+/// Solves the file and prints the `key: value` lines of the Rust command line. Exits 0 when
+/// the solver finished (whatever the status), 1 on a read error, 2 on invalid arguments.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let a = Args.parse(std.os.args()) catch {
+        UsageError { message } => {
+            std.sys.Stdio.eprintln("error: $message (see --help)")
+            return 2
+        }
+    }
+    if a.help {
+        say(USAGE)
+        return 0
+    }
+    let t0 = std.sys.Clock.now()
+    let p = try { mps.parse(read_model(a.file)?)? } catch {
+        mps.Error { line, message } => {
+            say("status: error\nmessage: line $line: $message\n")
+            return 1
+        }
+        std.sys.IoError { .. } => {
+            say("status: error\nmessage: cannot read ${a.file}\n")
+            return 1
+        }
+        std.Malformed { .. } => {
+            say("status: error\nmessage: ${a.file} is not UTF-8 text\n")
+            return 1
+        }
+        _ => {
+            say("status: error\nmessage: ${a.file} is not a valid gzip file\n")
+            return 1
+        }
+    }
+    if a.relax {
+        for j in 0..p.n { p.integer[j] = false }
+    }
+    let t1 = std.sys.Clock.now()
+    let r = solve(p, Limits { time_ns: (a.time * 1e9).to_u64(), nodes: a.nodes, gap: a.gap })
+    let t2 = std.sys.Clock.now()
+    let out = "status: ${r.status.label()}\n"
+    if r.has_point { out.push("objective: ${r.objective}\n") }
+    if p.num_int() > 0 && r.bound.is_finite() { out.push("bound: ${r.bound}\n") }
+    out.push("iterations: ${r.iterations}\nnodes: ${r.nodes}\ntime: ${seconds(t2 - t1)}\nparse_time: ${seconds(t1 - t0)}\n")
+    say(out)
+    if !a.output.is_empty() && r.has_point {
+        let sol = "# status ${r.status.label()}\n# objective ${r.objective}\n"
+        for j in 0..p.n { sol.push("${p.col_names[j]} ${r.x[j]}\n") }
+        std.sys.write_text(a.output, sol) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: cannot write ${a.output}")
+                return 1
+            }
+        }
+    }
+    0
+}

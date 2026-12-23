@@ -1,0 +1,898 @@
+namespace feasible
+
+const LOWER: u8 = 0
+const UPPER: u8 = 1
+const FREE: u8 = 2
+const BASIC: u8 = 3
+
+const TOL_BND: f64 = 1e-7
+const TOL_DJ: f64 = 1e-7
+
+/// How one simplex loop ended.
+@derive(Copy, Eq)
+pub enum End {
+    /// Primal feasible (dual loop) or optimal for the costs in use (primal loop).
+    Done
+    /// No entering variable: `ray` may prove infeasibility.
+    Infeasible
+    /// No leaving variable: `alpha` may prove unboundedness.
+    Unbounded
+    Cutoff
+    Limit
+    Trouble
+}
+
+/// The outcome of an LP solve, before the answer is checked in the unscaled model.
+@derive(Copy, Eq)
+pub enum LpStatus { Optimal, Infeasible, Unbounded, Cutoff, Limit, Failed }
+
+/// A bounded simplex solver over `A x - r = 0`: the `m` row activities `r` come first, then
+/// the `n` columns. Bounds and costs without the `0` suffix are the working copies, which the
+/// loops may perturb; the suffixed ones are the (scaled) model's.
+pub struct Simplex {
+    pub m: u64
+    pub n: u64
+    pub nt: u64
+    cs: Vec<u64>
+    ri: Vec<u64>
+    vs: Vec<f64>
+    rs: Vec<u64>
+    ci: Vec<u64>
+    rv: Vec<f64>
+    pub rscale: Vec<f64>
+    pub cscale: Vec<f64>
+    pub lb0: Vec<f64>
+    pub ub0: Vec<f64>
+    pub c0: Vec<f64>
+    lb: Vec<f64>
+    ub: Vec<f64>
+    c: Vec<f64>
+    pub stat: Vec<u8>
+    pub head: Vec<u64>
+    pub x: Vec<f64>
+    pub d: Vec<f64>
+    lu: Lu
+    // Dual steepest-edge weights by position, and Devex weights by variable.
+    dse: Vec<f64>
+    dse_ok: bool
+    devex: Vec<f64>
+    // Work vectors: rows, positions, rows, rows, variables.
+    wr: Vec<f64>
+    wp: Vec<f64>
+    alpha: Vec<f64>
+    tau: Vec<f64>
+    rho: Vec<f64>
+    arow: Vec<f64>
+    pub ray: Vec<f64>
+    ray_q: u64
+    ray_dir: f64
+    shifted: bool
+    pub iters: u64
+    pub deadline: u64
+    pub cutoff: f64
+    seed: u64
+}
+
+/// Copies the model, scaling rows and columns by powers of two. Integer columns keep unit
+/// scale, so their bounds and values are the model's own.
+pub fn Simplex.new(p: Problem, scale: bool) -> Simplex {
+    let m = p.m
+    let n = p.n
+    let r: Vec<f64> = Vec.filled(m, 1.0)
+    let s: Vec<f64> = Vec.filled(n, 1.0)
+    if scale { scale_factors(p, mut r, mut s) }
+    let vs = p.vals.clone()
+    let lb = p.row_lb.clone()
+    let ub = p.row_ub.clone()
+    let c: Vec<f64> = Vec.filled(m, 0.0)
+    for i in 0..m {
+        lb[i] *= r[i]
+        ub[i] *= r[i]
+    }
+    let sign = if p.maximize { -1.0 } else { 1.0 }
+    for j in 0..n {
+        for e in p.col_start[j]..p.col_start[j + 1] { vs[e] *= r[p.row_idx[e]] * s[j] }
+        lb.push(p.col_lb[j] / s[j])
+        ub.push(p.col_ub[j] / s[j])
+        c.push(sign * p.obj[j] * s[j])
+    }
+    // Row-wise copy.
+    let rs: Vec<u64> = Vec.filled(m + 1, 0)
+    for e in 0..p.row_idx.len() { rs[p.row_idx[e] + 1] += 1 }
+    for i in 0..m { rs[i + 1] += rs[i] }
+    let next = rs.clone()
+    let ci: Vec<u64> = Vec.filled(vs.len(), 0)
+    let rv: Vec<f64> = Vec.filled(vs.len(), 0.0)
+    for j in 0..n {
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            let i = p.row_idx[e]
+            ci[next[i]] = j
+            rv[next[i]] = vs[e]
+            next[i] += 1
+        }
+    }
+    let nt = m + n
+    let z = Simplex {
+        m: m, n: n, nt: nt
+        cs: p.col_start.clone(), ri: p.row_idx.clone(), vs: vs, rs: rs, ci: ci, rv: rv
+        rscale: r, cscale: s
+        lb0: lb.clone(), ub0: ub.clone(), c0: c.clone(), lb: lb, ub: ub, c: c
+        stat: Vec.filled(nt, LOWER), head: Vec.filled(m, 0), x: Vec.filled(nt, 0.0), d: Vec.filled(nt, 0.0)
+        lu: Lu.new(m)
+        dse: Vec.filled(m, 1.0), dse_ok: true, devex: Vec.filled(nt, 1.0)
+        wr: Vec.filled(m, 0.0), wp: Vec.filled(m, 0.0), alpha: Vec.filled(m, 0.0), tau: Vec.filled(m, 0.0)
+        rho: Vec.filled(m, 0.0), arow: Vec.filled(nt, 0.0), ray: Vec.filled(m, 0.0), ray_q: 0, ray_dir: 1.0
+        shifted: false, iters: 0, deadline: 0, cutoff: INF, seed: 2685821657736338717
+    }
+    z.slack_basis()
+    z
+}
+
+/// Geometric-mean scaling, then equilibration, rounded to powers of two.
+priv fn scale_factors(p: Problem, mut r: Vec<f64>, mut s: Vec<f64>) {
+    let lo = INF
+    let hi = 0.0
+    for e in 0..p.vals.len() {
+        lo = std.f64.min(lo, p.vals[e].abs())
+        hi = std.f64.max(hi, p.vals[e].abs())
+    }
+    if hi == 0.0 || (hi / lo < 10.0 && hi < 1e7) { return }
+    let rmin: Vec<f64> = Vec.filled(p.m, INF)
+    let rmax: Vec<f64> = Vec.filled(p.m, 0.0)
+    for pass in 0..7u64 {
+        let last = pass == 6
+        for i in 0..p.m {
+            rmin[i] = INF
+            rmax[i] = 0.0
+        }
+        if last {
+            for j in 0..p.n {
+                if p.integer[j] { continue }
+                let big = 0.0
+                for e in p.col_start[j]..p.col_start[j + 1] {
+                    big = std.f64.max(big, (p.vals[e] * r[p.row_idx[e]] * s[j]).abs())
+                }
+                if big > 0.0 { s[j] /= big }
+            }
+        }
+        for j in 0..p.n {
+            for e in p.col_start[j]..p.col_start[j + 1] {
+                let i = p.row_idx[e]
+                let a = (p.vals[e] * s[j]).abs()
+                rmin[i] = std.f64.min(rmin[i], a)
+                rmax[i] = std.f64.max(rmax[i], a)
+            }
+        }
+        for i in 0..p.m {
+            if rmax[i] > 0.0 { r[i] = if last { 1.0 / rmax[i] } else { 1.0 / (rmin[i].sqrt() * rmax[i].sqrt()) } }
+        }
+        if last { break }
+        for j in 0..p.n {
+            if p.integer[j] { continue }
+            let a = INF
+            let b = 0.0
+            for e in p.col_start[j]..p.col_start[j + 1] {
+                let v = (p.vals[e] * r[p.row_idx[e]]).abs()
+                a = std.f64.min(a, v)
+                b = std.f64.max(b, v)
+            }
+            if b > 0.0 { s[j] = 1.0 / (a.sqrt() * b.sqrt()) }
+        }
+    }
+    for i in 0..p.m { r[i] = pow2(r[i]) }
+    for j in 0..p.n { s[j] = pow2(s[j]) }
+}
+
+priv fn pow2(x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 { return 1.0 }
+    std.f64.exp2(std.f64.round(std.f64.clamp(std.f64.log2(x), -40.0, 40.0)))
+}
+
+priv fn Simplex.random(mut s: Simplex) -> f64 {
+    let z = s.seed
+    z ^= z >> 12u64
+    z ^= z << 25u64
+    z ^= z >> 27u64
+    s.seed = z
+    (z >> 12u64).to_f64() / 4503599627370496.0
+}
+
+priv fn Simplex.rest_status(s: Simplex, k: u64, want: u8) -> u8 {
+    let l = s.lb0[k].is_finite()
+    let u = s.ub0[k].is_finite()
+    if l && u { return if want == UPPER { UPPER } else { LOWER } }
+    if l { return LOWER }
+    if u { return UPPER }
+    FREE
+}
+
+priv fn Simplex.rest_value(s: Simplex, k: u64) -> f64 {
+    let t = s.stat[k]
+    if t == LOWER { return s.lb[k] }
+    if t == UPPER { return s.ub[k] }
+    0.0
+}
+
+/// Starts from the basis of the row activities.
+pub fn Simplex.slack_basis(mut s: Simplex) {
+    for i in 0..s.m {
+        s.head[i] = i
+        s.stat[i] = BASIC
+        s.dse[i] = 1.0
+    }
+    for k in s.m..s.nt { s.stat[k] = s.rest_status(k, LOWER) }
+    s.dse_ok = true
+}
+
+/// Starts from the statuses in `stat`, which must have exactly `m` basic entries.
+pub fn Simplex.set_basis(mut s: Simplex, stat: Vec<u8>) {
+    let p: u64 = 0
+    for k in 0..s.nt {
+        s.stat[k] = stat[k]
+        if stat[k] == BASIC {
+            s.head[p] = k
+            p += 1
+        }
+    }
+    for i in 0..s.m { s.dse[i] = 1.0 }
+    s.dse_ok = true
+}
+
+/// `a += t * column k`.
+priv fn Simplex.add_col(s: Simplex, k: u64, t: f64, mut a: Vec<f64>) {
+    if k < s.m {
+        a[k] -= t
+        return
+    }
+    for e in s.cs[k - s.m]..s.cs[k - s.m + 1] { a[s.ri[e]] += s.vs[e] * t }
+}
+
+priv fn Simplex.dot_col(s: Simplex, k: u64, y: Vec<f64>) -> f64 {
+    if k < s.m { return 0.0 - y[k] }
+    let t = 0.0
+    for e in s.cs[k - s.m]..s.cs[k - s.m + 1] { t += s.vs[e] * y[s.ri[e]] }
+    t
+}
+
+/// Factorizes the basis, swapping in row activities where it is singular, then recomputes
+/// the primal and dual values.
+priv fn Simplex.refactor(mut s: Simplex) -> bool {
+    for attempt in 0..5u64 {
+        s.lu.bs.clear()
+        s.lu.bi.clear()
+        s.lu.bv.clear()
+        s.lu.bs.push(0)
+        for p in 0..s.m {
+            let k = s.head[p]
+            if k < s.m {
+                s.lu.bi.push(k)
+                s.lu.bv.push(-1.0)
+            } else {
+                for e in s.cs[k - s.m]..s.cs[k - s.m + 1] {
+                    s.lu.bi.push(s.ri[e])
+                    s.lu.bv.push(s.vs[e])
+                }
+            }
+            s.lu.bs.push(s.lu.bi.len())
+        }
+        if s.lu.factorize() {
+            s.compute_x()
+            s.compute_d()
+            return true
+        }
+        for q in 0..s.lu.bad_pos.len() {
+            let p = s.lu.bad_pos[q]
+            let out = s.head[p]
+            s.stat[out] = s.rest_status(out, LOWER)
+        }
+        for q in 0..s.lu.bad_pos.len() {
+            let p = s.lu.bad_pos[q]
+            s.head[p] = s.lu.bad_row[q]
+            s.stat[s.lu.bad_row[q]] = BASIC
+        }
+        for i in 0..s.m { s.dse[i] = 1.0 }
+    }
+    false
+}
+
+priv fn Simplex.compute_x(mut s: Simplex) {
+    for i in 0..s.m { s.wr[i] = 0.0 }
+    for k in 0..s.nt {
+        if s.stat[k] == BASIC { continue }
+        let v = s.rest_value(k)
+        s.x[k] = v
+        if v != 0.0 { s.add_col(k, 0.0 - v, mut s.wr) }
+    }
+    s.lu.ftran(mut s.wr, mut s.wp)
+    for p in 0..s.m { s.x[s.head[p]] = s.wp[p] }
+}
+
+priv fn Simplex.compute_d(mut s: Simplex) {
+    for p in 0..s.m { s.wp[p] = s.c[s.head[p]] }
+    s.lu.btran(mut s.wp, mut s.tau)
+    for k in 0..s.nt { s.d[k] = if s.stat[k] == BASIC { 0.0 } else { s.c[k] - s.dot_col(k, s.tau) } }
+}
+
+/// The row multipliers of the current basis, in the unscaled model.
+pub fn Simplex.duals(mut s: Simplex) -> Vec<f64> {
+    for p in 0..s.m { s.wp[p] = s.c0[s.head[p]] }
+    s.lu.btran(mut s.wp, mut s.tau)
+    Vec.from_fn(s.m) { i => s.tau[i] * s.rscale[i] }
+}
+
+/// Column values in the unscaled model.
+pub fn Simplex.solution(s: Simplex) -> Vec<f64> {
+    Vec.from_fn(s.n) { j => s.x[s.m + j] * s.cscale[j] }
+}
+
+/// The working objective at the current point.
+pub fn Simplex.obj(s: Simplex) -> f64 {
+    let z = 0.0
+    for k in s.m..s.nt { z += s.c0[k] * s.x[k] }
+    z
+}
+
+/// `arow = rho^T [-I A]` over the nonbasic variables.
+priv fn Simplex.price(mut s: Simplex) {
+    for k in 0..s.nt { s.arow[k] = 0.0 }
+    for i in 0..s.m {
+        let t = s.rho[i]
+        if t == 0.0 { continue }
+        s.arow[i] = 0.0 - t
+        for e in s.rs[i]..s.rs[i + 1] { s.arow[s.m + s.ci[e]] += s.rv[e] * t }
+    }
+    for p in 0..s.m { s.arow[s.head[p]] = 0.0 }
+}
+
+priv fn Simplex.unit_row(mut s: Simplex, p: u64) {
+    for i in 0..s.m { s.wp[i] = 0.0 }
+    s.wp[p] = 1.0
+    s.lu.btran(mut s.wp, mut s.rho)
+}
+
+priv fn Simplex.unit_col(mut s: Simplex, q: u64) {
+    for i in 0..s.m { s.wr[i] = 0.0 }
+    s.add_col(q, 1.0, mut s.wr)
+    s.lu.ftran(mut s.wr, mut s.alpha)
+}
+
+/// Puts `q` in the basis at `p`; the leaving variable rests at `rest`.
+priv fn Simplex.pivot(mut s: Simplex, p: u64, q: u64, rest: u8) {
+    let out = s.head[p]
+    s.lu.update(p, s.alpha)
+    s.head[p] = q
+    s.stat[q] = BASIC
+    s.stat[out] = rest
+    s.x[out] = s.rest_value(out)
+    s.iters += 1
+}
+
+priv fn Simplex.out_of_time(s: Simplex) -> bool needs { std.sys.Clock } {
+    s.deadline != 0 && s.iters % 16 == 0 && std.sys.Clock.now() >= s.deadline
+}
+
+/// Whether the reduced cost of nonbasic `k` has the wrong sign by more than the tolerance.
+priv fn Simplex.dual_bad(s: Simplex, k: u64, tol: f64) -> bool {
+    if s.stat[k] == BASIC || s.lb0[k] == s.ub0[k] { return false }
+    let t = s.stat[k]
+    if t == LOWER { return s.d[k] < 0.0 - tol }
+    if t == UPPER { return s.d[k] > tol }
+    s.d[k].abs() > tol
+}
+
+/// Makes the basis dual feasible: boxed variables move to their other bound, others have
+/// their cost shifted. With `perturb`, costs also move a little further inside.
+priv fn Simplex.fix_duals(mut s: Simplex, perturb: bool) {
+    let moved = false
+    for k in 0..s.nt {
+        if s.stat[k] == BASIC || s.lb0[k] == s.ub0[k] { continue }
+        if s.dual_bad(k, 0.0) {
+            if s.stat[k] != FREE && s.lb0[k].is_finite() && s.ub0[k].is_finite() {
+                s.stat[k] = if s.stat[k] == LOWER { UPPER } else { LOWER }
+                moved = true
+            } else {
+                if s.d[k].abs() > 1e-9 { s.shifted = true }
+                s.c[k] -= s.d[k]
+                s.d[k] = 0.0
+            }
+        }
+        if perturb && s.stat[k] != FREE {
+            let e = 5e-7 * (1.0 + s.c0[k].abs()) * (1.0 + s.random())
+            let t = if s.stat[k] == LOWER { e } else { 0.0 - e }
+            s.c[k] += t
+            s.d[k] += t
+            s.shifted = true
+        }
+    }
+    if moved { s.compute_x() }
+}
+
+/// Dual simplex: steepest-edge pricing and a bound-flipping ratio test. The basis must be
+/// dual feasible for the working costs. Stops after `max` iterations with `Limit`.
+priv fn Simplex.dual_loop(mut s: Simplex, max: u64) -> End needs { std.sys.Clock } {
+    let start = s.iters
+    let fresh = false
+    let cand: Vec<u64> = []
+    let group: Vec<u64> = []
+    let best: Vec<u64> = []
+    let stall: u64 = 0
+    if !s.dse_ok {
+        for i in 0..s.m { s.dse[i] = 1.0 }
+        s.dse_ok = true
+    }
+    while true {
+        if s.lu.stale() {
+            if !s.refactor() { return .Trouble }
+            fresh = true
+        }
+        if s.iters - start >= max || s.out_of_time() { return .Limit }
+        if s.cutoff < INF && !s.shifted && s.obj() > s.cutoff { return .Cutoff }
+        if stall >= 30 {
+            s.fix_duals(true)
+            stall = 0
+        }
+        // Leaving row.
+        let p = NONE
+        let top = 0.0
+        for i in 0..s.m {
+            let k = s.head[i]
+            let v = std.f64.max(s.lb[k] - s.x[k], s.x[k] - s.ub[k])
+            if v > TOL_BND && v * v > top * s.dse[i] {
+                top = v * v / s.dse[i]
+                p = i
+            }
+        }
+        if p == NONE {
+            if fresh || s.lu.updates() == 0 { return .Done }
+            if !s.refactor() { return .Trouble }
+            fresh = true
+            continue
+        }
+        let out = s.head[p]
+        let up = s.x[out] < s.lb[out]
+        let gap = if up { s.lb[out] - s.x[out] } else { s.x[out] - s.ub[out] }
+        s.unit_row(p)
+        s.price()
+        // Raising x_j by t moves the leaving variable by -arow_j * t.
+        let sg = if up { -1.0 } else { 1.0 }
+        cand.clear()
+        for k in 0..s.nt {
+            let a = s.arow[k] * sg
+            if a.abs() <= 1e-9 || s.stat[k] == BASIC || s.lb[k] == s.ub[k] { continue }
+            let t = s.stat[k]
+            if t == FREE || (t == LOWER && a > 0.0) || (t == UPPER && a < 0.0) { cand.push(k) }
+        }
+        // Groups of breakpoints in ratio order, until flipping a group overshoots the bound.
+        let slope = gap
+        let left = cand.len()
+        group.clear()
+        group.push(0)
+        best.clear()
+        let done: u64 = 0
+        let open = true
+        while open && done < left {
+            let lim = INF
+            for z in done..left {
+                let k = cand[z]
+                let a = s.arow[k].abs()
+                lim = std.f64.min(lim, (s.d[k].abs() + TOL_DJ) / a)
+            }
+            let b = NONE
+            let drop = 0.0
+            for z in done..left {
+                let k = cand[z]
+                let a = s.arow[k].abs()
+                if s.d[k].abs() / a <= lim {
+                    let t = cand[done]
+                    cand[done] = k
+                    cand[z] = t
+                    done += 1
+                    drop += a * (s.ub[k] - s.lb[k])
+                    if b == NONE || a > s.arow[b].abs() { b = k }
+                }
+            }
+            group.push(done)
+            best.push(b)
+            slope -= drop
+            // At zero the row reaches its bound: a longer step would gain nothing.
+            if !(slope > 1e-9) { open = false }
+        }
+        if open {
+            // Even with every candidate at its far bound the row stays infeasible.
+            if s.lu.updates() > 0 && !fresh {
+                if !s.refactor() { return .Trouble }
+                fresh = true
+                continue
+            }
+            for i in 0..s.m { s.ray[i] = s.rho[i] * s.rscale[i] }
+            return .Infeasible
+        }
+        let g = best.len() - 1
+        while g > 0 && s.arow[best[g]].abs() < 1e-5 && s.arow[best[g - 1]].abs() > s.arow[best[g]].abs() { g -= 1 }
+        let q = best[g]
+        s.unit_col(q)
+        let ap = s.alpha[p]
+        let err = (ap - s.arow[q]).abs()
+        if ap.abs() < 1e-7 || err > 1e-7 * (1.0 + ap.abs()) {
+            if s.lu.updates() > 0 {
+                if !s.refactor() { return .Trouble }
+                fresh = true
+                continue
+            }
+            if ap.abs() < 1e-9 || err > 1e-3 * ap.abs() { return .Trouble }
+        }
+        fresh = false
+        // Bound flips of the groups passed.
+        if group[g] > 0 {
+            for i in 0..s.m { s.wr[i] = 0.0 }
+            for z in 0..group[g] {
+                let k = cand[z]
+                let from = s.x[k]
+                s.stat[k] = if s.stat[k] == LOWER { UPPER } else { LOWER }
+                s.x[k] = s.rest_value(k)
+                s.add_col(k, s.x[k] - from, mut s.wr)
+            }
+            s.lu.ftran(mut s.wr, mut s.wp)
+            for i in 0..s.m { s.x[s.head[i]] -= s.wp[i] }
+        }
+        // Dual step. A step in the wrong direction is one the tolerance allowed: take none.
+        let td = s.d[q] / s.arow[q]
+        if td * sg < 0.0 {
+            s.c[q] -= s.d[q]
+            s.d[q] = 0.0
+            s.shifted = true
+            td = 0.0
+        }
+        for k in 0..s.nt {
+            let a = s.arow[k]
+            if a == 0.0 || k == q { continue }
+            let t = s.stat[k]
+            s.d[k] -= td * a
+            // Passing a breakpoint within the tolerance shifts the cost to match.
+            if s.lb[k] == s.ub[k] { continue }
+            if (t == LOWER && s.d[k] < 0.0) || (t == UPPER && s.d[k] > 0.0) || (t == FREE && s.d[k] != 0.0) {
+                if s.d[k].abs() > 1e-12 { s.shifted = true }
+                s.c[k] -= s.d[k]
+                s.d[k] = 0.0
+            }
+        }
+        s.d[q] = 0.0
+        s.d[out] = 0.0 - td
+        if td.abs() * gap > 1e-12 { stall = 0 } else { stall += 1 }
+        // Primal step.
+        let bound = if up { s.lb[out] } else { s.ub[out] }
+        let tp = (s.x[out] - bound) / ap
+        for i in 0..s.m { s.x[s.head[i]] -= tp * s.alpha[i] }
+        s.x[q] += tp
+        // Steepest-edge weights.
+        let wp = 0.0
+        for i in 0..s.m {
+            wp += s.rho[i] * s.rho[i]
+            s.wr[i] = s.rho[i]
+        }
+        s.lu.ftran(mut s.wr, mut s.tau)
+        for i in 0..s.m {
+            if i == p || s.alpha[i] == 0.0 { continue }
+            let r = s.alpha[i] / ap
+            s.dse[i] = std.f64.max(s.dse[i] - 2.0 * r * s.tau[i] + r * r * wp, 1e-4)
+        }
+        s.dse[p] = std.f64.max(wp / (ap * ap), 1e-4)
+        s.pivot(p, q, if up { LOWER } else { UPPER })
+    }
+    .Trouble
+}
+
+/// Primal simplex with Devex pricing. While a basic variable is out of bounds it minimizes
+/// the sum of infeasibilities, passing breakpoints as long as that sum falls.
+priv fn Simplex.primal_loop(mut s: Simplex, max: u64) -> End needs { std.sys.Clock } {
+    let start = s.iters
+    let stall: u64 = 0
+    let fresh = false
+    let d_ok = true
+    let bp: Vec<(f64, u64)> = []
+    s.dse_ok = false
+    for k in 0..s.nt { s.devex[k] = 1.0 }
+    while true {
+        if s.lu.stale() {
+            if !s.refactor() { return .Trouble }
+            fresh = true
+            d_ok = true
+        }
+        if s.iters - start >= max || s.out_of_time() { return .Limit }
+        let phase1 = false
+        for p in 0..s.m {
+            let k = s.head[p]
+            s.wp[p] = 0.0
+            if s.x[k] < s.lb[k] - TOL_BND {
+                s.wp[p] = -1.0
+                phase1 = true
+            }
+            if s.x[k] > s.ub[k] + TOL_BND {
+                s.wp[p] = 1.0
+                phase1 = true
+            }
+        }
+        if phase1 {
+            s.lu.btran(mut s.wp, mut s.tau)
+            for k in 0..s.nt { s.d[k] = if s.stat[k] == BASIC { 0.0 } else { 0.0 - s.dot_col(k, s.tau) } }
+            d_ok = false
+        } else {
+            if !d_ok {
+                s.compute_d()
+                d_ok = true
+            }
+        }
+        // Entering variable.
+        let q = NONE
+        let top = 0.0
+        for k in 0..s.nt {
+            let t = s.stat[k]
+            if t == BASIC || s.lb[k] == s.ub[k] { continue }
+            let d = s.d[k]
+            if (d < 0.0 - TOL_DJ && t != UPPER) || (d > TOL_DJ && t != LOWER) {
+                if d * d > top * s.devex[k] {
+                    top = d * d / s.devex[k]
+                    q = k
+                }
+            }
+        }
+        if q == NONE {
+            if !fresh && s.lu.updates() > 0 {
+                if !s.refactor() { return .Trouble }
+                fresh = true
+                d_ok = true
+                continue
+            }
+            if phase1 {
+                for i in 0..s.m { s.ray[i] = s.tau[i] * s.rscale[i] }
+                return .Infeasible
+            }
+            return .Done
+        }
+        let dir = if s.d[q] < 0.0 { 1.0 } else { -1.0 }
+        s.unit_col(q)
+        let p = NONE
+        let step = INF
+        let range = s.ub[q] - s.lb[q]
+        let to_upper = false
+        if phase1 {
+            bp.clear()
+            let amax = 0.0
+            for i in 0..s.m {
+                let rate = 0.0 - dir * s.alpha[i]
+                if rate.abs() < 1e-9 { continue }
+                let k = s.head[i]
+                let x = s.x[k]
+                if rate > 0.0 {
+                    if x < s.lb[k] - TOL_BND { bp.push(((s.lb[k] - x) / rate, i)) }
+                    if x <= s.ub[k] + TOL_BND && s.ub[k] < INF { bp.push(((s.ub[k] - x) / rate, i)) }
+                } else {
+                    if x > s.ub[k] + TOL_BND { bp.push(((x - s.ub[k]) / (0.0 - rate), i)) }
+                    if x >= s.lb[k] - TOL_BND && s.lb[k] > std.f64.NEG_INFINITY {
+                        bp.push(((x - s.lb[k]) / (0.0 - rate), i))
+                    }
+                }
+            }
+            bp.sort_by { a, b =>
+                if a.0 < b.0 { Ordering.Less } else { if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) } }
+            }
+            let slope = s.d[q].abs()
+            let used: u64 = 0
+            while used < bp.len() && slope > 0.0 {
+                let a = s.alpha[bp[used].1].abs()
+                slope -= a
+                amax = std.f64.max(amax, a)
+                used += 1
+            }
+            // The furthest breakpoint reached whose pivot is not small.
+            while used > 0 {
+                used -= 1
+                if s.alpha[bp[used].1].abs() >= std.f64.max(1e-7, 0.1 * amax) {
+                    p = bp[used].1
+                    step = bp[used].0
+                    break
+                }
+            }
+            if p != NONE {
+                let k = s.head[p]
+                let at = s.x[k] - step * dir * s.alpha[p]
+                to_upper = (at - s.ub[k]).abs() < (at - s.lb[k]).abs()
+            }
+        } else {
+            // Harris: the longest step within the tolerance, then the largest pivot before it.
+            let lim = INF
+            for i in 0..s.m {
+                let rate = 0.0 - dir * s.alpha[i]
+                if rate.abs() < 1e-9 { continue }
+                let k = s.head[i]
+                let room = if rate > 0.0 { s.ub[k] - s.x[k] } else { s.x[k] - s.lb[k] }
+                lim = std.f64.min(lim, std.f64.max(room + TOL_BND, 0.0) / rate.abs())
+            }
+            if lim < INF {
+                let big = 0.0
+                for i in 0..s.m {
+                    let rate = 0.0 - dir * s.alpha[i]
+                    if rate.abs() < 1e-9 || rate.abs() <= big { continue }
+                    let k = s.head[i]
+                    let room = if rate > 0.0 { s.ub[k] - s.x[k] } else { s.x[k] - s.lb[k] }
+                    // Negative by at most the tolerance, which puts the variable back on its bound.
+                    let t = std.f64.max(room, 0.0 - TOL_BND) / rate.abs()
+                    if t <= lim {
+                        big = rate.abs()
+                        p = i
+                        step = t
+                        to_upper = rate > 0.0
+                    }
+                }
+            }
+        }
+        if p == NONE && range == INF {
+            if !fresh && s.lu.updates() > 0 {
+                if !s.refactor() { return .Trouble }
+                fresh = true
+                d_ok = true
+                continue
+            }
+            if phase1 { return .Trouble }
+            s.ray_q = q
+            s.ray_dir = dir
+            return .Unbounded
+        }
+        if range <= step {
+            // The entering variable reaches its own other bound first.
+            for i in 0..s.m { s.x[s.head[i]] -= dir * range * s.alpha[i] }
+            s.stat[q] = if s.stat[q] == LOWER { UPPER } else { LOWER }
+            s.x[q] = s.rest_value(q)
+            s.iters += 1
+            fresh = false
+            continue
+        }
+        let ap = s.alpha[p]
+        if ap.abs() < 1e-7 && s.lu.updates() > 0 {
+            if !s.refactor() { return .Trouble }
+            fresh = true
+            d_ok = true
+            continue
+        }
+        if ap.abs() < 1e-9 { return .Trouble }
+        s.unit_row(p)
+        s.price()
+        if (ap - s.arow[q]).abs() > 1e-6 * (1.0 + ap.abs()) {
+            if s.lu.updates() > 0 {
+                if !s.refactor() { return .Trouble }
+                fresh = true
+                d_ok = true
+                continue
+            }
+            return .Trouble
+        }
+        fresh = false
+        if step * s.d[q].abs() > 1e-12 { stall = 0 } else { stall += 1 }
+        let out = s.head[p]
+        for i in 0..s.m { s.x[s.head[i]] -= dir * step * s.alpha[i] }
+        s.x[q] += dir * step
+        let td = s.d[q] / ap
+        let wq = s.devex[q]
+        for k in 0..s.nt {
+            let a = s.arow[k]
+            if a == 0.0 || k == q { continue }
+            if d_ok { s.d[k] -= td * a }
+            let r = a / ap
+            s.devex[k] = std.f64.max(s.devex[k], r * r * wq)
+        }
+        s.d[q] = 0.0
+        s.d[out] = 0.0 - td
+        s.devex[out] = std.f64.max(wq / (ap * ap), 1.0)
+        s.pivot(p, q, if to_upper { UPPER } else { LOWER })
+        if stall >= 30 {
+            s.loosen()
+            stall = 0
+        }
+    }
+    .Trouble
+}
+
+/// Moves the bounds of the basic variables outwards by random amounts, to break ties in a
+/// degenerate vertex. `run` puts the bounds back and repairs the point.
+priv fn Simplex.loosen(mut s: Simplex) {
+    for p in 0..s.m {
+        let k = s.head[p]
+        if s.lb[k].is_finite() && s.lb[k] == s.lb0[k] { s.lb[k] -= (1.0 + s.random()) * 1e-6 * (1.0 + s.lb[k].abs()) }
+        if s.ub[k].is_finite() && s.ub[k] == s.ub0[k] { s.ub[k] += (1.0 + s.random()) * 1e-6 * (1.0 + s.ub[k].abs()) }
+    }
+}
+
+priv fn Simplex.restore(mut s: Simplex) {
+    for k in 0..s.nt {
+        s.lb[k] = s.lb0[k]
+        s.ub[k] = s.ub0[k]
+        s.c[k] = s.c0[k]
+        if s.stat[k] != BASIC { s.stat[k] = s.rest_status(k, s.stat[k]) }
+    }
+    s.shifted = false
+}
+
+/// Whether the direction the primal loop stopped on is a ray of the model along which the
+/// objective falls without end.
+priv fn Simplex.verify_unbounded(s: Simplex, p: Problem) -> bool {
+    let r: Vec<f64> = Vec.filled(p.n, 0.0)
+    let big = 0.0
+    if s.ray_q >= s.m { r[s.ray_q - s.m] = s.ray_dir * s.cscale[s.ray_q - s.m] }
+    for i in 0..s.m {
+        let k = s.head[i]
+        if k >= s.m { r[k - s.m] = 0.0 - s.ray_dir * s.alpha[i] * s.cscale[k - s.m] }
+    }
+    for j in 0..p.n { big = std.f64.max(big, r[j].abs()) }
+    if big == 0.0 || !big.is_finite() { return false }
+    let act: Vec<f64> = Vec.filled(p.m, 0.0)
+    let mag: Vec<f64> = Vec.filled(p.m, 0.0)
+    let gain = 0.0
+    let gmag = 0.0
+    for j in 0..p.n {
+        if r[j].abs() <= 1e-13 * big { continue }
+        if (r[j] > 0.0 && p.col_ub[j].is_finite()) || (r[j] < 0.0 && p.col_lb[j].is_finite()) { return false }
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            act[p.row_idx[e]] += p.vals[e] * r[j]
+            mag[p.row_idx[e]] += (p.vals[e] * r[j]).abs()
+        }
+        gain += p.obj[j] * r[j]
+        gmag += (p.obj[j] * r[j]).abs()
+    }
+    for i in 0..p.m {
+        if act[i].abs() <= 1e-11 * mag[i] { continue }
+        if (act[i] > 0.0 && p.row_ub[i].is_finite()) || (act[i] < 0.0 && p.row_lb[i].is_finite()) { return false }
+    }
+    if p.maximize { gain = 0.0 - gain }
+    gain < -1e-9 * gmag
+}
+
+/// Whether `ray` proves the model infeasible within the current bounds.
+pub fn Simplex.verify_infeasible(s: Simplex, p: Problem) -> bool {
+    let lb: Vec<f64> = Vec.from_fn(s.nt) { k => if k < s.m { s.lb0[k] / s.rscale[k] } else { s.lb0[k] * s.cscale[k - s.m] } }
+    let ub: Vec<f64> = Vec.from_fn(s.nt) { k => if k < s.m { s.ub0[k] / s.rscale[k] } else { s.ub0[k] * s.cscale[k - s.m] } }
+    farkas_proves_infeasible(p, lb, ub, s.ray, TOL_BND, 1e-9)
+}
+
+/// Solves from the current basis. An answer other than `Limit` or `Failed` holds for the
+/// bounds and costs without shifts, and infeasible and unbounded are proven.
+pub fn Simplex.run(mut s: Simplex, p: Problem, max: u64) -> LpStatus needs { std.sys.Clock } {
+    let end = s.iters + max
+    for k in 0..s.nt {
+        if s.lb0[k] > s.ub0[k] { return .Infeasible }
+    }
+    s.restore()
+    if !s.refactor() { return .Failed }
+    for round in 0..40u64 {
+        if s.iters >= end { return .Limit }
+        let pbad = false
+        for i in 0..s.m {
+            let k = s.head[i]
+            if s.x[k] < s.lb[k] - TOL_BND || s.x[k] > s.ub[k] + TOL_BND { pbad = true }
+        }
+        let dbad: u64 = 0
+        for k in 0..s.nt {
+            if s.dual_bad(k, TOL_DJ) { dbad += 1 }
+        }
+        if !pbad && dbad == 0 { return .Optimal }
+        let r: End = .Trouble
+        if pbad && round % 4 != 3 {
+            s.fix_duals(round == 0 && dbad > 0)
+            r = s.dual_loop(end - s.iters)
+            if r == .Cutoff { return .Cutoff }
+            if r == .Infeasible {
+                if s.verify_infeasible(p) { return .Infeasible }
+                s.restore()
+                if !s.refactor() { return .Failed }
+                r = s.primal_loop(end - s.iters)
+            }
+        } else {
+            r = s.primal_loop(end - s.iters)
+        }
+        if r == .Limit { return .Limit }
+        if r == .Infeasible && s.verify_infeasible(p) { return .Infeasible }
+        if r == .Unbounded && s.verify_unbounded(p) { return .Unbounded }
+        s.restore()
+        if !s.refactor() { return .Failed }
+    }
+    .Failed
+}

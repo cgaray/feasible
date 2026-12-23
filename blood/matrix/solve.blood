@@ -1,0 +1,193 @@
+namespace matrix
+
+/// `P A = L U` with partial pivoting. `L` (unit diagonal) and `U` share one matrix.
+pub struct Lu {
+    priv n: u64
+    priv f: Vec<f64>
+    // Row `i` of the factors is row `perm[i]` of the matrix.
+    priv perm: Vec<u64>
+    priv sign: f64
+    priv singular: bool
+}
+
+/// Factorizes a square matrix. A singular matrix factorizes too: its determinant is 0 and
+/// `solve` fails.
+pub fn Matrix.lu(a: Matrix) -> Lu fails { Error } {
+    if a.rows != a.cols { fail .Shape }
+    let n = a.rows
+    let f = a.data.clone()
+    let perm: Vec<u64> = Vec.from_fn(n) { i => i }
+    let sign: f64 = 1.0
+    let tiny = a.max_abs() * EPS * n.to_f64()
+    let singular = false
+    for k in 0..n {
+        let p = k
+        for i in k + 1..n {
+            if f[i * n + k].abs() > f[p * n + k].abs() { p = i }
+        }
+        if p != k {
+            for j in 0..n { f.swap(k * n + j, p * n + j) }
+            perm.swap(k, p)
+            sign = 0.0 - sign
+        }
+        let d = f[k * n + k]
+        if !(d.abs() > tiny) { singular = true }
+        if d == 0.0 { continue }
+        for i in k + 1..n {
+            let t = f[i * n + k] / d
+            f[i * n + k] = t
+            if t == 0.0 { continue }
+            for j in k + 1..n { f[i * n + j] -= t * f[k * n + j] }
+        }
+    }
+    Lu { n, f, perm, sign, singular }
+}
+
+/// Whether the matrix is singular to working precision.
+pub fn Lu.is_singular(f: Lu) -> bool { f.singular }
+
+pub fn Lu.det(f: Lu) -> f64 {
+    let d = f.sign
+    for i in 0..f.n { d *= f.f[i * f.n + i] }
+    d
+}
+
+/// Solves `A x = b`.
+pub fn Lu.solve(f: Lu, b: Vec<f64>) -> Vec<f64> fails { Error } {
+    let n = f.n
+    if b.len() != n { fail .Shape }
+    if f.singular { fail .Singular }
+    let x: Vec<f64> = Vec.from_fn(n) { i => b[f.perm[i]] }
+    for i in 0..n {
+        for j in 0..i { x[i] -= f.f[i * n + j] * x[j] }
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        for j in i + 1..n { x[i] -= f.f[i * n + j] * x[j] }
+        x[i] /= f.f[i * n + i]
+    }
+    x
+}
+
+/// Solves `a x = b` for a square matrix. To solve for many right-hand sides, keep `a.lu()`.
+pub fn Matrix.solve(a: Matrix, b: Vec<f64>) -> Vec<f64> fails { Error } { a.lu()?.solve(b)? }
+
+/// The determinant, 0 for a matrix with an exact zero pivot.
+pub fn Matrix.det(a: Matrix) -> f64 fails { Error } { a.lu()?.det() }
+
+/// The inverse. Prefer `solve`: it is faster and more accurate than multiplying by this.
+pub fn Matrix.inverse(a: Matrix) -> Matrix fails { Error } {
+    let f = a.lu()?
+    let n = a.rows
+    let r = Matrix.zeros(n, n)
+    for j in 0..n {
+        let e: Vec<f64> = Vec.filled(n, 0.0)
+        e[j] = 1.0
+        let x = f.solve(e)?
+        for i in 0..n { r.data[i * n + j] = x[i] }
+    }
+    r
+}
+
+/// Whether `a` equals its transpose to within `tol` times its largest entry.
+pub fn Matrix.is_symmetric(a: Matrix, tol: f64) -> bool {
+    if a.rows != a.cols { return false }
+    let lim = tol * a.max_abs()
+    for i in 0..a.rows {
+        for j in 0..i {
+            if !((a.data[i * a.cols + j] - a.data[j * a.cols + i]).abs() <= lim) { return false }
+        }
+    }
+    true
+}
+
+/// The lower triangular `L` with `L L^T = a`, for a symmetric positive definite matrix.
+pub fn Matrix.cholesky(a: Matrix) -> Matrix fails { Error } {
+    if a.rows != a.cols { fail .Shape }
+    if !a.is_symmetric(1e-12) { fail .NotSymmetric }
+    let n = a.rows
+    let l = Matrix.zeros(n, n)
+    for i in 0..n {
+        for j in 0..i + 1 {
+            let t = a.data[i * n + j]
+            for k in 0..j { t -= l.data[i * n + k] * l.data[j * n + k] }
+            if i == j {
+                if !(t > 0.0) || !t.is_finite() { fail .NotPositiveDefinite }
+                l.data[i * n + i] = t.sqrt()
+            } else {
+                l.data[i * n + j] = t / l.data[j * n + j]
+            }
+        }
+    }
+    l
+}
+
+/// `A = Q R` for a matrix with at least as many rows as columns: `q` has orthonormal columns
+/// and the shape of `A`, `r` is square and upper triangular.
+pub struct Qr {
+    pub q: Matrix
+    pub r: Matrix
+}
+
+/// Householder QR.
+pub fn Matrix.qr(a: Matrix) -> Qr fails { Error } {
+    let m = a.rows
+    let n = a.cols
+    if m < n { fail .Shape }
+    let w = a.clone()
+    // Reflector `k` is `I - 2 v v^T`, with `v` unit and zero above row `k`.
+    let vs: Vec<Vec<f64>> = []
+    for k in 0..n {
+        let v: Vec<f64> = Vec.from_fn(m) { i => if i < k { 0.0 } else { w.data[i * n + k] } }
+        let len = norm(v)
+        if len > 0.0 {
+            v[k] += std.f64.copysign(len, v[k])
+            let s = norm(v)
+            for i in k..m { v[i] /= s }
+            reflect(mut w, v, k, k)
+        }
+        vs.push(v)
+    }
+    let r = Matrix.zeros(n, n)
+    for i in 0..n {
+        for j in i..n { r.data[i * n + j] = w.data[i * n + j] }
+    }
+    let q = Matrix.zeros(m, n)
+    for i in 0..n { q.data[i * n + i] = 1.0 }
+    let k = n
+    while k > 0 {
+        k -= 1
+        reflect(mut q, vs[k], k, k)
+    }
+    Qr { q, r }
+}
+
+/// Applies `I - 2 v v^T` to columns `from..` of `a`, where `v` is zero above row `top`.
+priv fn reflect(mut a: Matrix, v: Vec<f64>, top: u64, from: u64) {
+    let n = a.cols
+    for j in from..n {
+        let t = 0.0
+        for i in top..a.rows { t += v[i] * a.data[i * n + j] }
+        t *= 2.0
+        for i in top..a.rows { a.data[i * n + j] -= t * v[i] }
+    }
+}
+
+/// The `x` with the smallest `|a x - b|`, for a matrix of full column rank.
+pub fn Matrix.least_squares(a: Matrix, b: Vec<f64>) -> Vec<f64> fails { Error } {
+    if b.len() != a.rows { fail .Shape }
+    let f = a.qr()?
+    let n = a.cols
+    let x = f.q.transpose().mul_vec(b)?
+    let tiny = f.r.max_abs() * EPS * a.rows.to_f64()
+    let i = n
+    while i > 0 {
+        i -= 1
+        for j in i + 1..n { x[i] -= f.r.data[i * n + j] * x[j] }
+        let d = f.r.data[i * n + i]
+        if !(d.abs() > tiny) { fail .Singular }
+        x[i] /= d
+    }
+    x
+}
