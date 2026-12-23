@@ -1,0 +1,379 @@
+/// Symmetries: the search for them, what follows from them, and searches with them against enumeration.
+namespace feasible.sym_tests
+
+const INF: f64 = feasible.INF
+const NEG: f64 = std.f64.NEG_INFINITY
+
+/// The model `b` with its columns and rows in random order.
+fn shuffled(b: feasible.cuts_tests.Build, mut r: feasible.cuts_tests.Rng, maximize: bool) -> feasible.Lp {
+    let n = b.cols.len()
+    let to: Vec<u64> = Vec.from_fn(n) { j => j }
+    for k in 1..n { to.swap(k, r.count(0, k)) }
+    let out = feasible.cuts_tests.Build { cols: Vec.from_fn(n) { _ => (0.0, 0.0, 0.0, false) }, rows: [] }
+    for j in 0..n { out.cols[to[j]] = b.cols[j] }
+    for (e, lo, hi) in b.rows { out.rows.push((Vec.from_fn(e.len()) { k => (to[e[k].0], e[k].1) }, lo, hi)) }
+    for k in 1..out.rows.len() { out.rows.swap(k, r.count(0, k)) }
+    out.lp(maximize)
+}
+
+/// Random models with symmetries, small enough to enumerate.
+pub fn symmetric(mut r: feasible.cuts_tests.Rng, kind: u64) -> feasible.Lp {
+    let b = feasible.cuts_tests.Build { cols: [], rows: [] }
+    if kind <= 2 {
+        // Items in one or two groups of equal bins. In the last kind some items are equal too.
+        let items = r.count(2, 4)
+        let groups: u64 = if kind == 1 { 2 } else { 1 }
+        let bins = if kind == 1 { 2 } else { if items <= 3 { r.count(2, 4) } else { 3 } }
+        if kind == 1 { items = std.num.min(items, 3) }
+        let size: Vec<f64> = Vec.from_fn(items) { _ => r.int(1, 6) }
+        let cost: Vec<f64> = Vec.from_fn(items) { _ => r.int(-4, 4) }
+        if kind == 2 {
+            for i in 1..items {
+                size[i] = size[i % 2]
+                cost[i] = cost[i % 2]
+            }
+        }
+        let open = items * bins * groups <= 9 && r.chance(60)
+        let need: Vec<Vec<(u64, f64)>> = Vec.from_fn(items) { _ => [] }
+        for g in 0..groups {
+            let cap = r.int(3, 9)
+            let price = r.int(1, 6)
+            let factor = r.int(1, 2)
+            let flip = r.chance(30)
+            for _ in 0..bins {
+                let e: Vec<(u64, f64)> = []
+                for i in 0..items {
+                    let x = b.bin(factor * cost[i])
+                    e.push((x, size[i]))
+                    need[i].push((x, 1.0))
+                }
+                if open { e.push((b.bin(price), -cap)) }
+                b.at_most(e, if open { 0.0 } else { cap }, flip)
+            }
+        }
+        let side = r.count(0, 2)
+        for i in 0..items { b.row(need[i], if side == 0 { NEG } else { 1.0 }, if side == 2 { INF } else { 1.0 }) }
+    } else { if kind == 3 {
+        // Rows that need several of three or four equal columns, with capacities that can be exceeded.
+        let q = r.count(3, 4)
+        let p = r.count(2, 3)
+        let w: Vec<f64> = Vec.from_fn(p) { _ => r.int(1, 5) }
+        let cost: Vec<f64> = Vec.from_fn(p) { _ => r.int(-3, 4) }
+        let cap = r.int(2, 6)
+        let extra = r.chance(50)
+        for _ in 0..q {
+            let e: Vec<(u64, f64)> = Vec.from_fn(p) { i => (b.bin(cost[i]), w[i]) }
+            if extra { e.push((b.col(2.0, 0.0, INF, false), -1.0)) }
+            b.row(e, NEG, if extra { cap } else { cap + 3.0 })
+        }
+        let each = if extra { p + 1 } else { p }
+        for i in 0..p {
+            let need = r.int(1, (q - 1).to_i64())
+            let e: Vec<(u64, f64)> = Vec.from_fn(q) { c => (c * each + i, 1.0) }
+            b.row(e, need, if r.chance(20) { need + 1.0 } else { INF })
+        }
+    } else { if kind <= 6 {
+        // One or two columns for each place of a cycle. The rows between neighbours have a direction, or
+        // not. Some columns are general integers.
+        let len = r.count(4, 7)
+        let two = len <= 5 && r.chance(60)
+        let wide = kind == 5 || (kind == 6 && r.chance(50))
+        let c0 = r.int(-3, 4)
+        let c1 = r.int(-3, 4)
+        for _ in 0..len {
+            if wide { let _ = b.col(c0, r.int(-1, -1) + (if kind == 5 { 1.0 } else { 0.0 }), if kind == 5 { 2.0 } else { 1.0 }, true) } else { let _ = b.bin(c0) }
+        }
+        if two {
+            for _ in 0..len { let _ = b.bin(c1) }
+        }
+        let a0 = r.int(1, 3)
+        let a1 = if r.chance(30) { a0 } else { r.int(-2, 4) }
+        let a2 = r.int(-3, 3)
+        let side = r.int(1, 4)
+        let far = r.count(1, 2)
+        let up = r.chance(50)
+        for i in 0..len {
+            let e: Vec<(u64, f64)> = [(i, a0), ((i + far) % len, a1)]
+            if two { e.push((len + i, a2)) }
+            if up { b.row(e, side, INF) } else { b.row(e, NEG, side) }
+        }
+        let k = r.int(1, len.to_i64())
+        b.row(Vec.from_fn(len) { i => (i, 1.0) }, if up { NEG } else { k - 1.0 }, if up { k } else { INF })
+    } else {
+        // Copies of a random block with a row for all.
+        let nc = r.count(2, 4)
+        let copies = if nc == 2 { r.count(2, 5) } else { if nc == 3 { r.count(2, 4) } else { r.count(2, 3) } }
+        let wide = kind == 8
+        let kinds: Vec<bool> = Vec.from_fn(nc) { _ => wide && copies * nc <= 9 && r.chance(40) }
+        let cost: Vec<f64> = Vec.from_fn(nc) { _ => r.int(-3, 4) }
+        for _ in 0..copies {
+            for j in 0..nc { let _ = b.col(cost[j], 0.0, if kinds[j] { 2.0 } else { 1.0 }, true) }
+        }
+        for _ in 0..r.count(1, 3) {
+            let e: Vec<(u64, f64)> = []
+            for j in 0..nc {
+                let a = r.int(-2, 3)
+                if a != 0.0 { e.push((j, a)) }
+            }
+            let side = r.int(0, 3)
+            let up = r.chance(30)
+            for c in 0..copies { b.row(Vec.from_fn(e.len()) { k => (c * nc + e[k].0, e[k].1) }, if up { side } else { NEG }, if up { INF } else { side }) }
+        }
+        let all: Vec<(u64, f64)> = []
+        for j in 0..nc {
+            let a = r.int(0, 2)
+            for c in 0..copies {
+                if a != 0.0 { all.push((c * nc + j, a)) }
+            }
+        }
+        if !all.is_empty() {
+            if r.chance(50) { b.row(all, r.int(1, 4), INF) } else { b.row(all, NEG, r.int(1, 5)) }
+        }
+    } } }
+    // Without a bound the extra capacity is there to be minimized.
+    let maximize = b.cols.view_of().all({ c => c.3 }) && r.chance(40)
+    shuffled(b, mut r, maximize)
+}
+
+/// What is wrong with the permutation `to` of the columns and rows of `p`, checked entry by entry.
+fn no_automorphism(p: feasible.Lp, to: Vec<u64>) -> str {
+    let hit: Vec<bool> = Vec.filled(p.n + p.m, false)
+    for v in 0..p.n + p.m {
+        if hit[to[v]] { return "not one to one" }
+        hit[to[v]] = true
+        if (v < p.n) != (to[v] < p.n) { return "a column for a row" }
+    }
+    // The entries by row and column, with a row that has only a lower side negated.
+    let dense: Vec<Vec<f64>> = Vec.from_fn(p.m) { _ => Vec.filled(p.n, 0.0) }
+    let sign: Vec<f64> = Vec.from_fn(p.m) { i => if p.row_ub[i] == INF && p.row_lb[i] > NEG { -1.0 } else { 1.0 } }
+    for j in 0..p.n {
+        for e in p.col_start[j]..p.col_start[j + 1] { dense[p.row_idx[e]][j] = sign[p.row_idx[e]] * p.vals[e] }
+        let k = to[j]
+        if p.col_lb[j] != p.col_lb[k] || p.col_ub[j] != p.col_ub[k] || p.obj[j] != p.obj[k] || p.integer[j] != p.integer[k] { return "another column" }
+    }
+    for i in 0..p.m {
+        let k = to[p.n + i] - p.n
+        let a = if sign[i] < 0.0 { (-p.row_ub[i], -p.row_lb[i]) } else { (p.row_lb[i], p.row_ub[i]) }
+        let b = if sign[k] < 0.0 { (-p.row_ub[k], -p.row_lb[k]) } else { (p.row_lb[k], p.row_ub[k]) }
+        if a != b { return "other sides" }
+        for j in 0..p.n {
+            if dense[i][j] != dense[k][to[j]] { return "another coefficient" }
+        }
+    }
+    ""
+}
+
+/// Searches random symmetric models with random options. Returns what went wrong, and how many models
+/// had an order of columns, orbits along the branchings, and orbitopes along them.
+pub fn check_symmetric(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std.sys.Clock } {
+    let r = feasible.cuts_tests.Rng.new(seed)
+    let ordered: u64 = 0
+    let fixers: u64 = 0
+    let orbitopes: u64 = 0
+    for trial in 0..trials {
+        let p = symmetric(mut r, trial % 9)
+        if feasible.Symmetry.detect(p, 0, 1000000000) is .Some(s) {
+            for g in s.gens {
+                let bad = no_automorphism(p, g)
+                if bad != "" { return ("seed $seed trial $trial: $bad", 0, 0, 0) }
+            }
+            if !s.packing.is_empty() || !s.lex.is_empty() { ordered += 1 }
+            if !s.fixers.is_empty() { fixers += 1 }
+            if !s.orbitopes.is_empty() { orbitopes += 1 }
+        }
+        let want = feasible.cuts_tests.values(p) ?? []
+        for _ in 0..3u64 {
+            let opts = feasible.mip_tests.any_options(mut r)
+            opts.symmetry = true
+            if !want.is_empty() && r.chance(25) { opts.cutoff = .Some(want[std.num.min(r.count(0, 4), want.len() - 1)] + 0.5 * r.int(-1, 1)) }
+            let bad = feasible.mip_tests.wrong_result(p, want, opts)
+            if bad != "" { return ("seed $seed trial $trial: $bad", ordered, fixers, orbitopes) }
+        }
+    }
+    ("", ordered, fixers, orbitopes)
+}
+
+test "answers with symmetries match enumeration" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let (bad, ordered, fixers, orbitopes) = check_symmetric(seed + 500, 90)
+        assert bad == "" && ordered >= 8 && fixers >= 1 && orbitopes >= 4
+    }
+}
+
+fn found_in(p: feasible.Lp) -> feasible.Symmetry needs { std.sys.Clock } {
+    feasible.Symmetry.detect(p, 0, 1000000000) ?? feasible.Symmetry { gens: [], packing: [], lex: [], fixers: [], orbitopes: [], orbit: [], num_orbits: 0, moved: [], found: [] }
+}
+
+test "equal bins give orbitopes" {
+    provide { std.sys.Clock.Fixed } {
+        // Five items, three bins of one kind and two of another.
+        let b = feasible.cuts_tests.Build { cols: [], rows: [] }
+        let need: Vec<Vec<(u64, f64)>> = Vec.from_fn(5) { _ => [] }
+        for k in 0..5u64 {
+            let e: Vec<(u64, f64)> = []
+            for i in 0..5u64 {
+                let x = b.bin(0.0)
+                e.push((x, (i + 1).to_f64()))
+                need[i].push((x, 1.0))
+            }
+            e.push((b.bin(if k < 3 { 3.0 } else { 4.0 }), if k < 3 { -8.0 } else { -10.0 }))
+            b.row(e, NEG, 0.0)
+        }
+        for e in need { b.row(e, 1.0, 1.0) }
+        let p = b.lp(false)
+        let s = found_in(p)
+        assert s.gens.len() == 3
+        for g in s.gens { assert no_automorphism(p, g) == "" }
+        let q: Vec<u64> = Vec.from_fn(s.found.len()) { k => s.found[k].1 }
+        q.sort()
+        assert q == [2, 3]
+        for f in s.found { assert f.0 == 5 && f.2 }
+    }
+}
+
+test "a model without symmetry has none" {
+    provide { std.sys.Clock.Fixed } {
+        let b = feasible.cuts_tests.Build { cols: [], rows: [] }
+        for j in 0..5u64 { let _ = b.bin(j.to_f64()) }
+        b.row([(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0), (4, 1.0)], 2.0, INF)
+        assert feasible.Symmetry.detect(b.lp(false), 0, 1000000000).is_none()
+    }
+}
+
+/// Whether `x` satisfies `a >= b` in lexicographic order.
+fn in_order(pairs: [(u64, u64)], x: Vec<f64>) -> bool {
+    for (a, b) in pairs {
+        if x[a] != x[b] { return x[a] > x[b] }
+    }
+    true
+}
+
+/// The next point of the box, or false after the last.
+fn next_point(lb: Vec<f64>, ub: Vec<f64>, mut x: Vec<f64>) -> bool {
+    for j in 0..x.len() {
+        if x[j] < ub[j] {
+            x[j] += 1.0
+            return true
+        }
+        x[j] = lb[j]
+    }
+    false
+}
+
+test "the order of pairs keeps every point in order" (seed: u64) {
+    let r = feasible.cuts_tests.Rng.new(seed)
+    let cut: u64 = 0
+    for trial in 0..3000u64 {
+        // Pairs that share columns over binaries, or disjoint ones over general integers.
+        let wide = trial % 2 == 1
+        let pairs: Vec<(u64, u64)> = if wide { [(0, 1), (2, 3)] } else { [(0, 1), (2, 3), (1, 0)] }
+        let lb: Vec<f64> = []
+        let ub: Vec<f64> = []
+        for _ in 0..4u64 {
+            let a = r.int(if wide { -1 } else { 0 }, 1)
+            let b = r.int(if wide { -1 } else { 0 }, 1)
+            lb.push(std.f64.min(a, b))
+            ub.push(std.f64.max(a, b))
+        }
+        let tlb = lb.clone()
+        let tub = ub.clone()
+        let ok = feasible.propagate_lex(pairs, mut tlb, mut tub)
+        let x = lb.clone()
+        while true {
+            if in_order(pairs, x) {
+                assert ok
+                for j in 0..4u64 { assert x[j] >= tlb[j] && x[j] <= tub[j] }
+            } else { cut += 1 }
+            if !next_point(lb, ub, mut x) { break }
+        }
+    }
+    assert cut > 1000
+}
+
+/// Whether the 0/1 matrix `x` (by rows, `q` wide) has at most one one per row and first ones further
+/// and further down.
+fn is_packed(x: Vec<f64>, q: u64) -> bool {
+    let p = x.len() / q
+    let last = NONE
+    for i in 0..p {
+        let sum = 0.0
+        for c in 0..q { sum += x[i * q + c] }
+        if sum > 1.0 { return false }
+    }
+    for c in 0..q {
+        let first = p
+        for i in 0..p {
+            if x[i * q + c] > 0.5 {
+                first = i
+                break
+            }
+        }
+        if last != NONE && first != p && first <= last { return false }
+        if last == p && first != p { return false }
+        last = first
+    }
+    true
+}
+
+const NONE: u64 = feasible.NONE
+
+fn grid(p: u64, q: u64) -> Vec<Vec<u64>> { Vec.from_fn(p) { i => Vec.from_fn(q) { c => i * q + c } } }
+
+test "fixing in a packing matrix keeps every ordered point" (seed: u64) {
+    let r = feasible.cuts_tests.Rng.new(seed)
+    let kept: u64 = 0
+    for _ in 0..400u64 {
+        let lb: Vec<f64> = Vec.filled(9, 0.0)
+        let ub: Vec<f64> = Vec.filled(9, 1.0)
+        for v in 0..9u64 {
+            let k = r.count(0, 6)
+            if k == 0 { ub[v] = 0.0 }
+            if k == 1 { lb[v] = 1.0 }
+        }
+        let tlb = lb.clone()
+        let tub = ub.clone()
+        let ok = feasible.propagate_packing(grid(3, 3), mut tlb, mut tub)
+        let x = lb.clone()
+        while true {
+            if is_packed(x, 3) {
+                kept += 1
+                assert ok
+                for j in 0..9u64 { assert x[j] >= tlb[j] && x[j] <= tub[j] }
+            }
+            if !next_point(lb, ub, mut x) { break }
+        }
+    }
+    assert kept > 100
+}
+
+test "symmetry cuts hold for every ordered point" (seed: u64) {
+    let r = feasible.cuts_tests.Rng.new(seed)
+    let columns: Vec<feasible.Cut> = []
+    let orders: Vec<feasible.Cut> = []
+    let pairs: Vec<(u64, u64)> = [(0, 1), (1, 2), (2, 0)]
+    for _ in 0..60u64 {
+        feasible.shifted_column_cuts(grid(4, 3), Vec.from_fn(12) { _ => 0.01 * r.int(0, 100) }, mut columns)
+        feasible.lex_cut(pairs, Vec.from_fn(3) { _ => 0.01 * r.int(0, 100) }, mut orders)
+    }
+    // One that satisfies the packing rows, with zeros above the diagonal.
+    let before = columns.len()
+    feasible.shifted_column_cuts(grid(4, 3), [0.2, 0.0, 0.0, 0.2, 0.5, 0.0, 0.0, 0.2, 0.6, 0.0, 0.0, 0.8], mut columns)
+    assert columns.len() > before && orders.len() > 10
+    let x: Vec<f64> = Vec.filled(12, 0.0)
+    let points: u64 = 0
+    while true {
+        if is_packed(x, 3) {
+            points += 1
+            for c in columns { assert feasible.cut_dot(c.coefs, x) >= c.rhs - 1e-9 }
+        }
+        if !next_point(Vec.filled(12, 0.0), Vec.filled(12, 1.0), mut x) { break }
+    }
+    assert points > 10
+    let y: Vec<f64> = [0.0, 0.0, 0.0]
+    while true {
+        if in_order(pairs, y) {
+            for c in orders { assert feasible.cut_dot(c.coefs, y) >= c.rhs - 1e-9 }
+        }
+        if !next_point([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], mut y) { break }
+    }
+}

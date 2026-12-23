@@ -34,6 +34,8 @@ struct MipOptions {
     cutoff: Option<f64> = .None
     /// For the simplex method, which breaks ties at random.
     seed: u64 = 0x2545F4914F6CDD1D
+    /// Use the symmetries of the model. Not when several points are wanted, nor below the top.
+    symmetry: bool = true
     /// 1 in the search of a neighbourhood, which doesn't search others.
     depth: u64 = 0
     tune: MipTuning = MipTuning {}
@@ -374,7 +376,13 @@ fn Tree.set_bounds(mut w: Tree, lb: Vec<f64>, ub: Vec<f64>) {
     }
 }
 
-/// Propagates bounds inside a node, without a trail to learn from.
+/// Propagates bounds of the current node, without a trail to learn from.
+fn Tree.propagate_here(mut w: Tree, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
+    w.g.start_trail(mut w.scratch, lb, ub, .None)
+    w.g.run_here(mut w.scratch, 0, mut lb, mut ub, false)
+}
+
+/// Propagates bounds without the symmetries, for the heuristics and without a trail to learn from.
 fn Tree.propagate(mut w: Tree, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
     w.g.start_trail(mut w.scratch, lb, ub, .None)
     w.g.run(mut w.scratch, 0, mut lb, mut ub, false)
@@ -442,6 +450,14 @@ fn Tree.of(p: Lp, opts: MipOptions, deadline: u64) -> Option<(Tree, Vec<u8>)> ne
     let lb = q.col_lb.clone()
     let ub = q.col_ub.clone()
     if !g.run(mut trail, 0, mut lb, mut ub, true) { return .None }
+    let sym: Option<Symmetry> = .None
+    if opts.symmetry && opts.depth == 0 && limits.pool_limit <= 1 {
+        let time = SYM_TIME
+        if deadline != 0 { time = std.num.min(time, (deadline - std.num.min(deadline, start)) / 20) }
+        sym = Symmetry.detect(p, start + time, SYM_WORK)
+        g.sym = sym.clone()
+        if !g.run_here(mut trail, 0, mut lb, mut ub, true) { return .None }
+    }
     for j in ints {
         q.col_lb[j] = lb[j]
         q.col_ub[j] = ub[j]
@@ -466,7 +482,7 @@ fn Tree.of(p: Lp, opts: MipOptions, deadline: u64) -> Option<(Tree, Vec<u8>)> ne
             }
         }
         s = Simplex.new(q, true)
-        let r = root_cuts(q, s, mut rows, grid, limits.time_ns, deadline)
+        let r = root_cuts(q, s, mut rows, grid, limits.time_ns, deadline, sym)
         iters = r.iters
         stat = if r.stat.is_empty() { s.stat.clone() } else { r.stat.clone() }
         q = q.with_cuts(r.kept)
@@ -492,9 +508,11 @@ fn Tree.of(p: Lp, opts: MipOptions, deadline: u64) -> Option<(Tree, Vec<u8>)> ne
         if whole[j] { num_whole += 1 }
     }
     let goal = if opts.cutoff is .Some(c) { sign * (c - p.offset) } else { INF }
+    g = Propagator.new(q, scale)
+    g.sym = sym.clone()
     let w = Tree {
         p: p.clone(), sign, opts: opts.clone(), ints, whole, num_whole, zero_obj, first: (q.col_lb.clone(), q.col_ub.clone())
-        g: Propagator.new(q, scale), trail: Trail.new(p.n), scratch: Trail.new(p.n), pc: PseudoCosts.new(p.n), l: move l, store: move store, sepr: move sepr, fix: move fix
+        g: move g, trail: Trail.new(p.n), scratch: Trail.new(p.n), pc: PseudoCosts.new(p.n, sym), l: move l, store: move store, sepr: move sepr, fix: move fix
         open: [], forks: [], best: goal, goal, best_x: [], has_best: false, pool: [], grid, root: .None, heur: Heuristics.new(q), lost: INF, nodes: 0
         root_iters: iters, probe_iters: 0, start, deadline, stop: .Optimal, early: .None, learned: []
     }
@@ -599,18 +617,22 @@ priv fn Tree.visit(mut w: Tree, move node: Node) -> Option<Node> needs { std.sys
     let lb = w.g.lb.clone()
     let ub = w.g.ub.clone()
     let ok = true
+    let path: Vec<(u64, u8)> = []
     let f = node.fork
     while f != NONE {
         let e = w.forks[f]
         lb[e.col] = std.f64.max(lb[e.col], e.lb)
         ub[e.col] = std.f64.min(ub[e.col], e.ub)
         if lb[e.col] > ub[e.col] { ok = false }
+        if e.kind != KIND_DERIVED { path.push((e.col, e.kind)) }
         f = e.up
     }
+    path.reverse()
+    w.g.path = path
     w.g.sync(true)
     if ok {
         w.g.start_trail(mut w.trail, lb, ub, if node.col == NONE { .None } else { .Some((node.col, node.up)) })
-        ok = w.g.run(mut w.trail, 0, mut lb, mut ub, root)
+        ok = w.g.run_here(mut w.trail, 0, mut lb, mut ub, root)
         if !ok && !root { w.learn_conflict() }
         if ok && root {
             // This holds in the whole tree.
@@ -644,7 +666,7 @@ priv fn Tree.visit(mut w: Tree, move node: Node) -> Option<Node> needs { std.sys
         w.sepr.lb = w.g.lb.clone()
         w.sepr.ub = w.g.ub.clone()
         let before = std.f64.max(node.bound, r.1)
-        r = w.sepr.run(mut w.l, mut w.store, w.best_x, r.1, w.target())
+        r = w.sepr.run(mut w.l, mut w.store, w.best_x, r.1, w.target(), w.g.sym)
         let gain = if r.0 == .Optimal { std.f64.max(r.1 - before, 0.0) } else { 0.0 }
         // A pruned node counts for the whole distance to the best point.
         if r.0 == .Infeasible || r.0 == .Cutoff { gain = std.f64.clamp(w.target() - before, 0.0, 1e3 * (1.0 + before.abs())) }
@@ -725,7 +747,7 @@ priv fn Tree.visit(mut w: Tree, move node: Node) -> Option<Node> needs { std.sys
     let ub0 = ub.clone()
     if w.target() < INF && !w.fix_by_costs(y, mut lb, mut ub) { return .None }
     let narrowed = lb != lb0 || ub != ub0
-    if narrowed && !w.propagate(mut lb, mut ub) { return .None }
+    if narrowed && !w.propagate_here(mut lb, mut ub) { return .None }
     let left: Vec<u64> = []
     for j in frac {
         if lb[j] < ub[j] { left.push(j) }

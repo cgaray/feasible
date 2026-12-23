@@ -1,0 +1,692 @@
+/// Symmetries of a model and what they allow to fix, as `src/mip/symmetry/mod.rs`.
+///
+/// The generators found split into components that act on different columns, and each is handled one
+/// way:
+/// * An orbitope is a matrix of variables whose columns can be swapped freely, like equal bins. A single
+///   one with packing rows keeps only points whose columns are in lexicographic order (Kaibel and
+///   Pfetsch 2008), with cuts. The others use the branchings above a node: a binary branched to zero
+///   takes its row with it in all columns that are still alike.
+/// * In a component without one, a binary branched to zero takes its orbit with it, under the generators
+///   that keep the branchings above (Ostrowski et al. 2011).
+/// * The rest get `x >= g(x)` in lexicographic order for each generator `g`.
+/// Every point of the model has an equally good copy that is kept, but what the search learns holds
+/// only for the points in the static order. So the heuristics search the model without cuts.
+namespace feasible
+
+/// Work of the search for automorphisms, and the time for all of it.
+const SYM_WORK: u64 = 400000000
+const SYM_TIME: u64 = 3000000000
+const SYM_CUT_MIN: f64 = 1e-4
+
+/// A matrix of columns under all permutations of its `q` columns.
+struct Orbitope {
+    q: u64
+    /// The binary rows.
+    rows: Vec<Vec<u64>>
+    /// For each column of the model that is in it, the matrix column and binary row (NONE: not binary).
+    place: Map<u64, (u64, u64)>
+}
+
+/// A component whose generators are used along the branchings.
+struct OrbitFixer {
+    support: Vec<u64>
+    place: Map<u64, u64>
+    /// Each generator as pairs of places in `support` that it moves.
+    gens: Vec<Vec<(u64, u64)>>
+}
+
+struct Symmetry {
+    /// Permutations of the columns and rows.
+    gens: Vec<Vec<u64>>
+    /// Matrices with at most one one per row, handled by the order of their columns.
+    packing: Vec<Vec<Vec<u64>>>
+    /// Pairs `a >= b`, compared in turn, and how many at the start are binary.
+    lex: Vec<(Vec<(u64, u64)>, u64)>
+    fixers: Vec<OrbitFixer>
+    orbitopes: Vec<Orbitope>
+    /// The orbit of each column (NONE: alone).
+    orbit: Vec<u64>
+    num_orbits: u64
+    /// The integer columns that are in an orbit.
+    moved: Vec<u64>
+    /// Rows, columns and whether it is packing, of all orbitopes found.
+    found: Vec<(u64, u64, bool)>
+}
+
+priv fn Lp.is_bin(p: Lp, j: u64) -> bool { p.integer[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0 }
+
+/// Finds the symmetries of `p` within `deadline`. None if there is nothing to use.
+fn Symmetry.detect(p: Lp, deadline: u64, work: u64) -> Option<Symmetry> needs { std.sys.Clock } {
+    if p.num_int() < 2 { return .None }
+    let gens: Vec<Vec<u64>> = []
+    for g in SymGraph.new(p).generators(deadline, work) {
+        let moves = false
+        for j in 0..p.n {
+            if g[j] != j { moves = true }
+        }
+        if moves { gens.push(g.clone()) }
+    }
+    if gens.is_empty() { return .None }
+    let s = Symmetry { gens, packing: [], lex: [], fixers: [], orbitopes: [], orbit: Vec.filled(p.n, NONE), num_orbits: 0, moved: [], found: [] }
+    s.analyze(p, deadline)
+    if s.packing.is_empty() && s.lex.is_empty() && s.fixers.is_empty() && s.orbitopes.is_empty() { return .None }
+    .Some(s)
+}
+
+/// The columns that `g` moves, in order.
+priv fn moved_by(g: Vec<u64>, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in 0..n {
+        if g[j] != j { out.push(j) }
+    }
+    out
+}
+
+priv fn Symmetry.analyze(mut s: Symmetry, p: Lp, deadline: u64) needs { std.sys.Clock } {
+    let orbits = Groups.new(p.n)
+    let comps = Groups.new(p.n)
+    let moved: Vec<Vec<u64>> = []
+    for g in s.gens {
+        let m = moved_by(g, p.n)
+        for j in m {
+            orbits.join(j, g[j])
+            comps.join(m[0], j)
+        }
+        moved.push(m)
+    }
+    let size: Vec<u64> = Vec.filled(p.n, 0)
+    for j in 0..p.n { size[orbits.find(j)] += 1 }
+    let id: Vec<u64> = Vec.filled(p.n, NONE)
+    for j in 0..p.n {
+        let r = orbits.find(j)
+        if size[r] < 2 { continue }
+        if id[r] == NONE {
+            id[r] = s.num_orbits
+            s.num_orbits += 1
+        }
+        s.orbit[j] = id[r]
+        if p.integer[j] { s.moved.push(j) }
+    }
+    // The generators of each component, by its first column.
+    let of: Vec<(u64, Vec<u64>)> = []
+    for k in 0..moved.len() {
+        let r = comps.find(moved[k][0])
+        let at = NONE
+        for c in 0..of.len() {
+            if of[c].0 == r { at = c }
+        }
+        if at == NONE { of.push((r, [k])) } else { of[at].1.push(k) }
+    }
+    of.sort_by { a, b => a.0.cmp(b.0) }
+    let rows = p.by_rows()
+    for (_, gk) in of {
+        // One lexicographic order for the component: the binary rows of its orbitopes, packing rows
+        // first, then its other binaries, then the other integers. All that is handled statically
+        // is necessary for the largest copy of a point in that order.
+        let order: Vec<u64> = []
+        let handled: Vec<bool> = Vec.filled(s.gens.len(), false)
+        let any = false
+        for (cg, x) in sym_clusters(s.gens, moved, gk, deadline) {
+            let pack: Vec<Vec<u64>> = []
+            let other: Vec<Vec<u64>> = []
+            for r in x {
+                if !p.is_bin(r[0]) { continue }
+                if is_packing(p, rows, r) { pack.push(r.clone()) } else { other.push(r.clone()) }
+            }
+            if pack.is_empty() && other.is_empty() { continue }
+            any = true
+            for k in cg { handled[k] = true }
+            let q = x[0].len()
+            let all = pack.clone()
+            for r in other { all.push(r.clone()) }
+            for r in all { order.append_copy(r) }
+            s.found.push((if pack.is_empty() { other.len() } else { pack.len() }, q, !pack.is_empty()))
+            // The static order wastes the rows that aren't packing, and suits only one component.
+            let weak = if pack.is_empty() { q >= 3 } else { of.len() > 1 || other.len() * 5 > all.len() }
+            if weak && cg.len() == gk.len() {
+                s.orbitopes.push(Orbitope.new(x, all))
+                continue
+            }
+            if !pack.is_empty() { s.packing.push(pack) } else {
+                for c in 1..q {
+                    let pairs: Vec<(u64, u64)> = Vec.from_fn(other.len()) { i => (other[i][c - 1], other[i][c]) }
+                    s.lex.push((pairs, other.len()))
+                }
+            }
+        }
+        let support: Vec<u64> = []
+        for k in gk { support.append_copy(moved[k]) }
+        support.sort()
+        support.dedup()
+        if !any {
+            let bins: u64 = 0
+            for j in support {
+                if p.is_bin(j) { bins += 1 }
+            }
+            if bins >= 2 {
+                s.fixers.push(OrbitFixer.new(support, gk, s.gens, moved))
+                continue
+            }
+        }
+        let placed: Set<u64> = Set.new()
+        for j in order { placed.insert(j) }
+        for bin in [true, false] {
+            for j in support {
+                if p.integer[j] && p.is_bin(j) == bin && placed.insert(j) { order.push(j) }
+            }
+        }
+        for k in gk {
+            if handled[k] { continue }
+            let pairs: Vec<(u64, u64)> = []
+            let bins: u64 = 0
+            for j in order {
+                let to = s.gens[k][j]
+                if to == j { continue }
+                if bins == pairs.len() && p.is_bin(j) { bins += 1 }
+                pairs.push((j, to))
+            }
+            if !pairs.is_empty() { s.lex.push((pairs, bins)) }
+        }
+    }
+}
+
+/// Disjoint sets of the generators `gk` that each swap columns of a matrix, with the matrices, the
+/// largest first. Generators that also permute rows, for equal items next to equal bins, are left out.
+priv fn sym_clusters(gens: Vec<Vec<u64>>, moved: Vec<Vec<u64>>, gk: Vec<u64>, deadline: u64) -> Vec<(Vec<u64>, Vec<Vec<u64>>)> needs { std.sys.Clock } {
+    if sym_matrix(gens, moved, gk) is .Some(x) { return [(gk.clone(), x.clone())] }
+    let inv: Vec<u64> = []
+    for k in gk {
+        let ok = true
+        for j in moved[k] {
+            if gens[k][gens[k][j]] != j { ok = false }
+        }
+        if ok { inv.push(k) }
+    }
+    if inv.is_empty() || inv.len() > 64 { return [] }
+    let cand: Vec<(u64, Vec<u64>, Vec<Vec<u64>>)> = []
+    let covered: Set<u64> = Set.new()
+    for first in inv {
+        if covered.contains(first) { continue }
+        if deadline != 0 && std.sys.Clock.now() >= deadline { break }
+        let .Some(x) = sym_matrix(gens, moved, [first]) else { continue }
+        let members: Vec<u64> = [first]
+        let columns: Set<u64> = Set.new()
+        for j in moved[first] { columns.insert(j) }
+        let grown = true
+        while grown {
+            grown = false
+            for h in inv {
+                if deadline != 0 && std.sys.Clock.now() >= deadline { break }
+                if members.contains(h) || !moved[h].view_of().any({ j => columns.contains(j) }) { continue }
+                let more = members.clone()
+                more.push(h)
+                if sym_matrix(gens, moved, more) is .Some(y) {
+                    members = more
+                    x = y.clone()
+                    for j in moved[h] { columns.insert(j) }
+                    grown = true
+                }
+            }
+        }
+        for k in members { covered.insert(k) }
+        members.sort()
+        if cand.view_of().any({ c => c.1 == members }) { continue }
+        cand.push((x.len() * (x[0].len() - 1), members, x))
+    }
+    cand.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1[0].cmp(b.1[0]) } }
+    let used: Set<u64> = Set.new()
+    let out: Vec<(Vec<u64>, Vec<Vec<u64>>)> = []
+    for (_, members, x) in cand {
+        let free = true
+        for r in x {
+            for j in r {
+                if used.contains(j) { free = false }
+            }
+        }
+        if !free { continue }
+        for r in x {
+            for j in r { used.insert(j) }
+        }
+        out.push((members.clone(), x.clone()))
+    }
+    out
+}
+
+/// The matrix whose columns the generators `gk` swap in pairs, with their orbits as its rows, if they
+/// do that.
+priv fn sym_matrix(gens: Vec<Vec<u64>>, moved: Vec<Vec<u64>>, gk: Vec<u64>) -> Option<Vec<Vec<u64>>> {
+    let all: Vec<u64> = []
+    for k in gk { all.append_copy(moved[k]) }
+    all.sort()
+    all.dedup()
+    let index: Map<u64, u64> = Map.new()
+    for a in 0..all.len() { index.insert(all[a], a) }
+    let sets = Groups.new(all.len())
+    for k in gk {
+        for j in moved[k] { sets.join(index.get(j) ?? 0, index.get(gens[k][j]) ?? 0) }
+    }
+    let row_of: Vec<u64> = Vec.filled(all.len(), NONE)
+    let orbits: Vec<Vec<u64>> = []
+    for a in 0..all.len() {
+        let r = sets.find(a)
+        if row_of[r] == NONE {
+            row_of[r] = orbits.len()
+            orbits.push([])
+        }
+        row_of[a] = row_of[r]
+        orbits[row_of[r]].push(all[a])
+    }
+    if orbits.is_empty() { return .None }
+    let q = orbits[0].len()
+    if q < 2 { return .None }
+    for o in orbits {
+        if o.len() != q { return .None }
+    }
+    // Each generator swaps two columns of every row.
+    for k in gk {
+        if moved[k].len() != 2 * orbits.len() { return .None }
+        let count: Vec<u64> = Vec.filled(orbits.len(), 0)
+        for j in moved[k] {
+            if gens[k][gens[k][j]] != j { return .None }
+            count[row_of[index.get(j) ?? 0]] += 1
+        }
+        for c in count {
+            if c != 2 { return .None }
+        }
+    }
+    let x: Vec<Vec<u64>> = []
+    if q == 2 {
+        // With one swap either order of a pair will do.
+        x = orbits.clone()
+    } else {
+        // A matrix column goes by the generators that move it.
+        let labels: Vec<Vec<u64>> = Vec.from_fn(q) { c => movers(gens, gk, orbits[0][c]) }
+        for a in 0..q {
+            for b in a + 1..q {
+                if labels[a] == labels[b] { return .None }
+            }
+        }
+        for o in orbits {
+            let row: Vec<u64> = Vec.filled(q, NONE)
+            for j in o {
+                let l = movers(gens, gk, j)
+                let at = NONE
+                for c in 0..q {
+                    if labels[c] == l { at = c }
+                }
+                if at == NONE || row[at] != NONE { return .None }
+                row[at] = j
+            }
+            x.push(row)
+        }
+    }
+    for k in gk {
+        let a = NONE
+        let b = NONE
+        for c in 0..q {
+            if gens[k][x[0][c]] == x[0][c] { continue }
+            if a == NONE { a = c } else { b = c }
+        }
+        if b == NONE { return .None }
+        for r in x {
+            for c in 0..q {
+                let want = if c == a { r[b] } else { if c == b { r[a] } else { r[c] } }
+                if gens[k][r[c]] != want { return .None }
+            }
+        }
+    }
+    .Some(x)
+}
+
+priv fn movers(gens: Vec<Vec<u64>>, gk: Vec<u64>, j: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in gk {
+        if gens[k][j] != j { out.push(k) }
+    }
+    out
+}
+
+/// Whether a row lets at most one of the binaries `cols` be one: `a sum x + rest <= u` with
+/// `2 a + min(rest) > u`.
+priv fn is_packing(p: Lp, rows: RowCopy, cols: Vec<u64>) -> bool {
+    let inside: Set<u64> = Set.new()
+    for j in cols { inside.insert(j) }
+    for e in p.col_start[cols[0]]..p.col_start[cols[0] + 1] {
+        let i = p.row_idx[e]
+        let a0 = p.vals[e]
+        let same: u64 = 0
+        for k in rows.start[i]..rows.start[i + 1] {
+            if rows.val[k] == a0 && inside.contains(rows.col[k]) { same += 1 }
+        }
+        if same != cols.len() { continue }
+        let sign = if a0 > 0.0 { 1.0 } else { -1.0 }
+        let side = if a0 > 0.0 { p.row_ub[i] } else { -p.row_lb[i] }
+        if !side.is_finite() { continue }
+        let rest: f64 = 0.0
+        for k in rows.start[i]..rows.start[i + 1] {
+            let j = rows.col[k]
+            let v = sign * rows.val[k]
+            if v != 0.0 && !inside.contains(j) { rest += if v > 0.0 { v * p.col_lb[j] } else { v * p.col_ub[j] } }
+        }
+        if rest.is_finite() && 2.0 * a0.abs() + rest > side + 1e-9 * (1.0 + side.abs()) { return true }
+    }
+    false
+}
+
+/// Tightens integer bounds to `a >= b` in lexicographic order. False if that leaves nothing.
+fn propagate_lex(pairs: [(u64, u64)], mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
+    for k in 0..pairs.len() {
+        let (a, b) = pairs[k]
+        if ub[a] < lb[b] - 0.5 { return false }
+        if lb[a] > ub[b] + 0.5 { return true }
+        lb[a] = std.f64.max(lb[a], lb[b])
+        ub[b] = std.f64.min(ub[b], ub[a])
+        if lb[a] == ub[a] && lb[b] == ub[b] {
+            if lb[a] > lb[b] + 0.5 { return true }
+            continue
+        }
+        // The pair can be equal only if the rest can still be in order.
+        let equal = true
+        for r in k + 1..pairs.len() {
+            let (c, d) = pairs[r]
+            if ub[c] > lb[d] + 0.5 { break }
+            if ub[c] < lb[d] - 0.5 {
+                equal = false
+                break
+            }
+        }
+        if !equal {
+            lb[a] = std.f64.max(lb[a], lb[b] + 1.0)
+            ub[b] = std.f64.min(ub[b], ub[a] - 1.0)
+            if lb[a] > ub[a] + 0.5 || lb[b] > ub[b] + 0.5 { return false }
+        }
+        return true
+    }
+    true
+}
+
+/// Fixes entries of a binary matrix with at most one one per row whose columns are in decreasing
+/// lexicographic order: their first ones are in rows further and further down, and empty columns come
+/// last. False if that leaves nothing.
+fn propagate_packing(x: Vec<Vec<u64>>, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
+    let p = x.len()
+    let q = x[0].len()
+    // The first row where the first one of each column can be.
+    let low: Vec<u64> = Vec.filled(q, p)
+    let start: u64 = 0
+    for j in 0..q {
+        for i in 0..start {
+            let v = x[i][j]
+            if lb[v] > 0.5 { return false }
+            ub[v] = std.f64.min(ub[v], 0.0)
+        }
+        for i in start..p {
+            if ub[x[i][j]] > 0.5 {
+                low[j] = i
+                break
+            }
+        }
+        start = std.num.min(low[j] + 1, p)
+    }
+    // A one in column `j + 1` needs one further up in column `j`. `next` is the last row where the
+    // first one of the column after can be (p: it can be empty).
+    let next = p
+    for back in 0..q {
+        let j = q - 1 - back
+        let last = p
+        for i in 0..p {
+            if lb[x[i][j]] > 0.5 {
+                last = i
+                break
+            }
+        }
+        if next < p {
+            if next == 0 { return false }
+            last = std.num.min(last, next - 1)
+        }
+        if last < p {
+            let only = NONE
+            let count: u64 = 0
+            for i in low[j]..last + 1 {
+                if ub[x[i][j]] > 0.5 {
+                    if count == 0 { only = x[i][j] }
+                    count += 1
+                }
+            }
+            if count == 0 { return false }
+            if count == 1 { lb[only] = std.f64.max(lb[only], 1.0) }
+        }
+        next = last
+    }
+    true
+}
+
+priv fn Orbitope.new(x: Vec<Vec<u64>>, rows: Vec<Vec<u64>>) -> Orbitope {
+    let place: Map<u64, (u64, u64)> = Map.new()
+    for r in x {
+        for c in 0..r.len() { place.insert(r[c], (c, NONE)) }
+    }
+    for i in 0..rows.len() {
+        for c in 0..rows[i].len() { place.insert(rows[i][c], (c, i)) }
+    }
+    Orbitope { q: x[0].len(), rows: rows.clone(), place }
+}
+
+/// Follows the branchings `path`: which matrix columns are still alike, and with `fix` the zeros that
+/// this gives. The group of a column alone is NONE. False if there is a contradiction.
+priv fn Orbitope.follow(o: Orbitope, path: Vec<(u64, u8)>, fix: bool, mut lb: Vec<f64>, mut ub: Vec<f64>) -> (bool, Vec<bool>) {
+    // Those not split off all stay in one group.
+    let alike: Vec<bool> = Vec.filled(o.q, true)
+    for (col, kind) in path {
+        let at = o.place.get(col) ?? (NONE, NONE)
+        if at.0 == NONE { continue }
+        if !alike[at.0] { continue }
+        if kind != KIND_DOWN || at.1 == NONE {
+            alike[at.0] = false
+            continue
+        }
+        if !fix { continue }
+        for c in 0..o.q {
+            if !alike[c] { continue }
+            let j = o.rows[at.1][c]
+            if lb[j] > 0.5 { return (false, alike) }
+            ub[j] = std.f64.min(ub[j], 0.0)
+        }
+    }
+    (true, alike)
+}
+
+priv fn OrbitFixer.new(support: Vec<u64>, gk: Vec<u64>, gens: Vec<Vec<u64>>, moved: Vec<Vec<u64>>) -> OrbitFixer {
+    let place: Map<u64, u64> = Map.new()
+    for a in 0..support.len() { place.insert(support[a], a) }
+    let own: Vec<Vec<(u64, u64)>> = []
+    for k in gk {
+        let g: Vec<(u64, u64)> = []
+        for j in moved[k] { g.push((place.get(j) ?? 0, place.get(gens[k][j]) ?? 0)) }
+        own.push(g)
+    }
+    OrbitFixer { support: support.clone(), place, gens: own }
+}
+
+/// Fixes the orbits of the binaries branched to zero along `path`, each under the generators that keep
+/// the branchings before it. False if there is a contradiction.
+priv fn OrbitFixer.fix(f: OrbitFixer, path: Vec<(u64, u8)>, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
+    // 1: branched to one, 2: branched or fixed to zero.
+    let state: Vec<u8> = Vec.filled(f.support.len(), 0)
+    let on: Vec<bool> = Vec.filled(f.gens.len(), true)
+    for (col, kind) in path {
+        let at = f.place.get(col) ?? NONE
+        if at == NONE { continue }
+        if kind == KIND_DOWN {
+            if state[at] == 1 { return false }
+            if state[at] == 2 { continue }
+            state[at] = 2
+            let orbit: Vec<u64> = [at]
+            let grown = true
+            while grown {
+                grown = false
+                for k in 0..f.gens.len() {
+                    if !on[k] { continue }
+                    for (a, b) in f.gens[k] {
+                        if state[a] != 2 || state[b] != 0 { continue }
+                        state[b] = 2
+                        orbit.push(b)
+                        grown = true
+                    }
+                }
+            }
+            for a in orbit {
+                let j = f.support[a]
+                if lb[j] > 0.5 { return false }
+                ub[j] = std.f64.min(ub[j], 0.0)
+            }
+            continue
+        }
+        if kind == KIND_UP {
+            if state[at] == 2 { return false }
+            state[at] = 1
+        }
+        for k in 0..f.gens.len() {
+            if !on[k] { continue }
+            for (a, b) in f.gens[k] {
+                // A branching on another column is kept only by what leaves it in place.
+                if (if kind == KIND_UP { state[a] != state[b] } else { a == at }) { on[k] = false }
+            }
+        }
+    }
+    true
+}
+
+/// Tightens the bounds of a node with the branchings `path` from the root to it. False if that leaves
+/// nothing.
+fn Symmetry.propagate(s: Symmetry, path: Vec<(u64, u8)>, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
+    for x in s.packing {
+        if !propagate_packing(x, mut lb, mut ub) { return false }
+    }
+    for l in s.lex {
+        if !propagate_lex(l.0, mut lb, mut ub) { return false }
+    }
+    if path.is_empty() { return true }
+    for f in s.fixers {
+        if !f.fix(path, mut lb, mut ub) { return false }
+    }
+    for o in s.orbitopes {
+        if !o.follow(path, true, mut lb, mut ub).0 { return false }
+    }
+    true
+}
+
+/// For columns in the same row of an orbitope and still alike below `path`, the same key: branching on
+/// one is like branching on another.
+fn Symmetry.alike(s: Symmetry, path: Vec<(u64, u8)>) -> Map<u64, (u64, u64)> {
+    let out: Map<u64, (u64, u64)> = Map.new()
+    let lb: Vec<f64> = []
+    let ub: Vec<f64> = []
+    for k in 0..s.orbitopes.len() {
+        let same = s.orbitopes[k].follow(path, false, mut lb, mut ub).1
+        for i in 0..s.orbitopes[k].rows.len() {
+            for c in 0..same.len() {
+                if same[c] { out.insert(s.orbitopes[k].rows[i][c], (k, i)) }
+            }
+        }
+    }
+    out
+}
+
+/// Cuts at `x` that hold for the points in the static order.
+fn Symmetry.cuts(s: Symmetry, x: Vec<f64>) -> Vec<Cut> {
+    let out: Vec<Cut> = []
+    for m in s.packing { shifted_column_cuts(m, x, mut out) }
+    for l in s.lex { lex_cut(l.0.slice(0, l.1), x, mut out) }
+    out
+}
+
+/// Separates the shifted column inequalities of a packing orbitope by dynamic programming (Kaibel and
+/// Pfetsch 2008): a one in row `i` at column `c` or after needs one in the column before, in some row
+/// further up, along a path that goes up and to the left.
+fn shifted_column_cuts(m: Vec<Vec<u64>>, x: Vec<f64>, mut out: Vec<Cut>) {
+    let p = m.len()
+    let q = m[0].len()
+    if p < 2 || q < 2 { return }
+    let w = q - 1
+    // The least sum of a shifted column that ends at entry `(j + d, j)`, by `d w + j`, and whether it
+    // takes that entry.
+    let least: Vec<f64> = Vec.filled(p * w, INF)
+    let take: Vec<bool> = Vec.filled(p * w, false)
+    for d in 0..p {
+        for j in 0..w {
+            let left = if j > 0 { least[d * w + j - 1] } else { INF }
+            let here = INF
+            if j + d < p { here = x[m[j + d][j]] + (if d > 0 { least[(d - 1) * w + j] } else { 0.0 }) }
+            take[d * w + j] = here < left
+            least[d * w + j] = std.f64.min(here, left)
+        }
+    }
+    let cand: Vec<(f64, u64, u64)> = []
+    for c in 1..q {
+        for i in c..p {
+            let bar = 0.0
+            for k in c..std.num.min(i + 1, q) { bar += x[m[i][k]] }
+            let off = bar - least[(i - c) * w + c - 1]
+            if off > SYM_CUT_MIN { cand.push((off, i, c)) }
+        }
+    }
+    cand.sort_by { a, b => if a.0 > b.0 { .Less } else { if a.0 < b.0 { .Greater } else { if a.2 != b.2 { a.2.cmp(b.2) } else { a.1.cmp(b.1) } } } }
+    for k in 0..std.num.min(cand.len(), 64) {
+        let (off, i, c) = cand[k]
+        let coefs: Vec<(u64, f64)> = []
+        let d = i - c
+        let j = c - 1
+        while true {
+            if !take[d * w + j] {
+                j -= 1
+                continue
+            }
+            coefs.push((m[j + d][j], 1.0))
+            if d == 0 { break }
+            d -= 1
+        }
+        for a in c..std.num.min(i + 1, q) { coefs.push((m[i][a], -1.0)) }
+        coefs.sort_by_key { e => e.0 }
+        let eff = off / coefs.len().to_f64().sqrt()
+        if eff > SYM_CUT_MIN { out.push(Cut { coefs, rhs: 0.0, efficacy: eff }) }
+    }
+}
+
+/// Separates the inequality of binary pairs `a >= b` in lexicographic order that `x` violates most
+/// (Hojny and Pfetsch 2019): `x_b(k) <= x_a(k) + sum over r < k of x_a(r) or 1 - x_b(r)`.
+fn lex_cut(pairs: Vec<(u64, u64)>, x: Vec<f64>, mut out: Vec<Cut>) {
+    let sum = 0.0
+    let most = SYM_CUT_MIN
+    let best = NONE
+    for k in 0..std.num.min(pairs.len(), 64) {
+        let (a, b) = pairs[k]
+        let off = x[b] - x[a] - sum
+        if off > most {
+            most = off
+            best = k
+        }
+        sum += std.f64.min(x[a], 1.0 - x[b])
+        if sum >= 1.0 - 1e-4 { break }
+    }
+    if best == NONE { return }
+    let raw: Vec<(u64, f64)> = [(pairs[best].0, 1.0), (pairs[best].1, -1.0)]
+    let rhs: f64 = 0.0
+    for r in 0..best {
+        let (a, b) = pairs[r]
+        if x[a] <= 1.0 - x[b] { raw.push((a, 1.0)) } else {
+            raw.push((b, -1.0))
+            rhs -= 1.0
+        }
+    }
+    raw.sort_by_key { e => e.0 }
+    let coefs: Vec<(u64, f64)> = []
+    for (j, a) in raw {
+        let last = coefs.len()
+        if last > 0 && coefs[last - 1].0 == j { coefs[last - 1].1 += a } else { coefs.push((j, a)) }
+    }
+    coefs.retain { e => e.1 != 0.0 }
+    if coefs.is_empty() { return }
+    let eff = (rhs - cut_dot(coefs, x)) / cut_norm(coefs)
+    if eff > SYM_CUT_MIN { out.push(Cut { coefs, rhs, efficacy: eff }) }
+}

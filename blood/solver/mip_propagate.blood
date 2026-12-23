@@ -189,6 +189,10 @@ struct Propagator {
     queued: Vec<bool>
     /// The changes that together contradict a constraint, after a failure that has an explanation.
     conflict: Option<Vec<u64>>
+    /// Used by `run_here` only, with the branchings from the root to the current node.
+    sym: Option<Symmetry>
+    path: Vec<(u64, u8)>
+    here: bool
 }
 
 /// `scale` has a factor for each row, which its tolerance is measured with.
@@ -203,7 +207,7 @@ fn Propagator.new(p: Lp, scale: [f64]) -> Propagator {
         row_ub: Vec.from_fn(p.m) { i => p.row_ub[i] * scale[i] }
         col_start: p.col_start.clone(), col_row: p.row_idx.clone(), lb: p.col_lb.clone(), ub: p.col_ub.clone()
         proofs: [], proof_of: Vec.from_fn(p.n) { _ => [] }, clauses: [], watched: [], activity: []
-        watch: Vec.from_fn(2 * p.n) { _ => [] }, new_proofs: [], new_clauses: [], queue: [], queued: [], conflict: .None
+        watch: Vec.from_fn(2 * p.n) { _ => [] }, new_proofs: [], new_clauses: [], queue: [], queued: [], conflict: .None, sym: .None, path: [], here: false
     }
 }
 
@@ -308,7 +312,15 @@ fn Propagator.run(mut g: Propagator, mut t: Trail, from: u64, mut lb: Vec<f64>, 
             }
             if !g.visit_clauses(mut t, mut lb, mut ub, bound_key(e.col, e.upper)) { return false }
         }
-        let .Some(i) = g.queue.try_pop() else { break }
+        let i = g.queue.try_pop() ?? NONE
+        if i == NONE {
+            let len = t.ent.len()
+            if !g.here || work > budget { break }
+            work += 1
+            if !g.use_symmetry(mut t, mut lb, mut ub) { return false }
+            if t.ent.len() == len { break }
+            continue
+        }
         g.queued[i] = false
         work += 1
         if work > budget { break }
@@ -330,6 +342,28 @@ fn Propagator.run(mut g: Propagator, mut t: Trail, from: u64, mut lb: Vec<f64>, 
         }
     }
     true
+}
+
+/// Tightens bounds by symmetry. On the trail they count as decisions, since a clause has to hold at the
+/// points that this leaves out below other nodes. A failure has no explanation.
+priv fn Propagator.use_symmetry(mut g: Propagator, mut t: Trail, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
+    let .Some(s) = g.sym else { return true }
+    let before: Vec<(f64, f64)> = Vec.from_fn(s.moved.len()) { k => (lb[s.moved[k]], ub[s.moved[k]]) }
+    if !s.propagate(g.path, mut lb, mut ub) { return false }
+    for k in 0..before.len() {
+        let j = s.moved[k]
+        if lb[j] > before[k].0 { t.decide(j, false, lb[j]) }
+        if ub[j] < before[k].1 { t.decide(j, true, ub[j]) }
+    }
+    true
+}
+
+/// As `run`, in a node: also uses the symmetries.
+fn Propagator.run_here(mut g: Propagator, mut t: Trail, from: u64, mut lb: Vec<f64>, mut ub: Vec<f64>, all_rows: bool) -> bool {
+    g.here = g.sym.is_some()
+    let ok = g.run(mut t, from, mut lb, mut ub, all_rows)
+    g.here = false
+    ok
 }
 
 /// Visits the clauses watching a literal that the changed bound `key` may have falsified: watches

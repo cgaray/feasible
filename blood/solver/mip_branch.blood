@@ -52,10 +52,16 @@ struct PseudoCosts {
     orbit_gain: Tally
 }
 
-fn PseudoCosts.new(n: u64) -> PseudoCosts {
+fn PseudoCosts.new(n: u64, sym: Option<Symmetry>) -> PseudoCosts {
+    let orbit: Vec<u64> = Vec.filled(n, NONE)
+    let orbits: u64 = 0
+    if sym is .Some(s) {
+        orbit = s.orbit.clone()
+        orbits = s.num_orbits
+    }
     PseudoCosts {
         n, gain: Tally.new(n), inferred: Tally.new(n), closed: Tally.new(n), conflict: Vec.filled(n, 0.0), conflict_weight: 1.0, conflict_sum: 0.0
-        orbit: Vec.filled(n, NONE), orbit_gain: Tally.new(0)
+        orbit, orbit_gain: Tally.new(orbits)
     }
 }
 
@@ -194,10 +200,16 @@ fn Tree.pick_branch(mut w: Tree, frac: Vec<u64>, x: Vec<f64>, mut lb: Vec<f64>, 
     let probes: u64 = 0
     let since: u64 = 0
     let changed = narrowed
+    // Of columns that are still alike, one probe is enough.
+    let alike: Map<u64, (u64, u64)> = Map.new()
+    if w.g.sym is .Some(s) { alike = s.alike(w.g.path) }
+    let tried: Set<(u64, u64)> = Set.new()
     for c in cand {
         let j = c.1
         if probes >= MAX_PROBES || since >= PROBE_AHEAD || w.out_of_time() { break }
         if w.pc.reliable(j) || lb[j] >= ub[j] { continue }
+        let key = alike.get(j) ?? (NONE, NONE)
+        if key.0 != NONE && fixed.is_empty() && !tried.insert(key) { continue }
         probes += 1
         since += 1
         let split = split_floor(x[j], lb[j], ub[j])
@@ -212,8 +224,11 @@ fn Tree.pick_branch(mut w: Tree, frac: Vec<u64>, x: Vec<f64>, mut lb: Vec<f64>, 
             // The other side is all that is left of the node.
             if down.1 == INF { lb[j] = split + 1.0 } else { ub[j] = split }
             changed = true
-            if binary { fixed.push((j, if down.1 == INF { KIND_UP } else { KIND_DOWN })) }
-            if !w.propagate(mut lb, mut ub) { return Pick { col: j, split, down: INF, up: INF } }
+            if binary {
+                fixed.push((j, if down.1 == INF { KIND_UP } else { KIND_DOWN }))
+                w.g.path.push(fixed[fixed.len() - 1])
+            }
+            if !w.propagate_here(mut lb, mut ub) { return Pick { col: j, split, down: INF, up: INF } }
         }
         let s = whole_score(branch_score(down.0, up.0), mean, c.2)
         if s > top {
@@ -239,12 +254,12 @@ priv fn Tree.probe(mut w: Tree, j: u64, up: bool, b: f64, lb: Vec<f64>, ub: Vec<
     if learn {
         w.trail.level = len
         w.trail.decide(j, !up, b)
-        ok = w.g.run(mut w.trail, len, mut plb, mut pub, false)
+        ok = w.g.run_here(mut w.trail, len, mut plb, mut pub, false)
         if !ok { w.learn_conflict() }
     } else {
         w.scratch.clear()
         w.scratch.decide(j, !up, b)
-        ok = w.g.run(mut w.scratch, 0, mut plb, mut pub, false)
+        ok = w.g.run_here(mut w.scratch, 0, mut plb, mut pub, false)
     }
     let out = (INF, INF)
     if ok {

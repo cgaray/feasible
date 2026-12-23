@@ -422,8 +422,16 @@ priv fn Tree.fix_and_search(mut w: Tree, least: f64, some: bool, nodes: u64, sec
 }
 
 /// The model to search neighbourhoods in: with the root's cuts, and without the integrality that is
-/// only implied. A cut that handles symmetry would only hide points, so none is there.
+/// only implied. With symmetries the cuts could hide the copy of a point that is close.
 priv fn Tree.neighbours(w: Tree) -> Lp {
+    if w.g.sym.is_some() {
+        let q = w.p.clone()
+        for j in w.ints {
+            q.col_lb[j] = w.first.0[j]
+            q.col_ub[j] = w.first.1[j]
+        }
+        return q
+    }
     let q = w.l.base.clone()
     q.integer = w.p.integer.clone()
     q

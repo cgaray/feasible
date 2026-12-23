@@ -88,7 +88,7 @@ pub fn check_lessons(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std
         for j in 0..p.n {
             if p.col_ub[j] == INF { bounded = false }
         }
-        let opts = feasible.MipOptions { limits: feasible.Limits { gap: 0.0, cuts: trial % 4 == 0, nodes: 3000 }, tune: feasible.MipTuning { record: true, heuristics: trial % 5 == 0 } }
+        let opts = feasible.MipOptions { limits: feasible.Limits { gap: 0.0, cuts: trial % 4 == 0, nodes: 3000 }, symmetry: false, tune: feasible.MipTuning { record: true, heuristics: trial % 5 == 0 } }
         // Without probes the trees get larger.
         opts.branching = [feasible.Branching.Pseudocost, .FirstFractional, .MostFractional, .LastFractional][trial % 7 % 4]
         opts.node_selection = [feasible.NodeSelection.Hybrid, .DepthFirst, .BestBound][trial % 11 % 3]
@@ -117,7 +117,7 @@ pub fn check_lessons(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std
 
 /// Options picked at random, for a search in which some technique has to do without the others.
 pub fn any_options(mut r: feasible.cuts_tests.Rng) -> feasible.MipOptions {
-    let opts = feasible.MipOptions { limits: feasible.Limits { gap: 0.0, cuts: r.chance(30) } }
+    let opts = feasible.MipOptions { limits: feasible.Limits { gap: 0.0, cuts: r.chance(30) }, symmetry: r.chance(70) }
     opts.branching = [feasible.Branching.Pseudocost, .Pseudocost, .FirstFractional, .MostFractional, .LastFractional][r.count(0, 4)]
     opts.node_selection = [feasible.NodeSelection.Hybrid, .Hybrid, .DepthFirst, .BestBound][r.count(0, 3)]
     opts.tune = feasible.MipTuning { learn: r.chance(70), costs: r.chance(70), heuristics: r.chance(60), force: r.chance(50) }

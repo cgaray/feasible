@@ -204,7 +204,7 @@ priv fn CutStore.offer(mut store: CutStore, new: [Cut], local: bool, x: [f64], a
 /// Rounds of cuts at a node whose LP `l` was just solved to `z`. Violated cuts of the pool and
 /// new ones enter, slack ones leave. `best` is the best point known, empty without one. Returns
 /// the status and bound of the last LP, which `l` holds.
-fn NodeCuts.run(mut c: NodeCuts, mut l: CutLp, mut store: CutStore, best: Vec<f64>, z0: f64, target: f64) -> (LpStatus, f64) needs { std.sys.Clock } {
+fn NodeCuts.run(mut c: NodeCuts, mut l: CutLp, mut store: CutStore, best: Vec<f64>, z0: f64, target: f64, sym: Option<Symmetry>) -> (LpStatus, f64) needs { std.sys.Clock } {
     let t0 = std.sys.Clock.now()
     let r: (LpStatus, f64) = (.Optimal, z0)
     for _ in 0..NODE_CUT_ROUNDS {
@@ -213,6 +213,7 @@ fn NodeCuts.run(mut c: NodeCuts, mut l: CutLp, mut store: CutStore, best: Vec<f6
         let cands = store.violated(x, l.active, NODE_CUT_MIN)
         node_sort(mut cands)
         let new = c.sep.separate(c.round, c.rows, c.m0, x, c.lb, c.ub)
+        if sym is .Some(y) { new.append_move(move y.cuts(x)) }
         c.round += 1
         // Tableau cuts with the bounds of the whole tree hold everywhere, unless a cut of this
         // subtree is among the rows. Those with the node's bounds hold only below it, and are
