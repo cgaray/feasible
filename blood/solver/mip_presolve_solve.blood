@@ -1,0 +1,176 @@
+/// Solving a model with integer columns through presolve, as the MIP path of `src/solve.rs`:
+/// reduce, search the reduced model, map the point back and measure it in the original model.
+/// Left out: the shortcut for network matrices, which solves the LP relaxation instead.
+namespace feasible
+
+/// Rounds of MIP presolve followed by LP presolve. Each exposes reductions for the other.
+const MPRE_ROUNDS: u64 = 3
+
+/// A model reduced by presolve, and the steps that lead back.
+pub struct MipPresolved {
+    pub model: Problem
+    /// The LP presolves in the order they ran. Their own models are left empty.
+    pub steps: Vec<Presolved>
+    pub stats: MipStats
+}
+
+pub enum MipRoute {
+    /// Nothing was reduced.
+    Unchanged
+    Reduced { pre: MipPresolved }
+    Infeasible
+}
+
+/// Presolves the linear part of `p`. Stops early at `deadline` (0: none), which leaves a valid,
+/// less reduced model.
+pub fn presolve_mip(p: Problem, deadline: u64) -> MipRoute needs { std.sys.Clock } {
+    let pre = MipPresolved { model: p.clone(), steps: [], stats: MipStats {} }
+    let any = false
+    for round in 0..MPRE_ROUNDS {
+        if !pre.model.has_integers() || (round > 0 && deadline != 0 && std.sys.Clock.now() >= deadline) { break }
+        match mip_reduce(pre.model, deadline, if round == 0 { MPRE_PROBE_FIRST } else { MPRE_PROBE_LATER }) {
+            .Infeasible => return .Infeasible
+            .Unchanged => if round > 0 { break }
+            .Reduced { model, stats } => {
+                pre.model = model
+                pre.stats.bounds += stats.bounds
+                pre.stats.coefs += stats.coefs
+                pre.stats.dual_fixed += stats.dual_fixed
+                pre.stats.probed += stats.probed
+                any = true
+            }
+        }
+        let .Some(step) = presolve(pre.model, deadline) else { break }
+        pre.model = step.model.clone()
+        step.model = Problem.new(p.maximize)
+        pre.steps.push(step)
+        any = true
+    }
+    if any { .Reduced { pre } } else { .Unchanged }
+}
+
+/// A point of the reduced model as one of the original model `p`.
+pub fn MipPresolved.restore(pre: MipPresolved, p: Problem, x: [f64]) -> Vec<f64> {
+    let out = x.to_vec()
+    for back in 0..pre.steps.len() { out = pre.steps[pre.steps.len() - 1 - back].postsolve(p, out, .None, .None).x }
+    out
+}
+
+/// The sizes before and after, as the Rust crate prints them with `verbose`.
+pub fn MipPresolved.summary(pre: MipPresolved, p: Problem) -> str {
+    "presolve: ${p.num_constrs()} rows, ${p.num_vars()} columns, ${p.num_nonzeros()} non-zeros -> ${pre.model.num_constrs()} rows, ${pre.model.num_vars()} columns, ${pre.model.num_nonzeros()} non-zeros (${std.num.max(pre.steps.len(), 1)} rounds)"
+}
+
+/// Solves a linear model with integer columns. The MIP path of `Problem.solve`.
+fn Problem.solve_integer(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
+    let start = std.sys.Clock.now()
+    let units = integer_units(p) catch { MipInfeasible {} => return .Infeasible }
+    let work = units ?? p.clone()
+    let limit = opts.time_limit_ns ?? 0
+    let end = mpre_after(start, limit)
+    if opts.presolve {
+        // Presolve gets a tenth of the time.
+        match presolve_mip(work, if limit == 0 { 0 } else { mpre_after(start, limit / 10) }) {
+            .Infeasible => return .Infeasible
+            .Unchanged => {}
+            .Reduced { pre } => {
+                let r = pre.model.search(opts, end)
+                if p.settle(opts, pre, r, start, end) is .Some(out) { return out }
+                // The reduced model gave no answer that holds in the original one.
+                if end != 0 && std.sys.Clock.now() >= end { return .Stopped { limit: .Time, best: .None } }
+            }
+        }
+    }
+    let r = work.search(opts, end)
+    checked(p, opts, p.outcome(r, r.x, start)?)?
+}
+
+/// The time `ns` after `start`; 0, for never, when `ns` is 0.
+priv fn mpre_after(start: u64, ns: u64) -> u64 {
+    if ns == 0 { 0 } else if ns >= NONE - start { NONE } else { start + ns }
+}
+
+priv fn Problem.search(p: Problem, opts: Options, end: u64) -> Answer needs { std.sys.Clock } {
+    let left: u64 = 0
+    if end != 0 {
+        let now = std.sys.Clock.now()
+        left = if now < end { end - now } else { 1 }
+    }
+    solve_core(p.to_lp(), Limits { time_ns: left, nodes: opts.node_limit ?? 0, gap: opts.mip_gap })
+}
+
+/// The core's answer `r` with the point `x`, in the terms of `p`.
+priv fn Problem.outcome(p: Problem, r: Answer, x: [f64], start: u64) -> Outcome needs { std.sys.Clock } fails { Error } {
+    let best: Option<Solution> = .None
+    if r.has_point {
+        best = .Some(Solution {
+            objective: p.eval_objective(x)
+            x: x.to_vec()
+            activities: p.eval_activities(x)
+            stats: Stats { iterations: r.iterations, nodes: r.nodes, solve_ns: std.sys.Clock.now() - start, best_bound: r.bound }
+        })
+    }
+    match r.status {
+        .Infeasible => .Infeasible
+        .Unbounded => .Unbounded
+        .TimeLimit => .Stopped { limit: .Time, best }
+        .NodeLimit => .Stopped { limit: .Nodes, best }
+        .Unproven => fail Error.Numerical { msg: "the solver could not prove its answer" }
+        .Optimal => {
+            let .Some(sol) = best else { fail Error.Numerical { msg: "optimal without a point" } }
+            .Optimal { sol }
+        }
+    }
+}
+
+/// Maps the answer of the reduced model back and checks it. `.None` when it has to be found
+/// again on the original model.
+fn Problem.settle(p: Problem, opts: Options, pre: MipPresolved, r: Answer, start: u64, end: u64) -> Option<Outcome> needs { std.sys.Clock } {
+    let x: Vec<f64> = if r.has_point { pre.restore(p, r.x) } else { [] }
+    if r.has_point { x = p.polish(opts, x, end) }
+    if r.status == .Optimal {
+        // The proof is about the reduced objective, so the restored point has to match it.
+        let z = p.eval_objective(x)
+        if !((z - r.objective).abs() <= 1e-6 * (1.0 + r.objective.abs())) { return .None }
+    }
+    try { .Some(checked(p, opts, p.outcome(r, x, start)?)?) } catch { _ => .None }
+}
+
+priv fn Problem.primal_error(p: Problem, x: [f64]) -> f64 {
+    let v = Residuals.measure(p, Solution { objective: 0.0, x: x.to_vec(), activities: [] }, false).violations
+    std.f64.max(v.bound_rel, v.constr_rel)
+}
+
+/// Undoing several rounds can magnify small violations. Then the integers are held and the
+/// continuous columns solved for again in the original model. Returns the better point.
+fn Problem.polish(p: Problem, opts: Options, move x: Vec<f64>, end: u64) -> Vec<f64> needs { std.sys.Clock } {
+    let before = p.primal_error(x)
+    if before <= 10.0 * opts.primal_tol || !(p.cols.view_of().any { c => !c.integer }) { return x }
+    // The integers rounded, and failing that where they are, within their bounds: under a big-M of
+    // 1e6 a binary at 6e-7 carries a flow of 0.6, which no rounded point can.
+    for attempt in 0..2u64 {
+        let fixed = p.clone()
+        for j in 0..x.len() {
+            if !p.cols[j].integer { continue }
+            let l = p.cols[j].lb
+            let u = p.cols[j].ub
+            let v = if attempt == 0 { std.f64.min(std.f64.max(std.f64.round(x[j]), std.f64.ceil(l)), std.f64.floor(u)) } else { std.f64.min(std.f64.max(x[j], l), u) }
+            fixed.cols[j].lb = v
+            fixed.cols[j].ub = v
+            fixed.cols[j].integer = false
+        }
+        let sub = Options { presolve: false, primal_tol: opts.primal_tol, dual_tol: opts.dual_tol }
+        if end != 0 {
+            let now = std.sys.Clock.now()
+            if now >= end { return x }
+            sub.time_limit_ns = .Some(end - now)
+        }
+        let out = fixed.solve_presolved(sub) catch { _ => continue }
+        let .Optimal { sol } = out else { continue }
+        for j in 0..x.len() {
+            if p.cols[j].integer { sol.x[j] = fixed.cols[j].lb }
+        }
+        if p.primal_error(sol.x) < before { return sol.x.clone() }
+    }
+    x
+}
