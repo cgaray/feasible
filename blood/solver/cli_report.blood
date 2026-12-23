@@ -1,0 +1,142 @@
+/// What the command line and the MCP server share in their reports: status words, names that are
+/// unique, the model's size in one line, and terminal colours. After `src/bin/feasible/report.rs`
+/// and the human output of `main.rs`.
+namespace feasible
+
+pub enum CliError {
+    /// Invalid arguments: exit code 2.
+    Args { msg: str }
+    /// A read, write or solver error: exit code 1.
+    Runtime { msg: str }
+}
+
+pub fn Outcome.status(o: Outcome) -> str {
+    match o {
+        .Optimal { .. } => "optimal"
+        .Infeasible => "infeasible"
+        .Unbounded => "unbounded"
+        .Stopped { limit, .. } => limit.label()
+    }
+}
+
+/// The names in `named`, with `letter` and the index for the rest, or another free name when
+/// that one is taken.
+priv fn unique_names(named: Map<u64, str>, n: u64, letter: str) -> Vec<str> {
+    let used: Map<str, bool> = Map.new()
+    for i in 0..n {
+        if named.lookup(i) is .Some(s) { used.insert(s, true) }
+    }
+    let next: u64 = 0
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        if named.lookup(i) is .Some(s) {
+            out.push(s)
+            continue
+        }
+        let name = "$letter$i"
+        while used.contains(name) {
+            name = "_$letter$next"
+            next += 1
+        }
+        used.insert(name.clone(), true)
+        out.push(name)
+    }
+    out
+}
+
+pub fn Model.unique_var_names(m: Model) -> Vec<str> { unique_names(m.names.var_names, m.prob.cols.len(), "x") }
+
+pub fn Model.unique_constr_names(m: Model) -> Vec<str> { unique_names(m.names.constr_names, m.prob.rows.len(), "c") }
+
+/// ANSI styling, active only on a terminal and without `NO_COLOR`.
+@derive(Copy)
+pub struct Style { pub on: bool }
+
+/// The styling of standard output (1) or standard error (2).
+pub fn Style.of(fd: i32) -> Style needs { std.sys.Stdio, std.sys.Env } {
+    Style { on: std.sys.Stdio.is_tty(fd) && std.sys.Env.var("NO_COLOR").is_none() }
+}
+
+priv fn Style.paint(s: Style, code: str, text: str) -> str { if s.on { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() } }
+
+pub fn Style.bold(s: Style, text: str) -> str { s.paint("1", text) }
+
+pub fn Style.dim(s: Style, text: str) -> str { s.paint("2", text) }
+
+pub fn Style.red(s: Style, text: str) -> str { s.paint("1;31", text) }
+
+pub fn Style.green(s: Style, text: str) -> str { s.paint("1;32", text) }
+
+pub fn Style.yellow(s: Style, text: str) -> str { s.paint("1;33", text) }
+
+/// What a model holds, by number.
+pub struct ModelSummary {
+    pub rows: u64
+    pub cols: u64
+    pub nnz: u64
+    pub qnnz: u64
+    pub qconstrs: u64
+    pub indicators: u64
+    pub sos: u64
+    pub ints: u64
+    pub bins: u64
+}
+
+pub fn ModelSummary.of(p: Problem) -> ModelSummary {
+    let ints: u64 = 0
+    let bins: u64 = 0
+    for c in p.cols {
+        if !c.integer { continue }
+        ints += 1
+        if c.lb >= 0.0 && c.ub <= 1.0 { bins += 1 }
+    }
+    ModelSummary {
+        rows: p.rows.len(), cols: p.cols.len(), nnz: p.num_nonzeros(), qnnz: p.quad.len(), qconstrs: p.qconstrs.len()
+        indicators: p.indicators.len(), sos: p.sos.len(), ints, bins
+    }
+}
+
+/// The class of the model, such as `MIQP`.
+pub fn ModelSummary.kind(m: ModelSummary) -> str {
+    let whole = m.ints > 0 || m.indicators > 0 || m.sos > 0
+    let tail = if m.qconstrs > 0 { "QCP" } else { if m.qnnz > 0 { "QP" } else { if whole { "P" } else { "LP" } } }
+    if whole { "MI$tail" } else { tail }
+}
+
+pub fn ModelSummary.line(m: ModelSummary, s: Style) -> str {
+    let ints = ""
+    let general = m.ints - m.bins
+    if m.bins > 0 && general > 0 { ints = " (${cli_group(m.bins)} binary, ${cli_group(general)} integer)" } else {
+        if m.bins > 0 { ints = " (${cli_group(m.bins)} binary)" }
+        if general > 0 { ints = " (${cli_group(general)} integer)" }
+    }
+    let extra = ""
+    if m.qnnz > 0 { extra.push(" · ${cli_group(m.qnnz)} quadratic") }
+    if m.qconstrs > 0 { extra.push(" · ${cli_group(m.qconstrs)} quad constrs") }
+    if m.indicators > 0 { extra.push(" · ${cli_group(m.indicators)} indicators") }
+    if m.sos > 0 { extra.push(" · ${cli_group(m.sos)} sos") }
+    "${s.bold(m.kind())}  ${cli_group(m.rows)} rows · ${cli_group(m.cols)} columns$ints · ${cli_group(m.nnz)} non-zeros$extra"
+}
+
+/// The operating system's text for an error, with its number, as Rust prints it.
+pub fn cli_io_text(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => 2
+        .Denied => 13
+        .Exists => 17
+        .NotDir => 20
+        .IsDir => 21
+        .NotEmpty => 39
+        .Invalid => 22
+        .TimedOut => 110
+        .BrokenPipe => 32
+        .WouldBlock => 11
+        .UnexpectedEof => 0
+        .Other { code } => code
+    }
+    if code == 0 { kind.message() } else { "${kind.message()} (os error $code)" }
+}
+
+pub fn cli_out(text: str) needs { std.sys.Stdio } fails { CliError } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => fail CliError.Runtime { msg: "failed printing to stdout: ${cli_io_text(kind)}" } }
+}

@@ -1,0 +1,213 @@
+/// Numbers as the Rust command line prints and reads them: `{}`, `{:e}` and `{:.N}` of the
+/// standard library, and the shorter forms of `src/bin/feasible/main.rs`.
+namespace feasible
+
+priv fn push_zeros(mut s: str, n: u64) { for k in 0..n { s.push("0") } }
+
+/// `inf`, `-inf` or `NaN`; empty for a finite number.
+priv fn cli_nonfinite(v: f64) -> str {
+    if v.is_nan() { return "NaN" }
+    if v == INF { return "inf" }
+    if v == NEG_INF { "-inf" } else { "" }
+}
+
+/// The digits `d` with the first one at ten to the power `e`, without an exponent.
+priv fn cli_positional(neg: bool, d: str, e: i64) -> str {
+    let out = if neg { "-" } else { "" }
+    if e < 0 {
+        out.push("0.")
+        push_zeros(mut out, (-1 - e).to_u64())
+        out.push(d)
+        return out
+    }
+    let whole = e.to_u64() + 1
+    if d.len() <= whole {
+        out.push(d)
+        push_zeros(mut out, whole - d.len())
+        return out
+    }
+    out.push(d[0..whole])
+    out.push(".")
+    out.push(d[whole..])
+    out
+}
+
+/// `{}`: the shortest digits that read back as `v`, never with an exponent.
+pub fn cli_plain(v: f64) -> str {
+    let odd = cli_nonfinite(v)
+    if !odd.is_empty() { return odd }
+    let neg = v.to_bits() >> 63 == 1
+    if v == 0.0 { return if neg { "-0" } else { "0" } }
+    let (d, e) = digits_of(shortest(v))
+    cli_positional(neg, d, e)
+}
+
+/// `{:.prec e}`: `prec` digits after the point, ties to even.
+pub fn cli_sci(v: f64, prec: u64) -> str {
+    let odd = cli_nonfinite(v)
+    if !odd.is_empty() { return odd }
+    let s = if v.to_bits() >> 63 == 1 { "-" } else { "" }
+    if v == 0.0 {
+        s.push(if prec == 0 { "0" } else { "0." })
+        push_zeros(mut s, prec)
+        s.push("e0")
+        return s
+    }
+    s.push(fmt_rounded(v.abs(), prec))
+    s
+}
+
+/// `{:.prec}`: `prec` decimals, ties to even.
+pub fn cli_fixed(v: f64, prec: u64) -> str {
+    let odd = cli_nonfinite(v)
+    if odd.is_empty() { std.text.fmt_f64_fixed_ties_even(v, prec) } else { odd }
+}
+
+/// The form of a number in JSON output. `v` must be finite.
+pub fn cli_json_float(v: f64) -> str {
+    let neg = v.to_bits() >> 63 == 1
+    if v == 0.0 { return if neg { "-0.0" } else { "0.0" } }
+    let (d, e) = digits_of(shortest(v))
+    if e >= -5 && e <= 15 {
+        let s = cli_positional(neg, d, e)
+        if e >= 0 && d.len() <= e.to_u64() + 1 { s.push(".0") }
+        return s
+    }
+    let out = if neg { "-" } else { "" }
+    out.push(d[0..1])
+    if d.len() > 1 {
+        out.push(".")
+        out.push(d[1..])
+    }
+    out.push(if e > 0 { "e+$e" } else { "e$e" })
+    out
+}
+
+/// At most `sig` significant digits, trailing zeros dropped.
+pub fn cli_sig(v: f64, sig: i64) -> str {
+    if v == 0.0 { return "0" }
+    let a = v.abs()
+    if !(a >= 1e-4 && a < 1e12) { return cli_sci(v, std.num.clamp(sig - 1, 0, 6).to_u64()) }
+    let decimals = sig - 1 - std.f64.floor(std.f64.log10(a)).to_i64()
+    let s = cli_fixed(v, std.num.max(decimals, 0).to_u64())
+    if !s.contains(".") { return s }
+    let b: [u8] = s
+    let n = b.len()
+    while n > 1 && b[n - 1] == '0' { n -= 1 }
+    if n > 1 && b[n - 1] == '.' { n -= 1 }
+    s[0..n].clone()
+}
+
+/// Thousands separators: 1234567 gives `1,234,567`.
+pub fn cli_group(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+priv fn two_digits(v: u64) -> str { if v < 10 { "0$v" } else { "$v" } }
+
+/// A duration in the most readable unit: 12ms, 3.42s, 2m05s, 1h02m.
+pub fn cli_time(secs: f64) -> str {
+    if secs < 1.0 { return "${cli_fixed(secs * 1e3, 0)}ms" }
+    if secs < 60.0 { return "${cli_fixed(secs, 2)}s" }
+    let whole = secs.to_u64()
+    if secs < 3600.0 { return "${(secs / 60.0).to_u64()}m${two_digits(whole % 60)}s" }
+    "${(secs / 3600.0).to_u64()}h${two_digits(whole % 3600 / 60)}m"
+}
+
+/// `s` padded with spaces to `width` characters, on the left or on the right.
+pub fn cli_pad(s: str, width: u64, left: bool) -> str {
+    let n: u64 = 0
+    for c in s.chars() { n += 1 }
+    let fill = ""
+    while n < width {
+        fill.push(" ")
+        n += 1
+    }
+    if left { "$fill$s" } else { "$s$fill" }
+}
+
+/// Reads a number as Rust's `f64::from_str` does: digits with an optional point and exponent, or
+/// a spelling of infinity or NaN.
+pub fn cli_parse_f64(s: str) -> Option<f64> {
+    let b: [u8] = s
+    let i: u64 = 0
+    let neg = b.len() > 0 && b[0] == '-'
+    if b.len() > 0 && (b[0] == '-' || b[0] == '+') { i = 1 }
+    let tail: str = s[i..].clone()
+    let word = std.text.ascii_lower_str(tail)
+    if word == "inf" || word == "infinity" { return .Some(if neg { NEG_INF } else { INF }) }
+    if word == "nan" { return .Some(std.f64.NAN) }
+    // Rebuilt with a digit on either side of the point.
+    let t = if neg { "-0" } else { "0" }
+    let digits: u64 = 0
+    while i < b.len() && std.text.is_ascii_digit(b[i]) {
+        t.push_byte(b[i])
+        digits += 1
+        i += 1
+    }
+    if i < b.len() && b[i] == '.' {
+        i += 1
+        t.push(".0")
+        // The extra zero is taken back when digits follow.
+        let first = true
+        while i < b.len() && std.text.is_ascii_digit(b[i]) {
+            if first { t = t[0..t.len() - 1].clone() }
+            first = false
+            t.push_byte(b[i])
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 { return .None }
+    if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+        t.push("e")
+        i += 1
+        if i < b.len() && (b[i] == '-' || b[i] == '+') {
+            t.push_byte(b[i])
+            i += 1
+        }
+        let from = i
+        while i < b.len() && std.text.is_ascii_digit(b[i]) {
+            t.push_byte(b[i])
+            i += 1
+        }
+        if i == from { return .None }
+    }
+    if i < b.len() { return .None }
+    // The library does not take leading zeros on trust in every form, so they go.
+    let from: u64 = if neg { 1 } else { 0 }
+    let tb: [u8] = t
+    while from + 1 < tb.len() && tb[from] == '0' && std.text.is_ascii_digit(tb[from + 1]) { from += 1 }
+    let clean = if neg { "-" } else { "" }
+    clean.push(t[from..])
+    let v = std.num.parse_f64(clean) catch { _ => return .None }
+    .Some(v)
+}
+
+/// Reads a whole number as Rust's `u64::from_str` does, with an optional `+`.
+pub fn cli_parse_u64(s: str) -> Option<u64> {
+    let b: [u8] = s
+    let from: u64 = if b.len() > 1 && b[0] == '+' { 1 } else { 0 }
+    if b.len() == from { return .None }
+    let v: u64 = 0
+    for k in from..b.len() {
+        if !std.text.is_ascii_digit(b[k]) { return .None }
+        let d = (b[k] - '0').to_u64()
+        if v > (NONE - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+/// A number of seconds in nanoseconds; `.None` for one that Rust's `Duration` cannot hold. Longer
+/// than a clock of 64 bits can count is cut to that.
+pub fn cli_seconds(secs: f64) -> Option<u64> {
+    if !(secs >= 0.0) || secs >= 18446744073709551616.0 { return .None }
+    .Some(if secs >= 1e10 { NONE } else { std.f64.round_ties_even(secs * 1e9).to_u64() })
+}

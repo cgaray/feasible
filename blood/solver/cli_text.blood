@@ -1,0 +1,323 @@
+/// The fixed texts of the command line. The help and the completions are those of the Rust command
+/// line, word for word; the completions are copies of the files in `completions/`.
+namespace feasible
+
+/// The release of the Rust crate whose command line this one follows.
+pub const CLI_VERSION: str = "0.5.4"
+
+pub const CLI_HELP: str = "feasible: solve linear, quadratic, and mixed-integer programs
+
+USAGE:
+    feasible [solve] FILE [OPTIONS]     solve a model (the default command)
+    feasible info FILE                  print the model's size and structure
+    feasible iis FILE                   explain an infeasible model: a minimal set
+                                        of constraints and bounds that conflict
+    feasible convert IN OUT             convert between MPS and LP files (OUT ends
+                                        in .lp or .mps)
+    feasible verify CERT.vipr           verify a VIPR 1.0 certificate in exact arithmetic
+    feasible mcp                        run an MCP (Model Context Protocol) server over stdio;
+                                        --read-only hides write_model, --toolsets LIST
+                                        shows only solve, diagnose, convert or verify
+    feasible completions SHELL          print shell completions (bash, zsh, fish)
+
+FILE is an MPS (free or fixed) or CPLEX LP file, optionally gzip-compressed
+(.mps, .lp, .mps.gz, .lp.gz), or `-` to read a model from stdin (format
+auto-detected; gzip supported).
+
+SOLVE OPTIONS:
+    -t, --time-limit SECS   stop after SECS seconds (0: at the first check) and
+                            report the best solution
+    -j, --threads N         threads to use (default: all cores; 1 = fully serial)
+        --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)
+        --node-limit N      stop the MIP search after N nodes
+        --pool-limit N      collect up to N distinct feasible MIP solutions
+    -o, --output FILE       write the solution to FILE (`name value` lines)
+        --start FILE        start a MIP from the solution in FILE (`name value`
+                            lines, as written by --output; others are 0)
+    -f, --format FORMAT     result format: human, kv or json (default: human on
+                            a terminal, kv otherwise)
+    -q, --quiet             no progress table
+        --relax             ignore integrality (solve the LP relaxation)
+        --barrier           solve LPs with the interior-point method (+ crossover)
+        --pdlp              solve LPs with the first-order PDLP method (+ crossover)
+        --no-presolve       do not simplify the model before solving
+        --no-concurrent     do not race LP methods in parallel
+        --no-symmetry       do not detect and exploit MIP symmetry
+        --exact             solve an LP or MIP exactly in rational arithmetic,
+                            reading its numbers as the decimals in FILE
+                            (binaries built with the `exact` feature; not
+                            with --certificate, --sensitivity or --start)
+        --certificate FILE  write a VIPR proof of the result (optimal or
+                            infeasible) that `feasible verify` checks
+                            (binaries built with the `exact` feature)
+        --fixed-mps         read FILE as fixed-format MPS
+        --print-solution    print the non-zero variable values
+        --sensitivity       print LP objective and RHS stability intervals
+        --check             print constraint and bound violations of the solution
+        --verbose           print the solver's internal log to stderr
+    -h, --help              print this help
+    -V, --version           print the version
+
+Ctrl-C stops the solve and reports the best solution found so far; a second
+Ctrl-C exits at once.
+
+EXIT STATUS:
+    0 when the solver finished (whatever the status), 1 on a read or solver
+    error, 2 on invalid arguments.
+"
+
+pub const CLI_BASH: str = "# Bash completion for feasible
+
+_feasible_model_files() {
+  local cur=\"$$1\"
+  local files
+  files=$$(compgen -f -X '!*.@(mps|lp|mps.gz|lp.gz)' -- \"$$cur\")
+  local dirs
+  dirs=$$(compgen -d -- \"$$cur\")
+  if [[ -n \"$$files\" || -n \"$$dirs\" ]]; then
+    COMPREPLY=( $$files $$dirs )
+  else
+    COMPREPLY=( $$(compgen -f -- \"$$cur\") )
+  fi
+}
+
+_feasible() {
+  local cur prev cmd
+  cur=\"$${COMP_WORDS[COMP_CWORD]}\"
+  prev=\"$${COMP_WORDS[COMP_CWORD-1]}\"
+  cmd=\"$${COMP_WORDS[1]}\"
+
+  local subcommands=\"solve info iis convert verify mcp completions\"
+  local solve_opts=\"-t --time-limit -j --threads --mip-gap --node-limit --pool-limit -o --output --start -f --format -q --quiet --relax --barrier --pdlp --no-presolve --no-concurrent --no-symmetry --sensitivity --exact --certificate --fixed-mps --print-solution --check --verbose -h --help -V --version\"
+
+  case \"$$prev\" in
+    -f|--format)
+      COMPREPLY=( $$(compgen -W \"human kv json\" -- \"$$cur\") )
+      return 0
+      ;;
+    -o|--output|--start|--certificate)
+      COMPREPLY=( $$(compgen -f -- \"$$cur\") )
+      return 0
+      ;;
+    -t|--time-limit|-j|--threads|--mip-gap|--node-limit|--pool-limit)
+      COMPREPLY=()
+      return 0
+      ;;
+  esac
+
+  if [[ $$COMP_CWORD -eq 1 ]]; then
+    if [[ \"$$cur\" == -* ]]; then
+      COMPREPLY=( $$(compgen -W \"$$solve_opts\" -- \"$$cur\") )
+    else
+      local cmds
+      cmds=$$(compgen -W \"$$subcommands\" -- \"$$cur\")
+      _feasible_model_files \"$$cur\"
+      COMPREPLY=( $$cmds \"$${COMPREPLY[@]}\" )
+    fi
+    return 0
+  fi
+
+  case \"$$cmd\" in
+    info)
+      _feasible_model_files \"$$cur\"
+      ;;
+    iis)
+      if [[ \"$$cur\" == -* ]]; then
+        COMPREPLY=( $$(compgen -W \"-t --time-limit\" -- \"$$cur\") )
+      else
+        _feasible_model_files \"$$cur\"
+      fi
+      ;;
+    convert)
+      if [[ \"$$cur\" == -* ]]; then
+        COMPREPLY=( $$(compgen -W \"--fixed-mps\" -- \"$$cur\") )
+      else
+        _feasible_model_files \"$$cur\"
+      fi
+      ;;
+    verify)
+      if [[ \"$$cur\" == -* ]]; then
+        COMPREPLY=( $$(compgen -W \"-f --format -h --help\" -- \"$$cur\") )
+      else
+        COMPREPLY=( $$(compgen -f -- \"$$cur\") )
+      fi
+      ;;
+    mcp)
+      COMPREPLY=()
+      ;;
+    completions)
+      if [[ $$COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=( $$(compgen -W \"bash zsh fish\" -- \"$$cur\") )
+      fi
+      ;;
+    solve|*)
+      if [[ \"$$cur\" == -* ]]; then
+        COMPREPLY=( $$(compgen -W \"$$solve_opts\" -- \"$$cur\") )
+      else
+        _feasible_model_files \"$$cur\"
+      fi
+      ;;
+  esac
+}
+
+complete -o filenames -F _feasible feasible
+"
+
+pub const CLI_ZSH: str = "#compdef feasible
+
+_feasible_model_files() {
+  _files -g '*.(mps|lp|mps.gz|lp.gz)(-.)'
+}
+
+_feasible_solve_args() {
+  _arguments -s \\
+    '(-t --time-limit)'{-t,--time-limit}'[Stop after SECS seconds]:seconds:' \\
+    '(-j --threads)'{-j,--threads}'[Number of threads to use (0 = all cores, 1 = serial)]:threads:' \\
+    '--mip-gap[Relative MIP optimality gap]:gap:' \\
+    '--node-limit[Stop MIP search after N nodes]:nodes:' \\
+    '--pool-limit[Retain up to N feasible MIP incumbents]:count:' \\
+    '(-o --output)'{-o,--output}'[Write solution to FILE]:file:_files' \\
+    '--start[Initial MIP start solution file]:file:_files' \\
+    '(-f --format)'{-f,--format}'[Output format]:format:(human kv json)' \\
+    '(-q --quiet)'{-q,--quiet}'[Suppress live progress table]' \\
+    '--relax[Ignore integrality (solve LP relaxation)]' \\
+    '--barrier[Solve LPs with interior-point method + crossover]' \\
+    '--pdlp[Solve LPs with first-order PDLP method + crossover]' \\
+    '--no-presolve[Disable presolve reductions]' \\
+    '--no-concurrent[Disable concurrent LP racing]' \\
+    '--no-symmetry[Disable MIP symmetry breaking]' \\
+    '--sensitivity[Print LP objective and RHS sensitivity ranges]' \\
+    '--exact[Solve LP or MIP exactly in rational arithmetic]' \\
+    '--certificate[Write VIPR verification certificate to FILE]:file:_files' \\
+    '--fixed-mps[Read input as fixed-format MPS]' \\
+    '--print-solution[Print non-zero variable values]' \\
+    '--check[Print constraint and bound violations]' \\
+    '--verbose[Print solver log to stderr]' \\
+    '(-h --help)'{-h,--help}'[Print help]' \\
+    '(-V --version)'{-V,--version}'[Print version]' \\
+    '1:model file:_feasible_model_files'
+}
+
+_feasible() {
+  local -a subcommands
+  subcommands=(
+    'solve:Solve a model (default command)'
+    'info:Print model size and structure'
+    'iis:Explain an infeasible model (IIS)'
+    'convert:Convert between MPS and LP files'
+    'verify:Independently verify a VIPR proof certificate'
+    'mcp:Run MCP (Model Context Protocol) server over stdio'
+    'completions:Print shell completion script'
+  )
+
+  if (( CURRENT == 2 )); then
+    if [[ $$words[2] == -* ]]; then
+      _feasible_solve_args
+    else
+      _alternative \\
+        'commands:subcommand:_describe -t commands \"feasible command\" subcommands' \\
+        'files:model file:_feasible_model_files'
+    fi
+    return
+  fi
+
+  case $$words[2] in
+    solve)
+      shift words
+      (( CURRENT-- ))
+      _feasible_solve_args
+      ;;
+    info)
+      _arguments '2:model file:_feasible_model_files'
+      ;;
+    iis)
+      shift words
+      (( CURRENT-- ))
+      _arguments -s \\
+        '(-t --time-limit)'{-t,--time-limit}'[Stop after SECS seconds]:seconds:' \\
+        '1:model file:_feasible_model_files'
+      ;;
+    convert)
+      shift words
+      (( CURRENT-- ))
+      _arguments -s \\
+        '--fixed-mps[Read input as fixed-format MPS]' \\
+        '1:input file:_feasible_model_files' \\
+        '2:output file:_feasible_model_files'
+      ;;
+    verify)
+      shift words
+      (( CURRENT-- ))
+      _arguments -s \\
+        '(-f --format)'{-f,--format}'[Output format]:format:(human kv json)' \\
+        '(-h --help)'{-h,--help}'[Print help]' \\
+        '1:VIPR file:_files'
+      ;;
+    mcp)
+      ;;
+    completions)
+      _arguments '2:shell:(bash zsh fish)'
+      ;;
+    *)
+      _feasible_solve_args
+      ;;
+  esac
+}
+
+_feasible \"$$@\"
+"
+
+pub const CLI_FISH: str = "# Fish completion for feasible
+
+set -l __feasible_subcommands solve info iis convert verify mcp completions
+
+# Subcommands
+complete -c feasible -n \"not __fish_seen_subcommand_from $$__feasible_subcommands\" -a solve -d \"Solve a model (default command)\"
+complete -c feasible -n \"not __fish_seen_subcommand_from $$__feasible_subcommands\" -a info -d \"Print model size and structure\"
+complete -c feasible -n \"not __fish_seen_subcommand_from $$__feasible_subcommands\" -a iis -d \"Explain an infeasible model (IIS)\"
+complete -c feasible -n \"not __fish_seen_subcommand_from $$__feasible_subcommands\" -a convert -d \"Convert between MPS and LP files\"
+complete -c feasible -n \"not __fish_seen_subcommand_from $$__feasible_subcommands\" -a verify -d \"Verify a VIPR proof certificate\"
+complete -c feasible -n \"not __fish_seen_subcommand_from $$__feasible_subcommands\" -a mcp -d \"Run MCP server over stdio\"
+complete -c feasible -n \"not __fish_seen_subcommand_from $$__feasible_subcommands\" -a completions -d \"Print shell completion script\"
+
+# Solve options (active when no other subcommand or when using `solve`)
+set -l __feasible_is_solve \"not __fish_seen_subcommand_from info iis convert verify mcp completions\"
+
+complete -c feasible -n \"$$__feasible_is_solve\" -s t -l time-limit -x -d \"Stop after SECS seconds\"
+complete -c feasible -n \"$$__feasible_is_solve\" -s j -l threads -x -d \"Number of threads to use\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l mip-gap -x -d \"Relative MIP optimality gap\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l node-limit -x -d \"Stop MIP search after N nodes\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l pool-limit -x -d \"Retain up to N feasible MIP incumbents\"
+complete -c feasible -n \"$$__feasible_is_solve\" -s o -l output -r -F -d \"Write solution to FILE\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l start -r -F -d \"Initial MIP start solution file\"
+complete -c feasible -n \"$$__feasible_is_solve\" -s f -l format -x -a \"human kv json\" -d \"Result output format\"
+complete -c feasible -n \"$$__feasible_is_solve\" -s q -l quiet -d \"Suppress live progress table\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l relax -d \"Solve the LP relaxation\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l barrier -d \"Solve LPs with interior-point method\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l pdlp -d \"Solve LPs with first-order PDLP method\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l no-presolve -d \"Disable presolve reductions\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l no-concurrent -d \"Disable concurrent LP racing\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l no-symmetry -d \"Disable MIP symmetry breaking\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l sensitivity -d \"Print LP objective and RHS sensitivity ranges\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l exact -d \"Solve LP or MIP exactly in rational arithmetic\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l certificate -r -F -d \"Write VIPR verification certificate\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l fixed-mps -d \"Read input as fixed-format MPS\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l print-solution -d \"Print non-zero variable values\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l check -d \"Print constraint and bound violations\"
+complete -c feasible -n \"$$__feasible_is_solve\" -l verbose -d \"Print solver log to stderr\"
+complete -c feasible -n \"$$__feasible_is_solve\" -s h -l help -d \"Print help\"
+complete -c feasible -n \"$$__feasible_is_solve\" -s V -l version -d \"Print version\"
+
+# iis options
+complete -c feasible -n \"__fish_seen_subcommand_from iis\" -s t -l time-limit -x -d \"Stop after SECS seconds\"
+
+# convert options
+complete -c feasible -n \"__fish_seen_subcommand_from convert\" -l fixed-mps -d \"Read input as fixed-format MPS\"
+
+# verify options
+complete -c feasible -n \"__fish_seen_subcommand_from verify\" -s f -l format -x -a \"human kv json\" -d \"Result output format\"
+complete -c feasible -n \"__fish_seen_subcommand_from verify\" -s h -l help -d \"Print help\"
+
+# completions subcommand
+complete -c feasible -n \"__fish_seen_subcommand_from completions\" -f -a \"bash zsh fish\" -d \"Target shell\"
+"

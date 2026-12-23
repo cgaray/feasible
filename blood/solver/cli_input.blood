@@ -1,0 +1,130 @@
+/// Reading the files the command line is given, with the messages of the Rust one.
+namespace feasible
+
+/// Why `data` is not UTF-8 text, whose first bad character starts at byte `at`.
+priv fn utf8_trouble(data: [u8], at: u64) -> str {
+    let lead = data[at]
+    let need: u64 = if lead >= 0xc2 && lead <= 0xdf { 2 } else { if lead >= 0xe0 && lead <= 0xef { 3 } else { if lead >= 0xf0 && lead <= 0xf4 { 4 } else { 1 } } }
+    let n: u64 = 1
+    while n < need {
+        if at + n >= data.len() { return "incomplete utf-8 byte sequence from index $at" }
+        let c = data[at + n]
+        let lo: u8 = 0x80
+        let hi: u8 = 0xbf
+        // The second byte of some characters is limited further, against long forms,
+        // surrogates and numbers past the last one.
+        if n == 1 {
+            if lead == 0xe0 { lo = 0xa0 }
+            if lead == 0xed { hi = 0x9f }
+            if lead == 0xf0 { lo = 0x90 }
+            if lead == 0xf4 { hi = 0x8f }
+        }
+        if c < lo || c > hi { break }
+        n += 1
+    }
+    "invalid utf-8 sequence of $n bytes from index $at"
+}
+
+/// `data` as text, or what is wrong with it.
+pub fn cli_text(move data: Vec<u8>) -> str fails { CliError } {
+    let bytes = data.clone()
+    Vec.into_str(move data) catch { std.Malformed { at, .. } => fail CliError.Runtime { msg: utf8_trouble(bytes, at) } }
+}
+
+/// The file's bytes, or the reason it cannot be read, after its path.
+priv fn cli_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail CliError.Runtime { msg: "$path: ${cli_io_text(kind)}" } }
+}
+
+/// Everything on standard input.
+priv fn cli_read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { CliError } {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    while true {
+        let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { kind, .. } => fail CliError.Runtime { msg: "stdin: ${cli_io_text(kind)}" } }
+        if n == 0 { break }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Whether text without a file name is an MPS file: a section header of one starts at the
+/// beginning of a line, and an LP file with the direction of its objective.
+priv fn looks_like_mps(text: str) -> bool {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        let end = i
+        while end < b.len() && b[end] != '\n' { end += 1 }
+        let (from, to) = trim_span(b, i, end)
+        let start = i
+        i = end + 1
+        if start < end && b[start] == '*' { continue }
+        if from == to || b[from] == '\\' { continue }
+        if from > start { return false }
+        let stop = from
+        while stop < to && space_at(b, stop) == 0 { stop += 1 }
+        let word: str = text[from..stop].clone()
+        let first = std.text.ascii_lower_str(word)
+        return first == "name" || first == "objsense" || first == "rows"
+    }
+    false
+}
+
+/// A model file's text and its format, `.None` for LP. `-` reads standard input.
+pub fn cli_read_text(file: str, fixed: bool) -> (str, Option<MpsFormat>) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let stdin = file == "-"
+    let data = if stdin { cli_read_stdin()? } else { cli_read_file(file)? }
+    let label = if stdin { "stdin" } else { file.clone() }
+    if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+        data = unpack_gzip(data) catch { e => fail CliError.Runtime { msg: "$label: ${e.message()}" } }
+    }
+    let text = cli_text(move data) catch {
+        CliError.Args { msg } | CliError.Runtime { msg } => fail CliError.Runtime { msg: "$label: ${if stdin { "" } else { "line 0: " }}not UTF-8 text: $msg" }
+    }
+    let mps = if stdin { fixed || looks_like_mps(text) } else { !is_lp_path(file) }
+    let format: Option<MpsFormat> = .None
+    if mps { format = .Some(if fixed { MpsFormat.Fixed } else { MpsFormat.Free }) }
+    (text, format)
+}
+
+/// A model for the commands that do not solve it.
+pub fn cli_read_model(file: str, fixed: bool) -> Model needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let (text, format) = cli_read_text(file, fixed)?
+    try {
+        match format {
+            .Some(f) => parse_mps(text, f)?
+            .None => parse_lp(text)?
+        }
+    } catch { e => fail CliError.Runtime { msg: "$file: ${e.message()}" } }
+}
+
+/// The name of a model file in reports.
+pub fn cli_label(file: str) -> str { if file == "-" { "stdin" } else { file.clone() } }
+
+/// A solution file: `name value` lines; comments and other lines are skipped, and variables it
+/// does not list are 0.
+pub fn cli_read_start(m: Model, path: str) -> Vec<f64> needs { std.sys.Fs } fails { CliError } {
+    let text = Vec.into_str(cli_read_file(path)?) catch { _ => fail CliError.Runtime { msg: "$path: stream did not contain valid UTF-8" } }
+    let index: Map<str, u64> = Map.new()
+    for j in 0..m.num_vars() {
+        if m.var_name(j) is .Some(name) { index.insert(name, j) }
+    }
+    let x: Vec<f64> = Vec.filled(m.num_vars(), 0.0)
+    let found: u64 = 0
+    let line: u64 = 0
+    for part in std.text.split(text, "\n") {
+        line += 1
+        let words = std.text.split_whitespace(part)
+        if words.len() != 2 { continue }
+        let .Some(j) = index.lookup(words[0]) else { continue }
+        let .Some(v) = cli_parse_f64(words[1]) else { continue }
+        if !v.is_finite() { fail CliError.Runtime { msg: "$path:$line: non-finite value '${words[1]}' for '${words[0]}'" } }
+        x[j] = v
+        found += 1
+    }
+    if found == 0 { fail CliError.Runtime { msg: "$path: no `name value` lines for this model's variables" } }
+    x
+}
+
+pub fn cli_write_file(path: str, text: str) needs { std.sys.Fs } fails { CliError } {
+    std.sys.write_text(path, text) catch { std.sys.IoError { kind, .. } => fail CliError.Runtime { msg: "$path: ${cli_io_text(kind)}" } }
+}
