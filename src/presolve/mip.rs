@@ -646,30 +646,17 @@ impl Work {
                 for &mut (_, ref mut a) in &mut self.rows[i] {
                     *a /= gf;
                 }
-                if self.rl[i].is_finite() {
-                    let v = self.rl[i] / gf;
-                    self.rl[i] = if v.abs() < 1e12 { (v - 1e-9 * v.abs().max(1.0)).ceil() } else { v };
-                }
-                if self.ru[i].is_finite() {
-                    let v = self.ru[i] / gf;
-                    self.ru[i] = if v.abs() < 1e12 { (v + 1e-9 * v.abs().max(1.0)).floor() } else { v };
-                }
                 scaled += 1;
-            } else {
-                if self.rl[i].is_finite() && self.rl[i].abs() < 1e12 && self.rl[i].fract() != 0.0 {
-                    let nrl = (self.rl[i] - 1e-9 * self.rl[i].abs().max(1.0)).ceil();
-                    if nrl > self.rl[i] {
-                        self.rl[i] = nrl;
-                        rounded += 1;
-                    }
-                }
-                if self.ru[i].is_finite() && self.ru[i].abs() < 1e12 && self.ru[i].fract() != 0.0 {
-                    let nru = (self.ru[i] + 1e-9 * self.ru[i].abs().max(1.0)).floor();
-                    if nru < self.ru[i] {
-                        self.ru[i] = nru;
-                        rounded += 1;
-                    }
-                }
+            }
+            // A side that is an integer but for rounding becomes that integer, also when
+            // this loosens it. Otherwise the two sides of an equation
+            // `= -2.999999999999999`, left by a substitution, round past each other.
+            let (rl, ru) = (self.rl[i] / gf, self.ru[i] / gf);
+            let rounds = |v: f64| v.abs() < 1e12 && v.fract() != 0.0;
+            self.rl[i] = if rounds(rl) { (rl - side_slack(rl)).ceil() } else { rl };
+            self.ru[i] = if rounds(ru) { (ru + side_slack(ru)).floor() } else { ru };
+            if g == 1 {
+                rounded += usize::from(rounds(rl)) + usize::from(rounds(ru));
             }
             if self.rl[i] > self.ru[i] {
                 return Err(());
@@ -702,6 +689,13 @@ impl Work {
         }
         dropped
     }
+}
+
+/// How far a row side may lie past an integer and still count as it: 1e-9 of its size, but
+/// far less than a unit however large it is, and always more than its rounding error.
+fn side_slack(v: f64) -> f64 {
+    let v = v.abs();
+    (1e-9 * v.max(1.0)).min((1e-14 * v).max(1e-6))
 }
 
 /// Classification of a normalized binary unit-coefficient row `sum_{l in lits} l`.

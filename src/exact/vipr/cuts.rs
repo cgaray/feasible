@@ -243,6 +243,60 @@ impl Certifier<'_> {
         }
     }
 
+    /// Round fractional bounds of integer columns inwards, each as a deduction. The search
+    /// splits at integers: a column in `[-0.7, 5.7]` was split below its last integer again
+    /// and again, or ended at a node whose LP value no integer point has. Returns the
+    /// derived absurdity if a column has no integer left.
+    pub(super) fn round_integer_bounds(&mut self) -> Option<usize> {
+        let one = Q::one();
+        let mut changed = false;
+        for j in 0..self.n() {
+            if !self.model.cols[j].integer {
+                continue;
+            }
+            let (mut l, mut u) = (self.work.cols[j].lb, self.work.cols[j].ub);
+            for upper in [false, true] {
+                let Some(from) = (if upper { self.gup[j] } else { self.glo[j] }) else { continue };
+                let v = if upper { &mut u } else { &mut l };
+                if v.fract() == 0.0 {
+                    continue;
+                }
+                *v = if upper { v.floor() } else { v.ceil() };
+                let idx = self.next_index();
+                self.der.push(Line {
+                    name: format!("ir{idx}"),
+                    sense: if upper { 'L' } else { 'G' },
+                    rhs: q(*v),
+                    coefs: Some(vec![(j, one.clone())]),
+                    reason: format!("rnd 1 {from} 1"),
+                    refs: vec![from],
+                });
+                *(if upper { &mut self.gup[j] } else { &mut self.glo[j] }) = Some(idx);
+                changed = true;
+            }
+            if l > u
+                && let (Some(lo), Some(up)) = (self.glo[j], self.gup[j])
+            {
+                let idx = self.next_index();
+                self.der.push(Line {
+                    name: format!("ix{idx}"),
+                    sense: 'G',
+                    rhs: q(l) - q(u),
+                    coefs: Some(vec![]),
+                    reason: format!("lin 2 {lo} 1 {up} -1"),
+                    refs: vec![lo, up],
+                });
+                return Some(idx);
+            }
+            self.work.set_bounds(Var(j), (l, u));
+        }
+        if changed {
+            self.data = LpData::from_model(&self.work);
+            self.invalidate();
+        }
+        None
+    }
+
     /// Certified root binary probing: screen unfixed binary columns via fast
     /// linear row propagation, and when fixing `x_y = 0` or `x_y = 1` is
     /// propagation-infeasible, certify the opposite fixing (`x_y >= 1` or

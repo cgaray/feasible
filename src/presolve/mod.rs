@@ -250,7 +250,13 @@ fn pass_rows(work: &mut Work) -> Result<bool, Abandon> {
                 if l == f64::INFINITY || u == f64::NEG_INFINITY || l.is_nan() || u.is_nan() {
                     return Err(Abandon);
                 }
-                (l, u) = batch.round_int(j, l, u);
+                if batch.is_integer(j) {
+                    // Substitution can leave a coefficient that is only rounding, like 4e-11,
+                    // and a side that is off by a large part of it. Rounding their quotient
+                    // could cut off an integer, so the row may be missed by its tolerance.
+                    let slack = FEAS_TOL / a.abs();
+                    (l, u) = batch.round_int(j, l - slack, u + slack);
+                }
                 let before = batch.bounds(j);
                 let after = (before.0.max(l), before.1.min(u));
                 if after.0 > after.1

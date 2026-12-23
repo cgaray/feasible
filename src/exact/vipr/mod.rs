@@ -512,6 +512,9 @@ impl<'a> Certifier<'a> {
     fn certify_optimal(&mut self, x: &[f64], w: &mut impl Write) -> Result<(), Error> {
         let sol = self.exact_solution(x)?;
         let n = self.n();
+        if self.round_integer_bounds().is_some() {
+            return Err(Error::Numerical("certificate: an integer column has no integer between its bounds".into()));
+        }
         // VIPR 1.0 OBJ has no constant offset; all derivations and RTP range
         // bounds are in terms of `c^T x` without `obj_offset`.
         let zq: Q = (0..n).map(|j| q(self.model.cols[j].obj) * &sol[j]).sum();
@@ -606,6 +609,9 @@ impl<'a> Certifier<'a> {
         self.data.c.fill(0.0);
         self.cost_q.fill(Q::zero());
         self.invalidate();
+        if self.round_integer_bounds().is_some() {
+            return Ok(self.render("infeas", None, w)?);
+        }
         self.propagate_bounds();
         self.probe_binaries()?;
         self.tighten_rows()?;

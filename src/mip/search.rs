@@ -1188,9 +1188,8 @@ impl<'a> Worker<'a> {
                             x_model[j] = (lb[j] * self.data.col_scale[j]).round();
                         }
                         let res = (lazy_cb.0)(&x_model, true);
-                        if let Some(xp) = res.polished {
-                            let xp_int: Vec<f64> = (0..self.n).map(|j| xp[j] / self.data.col_scale[j]).collect();
-                            self.accept_incumbent(&xp_int);
+                        if let Some(xp) = &res.polished {
+                            self.accept_polished(xp);
                         }
                         if res.leaf_resolved {
                             return Ok(None);
@@ -1328,9 +1327,8 @@ impl<'a> Worker<'a> {
                         x_model[j] = if self.is_int[j] { v.round() } else { v };
                     }
                     let res = (lazy_cb.0)(&x_model, true);
-                    if let Some(ref xp) = res.polished {
-                        let xp_int: Vec<f64> = (0..self.n).map(|j| xp[j] / self.data.col_scale[j]).collect();
-                        self.accept_incumbent(&xp_int);
+                    if let Some(xp) = &res.polished {
+                        self.accept_polished(xp);
                     }
                     let had_cuts = !res.cuts.is_empty();
                     if had_cuts {
@@ -1366,23 +1364,21 @@ impl<'a> Worker<'a> {
                     }
                     // No violated lazy cuts: only accept raw `r.x` when the callback
                     // did not already evaluate/polish the exact leaf completion!
-                    if !had_cuts {
-                        if res.polished.is_none() && !res.leaf_resolved {
-                            self.accept_incumbent(&r.x[self.cur.m..]);
-                            return Ok(None);
-                        }
-                        if res.polished.is_some() || self.int_cols.iter().all(|&j| lb[j] >= ub[j]) {
-                            return Ok(None);
-                        }
-                        force_branch_unfixed = true;
-                        break;
-                    }
-                    // If all integer variables are already fixed, the callback's polished
-                    // solution already evaluated the exact continuous completion for this
-                    // leaf, so pruning is sound. Otherwise fall through to branch on an
-                    // unfixed integer variable rather than pruning an internal node.
-                    if self.int_cols.iter().all(|&j| lb[j] >= ub[j]) {
+                    if !had_cuts
+                        && (res.polished.is_some()
+                            || !res.leaf_resolved && self.check_incumbent(&r.x[self.cur.m..], self.m).is_ok())
+                    {
                         return Ok(None);
+                    }
+                    // If all integer variables are already fixed and the callback evaluated
+                    // the exact continuous completion for this leaf, pruning is sound.
+                    // Otherwise fall through to branch on an unfixed integer variable
+                    // rather than pruning an internal node.
+                    if self.int_cols.iter().all(|&j| lb[j] >= ub[j]) {
+                        if res.leaf_resolved {
+                            return Ok(None);
+                        }
+                        return Err(unresolved_leaf());
                     }
                     force_branch_unfixed = true;
                     break;
@@ -1495,9 +1491,10 @@ impl<'a> Worker<'a> {
         let mut frac = self.fractional(x);
         if frac.is_empty() {
             if !force_branch_unfixed {
-                let valid = if self.opts.internal.master.lazy_callback().is_some() {
-                    self.try_incumbent(x);
-                    true
+                let valid = if let Some(lazy_cb) = self.opts.internal.master.lazy_callback().cloned() {
+                    // The bound may still be below the best completion here, so only a
+                    // leaf whose integers are all fixed is closed by one.
+                    self.try_lazy_incumbent(&lazy_cb, x, self.m).1 && self.branch_cols.iter().all(|&j| lb[j] >= ub[j])
                 } else {
                     self.check_incumbent(x, self.m).is_ok()
                 };
@@ -1505,11 +1502,28 @@ impl<'a> Worker<'a> {
                     self.sh.record_pruned_bound(z);
                     return Ok(None);
                 }
-                if valid && (self.opts.pool_limit <= 1 || self.opts.internal.heuristic_depth > 0) {
+                // The point closes the node only if the node's verified bound reaches its
+                // objective. When the LP stopped short of its optimum the bound stays below,
+                // and better points can be left among the integers that are still free.
+                let proven = z >= self.z_prune() - self.prune_tol().max(1e-6 * (1.0 + z.abs()));
+                let single = self.opts.pool_limit <= 1 || self.opts.internal.heuristic_depth > 0;
+                if valid && single && (proven || self.opts.internal.master.lazy_callback().is_some()) {
                     return Ok(None);
                 }
                 if !valid && self.branch_cols.iter().all(|&j| lb[j] >= ub[j]) {
-                    return Err(Error::Numerical("integer leaf failed validation before its bound was closed".into()));
+                    // The screen that rejected the point is on the scaled rows, and a cut scaled
+                    // up by 100 fails it by noise. Nothing is left to branch on, so let the LP
+                    // over the continuous columns decide: its optimum settles the leaf.
+                    let mut fixed = x.to_vec();
+                    for &j in &self.branch_cols {
+                        fixed[j] = fixed[j].round();
+                    }
+                    if let Some(y) = self.with_integers_fixed(&fixed)
+                        && self.check_incumbent(&y, self.m).is_ok()
+                    {
+                        return Ok(None);
+                    }
+                    return Err(unresolved_leaf());
                 }
             }
             if let Some(&j) = self.branch_cols.iter().find(|&&j| lb[j] < ub[j]) {
@@ -1759,4 +1773,9 @@ fn split_floor(v: f64, lb: f64, ub: f64) -> f64 {
         }
     }
     k
+}
+
+/// A leaf with all integers fixed that can be neither accepted nor ruled out.
+fn unresolved_leaf() -> Error {
+    Error::Numerical("integer leaf failed validation before its bound was closed".into())
 }
