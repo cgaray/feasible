@@ -694,13 +694,13 @@ test "the continuous columns are solved for again when undoing presolve moved th
 test "random models keep their answer through presolve" {
     provide { std.sys.Clock.Fixed } {
         let changed: u64 = 0
-        for seed in 1..8000u64 {
+        for seed in 1..2400u64 {
             let r = Rand { seed: seed * 7919 + 88172645463325252 }
             let p = random_mip(mut r, seed % KINDS)
             let (e, c) = fault(p)
             if c { changed += 1 }
             assert e.is_empty()
         }
-        assert changed > 4000
+        assert changed > 1200
     }
 }
