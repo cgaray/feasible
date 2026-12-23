@@ -125,9 +125,39 @@ impl LpData {
     pub fn from_model_scaled(model: &Problem) -> LpData {
         let mut d = LpData::from_model_raw(model);
         let fixed: Vec<bool> = model.cols.iter().map(|c| c.integer).collect();
+        d.reduce_huge_rows();
         d.scale(&fixed);
         d.build_rows();
         d
+    }
+
+    /// Divide rows that have only huge entries by a power of two, so that their
+    /// largest entry is about one. A row dual within the absolute dual tolerance
+    /// can be worth whole units of the objective on such a row, and the spread
+    /// that `scale` goes by does not show it.
+    fn reduce_huge_rows(&mut self) {
+        const HUGE: f64 = 1e6;
+        let mut range = vec![(f64::INFINITY, 0.0f64); self.m];
+        for (&i, a) in self.row_idx.iter().zip(&self.vals) {
+            let (lo, hi) = &mut range[i];
+            (*lo, *hi) = (lo.min(a.abs()), hi.max(a.abs()));
+        }
+        let mut factor: Vec<f64> =
+            range.iter().map(|&(lo, hi)| if lo > HUGE && hi.is_finite() { (-hi.log2().round()).exp2() } else { 1.0 }).collect();
+        // the scale must be reversible, as in `scale`
+        for i in 0..self.m {
+            if [self.lb[i], self.ub[i]].iter().any(|&b| b.is_finite() && b * factor[i] / factor[i] != b) {
+                factor[i] = 1.0;
+            }
+        }
+        for (&i, a) in self.row_idx.iter().zip(&mut self.vals) {
+            *a *= factor[i];
+        }
+        for i in 0..self.m {
+            self.lb[i] *= factor[i];
+            self.ub[i] *= factor[i];
+            self.row_scale[i] *= factor[i];
+        }
     }
 
     /// Geometric-mean scaling followed by equilibration, with power-of-two
@@ -270,7 +300,7 @@ impl LpData {
             self.ub[m + j] /= s[j];
             self.c[m + j] *= s[j];
         }
-        self.row_scale = r;
+        self.row_scale.iter_mut().zip(r).for_each(|(a, b)| *a *= b);
         self.col_scale = s;
     }
 

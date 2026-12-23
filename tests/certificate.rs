@@ -307,3 +307,153 @@ DER 0
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Integer columns with fractional bounds: the search overflowed the stack on the first model
+/// and gave up on the second. The last one has no integer between its bounds.
+#[test]
+fn certificates_of_integer_columns_with_fractional_bounds() {
+    let first = "\
+NAME r\n\
+OBJSENSE\n\
+\x20   MAX\n\
+ROWS\n\
+\x20N obj\n\
+\x20L r0\n\
+COLUMNS\n\
+\x20x0 obj -4\n\
+\x20x0 r0 -2\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x1 obj 2\n\
+\x20x1 r0 7\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20x2 obj -8\n\
+\x20x2 r0 -6\n\
+RHS\n\
+\x20rhs r0 -21\n\
+RANGES\n\
+\x20rng r0 6\n\
+BOUNDS\n\
+\x20LO b x0 1\n\
+\x20UP b x0 7\n\
+\x20LO b x1 -0.7\n\
+\x20UP b x1 5.7\n\
+\x20LO b x2 -1\n\
+\x20UP b x2 3\n\
+ENDATA\n\
+";
+    let second = "\
+NAME r\n\
+OBJSENSE\n\
+\x20   MIN\n\
+ROWS\n\
+\x20N obj\n\
+\x20L r0\n\
+\x20G r1\n\
+\x20G r2\n\
+\x20G r3\n\
+\x20L r4\n\
+COLUMNS\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x0 obj -9\n\
+\x20x0 r1 2\n\
+\x20x0 r2 11\n\
+\x20x0 r3 -12\n\
+\x20x0 r4 7\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x1 obj 3\n\
+\x20x1 r0 12\n\
+\x20x1 r1 11\n\
+\x20x1 r3 11\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x2 obj 4\n\
+\x20x2 r0 4\n\
+\x20x2 r1 -7\n\
+\x20x2 r2 -7\n\
+\x20x2 r3 5\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x3 obj -8\n\
+\x20x3 r0 -11\n\
+\x20x3 r2 8\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x4 obj -6\n\
+\x20x4 r0 -8\n\
+\x20x4 r1 11\n\
+\x20x4 r2 2\n\
+\x20x4 r3 -11\n\
+\x20x4 r4 11\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x5 obj -3\n\
+\x20x5 r4 10\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x6 obj 4\n\
+\x20x6 r0 6\n\
+\x20x6 r1 -4\n\
+\x20x6 r2 -4\n\
+\x20x6 r3 5\n\
+\x20M 'MARKER' 'INTEND'\n\
+RHS\n\
+\x20rhs r0 -20\n\
+\x20rhs r1 3\n\
+\x20rhs r2 14\n\
+\x20rhs r3 -13\n\
+\x20rhs r4 20\n\
+\x20rhs obj 2\n\
+RANGES\n\
+\x20rng r1 1\n\
+BOUNDS\n\
+\x20LO b x0 0\n\
+\x20UP b x0 1\n\
+\x20LO b x1 1\n\
+\x20UP b x1 5\n\
+\x20LO b x2 -3\n\
+\x20UP b x2 3\n\
+\x20LO b x3 -0.7\n\
+\x20UP b x3 3.7\n\
+\x20LO b x4 -1\n\
+\x20UP b x4 4\n\
+\x20LO b x5 -1\n\
+\x20UP b x5 3\n\
+\x20LO b x6 -1.7\n\
+\x20UP b x6 3.7\n\
+ENDATA\n\
+";
+    for (text, want) in [(first, Some(-30.0)), (second, None)] {
+        let m = feasible::io::mps::parse(text, feasible::io::MpsFormat::Free).unwrap();
+        let mut out = Vec::new();
+        let (outcome, _) = m.write_certificate(&Options::default().threads(1), &mut out).unwrap();
+        match (outcome, want) {
+            (Outcome::Optimal(sol), Some(z)) => assert!((sol.objective() - z).abs() < 1e-6, "{}", sol.objective()),
+            (Outcome::Infeasible, None) => {}
+            (other, _) => panic!("{other:?} instead of {want:?}"),
+        }
+        feasible::verify_vipr(out.as_slice()).unwrap();
+    }
+    let mut m = Model::new(Sense::Minimize);
+    let x = m.add_int_var(0.2..=0.8, 1.0);
+    let y = m.add_var(0.0..=1.0, 1.0);
+    m.add_constr(x + y, 0.0..);
+    let mut out = Vec::new();
+    let (outcome, _) = m.write_certificate(&Options::default().threads(1), &mut out).unwrap();
+    assert!(matches!(outcome, Outcome::Infeasible));
+    feasible::verify_vipr(out.as_slice()).unwrap();
+}
+
+/// An exponent of 2^32 was read as 0, so that `x >= 1e4294967296` counted as `x >= 1`.
+#[test]
+fn the_checker_rejects_exponents_it_cannot_hold() {
+    let proof = |e: &str| {
+        format!(
+            "VER 1.0\nVAR 1\nx\nINT 0\nOBJ min\n1 0 1\nCON 1 0\nc G {e} 1 0 1\nRTP range 1 1\nSOL 1\ns 1 0 1\nDER 1\nd G 1 1 0 1 {{ lin 1 0 1 }} -1\n"
+        )
+    };
+    feasible::verify_vipr(proof("1e0").as_bytes()).unwrap();
+    for e in ["1e4294967296", "1e-4294967296", "1e9223372036854775807", "0.1e-9223372036854775808"] {
+        assert!(feasible::verify_vipr(proof(e).as_bytes()).is_err(), "{e}");
+    }
+}

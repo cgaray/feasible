@@ -977,3 +977,254 @@ fn qp_and_miqp_invariant_counterexamples() {
     let osol = oa_start.solve(&Options::default().mip_start(vec![1.0, 1.0])).unwrap().into_optimal().unwrap();
     assert!(osol.objective().abs() < 1e-5, "mip_start pruned true optimum: obj={}", osol.objective());
 }
+
+/// Models that were answered wrongly. The optima of the first two come from enumerating the
+/// integers exactly, with the QP over the rest solved from its KKT conditions; each quadratic
+/// constraint of the other two leaves one point.
+#[test]
+fn small_quadratic_models_keep_their_true_optimum() {
+    let cases = [
+        // an incumbent was "repaired" by an LP without the curvature cuts, and pruned the optimum
+        (
+            -103.0 / 9.0,
+            "\
+NAME r\n\
+OBJSENSE\n\
+\x20   MAX\n\
+ROWS\n\
+\x20N obj\n\
+\x20G r0\n\
+\x20G r1\n\
+\x20L r2\n\
+\x20E r3\n\
+COLUMNS\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x0 obj -5\n\
+\x20x0 r0 -2\n\
+\x20x0 r1 -3\n\
+\x20x0 r3 7\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20x1 obj 1\n\
+\x20x1 r2 5\n\
+\x20x1 r3 9\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x2 obj 1\n\
+\x20x2 r1 9\n\
+\x20x2 r3 7\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x3 obj 2\n\
+\x20x3 r0 -1\n\
+\x20x3 r1 -9\n\
+\x20x3 r2 -5\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20x4 obj 4\n\
+\x20x4 r0 -9\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x5 obj -5\n\
+\x20x5 r0 2\n\
+\x20x5 r3 9\n\
+\x20M 'MARKER' 'INTEND'\n\
+RHS\n\
+\x20rhs r0 11\n\
+\x20rhs r1 -18\n\
+\x20rhs r2 -19\n\
+\x20rhs r3 11\n\
+\x20rhs obj 1\n\
+RANGES\n\
+\x20rng r0 2\n\
+\x20rng r1 -6\n\
+BOUNDS\n\
+\x20LO b x0 -2\n\
+\x20UP b x0 5\n\
+\x20FR b x1\n\
+\x20LO b x2 -2\n\
+\x20UP b x2 5\n\
+\x20LO b x3 -2\n\
+\x20UP b x3 5\n\
+\x20FR b x4\n\
+\x20LO b x5 -2\n\
+\x20UP b x5 4\n\
+QUADOBJ\n\
+\x20x0 x0 -10\n\
+\x20x0 x1 3\n\
+\x20x0 x2 -2\n\
+\x20x0 x3 10\n\
+\x20x0 x4 3\n\
+\x20x0 x5 -3\n\
+\x20x1 x1 -5\n\
+\x20x1 x2 -4\n\
+\x20x1 x3 -3\n\
+\x20x1 x4 -3\n\
+\x20x1 x5 -2\n\
+\x20x2 x2 -8\n\
+\x20x2 x3 2\n\
+\x20x2 x4 -4\n\
+\x20x2 x5 -6\n\
+\x20x3 x3 -10\n\
+\x20x3 x4 -3\n\
+\x20x3 x5 3\n\
+\x20x4 x4 -6\n\
+\x20x4 x5 -2\n\
+\x20x5 x5 -5\n\
+ENDATA\n\
+",
+        ),
+        // no QP with fixed integers converged, and their leaves were closed: "infeasible"
+        (
+            -698.0 / 55.0,
+            "\
+NAME r\n\
+OBJSENSE\n\
+\x20   MIN\n\
+ROWS\n\
+\x20N obj\n\
+\x20G r0\n\
+\x20G r1\n\
+\x20L r2\n\
+\x20L r3\n\
+\x20L r4\n\
+COLUMNS\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x0 obj 5\n\
+\x20x0 r1 -6\n\
+\x20x0 r2 -3\n\
+\x20x0 r4 5\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20x1 obj 3\n\
+\x20x1 r1 4\n\
+\x20x1 r2 5\n\
+\x20x1 r3 1\n\
+\x20x1 r4 -7\n\
+\x20x2 obj -5\n\
+\x20x2 r3 -1\n\
+\x20x2 r4 -3\n\
+\x20x3 obj -5\n\
+\x20x3 r3 8\n\
+\x20x4 obj -5\n\
+\x20x4 r0 -1\n\
+\x20x4 r2 -1\n\
+\x20x5 obj -4\n\
+\x20x5 r0 -3\n\
+\x20x5 r3 7\n\
+RHS\n\
+\x20rhs r0 -15\n\
+\x20rhs r1 -39\n\
+\x20rhs r2 -23\n\
+\x20rhs r3 47\n\
+\x20rhs r4 30\n\
+RANGES\n\
+\x20rng r3 -1\n\
+BOUNDS\n\
+\x20LO b x0 3\n\
+\x20UP b x0 4\n\
+\x20FR b x1\n\
+\x20LO b x2 1\n\
+\x20LO b x3 -6\n\
+\x20UP b x3 7\n\
+\x20LO b x4 -2\n\
+\x20MI b x5\n\
+\x20UP b x5 4\n\
+QUADOBJ\n\
+\x20x0 x0 10\n\
+\x20x0 x2 -5\n\
+\x20x0 x3 5\n\
+\x20x0 x4 1\n\
+\x20x1 x1 5\n\
+\x20x1 x2 -1\n\
+\x20x1 x4 -2\n\
+\x20x2 x2 3\n\
+\x20x2 x3 -3\n\
+\x20x3 x3 5\n\
+\x20x4 x4 1\n\
+ENDATA\n\
+",
+        ),
+        // (x - 3)^2 <= 0 was infeasible by rounding
+        (
+            0.0,
+            "\
+NAME r\n\
+OBJSENSE\n\
+\x20   MAX\n\
+ROWS\n\
+\x20N obj\n\
+\x20L r0\n\
+\x20L r1\n\
+COLUMNS\n\
+\x20x0 obj 0\n\
+\x20x0 r0 -5\n\
+\x20x0 r1 -6\n\
+RHS\n\
+\x20rhs r0 22\n\
+\x20rhs r1 -9\n\
+BOUNDS\n\
+\x20FR b x0\n\
+QCMATRIX   r0\n\
+\x20x0 x0 4\n\
+QCMATRIX   r1\n\
+\x20x0 x0 1\n\
+ENDATA\n\
+",
+        ),
+        // (x + 1)^2 <= 0, with other rows
+        (
+            5.0,
+            "\
+NAME r\n\
+OBJSENSE\n\
+\x20   MAX\n\
+ROWS\n\
+\x20N obj\n\
+\x20L r0\n\
+\x20G r1\n\
+\x20L r2\n\
+\x20E r3\n\
+\x20G r4\n\
+\x20G r5\n\
+\x20L r6\n\
+\x20L r7\n\
+COLUMNS\n\
+\x20x0 obj 1\n\
+\x20x0 r0 8\n\
+\x20x0 r4 -2\n\
+\x20x0 r5 -7\n\
+\x20x0 r6 2\n\
+\x20x0 r7 5\n\
+RHS\n\
+\x20rhs r0 -5\n\
+\x20rhs r1 -2\n\
+\x20rhs r2 3\n\
+\x20rhs r3 0\n\
+\x20rhs r4 -1\n\
+\x20rhs r5 0\n\
+\x20rhs r6 -1\n\
+\x20rhs r7 5\n\
+\x20rhs obj -6\n\
+RANGES\n\
+\x20rng r0 5\n\
+BOUNDS\n\
+\x20FR b x0\n\
+QCMATRIX   r6\n\
+\x20x0 x0 1\n\
+QCMATRIX   r7\n\
+\x20x0 x0 4\n\
+ENDATA\n\
+",
+        ),
+    ];
+    for (want, text) in cases {
+        let m = feasible::io::mps::parse(text, feasible::io::MpsFormat::Free).unwrap();
+        for threads in [1, 4] {
+            for options in [Options::default(), Options::default().node_limit(1_000_000)] {
+                match m.solve(&options.threads(threads)).unwrap() {
+                    Outcome::Optimal(sol) => {
+                        let z = sol.objective();
+                        assert!((z - want).abs() <= 1e-4 * (1.0 + want.abs()), "{z} instead of {want}");
+                    }
+                    other => panic!("{other:?} instead of {want}"),
+                }
+            }
+        }
+    }
+}

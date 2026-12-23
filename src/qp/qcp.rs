@@ -366,9 +366,12 @@ fn solve_continuous_qcp(
             let u0 = qc.ub + 0.5 * c.iter().map(|v| v * v).sum::<f64>();
             let rows = f.into_iter().zip(&c).map(|(row, &ci)| (row, -ci));
             if perp.is_empty() {
-                if u0 < 0.0 {
+                // Completing the square cancels: a ball that is one point, like (x - 3)^2 <= 0,
+                // can get a u0 just below 0.
+                if u0 < -1e-9 * (1.0 + u0 - qc.ub) {
                     return Ok(Outcome::Infeasible);
                 }
+                let u0 = u0.max(0.0);
                 let mut block = vec![(Vec::new(), (2.0 * u0).sqrt())];
                 block.extend(rows);
                 socs.push(block);

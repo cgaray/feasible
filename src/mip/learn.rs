@@ -1038,28 +1038,53 @@ impl<'a> Worker<'a> {
     /// `accept_incumbent_rows`).
     pub(super) fn try_incumbent_rows(&mut self, x: &[f64], rows: usize) -> bool {
         if let Some(lazy_cb) = self.opts.internal.master.lazy_callback().cloned() {
-            let mut x_model = vec![0.0; self.n];
-            for j in 0..self.n {
-                let v = x[j] * self.data.col_scale[j];
-                x_model[j] = if self.is_int[j] { v.round() } else { v };
-            }
-            let res = (lazy_cb.0)(&x_model, true);
-            if !res.cuts.is_empty() {
-                let mut pool = self.sh.cut_pool.write().unwrap();
-                for (coefs, rhs) in &res.cuts {
-                    let cut = super::cuts::Cut { coefs: coefs.clone(), rhs: *rhs, efficacy: 1.0, split: None };
-                    let _ = pool.add(&cut, &self.data.col_scale);
-                }
-            }
-            if let Some(xp) = res.polished {
-                let xp_int: Vec<f64> = (0..self.n).map(|j| xp[j] / self.data.col_scale[j]).collect();
-                return self.accept_incumbent_rows(&xp_int, rows);
-            }
-            if !res.cuts.is_empty() {
-                return false;
-            }
+            return self.try_lazy_incumbent(&lazy_cb, x, rows).0;
         }
         self.accept_incumbent_rows(x, rows)
+    }
+
+    /// `try_incumbent_rows` with lazy cuts: whether the incumbent improved, and whether the
+    /// callback settled the integer values of `x`. Values it did not settle may still have a
+    /// better completion, so they must not close a leaf.
+    pub(super) fn try_lazy_incumbent(
+        &mut self,
+        lazy_cb: &crate::solution::LazyCutCallback,
+        x: &[f64],
+        rows: usize,
+    ) -> (bool, bool) {
+        let mut x_model = vec![0.0; self.n];
+        for j in 0..self.n {
+            let v = x[j] * self.data.col_scale[j];
+            x_model[j] = if self.is_int[j] { v.round() } else { v };
+        }
+        let res = (lazy_cb.0)(&x_model, true);
+        if !res.cuts.is_empty() {
+            let mut pool = self.sh.cut_pool.write().unwrap();
+            for (coefs, rhs) in &res.cuts {
+                let cut = super::cuts::Cut { coefs: coefs.clone(), rhs: *rhs, efficacy: 1.0, split: None };
+                let _ = pool.add(&cut, &self.data.col_scale);
+            }
+        }
+        if let Some(xp) = &res.polished {
+            return (self.accept_polished(xp), true);
+        }
+        if !res.cuts.is_empty() {
+            return (false, res.leaf_resolved);
+        }
+        let checked = self.check_incumbent(x, rows);
+        (checked == Ok(true), res.leaf_resolved || checked.is_ok())
+    }
+
+    /// Make a point the lazy-cut callback returned (in model space) the incumbent if it is
+    /// better. The callback has checked it against the problem itself and its epigraph values
+    /// are exact, so the rows of the master are not checked again: a point a little outside
+    /// their tolerance would be lost.
+    pub(super) fn accept_polished(&mut self, xp: &[f64]) -> bool {
+        let mut x: Vec<f64> = (0..self.n).map(|j| xp[j] / self.data.col_scale[j]).collect();
+        for &j in &self.branch_cols {
+            x[j] = x[j].round();
+        }
+        self.record_incumbent(x)
     }
 
     /// Check the rounded point in original units. A scaled-row screen
@@ -1107,10 +1132,12 @@ impl<'a> Worker<'a> {
 
     /// The continuous columns solved for again on the unscaled model with the integer
     /// columns fixed at their values in `x` (internal column values), if that is
-    /// feasible and the result satisfies the model's rows.
+    /// feasible and the result satisfies the model's rows. Never with lazy cuts: the model
+    /// lacks them, so the LP would lower an epigraph column below the function it stands for.
     pub(super) fn with_integers_fixed(&self, x: &[f64]) -> Option<Vec<f64>> {
         let d = self.data;
-        if self.model.num_vars() != self.n || self.int_cols.len() == self.n {
+        if self.model.num_vars() != self.n || self.int_cols.len() == self.n || self.opts.internal.master.lazy_callback().is_some()
+        {
             return None;
         }
         let mut fixed = self.model.clone();
@@ -1135,12 +1162,8 @@ impl<'a> Worker<'a> {
         None
     }
 
-    /// Core incumbent acceptance check (bounds, linear constraints, and better objective).
-    pub(super) fn accept_incumbent(&mut self, x: &[f64]) -> bool {
-        self.accept_incumbent_rows(x, self.m)
-    }
-
-    /// As `accept_incumbent`, checking only the first `rows` rows: with
+    /// Core incumbent acceptance check (bounds, linear constraints, and better objective),
+    /// checking only the first `rows` rows: with
     /// `self.m0`, a point of the model without its root cuts. Symmetry
     /// handling cuts off every copy of a point but one, and a heuristic that
     /// does not know the symmetry can find another copy: it has the same
@@ -1177,6 +1200,11 @@ impl<'a> Worker<'a> {
         } else {
             return Err(());
         };
+        Ok(self.record_incumbent(x))
+    }
+
+    /// Make a feasible point the incumbent if it is better.
+    fn record_incumbent(&mut self, x: Vec<f64>) -> bool {
         let z = self.internal_obj(&x);
         if self.opts.pool_limit > 1 && self.opts.internal.heuristic_depth == 0 {
             let cap = self.opts.pool_limit;
@@ -1203,7 +1231,7 @@ impl<'a> Worker<'a> {
             // Gap tolerances govern pruning. Once a feasible point is in
             // hand, keep every representable improvement, even a single ULP.
             if z >= self.z_inc() {
-                return Ok(false);
+                return false;
             }
             *inc = Some(x);
             self.sh.z_inc.store(z.to_bits(), AO::SeqCst);
@@ -1226,7 +1254,7 @@ impl<'a> Worker<'a> {
         self.reduced_cost_fixing();
         self.propagate_global();
         self.report(crate::ProgressEvent::Solution);
-        Ok(true)
+        true
     }
 
     /// Lower bound (internal) over the open and the in-process nodes.

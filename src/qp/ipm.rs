@@ -56,6 +56,11 @@ pub(crate) struct QpResult {
     pub iterations: u64,
 }
 
+/// After this many steps in which no residual measure has halved, the second-order terms are
+/// left out and a step has to lower the complementarity gap: Mehrotra's method can cycle on
+/// small models.
+const CALM_AFTER: usize = 40;
+
 const MAX_ITER: usize = 200;
 const TOL_FEAS: f64 = 1e-8;
 const TOL_GAP: f64 = 1e-8;
@@ -379,6 +384,10 @@ pub(crate) fn run(
 
     let max_it = iter_limit.map_or(MAX_ITER, |l| l as usize);
     let mut it = 0usize;
+    // the lowest residuals so far, each up to a factor of two, and when one last fell
+    let mut lows = [f64::INFINITY; 4];
+    let mut halved_at = 0;
+    let mut calm = false;
     let mut best_merit = f64::INFINITY;
     let mut prev_mu = f64::INFINITY;
     let mut prev_p_rel = f64::INFINITY;
@@ -545,6 +554,13 @@ pub(crate) fn run(
                 return QpResult { status: QpStatus::Numerical, x, y, iterations: it as u64 };
             }
         }
+        for (low, v) in lows.iter_mut().zip([p_rel, d_rel, gap_rel, mu_rel]) {
+            if v < 0.5 * *low {
+                *low = v;
+                halved_at = it;
+            }
+        }
+        calm |= it - halved_at >= CALM_AFTER;
         prev_mu = mu;
         prev_p_rel = p_rel;
 
@@ -628,7 +644,7 @@ pub(crate) fn run(
         // Mehrotra safeguard: when the affine step is heavily blocked (a_aff << 1),
         // the second-order cross-term dx_aff * dz_aff can overwhelm centering and
         // pin the iterate to the boundary; drop it to take a pure centering step.
-        let corr_w = if a_aff >= 0.05 { 1.0 } else { 0.0 };
+        let corr_w = if a_aff >= 0.05 && !calm { 1.0 } else { 0.0 };
         for j in 0..n {
             let mut rx = -rc[j];
             if has_l[j] {
@@ -680,7 +696,7 @@ pub(crate) fn run(
         // 3. Gondzio multiple centrality correctors (Gondzio 1996): when the
         //    Mehrotra step is blocked by outlier complementarity pairs, solve
         //    up to 2 cheap triangular solves reusing the same LDL^T factor.
-        if alpha < 0.99 && target > 0.0 {
+        if alpha < 0.99 && target > 0.0 && !calm {
             let (blo, bhi) = (0.1 * target, 10.0 * target);
             for _ in 0..2 {
                 if alpha >= 0.99 {
@@ -744,6 +760,36 @@ pub(crate) fn run(
                 } else {
                     break;
                 }
+            }
+        }
+
+        if calm {
+            // Shorten the step until the mean complementarity product falls and no single
+            // product falls far behind it.
+            let products = |alpha: f64| {
+                let (mut sum, mut least) = (0.0, f64::INFINITY);
+                for j in 0..n {
+                    if has_l[j] {
+                        let v = (sl[j] + alpha * dx_cur[j]) * (zl[j] + alpha * dzl[j]);
+                        sum += v;
+                        least = v.min(least);
+                    }
+                    if has_u[j] {
+                        let v = (su[j] - alpha * dx_cur[j]) * (zu[j] + alpha * dzu[j]);
+                        sum += v;
+                        least = v.min(least);
+                    }
+                }
+                let mean = sum / n_bounds as f64;
+                (mean, least / mean)
+            };
+            let even = products(0.0).1.min(1e-2);
+            for _ in 0..12 {
+                let (mean, least) = products(alpha);
+                if mean <= (1.0 - 0.01 * alpha) * mu && least >= even {
+                    break;
+                }
+                alpha *= 0.5;
             }
         }
 
