@@ -7,7 +7,7 @@ namespace feasible
 /// constraints. Fails for an objective that is not convex. The caller still has to check the
 /// answer against the model.
 pub fn Problem.solve_quadratic(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
-    if p.has_integers() && !opts.relax_integrality { fail Error.Unsupported { msg: "integer variables with a quadratic objective" } }
+    if p.has_integers() && !opts.relax_integrality { return p.solve_miqp(opts)? }
     qp_solve_bounds(p, qp_lower(p), qp_upper(p), true, qp_deadline(opts.time_limit_ns), opts.iteration_limit)?
 }
 
@@ -305,7 +305,11 @@ pub fn qp_solve_bounds(p: Problem, init_lb: Vec<f64>, init_ub: Vec<f64>, check_p
     let r = f.solve(deadline, iterations)
     match r.state {
         .Time => return .Stopped { limit: .Time, best: .None }
-        .Iterations => return .Stopped { limit: .Iterations, best: .None }
+        .Iterations => {
+            if iterations is .Some(_) { return .Stopped { limit: .Iterations, best: .None } }
+            // Only the method's own step limit, which can hide an unbounded model.
+            return qp_classify(p, red.lb, red.ub, sign, deadline)?
+        }
         .Numerical | .Unbounded => return qp_classify(p, red.lb, red.ub, sign, deadline)?
         .Infeasible => {
             let y: Vec<f64> = Vec.from_fn(m) { i => if row_at[i] == NONE { 0.0 } else { scale.row[row_at[i]] * r.y[row_at[i]] } }
@@ -384,12 +388,15 @@ priv fn qp_classify(p: Problem, lb: Vec<f64>, ub: Vec<f64>, sign: f64, deadline:
         q_rows[i].push((j, v))
         if i != j { q_rows[j].push((i, v)) }
     }
-    // Each row with its largest entry near 1, so that a tiny curvature is not taken for none.
+    // Each row with its largest entry near 1, so that a tiny curvature is not taken for none; by a
+    // power of two, as rounding would make dependent rows independent and lose the direction.
     for terms in mut q_rows {
+        if terms.is_empty() { continue }
         let top = 0.0
         for (_, v) in terms { top = std.f64.max(top, v.abs()) }
-        for k in 0..terms.len() { terms[k].1 /= top }
-        if !terms.is_empty() { let _ = rec.add_constr(Expr.of(terms), 0.0, 0.0)? }
+        let f = two_to(-std.f64.floor(std.f64.log2(top)).to_i64())
+        for k in 0..terms.len() { terms[k].1 *= f }
+        let _ = rec.add_constr(Expr.of(terms), 0.0, 0.0)?
     }
     let out = rec.solve_presolved(Options { time_limit_ns: qp_time_left(deadline) })?
     if out is .Optimal { sol } {

@@ -458,13 +458,18 @@ priv fn Problem.qcp_node(p: Problem, cons: Vec<QuadConstr>, node: QcpNode, opts:
         let b = p.indicators[k].bin
         if node.lb[b] < node.ub[b] && !node.active.contains(k) { let _ = qcp_add_big_m(mut q, p.indicators[k], node.lb, node.ub)? }
     }
+    q.solve(qcp_sub_options(opts, deadline))?
+}
+
+/// The options for a relaxation.
+priv fn qcp_sub_options(opts: Options, deadline: u64) -> Options needs { std.sys.Clock } {
     let sub = opts.clone()
     sub.time_limit_ns = qp_time_left(deadline)
     sub.relax_integrality = true
     sub.objective_cutoff = .None
     sub.mip_start = .None
     sub.warm_start = .None
-    q.solve(sub)?
+    sub
 }
 
 /// The first choice that `x` leaves open: an indicator, an ordered set or an integer column.
@@ -678,7 +683,7 @@ priv fn Problem.qcp_search(p: Problem, cons: Vec<QuadConstr>, opts: Options, dea
     let lb = qp_lower(p)
     let ub = qp_upper(p)
     if !qp_integer_box(p, mut lb, mut ub, opts.int_tol) { return .Infeasible }
-    let s = QpSearch.new(p, opts)
+    let s = QpSearch.new(p, opts, false)
     let open: Vec<QcpNode> = [QcpNode { lb, ub, active: [], bound: NEG_INF }]
     let queue = QpQueue {}
     queue.push(NEG_INF, 0)
@@ -700,6 +705,26 @@ priv fn Problem.qcp_search(p: Problem, cons: Vec<QuadConstr>, opts: Options, dea
             .Stopped { limit, .. } => return s.stopped(p, limit, node.bound)
             .Unbounded => {
                 br = p.qcp_open_choice(node)
+                if br is .Some(.Integer { .. }) && cons.is_empty() {
+                    // Splitting an unbounded integer column would never end. With rational data an
+                    // integer point and a direction of unbounded improvement are enough, which Rust uses
+                    // for models without indicators and sets only.
+                    let feas = p.qcp_relaxed(node.lb, node.ub)
+                    for k in node.active { let _ = feas.add_constr(Expr.of(p.indicators[k].terms), p.indicators[k].lb, p.indicators[k].ub)? }
+                    feas.quad = []
+                    feas.obj_offset = 0.0
+                    for j in 0..feas.cols.len() {
+                        feas.cols[j].integer = p.cols[j].integer
+                        feas.cols[j].obj = 0.0
+                    }
+                    let sub = qcp_sub_options(opts, deadline)
+                    sub.relax_integrality = false
+                    match feas.solve(sub)? {
+                        .Infeasible => continue
+                        .Stopped { limit, .. } => return s.stopped(p, limit, node.bound)
+                        _ => return .Unbounded
+                    }
+                }
                 if br.is_none() {
                     // Every choice is made: unbounded if the node has a point at all.
                     let feas = p.clone()

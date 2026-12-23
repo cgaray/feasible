@@ -367,7 +367,7 @@ test "integer points in a random ellipsoid match enumeration" {
             let m = feasible.Problem.new(r.chance(0.5))
             for j in 0..3u64 { let _ = m.add_int_var(-3.0, 3.0, r.int(-5, 5))? }
             // (x - c)' B'B (x - c) <= u
-            let b: Vec<f64> = Vec.from_fn(9) { k => 0.0 }
+            let b: Vec<f64> = Vec.from_fn(9) { _ => 0.0 }
             for k in 0..9u64 { b[k] = r.int(-2, 2) }
             let c: Vec<f64> = [r.int(-3, 3) / 2.0, r.int(-3, 3) / 2.0, r.int(-3, 3) / 2.0]
             let terms: Vec<(u64, u64, f64)> = []

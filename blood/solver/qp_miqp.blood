@@ -1,0 +1,394 @@
+/// Convex quadratic programs with integer columns, as the branch and bound in `src/qp/miqp.rs`:
+/// a continuous relaxation at each node, propagation of the rows, pseudocosts, and points from
+/// rounding the integers and solving for the rest.
+///
+/// Rust first tries an outer approximation inside one tree of its MIP solver. That needs cuts
+/// added at the nodes of that tree, which `mip.blood` has no way to do, so it is left out, and
+/// with it `src/qp/miqp/trace.rs`, which checks its trace. Answers are the same; models with many
+/// binaries take longer.
+namespace feasible
+
+const MIQP_FEAS_TOL: f64 = 1e-6
+const PROP_TOL: f64 = 1e-7
+
+/// Tightens the box by the rows and rounds the integer columns' bounds inwards, for up to
+/// `passes` rounds. False when nothing is left. As `propagate_linear_rows` in
+/// `src/presolve/mip.rs`.
+pub fn qp_propagate(p: Problem, rows: Vec<Vec<(u64, f64)>>, mut lb: Vec<f64>, mut ub: Vec<f64>, passes: u64) -> bool {
+    for j in 0..p.cols.len() {
+        if p.cols[j].integer {
+            if lb[j].is_finite() { lb[j] = std.f64.ceil(lb[j] - 1e-9) }
+            if ub[j].is_finite() { ub[j] = std.f64.floor(ub[j] + 1e-9) }
+        }
+    }
+    if !qp_close_pairs(p, mut lb, mut ub) { return false }
+    for pass in 0..passes {
+        let changed = false
+        for i in 0..rows.len() {
+            if !qp_propagate_row(p, rows[i], p.rows[i], mut lb, mut ub, mut changed) { return false }
+        }
+        if !changed { break }
+    }
+    qp_close_pairs(p, mut lb, mut ub)
+}
+
+/// Joins continuous bounds that rounding has crossed. False when bounds cross by more.
+priv fn qp_close_pairs(p: Problem, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
+    for j in 0..p.cols.len() {
+        if lb[j] <= ub[j] { continue }
+        if p.cols[j].integer || lb[j] - ub[j] > PROP_TOL { return false }
+        lb[j] = std.f64.clamp(0.5 * (lb[j] + ub[j]), p.cols[j].lb, p.cols[j].ub)
+        ub[j] = lb[j]
+    }
+    true
+}
+
+priv fn qp_propagate_row(p: Problem, terms: Vec<(u64, f64)>, r: Row, mut lb: Vec<f64>, mut ub: Vec<f64>, mut changed: bool) -> bool {
+    if !r.lb.is_finite() && !r.ub.is_finite() { return true }
+    // The least and greatest activity, with infinite parts counted apart.
+    let act: Vec<f64> = [0.0, 0.0]
+    let infs: Vec<u64> = [0, 0]
+    let inf_j: Vec<u64> = [NONE, NONE]
+    let mag = 0.0
+    for (j, a) in terms {
+        for side in 0..2u64 {
+            let v = if (a > 0.0) == (side == 0) { lb[j] } else { ub[j] }
+            if v.is_finite() {
+                act[side] += a * v
+                mag += (a * v).abs()
+            } else {
+                infs[side] += 1
+                inf_j[side] = j
+            }
+        }
+    }
+    let err = 64.0 * 2.220446049250313e-16 * mag
+    if infs[0] == 0 && r.ub.is_finite() && act[0] > r.ub + 1e-7 * (1.0 + r.ub.abs()) + err { return false }
+    if infs[1] == 0 && r.lb.is_finite() && act[1] < r.lb - 1e-7 * (1.0 + r.lb.abs()) - err { return false }
+    for side in 0..2u64 {
+        let rhs = if side == 0 { r.ub + err } else { r.lb - err }
+        if !rhs.is_finite() || infs[side] > 1 { continue }
+        for (j, a) in terms {
+            if a.abs() < 1e-9 || err / a.abs() > 1e-3 || (infs[side] == 1 && inf_j[side] != j) { continue }
+            let rest = act[side]
+            if infs[side] == 0 { rest -= a * (if (a > 0.0) == (side == 0) { lb[j] } else { ub[j] }) }
+            let bound = (rhs - rest) / a
+            if !bound.is_finite() { continue }
+            if (a > 0.0) == (side == 0) {
+                if p.cols[j].integer { bound = std.f64.floor(bound + 1e-9) }
+                if !(bound < ub[j] - 1e-9 * (1.0 + ub[j].abs())) { continue }
+                ub[j] = bound
+            } else {
+                if p.cols[j].integer { bound = std.f64.ceil(bound - 1e-9) }
+                if !(bound > lb[j] + 1e-9 * (1.0 + lb[j].abs())) { continue }
+                lb[j] = bound
+            }
+            changed = true
+            if lb[j] > ub[j] + PROP_TOL { return false }
+        }
+    }
+    true
+}
+
+/// Whether `x` meets the bounds, rows and integrality of the model.
+priv fn miqp_holds(p: Problem, x: Vec<f64>, int_tol: f64) -> bool {
+    for j in 0..p.cols.len() {
+        let l = p.cols[j].lb
+        let u = p.cols[j].ub
+        if !x[j].is_finite() || x[j] < l - MIQP_FEAS_TOL * (1.0 + l.abs()) || x[j] > u + MIQP_FEAS_TOL * (1.0 + u.abs()) { return false }
+        if p.cols[j].integer && (x[j] - std.f64.round(x[j])).abs() > int_tol { return false }
+    }
+    let act = p.eval_activities(x)
+    for i in 0..act.len() {
+        let l = p.rows[i].lb
+        let u = p.rows[i].ub
+        if act[i] < l - MIQP_FEAS_TOL * (1.0 + l.abs()) || act[i] > u + MIQP_FEAS_TOL * (1.0 + u.abs()) { return false }
+    }
+    true
+}
+
+/// An open node: its box, the bound and objective of its parent, and the branching that made it.
+priv struct MiqpNode { lb: Vec<f64>, ub: Vec<f64>, bound: f64, var: u64, up: bool, dist: f64 }
+
+/// Sums and counts of the objective's rise for each unit of a column, down and up.
+priv struct MiqpCosts { down: Vec<f64>, n_down: Vec<f64>, up: Vec<f64>, n_up: Vec<f64>, curve: Vec<f64> }
+
+priv struct Miqp {
+    rows: Vec<Vec<(u64, f64)>>
+    ints: Vec<u64>
+    has_cont: bool
+    deadline: u64
+    opts: Options
+    s: QpSearch
+}
+
+priv fn Miqp.steps_left(m: Miqp) -> Option<u64> {
+    let .Some(l) = m.opts.iteration_limit else { return .None }
+    .Some(if l > m.s.iterations { l - m.s.iterations } else { 0 })
+}
+
+/// Rounds the integers of `x`, solves for the continuous columns and records the point. False
+/// when that gives no point that holds.
+priv fn Miqp.round(mut m: Miqp, p: Problem, x: Vec<f64>, lb: Vec<f64>, ub: Vec<f64>) -> bool needs { std.sys.Clock } {
+    let cand = x.clone()
+    for j in m.ints { cand[j] = std.f64.clamp(std.f64.round(x[j]), lb[j], ub[j]) }
+    if m.has_cont {
+        let l = lb.clone()
+        let u = ub.clone()
+        for j in m.ints {
+            l[j] = cand[j]
+            u[j] = cand[j]
+        }
+        if !qp_propagate(p, m.rows, mut l, mut u, 8) { return false }
+        let cap = std.num.min(m.steps_left() ?? 100, 100)
+        // Only a source of points: when the solve fails there is none from here.
+        let out: Outcome = try { qp_solve_bounds(p, l, u, false, m.deadline, .Some(cap))? } catch { Error.Io { .. } | Error.Parse { .. } | Error.Numerical { .. } | Error.Unsupported { .. } | Error.InvalidModel { .. } => .Infeasible }
+        let .Optimal { sol } = out else { return false }
+        m.s.iterations += sol.stats.iterations
+        cand = sol.x.clone()
+        for j in m.ints { cand[j] = std.f64.round(cand[j]) }
+    }
+    if !miqp_holds(p, cand, m.opts.int_tol) { return false }
+    m.s.take(p, cand)
+    true
+}
+
+/// The integer column to branch on, by the option's rule. NONE when all are whole.
+priv fn Miqp.select(m: Miqp, x: Vec<f64>, c: MiqpCosts) -> u64 {
+    let down = 0.0
+    let n_down = 0.0
+    let up = 0.0
+    let n_up = 0.0
+    for j in m.ints {
+        down += c.down[j]
+        n_down += c.n_down[j]
+        up += c.up[j]
+        n_up += c.n_up[j]
+    }
+    down = if n_down > 0.0 { std.f64.max(down / n_down, 1e-6) } else { 1.0 }
+    up = if n_up > 0.0 { std.f64.max(up / n_up, 1e-6) } else { 1.0 }
+    let best = NONE
+    let top = 0.0
+    for j in m.ints {
+        let f = x[j] - std.f64.floor(x[j])
+        let dist = std.f64.min(f, 1.0 - f)
+        if dist <= m.opts.int_tol { continue }
+        let score = dist
+        match m.opts.branching {
+            .FirstFractional => return j
+            .LastFractional => score = INF
+            .MostFractional => {}
+            .Pseudocost => {
+                let d = if c.n_down[j] > 0.0 { c.down[j] / c.n_down[j] } else { down * (1.0 + c.curve[j]) }
+                let u = if c.n_up[j] > 0.0 { c.up[j] / c.n_up[j] } else { up * (1.0 + c.curve[j]) }
+                score = std.f64.max(d * f, 1e-6) * std.f64.max(u * (1.0 - f), 1e-6)
+            }
+        }
+        if best == NONE || score > top || score == INF {
+            best = j
+            top = score
+        }
+    }
+    best
+}
+
+/// The open integer column farthest from a whole number. NONE when all are fixed.
+priv fn Miqp.any_open(m: Miqp, x: Vec<f64>, lb: Vec<f64>, ub: Vec<f64>) -> u64 {
+    let best = NONE
+    let top = 0.0
+    for j in m.ints {
+        let d = (x[j] - std.f64.round(x[j])).abs()
+        if lb[j] < ub[j] && (best == NONE || d >= top) {
+            best = j
+            top = d
+        }
+    }
+    best
+}
+
+/// The child below or above the split of column `j` at `v`.
+priv fn miqp_child(lb: Vec<f64>, ub: Vec<f64>, j: u64, v: f64, bound: f64, up: bool) -> MiqpNode {
+    let at = std.f64.max(std.f64.floor(v), lb[j])
+    if at >= ub[j] { at = ub[j] - 1.0 }
+    let n = MiqpNode { lb: lb.clone(), ub: ub.clone(), bound, var: j, up, dist: std.f64.max(if up { at + 1.0 - v } else { v - at }, 1e-6) }
+    if up { n.lb[j] = at + 1.0 } else { n.ub[j] = at }
+    n
+}
+
+/// Solves a model with a convex quadratic objective and integer columns, but no indicators,
+/// ordered sets or quadratic constraints. The caller still has to check the answer.
+///
+/// Unlike Rust, a node with all integers fixed whose rounded point does not hold makes the search
+/// fail at the end instead of counting as infeasible.
+pub fn Problem.solve_miqp(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
+    let deadline = qp_deadline(opts.time_limit_ns)
+    let sign = if p.maximize { -1.0 } else { 1.0 }
+    let n = p.cols.len()
+    let lb = qp_lower(p)
+    let ub = qp_upper(p)
+    let rows = qp_rows(p)
+    if !qp_propagate(p, rows, mut lb, mut ub, 8) { return .Infeasible }
+    let ints: Vec<u64> = []
+    let has_cont = false
+    for j in 0..n {
+        if !p.cols[j].integer { has_cont = true }
+        // A fixed integer column whose bounds are whole needs no branching.
+        if p.cols[j].integer && lb[j] < ub[j] { ints.push(j) }
+    }
+    let costs = MiqpCosts { down: Vec.filled(n, 0.0), n_down: Vec.filled(n, 0.0), up: Vec.filled(n, 0.0), n_up: Vec.filled(n, 0.0), curve: Vec.filled(n, 0.0) }
+    for (i, j, v) in qp_hessian(p, sign) {
+        if i == j { costs.curve[i] = std.f64.max(v, 0.0) }
+    }
+    let m = Miqp { rows, ints, has_cont, deadline, opts: opts.clone(), s: QpSearch.new(p, opts, true) }
+    m.s.pool_cap = 1
+    if opts.mip_start is .Some(x) {
+        if x.len() == n {
+            if miqp_holds(p, x, opts.int_tol) { m.s.take(p, x) } else {
+                if qp_all_finite(x) { let _ = m.round(p, x, lb, ub) }
+            }
+        }
+    }
+    if opts.node_limit is .Some(0) {
+        if !qp_is_psd(n, qp_hessian(p, 1.0), sign) { fail qp_not_convex() }
+        return m.s.stopped(p, .Nodes, NEG_INF)
+    }
+
+    let root = Solution { objective: 0.0, x: [], activities: [] }
+    match qp_solve_bounds(p, lb, ub, true, deadline, m.steps_left())? {
+        .Infeasible => return .Infeasible
+        .Stopped { limit, .. } => return m.s.stopped(p, limit, NEG_INF)
+        .Unbounded => {
+            // Unbounded over the integers as well if they have a point at all.
+            let feas = p.clone()
+            feas.quad = []
+            feas.obj_offset = 0.0
+            for c in mut feas.cols { c.obj = 0.0 }
+            let o = opts.clone()
+            o.time_limit_ns = qp_time_left(deadline)
+            o.objective_cutoff = .None
+            o.mip_start = .None
+            o.warm_start = .None
+            match feas.solve(o)? {
+                .Infeasible => return .Infeasible
+                .Stopped { limit, .. } => return .Stopped { limit, best: .None }
+                _ => return .Unbounded
+            }
+        }
+        .Optimal { sol } => root = sol.clone()
+    }
+    m.s.iterations += root.stats.iterations
+    m.s.nodes = 1
+    let bound = miqp_bound(p, m.s, root)
+    let found = m.round(p, root.x, lb, ub)
+    // With every integer fixed the root is all there is.
+    let j = m.select(root.x, costs)
+    if j == NONE { j = m.any_open(root.x, lb, ub) }
+    if j == NONE {
+        if !found { fail miqp_lost() }
+        m.s.pruned = bound
+        return m.s.finish(p)
+    }
+    let open: Vec<MiqpNode> = [miqp_child(lb, ub, j, root.x[j], bound, false), miqp_child(lb, ub, j, root.x[j], bound, true)]
+    let queue = QpQueue {}
+    queue.push(bound, 0)
+    queue.push(bound, 1)
+    let dive = NONE
+    let lost = false
+    loop {
+        let id = dive
+        dive = NONE
+        if id == NONE {
+            let .Some(top) = queue.pop() else { break }
+            id = top.id
+        }
+        // The slot is empty from here on.
+        let l = std.mem.take(mut open[id].lb)
+        let u = std.mem.take(mut open[id].ub)
+        let from = open[id].bound
+        let least = std.f64.min(from, queue.least())
+        if m.s.x.is_some() && std.f64.max(m.s.best - least, 0.0) / std.f64.max(m.s.best.abs(), 1.0) <= opts.mip_gap {
+            m.s.pruned = std.f64.min(m.s.pruned, least)
+            break
+        }
+        if ipm_late(deadline) { return m.s.stopped(p, .Time, least) }
+        if m.s.nodes >= (opts.node_limit ?? NONE) { return m.s.stopped(p, .Nodes, least) }
+        if m.s.iterations >= (opts.iteration_limit ?? NONE) { return m.s.stopped(p, .Iterations, least) }
+        if m.s.prune(from) || !qp_propagate(p, m.rows, mut l, mut u, 8) { continue }
+        // A failed relaxation proves nothing about its node. Rust stops there; splitting the node on
+        // its parent's bound is as safe and often gets past it.
+        let failed = false
+        let out: Outcome = try { qp_solve_bounds(p, l, u, false, deadline, m.steps_left())? } catch {
+            Error.Numerical { .. } => {
+                failed = true
+                .Infeasible
+            }
+            e => { fail e }
+        }
+        if failed {
+            m.s.nodes += 1
+            let j = m.any_open(root.x, l, u)
+            if j == NONE { return m.s.stopped(p, .Iterations, least) }
+            for up in [false, true] {
+                queue.push(from, open.len())
+                open.push(miqp_child(l, u, j, std.f64.clamp(root.x[j], l[j], u[j]), from, up))
+            }
+            continue
+        }
+        let sol = root.clone()
+        match out {
+            .Infeasible => continue
+            .Unbounded => fail Error.Numerical { msg: "a branch of a bounded model came out unbounded" }
+            .Stopped { limit, .. } => return m.s.stopped(p, limit, least)
+            .Optimal { sol: s } => sol = s.clone()
+        }
+        m.s.iterations += sol.stats.iterations
+        m.s.nodes += 1
+        let z = miqp_bound(p, m.s, sol)
+        let rate = std.f64.max(z - from, 0.0) / open[id].dist
+        let var = open[id].var
+        if open[id].up {
+            costs.up[var] += rate
+            costs.n_up[var] += 1.0
+        } else {
+            costs.down[var] += rate
+            costs.n_down[var] += 1.0
+        }
+        if m.s.prune(z) { continue }
+        let j = m.select(sol.x, costs)
+        if j == NONE {
+            // Whole within the tolerance: the point with exact integers counts, not this one. If that
+            // is worse or does not hold, the columns still open are split.
+            let held = m.round(p, sol.x, l, u)
+            if m.s.prune(z) { continue }
+            j = m.any_open(sol.x, l, u)
+            if j == NONE {
+                if !held { lost = true }
+                m.s.pruned = std.f64.min(m.s.pruned, z)
+                continue
+            }
+        } else {
+            if m.s.nodes <= 16 || m.s.nodes % 8 == 0 {
+                let _ = m.round(p, sol.x, l, u)
+                if m.s.prune(z) { continue }
+            }
+        }
+        let v = sol.x[j]
+        let up = v - std.f64.floor(v) > 0.5
+        let far = open.len()
+        open.push(miqp_child(l, u, j, v, z, !up))
+        open.push(miqp_child(l, u, j, v, z, up))
+        queue.push(z, far)
+        if opts.node_selection == .BestBound { queue.push(z, far + 1) } else { dive = far + 1 }
+    }
+    if lost { fail miqp_lost() }
+    m.s.finish(p)
+}
+
+priv fn miqp_lost() -> Error { Error.Numerical { msg: "a branch with all integers fixed gave no point that holds in the model" } }
+
+/// What a relaxation proves, as far as its bound was proven.
+priv fn miqp_bound(p: Problem, s: QpSearch, sol: Solution) -> f64 {
+    let z = s.value(p, sol.objective)
+    if sol.certified is .Some(c) { return std.f64.min(z, s.value(p, c)) }
+    z
+}

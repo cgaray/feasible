@@ -1,8 +1,9 @@
 /// What the two branch and bound searches with quadratic parts share: the queue of open nodes,
-/// the best points and the bounds. Objectives are in the minimization sense and without the
-/// constant term, as `ObjTransform` in `src/solution.rs`.
+/// the best points and the bounds, as `ObjTransform` in `src/solution.rs`. Objectives are in the
+/// minimization sense.
 namespace feasible
 
+/// Without the constant term.
 pub fn qp_to_min(p: Problem, z: f64) -> f64 { (if p.maximize { -1.0 } else { 1.0 }) * (z - p.obj_offset) }
 
 pub fn qp_to_user(p: Problem, z: f64) -> f64 { (if p.maximize { -1.0 } else { 1.0 }) * z + p.obj_offset }
@@ -46,6 +47,9 @@ pub fn QpQueue.pop(mut q: QpQueue) -> Option<QpOpen> {
     .Some(out)
 }
 
+/// The least bound in the queue, infinite when it is empty.
+pub fn QpQueue.least(q: QpQueue) -> f64 { if q.heap.is_empty() { INF } else { q.heap[0].bound } }
+
 /// The state of a search.
 pub struct QpSearch {
     /// The best objective, or the cutoff before there is a point.
@@ -60,15 +64,23 @@ pub struct QpSearch {
     pub iterations: u64
     gap: f64
     t0: u64
+    /// Added to the objective before the gap is taken relative to it: the constant term, or 0 to
+    /// leave it out.
+    shift: f64
 }
 
-pub fn QpSearch.new(p: Problem, opts: Options) -> QpSearch needs { std.sys.Clock } {
+pub fn QpSearch.new(p: Problem, opts: Options, with_offset: bool) -> QpSearch needs { std.sys.Clock } {
+    let shift = if with_offset { p.obj_offset } else { 0.0 }
+    if p.maximize { shift = -shift }
     QpSearch {
-        best: if opts.objective_cutoff is .Some(c) { qp_to_min(p, c) } else { INF }
+        best: if opts.objective_cutoff is .Some(c) { qp_to_min(p, c) + shift } else { INF }
         x: .None, pool: [], pool_cap: std.num.max(opts.pool_limit, 1), pruned: INF
-        nodes: 0, iterations: 0, gap: opts.mip_gap, t0: std.sys.Clock.now()
+        nodes: 0, iterations: 0, gap: opts.mip_gap, t0: std.sys.Clock.now(), shift
     }
 }
+
+/// An objective of the model on the search's scale.
+pub fn QpSearch.value(s: QpSearch, p: Problem, z: f64) -> f64 { qp_to_min(p, z) + s.shift }
 
 /// Whether a node with this bound can be dropped; if so its bound is kept for the final one.
 pub fn QpSearch.prune(mut s: QpSearch, bound: f64) -> bool {
@@ -89,7 +101,13 @@ pub fn qp_holds(p: Problem, x: Vec<f64>, opts: Options) -> bool {
 /// Records a candidate. False when it does not hold in the model.
 pub fn QpSearch.record(mut s: QpSearch, p: Problem, x: Vec<f64>, opts: Options) -> bool {
     if !qp_holds(p, x, opts) { return false }
-    let z = qp_to_min(p, p.eval_objective(x))
+    s.take(p, x)
+    true
+}
+
+/// Records a candidate that is known to hold in the model.
+pub fn QpSearch.take(mut s: QpSearch, p: Problem, x: Vec<f64>) {
+    let z = s.value(p, p.eval_objective(x))
     if z < s.best {
         s.best = z
         s.x = .Some(x.clone())
@@ -99,19 +117,18 @@ pub fn QpSearch.record(mut s: QpSearch, p: Problem, x: Vec<f64>, opts: Options) 
         for j in 0..x.len() {
             if (t.1[j] - x[j]).abs() > 1e-5 { same = false }
         }
-        if same { return true }
+        if same { return }
     }
     let at = s.pool.view_of().partition_point { t => t.0 <= z }
     insert_at(mut s.pool, at, (z, x.clone()))
     s.pool.truncate(s.pool_cap)
-    true
 }
 
 /// The best point with a bound, or None.
 priv fn QpSearch.solution(s: QpSearch, p: Problem, bound: f64) -> Option<Solution> needs { std.sys.Clock } {
     let .Some(x) = s.x else { return .None }
     let objective = p.eval_objective(x)
-    let user = qp_to_user(p, bound)
+    let user = qp_to_user(p, bound - s.shift)
     let best_bound = if !bound.is_finite() { objective } else { if p.maximize { std.f64.max(user, objective) } else { std.f64.min(user, objective) } }
     let pool: Vec<(f64, Vec<f64>)> = s.pool.map { t => (p.eval_objective(t.1), t.1.clone()) }
     if pool.is_empty() { pool.push((objective, x.clone())) }
