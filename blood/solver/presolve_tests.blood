@@ -1,0 +1,424 @@
+/// Presolve and postsolve: the tests of `src/presolve/tests.rs`, and random LPs.
+namespace feasible.presolve_tests
+
+/// xorshift64, as in the tests of the Rust crate.
+priv struct Rand { seed: u64 }
+
+priv fn Rand.unit(mut r: Rand) -> f64 {
+    let z = r.seed
+    z ^= z << 13u64
+    z ^= z >> 7u64
+    z ^= z << 17u64
+    r.seed = z
+    (z >> 11u64).to_f64() / 9007199254740992.0
+}
+
+/// An integer in `0..n`.
+priv fn Rand.below(mut r: Rand, n: u64) -> u64 { (r.unit() * n.to_f64()).to_u64() }
+
+/// A small LP built around an integer point, so that many of its vertices are degenerate. Some
+/// are infeasible or unbounded. Fixed and free columns, and multiples of other rows and columns,
+/// are common. All its numbers are exact, so it is not infeasible by rounding alone.
+priv fn random_lp(mut r: Rand) -> feasible.Problem {
+    let p = feasible.Problem.new(r.unit() < 0.5)
+    let m = 1 + r.below(8)
+    let n = 1 + r.below(9)
+    let density = 0.2 + 0.6 * r.unit()
+    let act: Vec<f64> = Vec.filled(m, 0.0)
+    for j in 0..n {
+        let v = r.below(7).to_f64() - 3.0
+        let coefs: Vec<(u64, f64)> = []
+        if j > 0 && r.unit() < 0.2 {
+            let ts: Vec<f64> = [1.0, -1.0, 2.0, 0.5]
+            let t = ts[r.below(4)]
+            for e in p.cols[r.below(j)].coefs { coefs.push((e.0, e.1 * t)) }
+        } else {
+            for i in 0..m {
+                if r.unit() >= density { continue }
+                let a = (1 + r.below(4)).to_f64()
+                if r.unit() < 0.05 { a = 32.0 }
+                if r.unit() < 0.05 { a = 0.125 }
+                coefs.push((i, if r.unit() < 0.5 { a } else { 0.0 - a }))
+            }
+        }
+        for e in coefs { act[e.0] += e.1 * v }
+        let (lb, ub) = match r.below(7) {
+            0 => (v, v)
+            1 => (feasible.NEG_INF, feasible.INF)
+            2 => (v, feasible.INF)
+            3 => (feasible.NEG_INF, v + r.below(3).to_f64())
+            4 => (v - 1.0, v + r.below(4).to_f64())
+            _ => (v - r.below(3).to_f64(), feasible.INF)
+        }
+        let obj = if r.unit() < 0.3 { 0.0 } else { r.below(9).to_f64() - 4.0 }
+        p.cols.push(feasible.Column { lb, ub, obj, integer: false, coefs })
+    }
+    for i in 0..m {
+        let b = act[i]
+        if r.unit() < 0.06 { b += r.below(41).to_f64() - 20.0 }
+        let (lb, ub) = match r.below(6) {
+            0 | 1 => (b, b)
+            2 => (b, feasible.INF)
+            3 => (feasible.NEG_INF, b)
+            4 => (b - 1.0, b + 2.0)
+            _ => (feasible.NEG_INF, b + 1.0)
+        }
+        p.rows.push(feasible.Row { lb, ub })
+    }
+    // Rows that are multiples of others.
+    for _ in 0..r.below(3) {
+        let from = r.below(p.rows.len())
+        let ts: Vec<f64> = [1.0, -1.0, 2.0, -0.5]
+        let t = ts[r.below(4)]
+        let i = p.rows.len()
+        for c in mut p.cols {
+            let v = 0.0
+            for e in c.coefs { if e.0 == from { v = e.1 * t } }
+            if v != 0.0 { c.coefs.push((i, v)) }
+        }
+        let s = p.rows[from]
+        let w = if r.unit() < 0.5 { 0.0 } else { r.below(3).to_f64() }
+        let (lb, ub) = if t > 0.0 { (s.lb * t, s.ub * t + w) } else { (s.ub * t, s.lb * t + w) }
+        p.rows.push(feasible.Row { lb, ub })
+    }
+    p
+}
+
+/// What a solve said: its status, with the objective of an optimum.
+priv fn told(p: feasible.Problem, presolved: bool) -> (str, f64) needs { std.sys.Clock } {
+    let out = p.solve_presolved(feasible.Options { presolve: presolved }) catch { e => return ("error ${e.message()}", 0.0) }
+    match out {
+        .Infeasible => ("infeasible", 0.0)
+        .Unbounded => ("unbounded", 0.0)
+        .Stopped { .. } => ("stopped", 0.0)
+        .Optimal { sol } => ("optimal", sol.objective)
+    }
+}
+
+priv fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-6 * (1.0 + a.abs()) }
+
+/// Solves the reduced model and restores the answer, without the clean-up a full solve would make
+/// of a wrong reduction. What is wrong with the answer, or nothing.
+priv fn restored_fault(p: feasible.Problem, pre: feasible.Presolved, best: f64) -> str needs { std.sys.Clock } {
+    let out = pre.model.solve_presolved(feasible.Options { presolve: false }) catch { e => return "reduced: ${e.message()}" }
+    let .Optimal { sol } = out else { return "the reduced model has no optimum" }
+    let back = pre.postsolve(p, sol.x, sol.duals, sol.basis)
+    let whole = feasible.Solution {
+        objective: p.eval_objective(back.x), x: back.x.clone(), activities: p.eval_activities(back.x)
+        duals: back.duals.clone(), reduced_costs: back.reduced_costs.clone(), basis: back.basis.clone()
+    }
+    if !close(best, whole.objective) { return "objective ${whole.objective} for $best" }
+    let v = feasible.Residuals.measure(p, whole, false).violations
+    if !(v.max_primal() <= 1e-6) { return "primal violation ${v.max_primal()}" }
+    if !((v.dual ?? 1.0) <= 1e-5 * (1.0 + best.abs())) { return "dual violation" }
+    let .Some(b) = back.basis else { return "no basis" }
+    if num_basic(b) != p.rows.len() { return "${num_basic(b)} basic of ${p.rows.len()}" }
+    ""
+}
+
+priv fn num_basic(b: feasible.Basis) -> u64 {
+    let k: u64 = 0
+    for s in b.constrs { if s == .Basic { k += 1 } }
+    for s in b.vars { if s == .Basic { k += 1 } }
+    k
+}
+
+priv struct Tally { optimal: u64 = 0, infeasible: u64 = 0, unbounded: u64 = 0, cleaned: u64 = 0, fault: str = "" }
+
+/// Runs `cases` random LPs with and without presolve, up to the first that differ. The answers
+/// restored without a clean-up are compared too, with each rule switched off in turn. There a few
+/// are wrong, here as in the Rust crate: where coefficients cancel but for rounding, a row can be
+/// taken for a forcing one over what is left of them. `cleaned` counts those, and the full solve
+/// has to repair them.
+priv fn random_run(seed: u64, cases: u64) -> Tally needs { std.sys.Clock } {
+    let r = Rand { seed }
+    let t = Tally {}
+    for case in 0..cases {
+        let p = random_lp(mut r)
+        let (want, best) = told(p, false)
+        let (got, obj) = told(p, true)
+        if want != got || !close(best, obj) {
+            t.fault = "case $case: $want $best without presolve, $got $obj with it"
+            return t
+        }
+        if want == "infeasible" { t.infeasible += 1 }
+        if want == "unbounded" { t.unbounded += 1 }
+        if want != "optimal" { continue }
+        t.optimal += 1
+        let off = [0u64, 1, 2, 4, 8, 16, 31][case % 7]
+        if feasible.presolve_with(p, 0, feasible.PreConfig { off }) is .Some(pre) {
+            if restored_fault(p, pre, best) != "" { t.cleaned += 1 }
+        }
+    }
+    t
+}
+
+// `fixed` is at a single value, so presolve removes its column; the two rows over `a` and `b` are
+// neither singletons nor redundant, so they and their columns survive.
+priv fn with_fixed_column() -> feasible.Problem fails { feasible.Error } {
+    let p = feasible.Problem.new(true)
+    let fixed = p.add_var(2.0, 2.0, 1.0)?
+    let a = p.add_var(0.0, 5.0, 1.0)?
+    let b = p.add_var(0.0, 5.0, 3.0)?
+    let _ = p.add_constr(feasible.Expr.of([(fixed, 1.0), (a, 1.0), (b, 1.0)]), feasible.NEG_INF, 6.0)?
+    let _ = p.add_constr(feasible.Expr.of([(a, 1.0), (b, 2.0)]), feasible.NEG_INF, 7.0)?
+    p
+}
+
+test "a warm basis projects onto the reduced model" {
+    provide { std.sys.Clock.Fixed } {
+        let p = with_fixed_column()?
+        let .Some(pre) = feasible.presolve(p, 0) else { assert false; return }
+        assert pre.model.num_vars() == 2 && pre.model.num_constrs() == 2
+        let b = feasible.Basis { constrs: [.Basic, .AtUpper], vars: [.Basic, .AtUpper, .Basic] }
+        let .Some(red) = pre.project_basis(b) else { assert false; return }
+        assert red.constrs == [.Basic, .AtUpper] && red.vars == [.AtUpper, .Basic]
+        // A basis of some other model is not projected.
+        assert pre.project_basis(feasible.Basis { constrs: [], vars: [] }).is_none()
+    }
+}
+
+test "a projection with too many or too few basic variables is repaired" {
+    provide { std.sys.Clock.Fixed } {
+        let p = with_fixed_column()?
+        let .Some(pre) = feasible.presolve(p, 0) else { assert false; return }
+        let all = feasible.Basis { constrs: [.Basic, .Basic], vars: [.Basic, .Basic, .Basic] }
+        let .Some(red) = pre.project_basis(all) else { assert false; return }
+        assert num_basic(red) == 2
+        let none = feasible.Basis { constrs: [.AtUpper, .AtUpper], vars: [.AtLower, .AtLower, .AtLower] }
+        let .Some(low) = pre.project_basis(none) else { assert false; return }
+        assert low.constrs == [.Basic, .Basic] && num_basic(low) == 2
+    }
+}
+
+test "an integer column that is implied free is eliminated" {
+    provide { std.sys.Clock.Fixed } {
+        // z = x + y with x, y binary, so z in [0, 5] never meets its bounds.
+        let p = feasible.Problem.new(false)
+        let x = p.add_bin_var(1.0)?
+        let y = p.add_bin_var(2.0)?
+        let z = p.add_int_var(0.0, 5.0, -3.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0), (z, -1.0)]), 0.0, 0.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), feasible.NEG_INF, 1.0)?
+        let .Some(pre) = feasible.presolve(p, 0) else { assert false; return }
+        assert pre.model.num_vars() < 3
+        let x_red: Vec<f64> = []
+        if pre.model.num_vars() > 0 {
+            let .Optimal { sol } = pre.model.solve(feasible.Options {})? else { assert false; return }
+            x_red = sol.x.clone()
+        }
+        let back = pre.postsolve(p, x_red, .None, .None)
+        assert close(p.eval_objective(back.x), -2.0) && close(back.x[z], 1.0)
+    }
+}
+
+test "bounds implied by one row free a singleton in another" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let x1 = p.add_var(feasible.NEG_INF, 10.0, 0.0)?
+        let x2 = p.add_var(0.0, 5.0, 1.0)?
+        let x3 = p.add_var(0.0, 5.0, 2.0)?
+        let x4 = p.add_var(0.0, feasible.INF, 1.0)?
+        let x5 = p.add_var(0.0, 5.0, 1.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x1, 1.0), (x2, -1.0), (x3, -1.0)]), 0.0, 0.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x4, 1.0), (x1, -1.0), (x5, -1.0)]), 0.0, 0.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x2, 1.0), (x3, 1.0), (x5, 1.0)]), 3.0, feasible.INF)?
+        let .Some(pre) = feasible.presolve(p, 0) else { assert false; return }
+        let found = false
+        for op in pre.ops { if op is .FreeColSingleton { j, .. } { if j == x4 { found = true } } }
+        assert found
+        // Each unit of x5 or x2 costs 2.
+        let (status, obj) = told(p, true)
+        assert status == "optimal" && close(obj, 6.0)
+    }
+}
+
+test "a dominated column is fixed at its bound" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let j = p.add_var(0.0, feasible.INF, 1.0)?
+        let k = p.add_var(0.0, 5.0, 2.0)?
+        let s = p.add_var(0.0, feasible.INF, 10.0)?
+        let _ = p.add_constr(feasible.Expr.of([(j, 1.0), (k, 2.0)]), feasible.NEG_INF, 10.0)?
+        let _ = p.add_constr(feasible.Expr.of([(j, 2.0), (k, 1.0), (s, 1.0)]), 6.0, feasible.INF)?
+        let .Some(pre) = feasible.presolve(p, 0) else { assert false; return }
+        let found = false
+        for op in pre.ops { if op is .FixCol { j: col, v, .. } { if col == k && v == 0.0 { found = true } } }
+        assert found
+        let .Optimal { sol } = p.solve_presolved(feasible.Options {})? else { assert false; return }
+        assert close(sol.objective, 3.0) && sol.duals.is_some() && sol.basis.is_some()
+    }
+}
+
+// A row of over 64 entries, whose activity presolve keeps as a sum: fixed, narrow and wide boxed
+// columns, and unbounded ones bounded through a short row with a partner column right after them.
+// Half of the partners are fixed by the column pass, which changes the long row under way.
+priv fn long_row(mut r: Rand) -> feasible.Problem fails { feasible.Error } {
+    let p = feasible.Problem.new(false)
+    let n = 70 + r.below(60)
+    let row: Vec<(u64, f64)> = []
+    let act = 0.0
+    for _ in 0..n {
+        let u = r.unit()
+        let (lo, hi) = (feasible.NEG_INF, feasible.INF)
+        if u < 0.15 {
+            lo = std.f64.round(r.unit() * 4.0)
+            hi = lo
+        } else if u < 0.6 {
+            lo = 0.0
+            hi = 1.0 + std.f64.round(r.unit() * 3.0)
+        } else if u < 0.7 {
+            lo = -1000.0
+            hi = 1000.0
+        } else if u < 0.8 { lo = -5.0 } else if u < 0.9 { hi = 5.0 }
+        let boxed = lo.is_finite() && hi.is_finite()
+        let at = if boxed { std.f64.min(std.f64.max(lo, 0.0), hi) } else if lo.is_finite() { lo } else { std.f64.min(hi, 0.0) }
+        let x = p.add_var(lo, hi, if boxed { r.unit() * 2.0 - 1.0 } else { 0.0 })?
+        let a = 1.0 + std.f64.round(r.unit() * 4.0)
+        if r.unit() < 0.3 { a = 0.0 - a }
+        row.push((x, a))
+        act += a * at
+        if !boxed {
+            let one_sided = r.unit() < 0.5
+            let q = p.add_var(0.0, 3.0, if one_sided { -1.0 } else { r.unit() })?
+            let _ = p.add_constr(feasible.Expr.of([(x, 1.0), (q, 1.0)]), at - 10.0, if one_sided { feasible.INF } else { at + 10.0 })?
+        }
+    }
+    let w = if r.unit() < 0.5 { 0.0 } else { 3.0 }
+    let _ = p.add_constr(feasible.Expr.of(row), act - w, act + w)?
+    p
+}
+
+test "presolve keeps the optimum of models with a long row" {
+    provide { std.sys.Clock.Fixed } {
+        let r = Rand { seed: 0x9e3779b97f4a7c15 }
+        let solved: u64 = 0
+        for _ in 0..60u64 {
+            let p = long_row(mut r)?
+            let (status, best) = told(p, false)
+            if status == "unbounded" { continue }
+            assert status == "optimal"
+            let .Some(pre) = feasible.presolve(p, 0) else { assert false; return }
+            assert restored_fault(p, pre, best) == ""
+            solved += 1
+        }
+        assert solved > 20
+    }
+}
+
+test "a row's summed activity follows a fresh scan of the row" {
+    let r = Rand { seed: 77 }
+    let row: Vec<(u64, f64)> = []
+    let lo: Vec<f64> = []
+    let hi: Vec<f64> = []
+    let sum = feasible.RowSum {}
+    for j in 0..200u64 {
+        let l = if r.unit() < 0.05 { feasible.NEG_INF } else { r.unit() * 1e3 - 500.0 }
+        let u = if r.unit() < 0.05 { feasible.INF } else { 500.0 + r.unit() * 1e6 }
+        row.push((j, r.unit() * 2.0 - 1.0))
+        lo.push(l)
+        hi.push(u)
+        sum.add(feasible.term_range(row[j].1, l, u))
+    }
+    let checked: u64 = 0
+    while row.len() > 1 {
+        let (j, a) = row[row.len() - 1]
+        let _ = row.pop()?
+        let t = feasible.term_range(a, lo[j], hi[j])
+        let (l, h, mag) = feasible.activity_range(row, lo, hi)
+        if sum.without(t) is .Some(got) {
+            checked += 1
+            assert got.0 == l || (got.0 - l).abs() <= 1e-9 * (1.0 + mag)
+            assert got.1 == h || (got.1 - h).abs() <= 1e-9 * (1.0 + mag)
+        }
+        sum.remove(t)
+    }
+    assert checked > 100
+}
+
+test "postsolve sees each column without the rows dropped before" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        let x = p.add_var(0.0, 5.0, 1.0)?
+        let y = p.add_var(0.0, 5.0, 1.0)?
+        let z = p.add_var(0.0, 5.0, 1.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), feasible.NEG_INF, 11.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0), (z, 1.0)]), feasible.NEG_INF, 12.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0)]), feasible.NEG_INF, 3.0)?
+        let _ = p.add_constr(feasible.Expr.of([(y, 1.0), (z, 1.0)]), feasible.NEG_INF, 11.0)?
+        let _ = p.add_constr(feasible.Expr.of([(y, 1.0), (z, 1.0)]), feasible.NEG_INF, 0.0)?
+        let .Some(pre) = feasible.presolve(p, 0) else { assert false; return }
+        let dropped: Vec<bool> = Vec.filled(5, false)
+        for op in pre.ops {
+            match op {
+                .DropRow { i } => dropped[i] = true
+                .SingletonRow { col, .. } => { for e in col.entries { assert !dropped[e.0] } }
+                .ForcingRow { cols, .. } => { for f in cols { for e in f.col.entries { assert !dropped[e.0] } } }
+                _ => {}
+            }
+        }
+        let .Optimal { sol } = p.solve_presolved(feasible.Options {})? else { assert false; return }
+        assert sol.x == [3.0, 0.0, 0.0]
+    }
+}
+
+test "redundant singletons leave the dual on the tightening row" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        let x = p.add_var(0.0, 10.0, 2.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0)]), feasible.NEG_INF, 12.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0)]), feasible.NEG_INF, 3.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, -1.0)]), -3.0, feasible.INF)?
+        let .Some(pre) = feasible.presolve(p, 0) else { assert false; return }
+        let singles: u64 = 0
+        for op in pre.ops { if op is .SingletonRow { .. } { singles += 1 } }
+        assert singles == 1
+        // Nothing is left of the model.
+        assert pre.model.num_vars() == 0 && pre.model.num_constrs() == 0
+        let .Optimal { sol } = p.solve_presolved(feasible.Options {})? else { assert false; return }
+        assert sol.x == [3.0]
+        let .Some(y) = sol.duals else { assert false; return }
+        assert y == [0.0, 2.0, 0.0]
+        let .Some(b) = sol.basis else { assert false; return }
+        assert b.constrs[0] == .Basic && b.constrs[2] == .Basic && num_basic(b) == 3
+    }
+}
+
+test "presolve proves small models infeasible and unbounded" {
+    provide { std.sys.Clock.Fixed } {
+        // x + y = 5 and 2x + 2y = 11.
+        let p = feasible.Problem.new(false)
+        let x = p.add_var(feasible.NEG_INF, feasible.INF, 1.0)?
+        let y = p.add_var(0.0, feasible.INF, 1.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), 5.0, 5.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 2.0), (y, 2.0)]), 11.0, 11.0)?
+        assert told(p, true).0 == "infeasible" && told(p, false).0 == "infeasible"
+        // Without the second row, y costs nothing against x: the optimum is 5. With a higher
+        // cost on x it falls without end.
+        p.set_constr_bounds(1, 10.0, 10.0)?
+        let (status, obj) = told(p, true)
+        assert status == "optimal" && obj == 5.0
+        p.cols[0].obj = 2.0
+        assert told(p, true).0 == "unbounded" && told(p, false).0 == "unbounded"
+    }
+}
+
+test "tiny entries do not set the scale of a column" {
+    // Left where values cancel: a mean with 1e-18 in it would scale the rest by 1e9.
+    let p = feasible.Problem.new(false)
+    p.cols.push(feasible.Column { lb: 0.0, ub: 1.0, obj: 1.0, integer: false, coefs: [(0, 1.0), (1, 100.0)] })
+    p.cols.push(feasible.Column { lb: 0.0, ub: 1.0, obj: 1.0, integer: false, coefs: [(0, 1e-18), (1, 1.0)] })
+    for _ in 0..2u64 { p.rows.push(feasible.Row { lb: 0.0, ub: 9.0 }) }
+    let s = feasible.Simplex.new(p.to_lp(), true)
+    for t in s.rscale { assert t >= 1e-3 && t <= 1e3 }
+    for t in s.cscale { assert t >= 1e-3 && t <= 1e3 }
+}
+
+test "random LPs have the same answer with presolve, with every rule on and off" {
+    provide { std.sys.Clock.Fixed } {
+        let t = random_run(88172645463325252, 1000)
+        assert t.fault == ""
+        assert t.optimal > 300 && t.infeasible > 50 && t.unbounded > 100
+        assert t.cleaned <= 5
+    }
+}

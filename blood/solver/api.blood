@@ -8,21 +8,27 @@ const CHECK_INT: f64 = 1e2
 /// Allowed relative difference between the reported objective and the point's.
 const CHECK_OBJ: f64 = 1e-6
 
-/// Solves the model. Fails only when no trustworthy answer was found, or for a model kind that
-/// is not ported yet; infeasible and unbounded models and limits are outcomes.
+/// Solves the model. Fails only when no trustworthy answer was found, or for a model kind or
+/// option that is not ported yet; infeasible and unbounded models and limits are outcomes.
 pub fn Problem.solve(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
     if opts.warm_start is .Some(b) { b.check_dimensions(p.rows.len(), p.cols.len())? }
     if p.has_extensions() { fail Error.Unsupported { msg: "indicators, ordered sets and quadratic constraints" } }
     if p.has_quadratic() { fail Error.Unsupported { msg: "a quadratic objective" } }
     if opts.method == .Primal { fail Error.Unsupported { msg: "the primal simplex method as a choice" } }
+    if opts.iteration_limit.is_some() { fail Error.Unsupported { msg: "an iteration limit" } }
+    if !p.has_integers() || opts.relax_integrality { return p.solve_presolved(opts)? }
+    if opts.objective_cutoff.is_some() { fail Error.Unsupported { msg: "an objective cutoff" } }
     let t0 = std.sys.Clock.now()
-    let lp = p.to_lp()
-    if opts.relax_integrality {
-        for j in 0..lp.n { lp.integer[j] = false }
-    }
-    let r = solve_core(lp, Limits { time_ns: opts.time_limit_ns ?? 0, nodes: opts.node_limit ?? 0, gap: opts.mip_gap, method: opts.method })
+    let r = solve_core(p.to_lp(), Limits { time_ns: opts.time_limit_ns ?? 0, nodes: opts.node_limit ?? 0, gap: opts.mip_gap })
     let sol: Option<Solution> = .None
-    if r.has_point { sol = .Some(p.solution_of(r, std.sys.Clock.now() - t0, opts.relax_integrality)) }
+    if r.has_point {
+        sol = .Some(Solution {
+            objective: p.eval_objective(r.x)
+            x: r.x.clone()
+            activities: p.eval_activities(r.x)
+            stats: Stats { iterations: r.iterations, nodes: r.nodes, solve_ns: std.sys.Clock.now() - t0, best_bound: r.bound }
+        })
+    }
     let out: Outcome = match r.status {
         .Infeasible => .Infeasible
         .Unbounded => .Unbounded
@@ -37,36 +43,6 @@ pub fn Problem.solve(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock
     checked(p, opts, move out)?
 }
 
-/// The core's point with its activities, reduced costs and basis in the model's terms.
-priv fn Problem.solution_of(p: Problem, r: Answer, ns: u64, relaxed: bool) -> Solution {
-    let s = Solution {
-        objective: p.eval_objective(r.x)
-        x: r.x.clone()
-        activities: p.eval_activities(r.x)
-        stats: Stats { iterations: r.iterations, nodes: r.nodes, solve_ns: ns, best_bound: r.bound }
-    }
-    if r.stat.is_empty() { return s }
-    let red: Vec<f64> = Vec.with_capacity(p.cols.len())
-    for c in p.cols {
-        let d = Sum.of(c.obj)
-        for (i, a) in c.coefs { d.product(-a, r.y[i]) }
-        red.push(d.value())
-    }
-    let m = p.rows.len()
-    let b = Basis { constrs: [], vars: [] }
-    for i in 0..m { b.constrs.push(status_of(r.stat[i], p.rows[i].lb, p.rows[i].ub)) }
-    for j in 0..p.cols.len() { b.vars.push(status_of(r.stat[m + j], p.cols[j].lb, p.cols[j].ub)) }
-    s.duals = .Some(r.y.clone())
-    s.reduced_costs = .Some(red)
-    s.basis = .Some(b)
-    // Only a pure LP's multipliers bound the model's optimum.
-    if !p.has_integers() || relaxed {
-        let z = safe_dual_bound(p, r.y)
-        if z.is_finite() { s.certified = .Some(z) }
-    }
-    s
-}
-
 /// The public name of a simplex status in the bounds `l..u`.
 priv fn status_of(s: u8, l: f64, u: f64) -> BasisStatus {
     if s == BASIC { return .Basic }
@@ -79,11 +55,25 @@ pub fn dual_limit(p: Problem, sol: Solution, opts: Options) -> f64 {
     100.0 * std.f64.max(opts.dual_tol, 1e-12) * (1.0 + (sol.objective - p.obj_offset).abs())
 }
 
-/// The last check before an answer leaves the library: an optimal point must hold in the
-/// model's own units, or the solve fails; a best point at a limit that does not is dropped.
-pub fn checked(p: Problem, opts: Options, move out: Outcome) -> Outcome fails { Error } {
+/// The last check before an answer leaves the library. An optimal point must hold in the model's
+/// own units; an LP's that does not is settled exactly from its basis, and anything else fails.
+/// A best point at a limit that does not hold is dropped.
+pub fn checked(p: Problem, opts: Options, move out: Outcome) -> Outcome needs { std.sys.Clock } fails { Error } {
     match out {
-        .Optimal { sol } => check_answer(p, sol, opts, true)?
+        .Optimal { sol } => {
+            try { check_answer(p, sol, opts, true)? } catch { e => {
+                let lp = !p.has_quadratic() && !p.has_extensions() && (opts.relax_integrality || !p.has_integers())
+                if !lp || sol.basis.is_none() { fail e }
+                let rest = opts.clone()
+                if opts.time_limit_ns is .Some(t) {
+                    if sol.stats.solve_ns >= t { return .Stopped { limit: .Time, best: .None } }
+                    rest.time_limit_ns = .Some(t - sol.stats.solve_ns)
+                }
+                let settled = recover_lp(p, rest, sol)?
+                if settled is .Optimal { sol: exact } { check_answer(p, exact, opts, true)? }
+                return settled
+            } }
+        }
         .Stopped { limit, best: .Some(sol) } => {
             let ok = try { check_answer(p, sol, opts, false)?; true } catch { _ => false }
             if !ok { return .Stopped { limit, best: .None } }

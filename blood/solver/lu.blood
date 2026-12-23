@@ -31,12 +31,14 @@ pub struct Lu {
     pub bad_pos: Vec<u64>
     pub bad_row: Vec<u64>
     w: Vec<f64>
+    /// Pivots no larger than this share of their column's largest entry count as zero.
+    pub singular: f64
 }
 
 pub fn Lu.new(m: u64) -> Lu {
     Lu {
         m: m, bs: [], bi: [], bv: [], prow: [], pcol: [], diag: [], lstep: [], ls: [], li: [], lv: [], us: [], ui: [], uv: []
-        ep: [], ea: [], es: [], ei: [], ev: [], bad_pos: [], bad_row: [], w: Vec.filled(m, 0.0)
+        ep: [], ea: [], es: [], ei: [], ev: [], bad_pos: [], bad_row: [], w: Vec.filled(m, 0.0), singular: SINGULAR
     }
 }
 
@@ -235,7 +237,7 @@ pub fn Lu.factorize(mut f: Lu) -> bool {
             if rstep[touched[q]] == NONE { big = std.f64.max(big, f.w[touched[q]].abs()) }
         }
         let r = NONE
-        if big > 0.000000001 * std.f64.max(1.0, cmax) {
+        if big > f.singular * std.f64.max(1.0, cmax) {
             for q in 0..touched.len() {
                 let i = touched[q]
                 if rstep[i] != NONE || f.w[i].abs() < 0.1 * big { continue }

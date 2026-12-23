@@ -1,0 +1,1534 @@
+/// LP presolve, as in `src/presolve/mod.rs` and `row_batch.rs`.
+///
+/// Reductions, applied until nothing changes: empty and redundant rows, empty and fixed
+/// columns, singleton rows (turned into column bounds), implied free column singletons,
+/// doubleton equations, dual fixing with propagated dual bounds, forcing rows, parallel and
+/// dominated columns, parallel rows, linearly dependent equations, aggregation through equality
+/// rows, and cancellation of non-zeros. Each one is recorded as a `PreOp`, which
+/// `Presolved.postsolve` undoes in reverse order.
+///
+/// When presolve finds the model infeasible or unbounded it gives up and the original model is
+/// solved instead, so such outcomes are always established by the simplex method.
+///
+/// The Rust version's environment variables are `PreConfig` here, and its timing lines are left
+/// out. Integer columns are handled as in Rust; the reductions that need integrality are not here.
+namespace feasible
+
+const PRE_FEAS_TOL: f64 = 1e-9
+const PRE_INT_TOL: f64 = 1e-6
+const PRE_ZERO_TOL: f64 = 1e-12
+const PRE_EXACT_INT_MAX: f64 = 1e9
+const PRE_EPS: f64 = 2.220446049250313e-16
+/// Dual bounds beyond this magnitude are not trusted (round-off).
+const PRE_YMAX: f64 = 1e7
+
+pub const PRE_NO_PARALLEL_ROWS: u64 = 1
+pub const PRE_NO_DEPENDENT_ROWS: u64 = 2
+pub const PRE_NO_DUAL_BOUNDS: u64 = 4
+pub const PRE_NO_DOMINATED_COLS: u64 = 8
+pub const PRE_NO_SPARSIFY: u64 = 16
+
+/// Settings of presolve, with the Rust defaults.
+@derive(Copy)
+pub struct PreConfig {
+    /// Rules switched off, a sum of the `PRE_NO_*` constants.
+    pub off: u64 = 0
+    /// Limits of the aggregation: row length, fill, relative pivot size and column length.
+    pub agg_max_row: u64 = 32
+    pub agg_max_fill: i64 = 16
+    pub agg_min_piv: f64 = 0.01
+    pub agg_max_col: u64 = 64
+}
+
+/// A column as it was when a reduction was applied: its entries and its minimization cost.
+/// Reduced costs during postsolve must be computed on the problem as it was at that point.
+pub struct ColSnap {
+    pub entries: Vec<(u64, f64)>
+    pub cost: f64
+}
+
+/// A column fixed by a forcing row.
+pub struct ForcedCol {
+    pub j: u64
+    pub a: f64
+    pub v: f64
+    pub status: BasisStatus
+    pub col: ColSnap
+}
+
+/// One reduction, with what postsolve needs to undo it. Bounds are `(lower, upper)`.
+pub enum PreOp {
+    /// Row removed with zero dual and basic status.
+    DropRow { i: u64 }
+    /// Equality row linearly dependent on the others, with a consistent right-hand side.
+    DependentRow { i: u64 }
+    /// Column fixed at `v` and removed.
+    FixCol { j: u64, v: f64, status: BasisStatus }
+    /// Singleton row `a x_j` in `[rl, ru]` turned into bounds on `x_j`.
+    SingletonRow { i: u64, j: u64, a: f64, rl: f64, ru: f64, before: (f64, f64), after: (f64, f64), col: ColSnap }
+    /// Free column `j` substituted out of row `i`, held at `b`: `x_j = (b - sum_k a_k x_k) / a`.
+    FreeColSingleton { i: u64, j: u64, a: f64, b: f64, cj: f64, rest: Vec<(u64, f64)>, row_stat: BasisStatus }
+    /// Doubleton equation `a x_j + b x_k = c` used to eliminate `x_k`; `before` and `after` are
+    /// the bounds of `x_j`, `kb` those of `x_k`.
+    Doubleton { i: u64, j: u64, k: u64, a: f64, b: f64, c: f64, before: (f64, f64), after: (f64, f64), kb: (f64, f64), colj: ColSnap, colk: ColSnap }
+    /// Column `j`, implied free, substituted out of its other rows through equality row `i`.
+    Aggregate { i: u64, j: u64, a: f64, b: f64, rest: Vec<(u64, f64)>, col: ColSnap }
+    /// Column `k = lambda * column j` merged into `j`, which then stands for `x_j + lambda x_k`.
+    DupCol { j: u64, k: u64, lambda: f64, bj: (f64, f64), bk: (f64, f64) }
+    /// Row `i` can only meet its upper (`at_upper`) or lower bound with every column at a bound.
+    ForcingRow { i: u64, at_upper: bool, rl: f64, ru: f64, cols: Vec<ForcedCol> }
+    /// Row `k = lambda * row i` merged into row `i`; `bi` and `bk` are the bounds before.
+    ParallelRow { i: u64, k: u64, lambda: f64, bi: (f64, f64), bk: (f64, f64) }
+    /// Row `r` replaced by `r - s q` for an equality row `q`.
+    Sparsify { q: u64, r: u64, s: f64 }
+}
+
+pub fn PreOp.name(op: PreOp) -> str {
+    match op {
+        .DropRow { .. } => "DropRow"
+        .DependentRow { .. } => "DependentRow"
+        .FixCol { .. } => "FixCol"
+        .SingletonRow { .. } => "SingletonRow"
+        .FreeColSingleton { .. } => "FreeColSingleton"
+        .Doubleton { .. } => "Doubleton"
+        .Aggregate { .. } => "Aggregate"
+        .DupCol { .. } => "DupCol"
+        .ForcingRow { .. } => "ForcingRow"
+        .ParallelRow { .. } => "ParallelRow"
+        .Sparsify { .. } => "Sparsify"
+    }
+}
+
+/// A reduced model and the way back.
+pub struct Presolved {
+    pub model: Problem
+    /// Original index of each reduced row and column.
+    pub row_map: Vec<u64>
+    pub col_map: Vec<u64>
+    pub ops: Vec<PreOp>
+    pub m: u64
+    pub n: u64
+}
+
+/// Presolve gives up: the model was found infeasible or unbounded.
+@derive(Copy)
+pub struct PreAbandon {}
+
+/// The model during presolve, by rows and by columns, with minimization costs.
+priv struct PreWork {
+    cfg: PreConfig
+    passes: u64
+    // While set, columns leave their rows only at `end_stale`.
+    defer_rows: bool
+    stale: Vec<u64>
+    // The last aggregation found (almost) nothing.
+    agg_idle: bool
+    rows: Vec<Vec<(u64, f64)>>
+    cols: Vec<Vec<(u64, f64)>>
+    row_alive: Vec<bool>
+    col_alive: Vec<bool>
+    rl: Vec<f64>
+    ru: Vec<f64>
+    cl: Vec<f64>
+    cu: Vec<f64>
+    c: Vec<f64>
+    integer: Vec<bool>
+    offset: Sum
+    ops: Vec<PreOp>
+    // Column bounds implied by one row and the explicit bounds, and the row each came from.
+    // Only for `implied_free_by`; they never replace explicit bounds.
+    imp_lb: Vec<f64>
+    imp_ub: Vec<f64>
+    imp_l_src: Vec<u64>
+    imp_u_src: Vec<u64>
+    row_dirty: Vec<bool>
+}
+
+pub fn is_exact_int(v: f64) -> bool { is_exact_int_scaled(v, 1.0) }
+
+/// Whether `v` is an integer up to an error that stays negligible times `scale`.
+pub fn is_exact_int_scaled(v: f64, scale: f64) -> bool {
+    if !v.is_finite() || v.abs() > PRE_EXACT_INT_MAX { return false }
+    let err = (v - std.f64.round(v)).abs()
+    if scale.is_finite() { err * std.f64.max(scale, 1.0) <= PRE_ZERO_TOL } else { err == 0.0 }
+}
+
+priv fn pre_drop_entry(mut v: Vec<(u64, f64)>, key: u64) { v.retain { e => e.0 != key } }
+
+priv fn pre_keep_alive(mut v: Vec<(u64, f64)>, alive: Vec<bool>) { v.retain { e => alive[e.0] } }
+
+priv fn pre_sort_entries(mut v: Vec<(u64, f64)>) { v.sort_by_key { e => e.0 } }
+
+/// The entries of `v` except the one at `key`.
+priv fn pre_others(v: [(u64, f64)], key: u64) -> Vec<(u64, f64)> {
+    let out: Vec<(u64, f64)> = Vec.with_capacity(v.len())
+    for e in v {
+        if e.0 != key { out.push(e) }
+    }
+    out
+}
+
+/// The position of `key` in unsorted entries, or `NONE`.
+priv fn pre_find(v: [(u64, f64)], key: u64) -> u64 {
+    for p in 0..v.len() {
+        if v[p].0 == key { return p }
+    }
+    NONE
+}
+
+/// Allowed distance between crossing bounds that still count as equal.
+priv fn pre_cross_tol(l: f64, u: f64) -> f64 { PRE_FEAS_TOL * (1.0 + std.f64.min(l.abs(), u.abs())) }
+
+priv fn PreWork.snap(w: PreWork, j: u64) -> ColSnap { ColSnap { entries: w.cols[j].clone(), cost: w.c[j] } }
+
+priv fn PreWork.rounded(w: PreWork, j: u64, l: f64, u: f64) -> (f64, f64) {
+    if w.integer[j] { (std.f64.ceil(l - PRE_INT_TOL), std.f64.floor(u + PRE_INT_TOL)) } else { (l, u) }
+}
+
+priv fn PreWork.remove_row(mut w: PreWork, i: u64) {
+    for (j, _) in w.rows[i] { pre_drop_entry(mut w.cols[j], i) }
+    w.rows[i].clear()
+    w.row_alive[i] = false
+    w.row_dirty[i] = true
+}
+
+priv fn PreWork.remove_col(mut w: PreWork, j: u64) {
+    for (i, _) in w.cols[j] {
+        if w.defer_rows { w.stale.push(i) } else { pre_drop_entry(mut w.rows[i], j) }
+        w.row_dirty[i] = true
+    }
+    w.cols[j].clear()
+    w.col_alive[j] = false
+}
+
+/// Puts off removing columns from their rows until `end_stale`, so that removing many columns
+/// of one long row costs linear time. Until then entries of dead columns must be skipped.
+priv fn PreWork.begin_stale(mut w: PreWork) {
+    w.stale.clear()
+    w.defer_rows = true
+}
+
+priv fn PreWork.end_stale(mut w: PreWork) {
+    w.defer_rows = false
+    w.stale.sort_u64()
+    w.stale.dedup()
+    for i in w.stale { pre_keep_alive(mut w.rows[i], w.col_alive) }
+    w.stale.clear()
+}
+
+/// Removes the columns fixed in the model together. Shifting a row one column at a time can
+/// erase the original bound before large terms cancel. False if a bound overflows.
+priv fn PreWork.fixed_inputs(mut w: PreWork) -> bool {
+    let any = false
+    for j in 0..w.cols.len() {
+        if w.cl[j] == w.cu[j] { any = true }
+    }
+    if !any { return true }
+    let shifts: Vec<Sum> = Vec.from_fn(w.rows.len()) { _ => Sum.zero() }
+    w.begin_stale()
+    for j in 0..w.cols.len() {
+        let v = w.cl[j]
+        if v != w.cu[j] { continue }
+        for (i, a) in w.cols[j] { shifts[i].product(a, v) }
+        w.offset.product(w.c[j], v)
+        w.ops.push(PreOp.FixCol { j, v, status: .Fixed })
+        w.remove_col(j)
+    }
+    w.end_stale()
+    for i in 0..w.rows.len() {
+        w.rl[i] = shifts[i].shift(w.rl[i])
+        w.ru[i] = shifts[i].shift(w.ru[i])
+        if w.rl[i].is_nan() || w.ru[i].is_nan() { return false }
+    }
+    true
+}
+
+/// Moves the contribution of column `j` at `v` into the row bounds and the offset.
+priv fn PreWork.absorb_col(mut w: PreWork, j: u64, v: f64) {
+    for (i, a) in w.cols[j] {
+        w.rl[i] -= a * v
+        w.ru[i] -= a * v
+    }
+    w.offset.product(w.c[j], v)
+}
+
+priv fn PreWork.fix_col(mut w: PreWork, j: u64, v: f64, status: BasisStatus) {
+    w.absorb_col(j, v)
+    w.ops.push(PreOp.FixCol { j, v, status })
+    w.remove_col(j)
+}
+
+/// `a[i, j] += v`. Small results stay: even a one-unit difference between large coefficients
+/// can be the only remaining restriction on a variable.
+priv fn PreWork.add_coef(mut w: PreWork, i: u64, j: u64, v: f64) {
+    w.row_dirty[i] = true
+    let p = pre_find(w.rows[i], j)
+    if p == NONE {
+        if v != 0.0 {
+            w.rows[i].push((j, v))
+            w.cols[j].push((i, v))
+        }
+        return
+    }
+    let new = w.rows[i][p].1 + v
+    if new == 0.0 {
+        let _ = w.rows[i].swap_remove(p) catch { std.NotFound => return }
+        pre_drop_entry(mut w.cols[j], i)
+        return
+    }
+    w.rows[i][p] = (j, new)
+    let q = pre_find(w.cols[j], i)
+    if q != NONE { w.cols[j][q] = (i, new) }
+}
+
+/// Drops redundant and empty rows, turns singletons into bounds, and applies forcing rows.
+priv fn PreWork.pass_rows(mut w: PreWork) -> bool fails { PreAbandon } {
+    let changed = false
+    // Columns of dropped rows, which may still hold dead entries: redundant rows often share a
+    // dense column. They are compacted before anything reads a column.
+    let touched: Vec<u64> = []
+    for i in 0..w.rows.len() {
+        if !w.row_alive[i] { continue }
+        let rl = w.rl[i]
+        let ru = w.ru[i]
+        let len = w.rows[i].len()
+        if len == 0 || (len == 1 && w.rows[i][0].1 == 0.0) {
+            if rl > PRE_FEAS_TOL || ru < -PRE_FEAS_TOL { fail PreAbandon {} }
+            w.drop_row(i, mut touched)
+            changed = true
+        } else if len == 1 {
+            let (j, a) = w.rows[i][0]
+            let l = if a > 0.0 { rl / a } else { ru / a }
+            let u = if a > 0.0 { ru / a } else { rl / a }
+            if l == INF || u == std.f64.NEG_INFINITY || l.is_nan() || u.is_nan() { fail PreAbandon {} }
+            let r = w.rounded(j, l, u)
+            let before = (w.cl[j], w.cu[j])
+            let after = (std.f64.max(before.0, r.0), std.f64.min(before.1, r.1))
+            if after.0 > after.1 {
+                if !after.0.is_finite() || !after.1.is_finite() || after.0 - after.1 > pre_cross_tol(after.0, after.1) || w.integer[j] { fail PreAbandon {} }
+                after = (after.0, after.0)
+            }
+            changed = true
+            // A redundant bound needs neither a snapshot nor a dual transfer.
+            if before.0 == after.0 && before.1 == after.1 {
+                w.drop_row(i, mut touched)
+                continue
+            }
+            w.flush(mut touched)
+            w.cl[j] = after.0
+            w.cu[j] = after.1
+            let col = w.snap(j)
+            w.ops.push(PreOp.SingletonRow { i, j, a, rl, ru, before, after, col })
+            w.remove_row(i)
+        } else {
+            let (lo, hi, mag) = activity_range(w.rows[i], w.cl, w.cu)
+            let err = 64.0 * PRE_EPS * mag
+            let tl = PRE_FEAS_TOL * (1.0 + rl.abs())
+            let tu = PRE_FEAS_TOL * (1.0 + ru.abs())
+            if lo > ru + tu + err || hi < rl - tl - err { fail PreAbandon {} }
+            if lo >= rl - tl + err && hi <= ru + tu - err {
+                w.drop_row(i, mut touched)
+                changed = true
+            } else if lo.is_finite() && ru.is_finite() && err <= 1e-10 * (1.0 + ru.abs()) && (lo - ru).abs() <= tu {
+                w.flush(mut touched)
+                w.forcing_row(i, true)?
+                changed = true
+            } else if hi.is_finite() && rl.is_finite() && err <= 1e-10 * (1.0 + rl.abs()) && (hi - rl).abs() <= tl {
+                w.flush(mut touched)
+                w.forcing_row(i, false)?
+                changed = true
+            }
+        }
+    }
+    w.flush(mut touched)
+    changed
+}
+
+priv fn PreWork.drop_row(mut w: PreWork, i: u64, mut touched: Vec<u64>) {
+    w.ops.push(PreOp.DropRow { i })
+    for (j, _) in w.rows[i] { touched.push(j) }
+    w.rows[i].clear()
+    w.row_alive[i] = false
+    w.row_dirty[i] = true
+}
+
+priv fn PreWork.flush(mut w: PreWork, mut touched: Vec<u64>) {
+    touched.sort_u64()
+    touched.dedup()
+    for j in touched { pre_keep_alive(mut w.cols[j], w.row_alive) }
+    touched.clear()
+}
+
+/// Every column of row `i` sits at the bound that attains the minimum activity (`at_upper`: it
+/// equals the row's upper bound) or the maximum. Fixes them all and removes the row.
+priv fn PreWork.forcing_row(mut w: PreWork, i: u64, at_upper: bool) fails { PreAbandon } {
+    let cols: Vec<ForcedCol> = Vec.with_capacity(w.rows[i].len())
+    let fixed: Vec<(u64, f64)> = Vec.with_capacity(w.rows[i].len())
+    for (j, a) in w.rows[i] {
+        let (l, u) = w.rounded(j, w.cl[j], w.cu[j])
+        if l > u { fail PreAbandon {} }
+        let lower = (a > 0.0) == at_upper
+        let v = if l == u || lower { l } else { u }
+        let status: BasisStatus = if l == u { .Fixed } else if lower { .AtLower } else { .AtUpper }
+        if w.integer[j] && (v - std.f64.round(v)).abs() > 1e-6 { fail PreAbandon {} }
+        fixed.push((j, v))
+        cols.push(ForcedCol { j, a, v, status, col: w.snap(j) })
+    }
+    w.ops.push(PreOp.ForcingRow { i, at_upper, rl: w.rl[i], ru: w.ru[i], cols })
+    w.remove_row(i)
+    for (j, v) in fixed {
+        w.absorb_col(j, v)
+        w.remove_col(j)
+    }
+}
+
+/// Computes column bounds implied by single rows from the explicit bounds. The source rows let
+/// `row_term` use one only where it can't imply itself.
+priv fn PreWork.refresh_implied_bounds(mut w: PreWork) {
+    for j in 0..w.cols.len() {
+        w.imp_lb[j] = w.cl[j]
+        w.imp_ub[j] = w.cu[j]
+        w.imp_l_src[j] = NONE
+        w.imp_u_src[j] = NONE
+    }
+    for i in 0..w.rows.len() { w.row_dirty[i] = false }
+    for i in 0..w.rows.len() {
+        let len = w.rows[i].len()
+        if !w.row_alive[i] || len < 2 || len > 64 { continue }
+        let rl = w.rl[i]
+        let ru = w.ru[i]
+        if !rl.is_finite() && !ru.is_finite() { continue }
+        let min_act = 0.0
+        let max_act = 0.0
+        let mag = 0.0
+        let min_inf: u64 = 0
+        let max_inf: u64 = 0
+        for (k, ak) in w.rows[i] {
+            let t = term_range(ak, w.cl[k], w.cu[k])
+            if t.0.is_finite() {
+                min_act += t.0
+                mag += t.0.abs()
+            } else {
+                min_inf += 1
+            }
+            if t.1.is_finite() {
+                max_act += t.1
+                mag += t.1.abs()
+            } else {
+                max_inf += 1
+            }
+        }
+        let useful_u = ru.is_finite() && min_inf <= 1
+        let useful_l = rl.is_finite() && max_inf <= 1
+        if !useful_u && !useful_l { continue }
+        let err = 1e-12 * mag
+        for (k, ak) in w.rows[i] {
+            if ak.abs() < 1e-9 { continue }
+            let t = term_range(ak, w.cl[k], w.cu[k])
+            if useful_u && min_inf == (if t.0.is_finite() { 0u64 } else { 1u64 }) {
+                let rest = if t.0.is_finite() { min_act - t.0 } else { min_act }
+                let v = (ru + err - rest) / ak
+                if v.is_finite() && v.abs() < 1e9 { w.offer_implied(k, i, v, ak > 0.0) }
+            }
+            if useful_l && max_inf == (if t.1.is_finite() { 0u64 } else { 1u64 }) {
+                let rest = if t.1.is_finite() { max_act - t.1 } else { max_act }
+                let v = (rl - err - rest) / ak
+                if v.is_finite() && v.abs() < 1e9 { w.offer_implied(k, i, v, ak < 0.0) }
+            }
+        }
+    }
+}
+
+/// Keeps the implied bound `v` of column `k` from row `i` if it is clearly tighter.
+priv fn PreWork.offer_implied(mut w: PreWork, k: u64, i: u64, v: f64, upper: bool) {
+    let step = 1e-9 * (1.0 + v.abs())
+    if upper {
+        if v < w.imp_ub[k] - step {
+            w.imp_ub[k] = v
+            w.imp_u_src[k] = i
+        }
+    } else if v > w.imp_lb[k] + step {
+        w.imp_lb[k] = v
+        w.imp_l_src[k] = i
+    }
+}
+
+/// Whether an implied bound from row `src` may be used in row `i` when bounding a column with
+/// the entries `col`.
+priv fn PreWork.usable(w: PreWork, src: u64, i: u64, col: [(u64, f64)]) -> bool {
+    src != NONE && src != i && !w.row_dirty[src] && pre_find(col, src) == NONE
+}
+
+/// The range of `ak x_k` in row `i`, from the bounds of `x_k` strengthened with its implied ones
+/// when their source row is neither `i` nor a row of `col` (the column being bounded).
+priv fn PreWork.row_term(w: PreWork, i: u64, k: u64, ak: f64, col: [(u64, f64)]) -> (f64, f64) {
+    let kl = w.cl[k]
+    if w.usable(w.imp_l_src[k], i, col) { kl = std.f64.max(kl, w.imp_lb[k]) }
+    let ku = w.cu[k]
+    if w.usable(w.imp_u_src[k], i, col) { ku = std.f64.min(ku, w.imp_ub[k]) }
+    term_range(ak, kl, ku)
+}
+
+/// Bounds on a column with coefficient `a` in row `i` from the activity range `lo..hi` of the
+/// rest of the row, widened by the rounding error of terms of total size `mag`.
+priv fn PreWork.implied_range(w: PreWork, i: u64, a: f64, lo: f64, hi: f64, mag: f64) -> (f64, f64) {
+    let err = 64.0 * PRE_EPS * mag
+    let al = w.rl[i] - hi - err
+    let au = w.ru[i] - lo + err
+    let il = if a > 0.0 { al / a } else { au / a }
+    let iu = if a > 0.0 { au / a } else { al / a }
+    (if il.is_nan() { std.f64.NEG_INFINITY } else { il }, if iu.is_nan() { INF } else { iu })
+}
+
+/// Bounds on column `j` implied by row `i` and the bounds of its other variables.
+priv fn PreWork.implied_by_row(w: PreWork, j: u64, i: u64, a: f64) -> (f64, f64) {
+    let lo = 0.0
+    let hi = 0.0
+    let mag = 0.0
+    for (k, ak) in w.rows[i] {
+        if k == j || !w.col_alive[k] { continue }
+        let t = w.row_term(i, k, ak, w.cols[j])
+        lo += t.0
+        hi += t.1
+        if t.0.is_finite() { mag += t.0.abs() }
+        if t.1.is_finite() { mag += t.1.abs() }
+    }
+    w.implied_range(i, a, lo, hi, mag)
+}
+
+/// Whether the bounds of column `j` are implied by its rows. Each bound may come from any row:
+/// the lower bound of a flow from its conservation row, the upper one from a capacity row.
+priv fn PreWork.implied_free_by(w: PreWork, j: u64, i: u64, a: f64) -> bool {
+    let l = w.cl[j]
+    let u = w.cu[j]
+    if !l.is_finite() && !u.is_finite() { return true }
+    let best = w.implied_by_row(j, i, a)
+    for (r, ar) in w.cols[j] {
+        if r == i { continue }
+        let t = w.implied_by_row(j, r, ar)
+        best = (std.f64.max(best.0, t.0), std.f64.min(best.1, t.1))
+    }
+    bounds_implied(l, u, best.0, best.1)
+}
+
+/// Whether column singleton `j` is implied free. A row over 64 entries uses its activity summed
+/// once (`sums`, kept exact by `unsum` and `resum`), so a row with n singletons costs O(n).
+priv fn PreWork.implied_free(w: PreWork, j: u64, mut sums: Vec<Option<RowSum>>) -> bool {
+    let (i, a) = w.cols[j][0]
+    if w.rows[i].len() <= 64 { return w.implied_free_by(j, i, a) }
+    let l = w.cl[j]
+    let u = w.cu[j]
+    if !l.is_finite() && !u.is_finite() { return true }
+    let s = RowSum {}
+    if sums[i] is .Some(old) { s = old } else {
+        for (k, ak) in w.rows[i] {
+            if w.col_alive[k] { s.add(w.row_term(i, k, ak, [])) }
+        }
+        sums[i] = .Some(s)
+    }
+    if s.without(w.row_term(i, j, a, [])) is .Some(r) {
+        let t = w.implied_range(i, a, r.0, r.1, r.2)
+        return bounds_implied(l, u, t.0, t.1)
+    }
+    w.implied_free_by(j, i, a)
+}
+
+/// Prepares `sums` for the removal of column `j` (and maybe of a row of it): takes out its own
+/// terms, and those that use an implied bound from a row the removal turns dirty. The latter
+/// are returned as `(row, column, coefficient)` for `resum`.
+priv fn PreWork.unsum(w: PreWork, j: u64, mut sums: Vec<Option<RowSum>>) -> Vec<(u64, u64, f64)> {
+    let moved: Vec<(u64, u64, f64)> = []
+    for (r, _) in w.cols[j] {
+        if w.row_dirty[r] { continue }
+        for (k, _) in w.rows[r] {
+            if k == j || !w.col_alive[k] || (w.imp_l_src[k] != r && w.imp_u_src[k] != r) { continue }
+            for (i, ak) in w.cols[k] {
+                if sums[i].is_some() { moved.push((i, k, ak)) }
+            }
+        }
+    }
+    moved.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    moved.dedup_by { a, b => a.0 == b.0 && a.1 == b.1 }
+    for (i, k, ak) in moved { pre_change_sum(mut sums, i, w.row_term(i, k, ak, []), false) }
+    for (i, a) in w.cols[j] { pre_change_sum(mut sums, i, w.row_term(i, j, a, []), false) }
+    moved
+}
+
+priv fn PreWork.resum(w: PreWork, moved: [(u64, u64, f64)], mut sums: Vec<Option<RowSum>>) {
+    for (i, k, ak) in moved { pre_change_sum(mut sums, i, w.row_term(i, k, ak, []), true) }
+}
+
+priv fn pre_change_sum(mut sums: Vec<Option<RowSum>>, i: u64, t: (f64, f64), enter: bool) {
+    if sums[i] is .Some(old) {
+        let s = old
+        if enter { s.add(t) } else { s.remove(t) }
+        sums[i] = .Some(s)
+    }
+}
+
+priv fn PreWork.fix_summed(mut w: PreWork, j: u64, v: f64, status: BasisStatus, mut sums: Vec<Option<RowSum>>) {
+    let moved = w.unsum(j, mut sums)
+    w.fix_col(j, v, status)
+    w.resum(moved, mut sums)
+}
+
+/// Fixed, empty and dominated columns, and implied free singletons.
+priv fn PreWork.pass_cols(mut w: PreWork) -> bool fails { PreAbandon } {
+    let changed = false
+    w.refresh_implied_bounds()
+    let sums: Vec<Option<RowSum>> = Vec.from_fn(w.rows.len()) { _ => Option.None<RowSum> }
+    for j in 0..w.cols.len() {
+        if !w.col_alive[j] { continue }
+        let (l, u) = w.rounded(j, w.cl[j], w.cu[j])
+        if l > u { fail PreAbandon {} }
+        if l == u {
+            if w.integer[j] && (l - std.f64.round(l)).abs() > PRE_INT_TOL { fail PreAbandon {} }
+            w.fix_summed(j, l, .Fixed, mut sums)
+            changed = true
+            continue
+        }
+        let c = w.c[j]
+        if w.cols[j].is_empty() {
+            // The best value of an isolated column; an infinite one means unbounded.
+            let low = c > 0.0 || (c == 0.0 && l.is_finite())
+            let at_zero = c == 0.0 && !l.is_finite() && !u.is_finite()
+            let v = if at_zero { 0.0 } else if low { l } else { u }
+            let status: BasisStatus = if at_zero { .Free } else if low { .AtLower } else { .AtUpper }
+            if !v.is_finite() || (w.integer[j] && (v - std.f64.round(v)).abs() > PRE_INT_TOL) { fail PreAbandon {} }
+            w.fix_summed(j, v, status, mut sums)
+            changed = true
+            continue
+        }
+        if w.cols[j].len() == 1 && w.implied_free(j, mut sums) && w.free_singleton(j, mut sums) {
+            changed = true
+            continue
+        }
+        // Moving towards one bound never hurts feasibility and does not increase the cost.
+        let dec_ok = true
+        let inc_ok = true
+        for (i, a) in w.cols[j] {
+            let no_lower = w.rl[i] == std.f64.NEG_INFINITY
+            let no_upper = w.ru[i] == INF
+            if !(if a > 0.0 { no_lower } else { no_upper }) { dec_ok = false }
+            if !(if a > 0.0 { no_upper } else { no_lower }) { inc_ok = false }
+        }
+        if c >= 0.0 && dec_ok && l.is_finite() {
+            w.fix_summed(j, l, .AtLower, mut sums)
+            changed = true
+        } else if c <= 0.0 && inc_ok && u.is_finite() {
+            w.fix_summed(j, u, .AtUpper, mut sums)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Substitutes out the implied free column singleton `j` with its row, held at the bound the
+/// objective drives it to. False if that bound is infinite or integrality could be lost.
+priv fn PreWork.free_singleton(mut w: PreWork, j: u64, mut sums: Vec<Option<RowSum>>) -> bool {
+    let (i, a) = w.cols[j][0]
+    let rl = w.rl[i]
+    let ru = w.ru[i]
+    let cj = w.c[j]
+    let low = cj / a > 0.0 || (cj == 0.0 && rl.is_finite())
+    let row_stat: BasisStatus = if rl == ru { .Fixed } else if low { .AtLower } else { .AtUpper }
+    let b = if rl == ru || low { rl } else { ru }
+    if !b.is_finite() { return false }
+    let rest: Vec<(u64, f64)> = []
+    for (k, ak) in w.rows[i] {
+        if k != j && w.col_alive[k] { rest.push((k, ak)) }
+    }
+    if w.integer[j] {
+        if a.abs() < PRE_FEAS_TOL || !is_exact_int(b / a) { return false }
+        for (k, ak) in rest {
+            if !w.integer[k] || !is_exact_int_scaled(ak / a, std.f64.max(w.cl[k].abs(), w.cu[k].abs())) { return false }
+        }
+    }
+    for (k, ak) in rest { w.c[k] -= cj * ak / a }
+    w.offset.product(cj, b / a)
+    w.ops.push(PreOp.FreeColSingleton { i, j, a, b, cj, rest, row_stat })
+    let moved = w.unsum(j, mut sums)
+    w.remove_row(i)
+    w.remove_col(j)
+    w.resum(moved, mut sums)
+    true
+}
+
+/// Which entry of a two-entry equation to eliminate: 0, 1, or 2 for neither. A continuous
+/// column goes before an integer one; of two integer ones only a column that stays integral for
+/// every value of the other may go; otherwise the shorter column goes.
+priv fn PreWork.doubleton_choice(w: PreWork, e0: (u64, f64), e1: (u64, f64), c: f64) -> u64 {
+    let i0 = w.integer[e0.0]
+    let i1 = w.integer[e1.0]
+    if i0 != i1 { return if i0 { 1 } else { 0 } }
+    let shorter: u64 = if w.cols[e0.0].len() <= w.cols[e1.0].len() { 0 } else { 1 }
+    if !i0 { return shorter }
+    let s0 = std.f64.max(w.cl[e0.0].abs(), w.cu[e0.0].abs())
+    let s1 = std.f64.max(w.cl[e1.0].abs(), w.cu[e1.0].abs())
+    let ok0 = is_exact_int_scaled(e1.1 / e0.1, s1) && is_exact_int(c / e0.1)
+    let ok1 = is_exact_int_scaled(e0.1 / e1.1, s0) && is_exact_int(c / e1.1)
+    if ok0 && ok1 { shorter } else if ok0 { 0 } else if ok1 { 1 } else { 2 }
+}
+
+priv fn PreWork.pass_doubletons(mut w: PreWork) -> bool fails { PreAbandon } {
+    let changed = false
+    for i in 0..w.rows.len() {
+        if !w.row_alive[i] || w.rows[i].len() != 2 || w.rl[i] != w.ru[i] { continue }
+        let c = w.rl[i]
+        let out = w.doubleton_choice(w.rows[i][0], w.rows[i][1], c)
+        if out == 2 { continue }
+        // `k` is eliminated.
+        let (k, b) = w.rows[i][out]
+        let (j, a) = w.rows[i][1 - out]
+        if b.abs() < 1e-3 * std.f64.max(a.abs(), b.abs()) || a == 0.0 || w.cols[k].len() > 20 { continue }
+        if !(c / b).is_finite() || !(a / b).is_finite() { continue }
+        // Bounds on x_j implied by x_k = (c - a x_j) / b in its bounds.
+        let kb = (w.cl[k], w.cu[k])
+        let v1 = (c - b * kb.0) / a
+        let v2 = (c - b * kb.1) / a
+        let il = if v1 <= v2 { v1 } else { v2 }
+        let iu = if v1 <= v2 { v2 } else { v1 }
+        if il.is_nan() { il = std.f64.NEG_INFINITY }
+        if iu.is_nan() { iu = INF }
+        if il == INF || iu == std.f64.NEG_INFINITY { fail PreAbandon {} }
+        let before = (w.cl[j], w.cu[j])
+        let after = (std.f64.max(before.0, il), std.f64.min(before.1, iu))
+        if w.integer[j] {
+            // If rounding across an integer depends on the tolerance, keep the equation: a small
+            // change here is amplified by a/b in postsolve.
+            let r = w.rounded(j, after.0, after.1)
+            if r.0 != std.f64.ceil(after.0) || r.1 != std.f64.floor(after.1) { continue }
+            after = r
+        }
+        if after.0 > after.1 {
+            if !after.0.is_finite() || !after.1.is_finite() || after.0 - after.1 > pre_cross_tol(after.0, after.1) || w.integer[j] { fail PreAbandon {} }
+            after = (after.0, after.0)
+        }
+        let colj = w.snap(j)
+        let colk = w.snap(k)
+        for (r, ark) in colk.entries {
+            if r == i { continue }
+            let shift = ark * c / b
+            w.rl[r] -= shift
+            w.ru[r] -= shift
+            w.add_coef(r, j, -ark * a / b)
+        }
+        w.c[j] -= w.c[k] * a / b
+        w.offset.product(w.c[k], c / b)
+        w.cl[j] = after.0
+        w.cu[j] = after.1
+        w.ops.push(PreOp.Doubleton { i, j, k, a, b, c, before, after, kb, colj, colk })
+        w.remove_row(i)
+        w.remove_col(k)
+        changed = true
+    }
+    changed
+}
+
+/// Bounds the duals and fixes columns whose reduced cost then has a strict sign in every dual
+/// feasible solution. Dual bounds start from the row types and are propagated over the dual
+/// constraints of the continuous columns with an infinite bound, like primal bound propagation
+/// (Andersen & Andersen 1995, Sec. 3.3). Integer columns are not supports, since their dual
+/// constraints do not hold for the MIP, but may be fixed.
+priv fn PreWork.dual_bound_domination(mut w: PreWork) -> bool fails { PreAbandon } {
+    let m = w.rows.len()
+    let n = w.cols.len()
+    let ninf = std.f64.NEG_INFINITY
+    let ylo: Vec<f64> = Vec.filled(m, ninf)
+    let yhi: Vec<f64> = Vec.filled(m, INF)
+    for i in 0..m {
+        if !w.row_alive[i] { continue }
+        if w.rl[i] == ninf { yhi[i] = 0.0 }
+        if w.ru[i] == INF { ylo[i] = 0.0 }
+    }
+    // Columns whose dual constraint tightened a bound are the exchange directions behind every
+    // fixing below, so they are not fixed themselves: two of them supporting each other would
+    // otherwise both be fixed when the problem is unbounded.
+    let used: Vec<bool> = Vec.filled(n, false)
+    if (w.cfg.off & PRE_NO_DUAL_BOUNDS) == 0 {
+        for round in 0..4u64 {
+            let tightened = false
+            for j in 0..n {
+                if !w.col_alive[j] || w.integer[j] || w.cols[j].is_empty() || !(w.cl[j] < w.cu[j]) { continue }
+                // a^T y <= c when the upper bound is infinite, >= c when the lower one is.
+                if w.cu[j] == INF && w.tighten_duals(j, 1.0, mut ylo, mut yhi) {
+                    used[j] = true
+                    tightened = true
+                }
+                if w.cl[j] == ninf && w.tighten_duals(j, -1.0, mut ylo, mut yhi) {
+                    used[j] = true
+                    tightened = true
+                }
+            }
+            if !tightened { break }
+        }
+    }
+    for i in 0..m {
+        // The dual is infeasible: the problem is unbounded or infeasible.
+        if ylo[i] > yhi[i] + 1e-9 * (1.0 + ylo[i].abs()) { return false }
+    }
+    let changed = false
+    for j in 0..n {
+        if !w.col_alive[j] || w.cols[j].is_empty() || w.cl[j] == w.cu[j] || used[j] { continue }
+        // The range of d_j = c_j - sum a_ij y_i.
+        let dmin = w.c[j]
+        let dmax = w.c[j]
+        let mag = w.c[j].abs()
+        for (i, a) in w.cols[j] {
+            let lo = ylo[i]
+            let hi = yhi[i]
+            dmin -= a * (if a > 0.0 { hi } else { lo })
+            dmax -= a * (if a > 0.0 { lo } else { hi })
+            if lo.is_finite() { mag += (a * lo).abs() }
+            if hi.is_finite() { mag += (a * hi).abs() }
+        }
+        let tol = 1e-9 * (1.0 + w.c[j].abs()) + 1e-12 * mag
+        let (l, u) = w.rounded(j, w.cl[j], w.cu[j])
+        if l > u { fail PreAbandon {} }
+        if dmin > tol && l.is_finite() {
+            w.fix_col(j, l, .AtLower)
+            changed = true
+        } else if dmax < -tol && u.is_finite() {
+            w.fix_col(j, u, .AtUpper)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Tightens the dual bounds with `s a_j^T y <= s c_j`. True if one moved.
+priv fn PreWork.tighten_duals(w: PreWork, j: u64, s: f64, mut ylo: Vec<f64>, mut yhi: Vec<f64>) -> bool {
+    let c = w.c[j]
+    let act = 0.0
+    let open: u64 = 0
+    let mag = c.abs()
+    for (i, v) in w.cols[j] {
+        let a = s * v
+        let b = if a > 0.0 { ylo[i] } else { yhi[i] }
+        if b.is_finite() {
+            act += a * b
+            mag += (a * b).abs()
+        } else {
+            open += 1
+        }
+    }
+    if open > 1 { return false }
+    let moved = false
+    for (i, x) in w.cols[j] {
+        let a = s * x
+        let b = if a > 0.0 { ylo[i] } else { yhi[i] }
+        if b.is_finite() && open > 0 { continue }
+        let rest = if b.is_finite() { act - a * b } else { act }
+        let v = (s * c - rest) / a
+        if !v.is_finite() || v.abs() > PRE_YMAX { continue }
+        let slack = 1e-9 * (1.0 + mag / a.abs())
+        if a > 0.0 {
+            let nv = v + slack
+            if nv < yhi[i] - 1e-7 * (1.0 + nv.abs()) {
+                yhi[i] = nv
+                moved = true
+            }
+        } else {
+            let nv = v - slack
+            if nv > ylo[i] + 1e-7 * (1.0 + nv.abs()) {
+                ylo[i] = nv
+                moved = true
+            }
+        }
+    }
+    moved
+}
+
+/// Whether integer column `j` stays integral when substituted out through equality row `i`.
+priv fn PreWork.can_int_agg(w: PreWork, i: u64, j: u64) -> bool {
+    let p = pre_find(w.rows[i], j)
+    if p == NONE { return false }
+    let a = w.rows[i][p].1
+    if a.abs() < PRE_FEAS_TOL || !is_exact_int(w.rl[i] / a) { return false }
+    for (k, ak) in w.rows[i] {
+        if k == j { continue }
+        if !w.integer[k] || !is_exact_int_scaled(ak / a, std.f64.max(w.cl[k].abs(), w.cu[k].abs())) { return false }
+    }
+    true
+}
+
+/// Queues the columns of equality row `i` as `(Markowitz count, row, column)`.
+priv fn PreWork.push_candidates(w: PreWork, i: u64, mut heap: std.BinaryHeap<std.Reverse<(u64, u64, u64)>>) {
+    let rlen = w.rows[i].len()
+    if !w.row_alive[i] || w.rl[i] != w.ru[i] || rlen < 2 || rlen > w.cfg.agg_max_row { return }
+    for (j, _) in w.rows[i] {
+        let clen = w.cols[j].len()
+        if clen >= 2 && clen <= w.cfg.agg_max_col && (!w.integer[j] || w.can_int_agg(i, j)) {
+            heap.push(std.Reverse.new(((rlen - 1) * (clen - 1), i, j)))
+        }
+    }
+}
+
+priv fn pre_max_abs(v: [(u64, f64)]) -> f64 {
+    let top = 0.0
+    for e in v { top = std.f64.max(top, e.1.abs()) }
+    top
+}
+
+/// Substitutes columns implied free out of their other rows through an equality row, in
+/// Markowitz order (Achterberg et al. 2020, Sec. 4.5). A pivot must be large relative to its row
+/// or its column, and may add only a few non-zeros, overlaps and cancellations counted exactly.
+/// Returns the number of substitutions.
+priv fn PreWork.aggregate(mut w: PreWork) -> u64 {
+    let cfg = w.cfg
+    let heap = std.BinaryHeap.new<std.Reverse<(u64, u64, u64)>>()
+    let nnz: u64 = 0
+    for i in 0..w.rows.len() {
+        w.push_candidates(i, mut heap)
+        nnz += w.rows[i].len()
+    }
+    let val: Vec<f64> = Vec.filled(w.cols.len(), 0.0)
+    // Whether a column is implied free (0: unknown, 1: yes, 2: no), over all its rows, so
+    // independent of the pivot row; reset when one of its rows changes.
+    let free: Vec<u8> = Vec.filled(w.cols.len(), 0)
+    let subs: u64 = 0
+    let budget = 20 * nnz.to_i64() + 100000
+    while budget > 0 {
+        let .Some(top) = heap.pop() else { break }
+        let (score, i, j) = top.value
+        if !w.row_alive[i] || !w.col_alive[j] || w.rl[i] != w.ru[i] { continue }
+        let rlen = w.rows[i].len()
+        let clen = w.cols[j].len()
+        if rlen < 2 || rlen > cfg.agg_max_row || clen < 2 || clen > cfg.agg_max_col { continue }
+        let now = (rlen - 1) * (clen - 1)
+        if now != score {
+            heap.push(std.Reverse.new((now, i, j)))
+            continue
+        }
+        if free[j] == 2 { continue }
+        let p = pre_find(w.rows[i], j)
+        if p == NONE || (w.integer[j] && !w.can_int_agg(i, j)) { continue }
+        let a = w.rows[i][p].1
+        if a.abs() < cfg.agg_min_piv * pre_max_abs(w.rows[i]) && a.abs() < cfg.agg_min_piv * pre_max_abs(w.cols[j]) { continue }
+        let fill_lim = if w.integer[j] { std.num.min(cfg.agg_max_fill, 4) } else { cfg.agg_max_fill }
+        // Net change in non-zeros: without overlaps first, exactly only when needed.
+        let removed = (rlen + clen - 1).to_i64()
+        let fill = now.to_i64() - removed
+        if fill > fill_lim {
+            let size: u64 = 0
+            for (r, _) in w.cols[j] { size += w.rows[r].len() }
+            budget -= (size + rlen).to_i64()
+            if size > 4096 { continue }
+            fill = w.exact_fill(i, j, a, mut val) - removed
+        }
+        if fill > fill_lim { continue }
+        if free[j] == 0 { free[j] = if w.implied_free_by(j, i, a) { 1 } else { 2 } }
+        if free[j] == 2 { continue }
+        let b = w.rl[i]
+        let rest = pre_others(w.rows[i], j)
+        let col = w.snap(j)
+        let others = pre_others(w.cols[j], i)
+        for (r, arj) in others {
+            let f = arj / a
+            w.rl[r] -= f * b
+            w.ru[r] -= f * b
+            for (k, aik) in rest { w.add_coef(r, k, -f * aik) }
+        }
+        let cj = w.c[j]
+        for (k, aik) in rest {
+            w.c[k] -= cj * aik / a
+            // Row i no longer bounds this column.
+            free[k] = 0
+        }
+        w.offset.product(cj, b / a)
+        w.ops.push(PreOp.Aggregate { i, j, a, b, rest, col })
+        w.remove_row(i)
+        w.remove_col(j)
+        for (r, _) in others {
+            for (k, _) in w.rows[r] { free[k] = 0 }
+            w.push_candidates(r, mut heap)
+        }
+        subs += 1
+    }
+    subs
+}
+
+/// Entries added to the other rows of column `j` by substituting it through row `i`. `val` is
+/// all zeros before and after.
+priv fn PreWork.exact_fill(w: PreWork, i: u64, j: u64, a: f64, mut val: Vec<f64>) -> i64 {
+    let fill: i64 = 0
+    for (k, v) in w.rows[i] { val[k] = v }
+    for (r, arj) in w.cols[j] {
+        if r == i { continue }
+        let f = arj / a
+        fill += w.rows[i].len().to_i64() - 1
+        for (k, ark) in w.rows[r] {
+            if k == j || val[k] == 0.0 { continue }
+            fill -= 1
+            // The same drop rule as `add_coef`.
+            if ark + (-f * val[k]) == 0.0 { fill -= 1 }
+        }
+    }
+    for (k, _) in w.rows[i] { val[k] = 0.0 }
+    fill
+}
+
+priv fn PreWork.run_aggregate(mut w: PreWork) -> bool {
+    w.refresh_implied_bounds()
+    let subs = w.aggregate()
+    w.agg_idle = subs < 16
+    subs > 0
+}
+
+/// Which side of row `i` limits an increase (`up`) or decrease of a term: 2 both, 1 the upper
+/// bound, -1 the lower bound, 0 neither.
+priv fn PreWork.row_kind(w: PreWork, i: u64) -> i64 {
+    let l = w.rl[i].is_finite()
+    let u = w.ru[i].is_finite()
+    if l && u { 2 } else if u && w.rl[i] == std.f64.NEG_INFINITY { 1 } else if l && w.ru[i] == INF { -1 } else { 0 }
+}
+
+/// Two-column dominance (Achterberg et al. 2020, Sec. 5.1): if `x_j` has no upper bound, costs no
+/// more than `x_k` and in every row is at least as good, any feasible point can move `x_k` to its
+/// lower bound and let `x_j` take over, so `x_k` is fixed there. Mirrored for no lower bound.
+priv fn PreWork.dominated_columns(mut w: PreWork) -> bool fails { PreAbandon } {
+    if (w.cfg.off & PRE_NO_DOMINATED_COLS) != 0 { return false }
+    let val: Vec<f64> = Vec.filled(w.rows.len(), 0.0)
+    let stamp: Vec<u64> = Vec.filled(w.rows.len(), 0)
+    let now: u64 = 0
+    let budget: i64 = 2000000
+    let changed = false
+    for j in 0..w.cols.len() {
+        if budget <= 0 { break }
+        if !w.col_alive[j] || w.cols[j].is_empty() || w.cols[j].len() > 32 || w.cl[j] == w.cu[j] { continue }
+        if w.cu[j] != INF && w.cl[j] != std.f64.NEG_INFINITY { continue }
+        for (i, aj) in w.cols[j] { val[i] = aj }
+        for side in 0..2u64 {
+            let up = side == 0
+            if budget <= 0 { break }
+            if (up && w.cu[j] != INF) || (!up && w.cl[j] != std.f64.NEG_INFINITY) { continue }
+            now += 1
+            // Rows where a zero coefficient of x_k violates dominance; the shortest of them
+            // lists the candidates.
+            let required: u64 = 0
+            let piv_row = NONE
+            let piv_len = NONE
+            for (i, aj) in w.cols[j] {
+                let kind = w.row_kind(i)
+                if !(kind == 2 || (kind == 1 && (aj > 0.0) == up) || (kind == -1 && (aj < 0.0) == up)) { continue }
+                stamp[i] = now
+                required += 1
+                if w.rows[i].len() < piv_len {
+                    piv_len = w.rows[i].len()
+                    piv_row = i
+                }
+            }
+            if required == 0 || piv_len > 64 { continue }
+            let cands = w.rows[piv_row].clone()
+            for (k, _) in cands {
+                if k == j { continue }
+                if budget <= 0 { break }
+                if !w.col_alive[k] || w.cl[k] == w.cu[k] || (w.integer[j] && !w.integer[k]) { continue }
+                if up {
+                    if !w.cl[k].is_finite() || w.c[k] < w.c[j] { continue }
+                } else if !w.cu[k].is_finite() || w.c[k] > w.c[j] {
+                    continue
+                }
+                budget -= w.cols[k].len().to_i64()
+                let hit: u64 = 0
+                let ok = true
+                for (i, ak) in w.cols[k] {
+                    let aj = val[i]
+                    let kind = w.row_kind(i)
+                    let pass = if kind == 2 { aj == ak } else if kind == 1 { if up { aj <= ak } else { ak <= aj } } else if kind == -1 { if up { aj >= ak } else { ak >= aj } } else { true }
+                    if !pass {
+                        ok = false
+                        break
+                    }
+                    if stamp[i] == now { hit += 1 }
+                }
+                if !ok || hit != required { continue }
+                let (l, u) = w.rounded(k, w.cl[k], w.cu[k])
+                if l > u { fail PreAbandon {} }
+                w.fix_col(k, if up { l } else { u }, if up { .AtLower } else { .AtUpper })
+                changed = true
+            }
+        }
+        for (i, _) in w.cols[j] { val[i] = 0.0 }
+    }
+    changed
+}
+
+/// `x` as an integer, at the ends of the range when it is out of it.
+priv fn pre_int_key(x: f64) -> i64 {
+    if x >= 9223372036854775807.0 { return std.i64.MAX }
+    if x <= -9223372036854775807.0 { return std.i64.MIN }
+    x.to_i64()
+}
+
+/// Groups the vectors at `which` that have the same pattern and nearly the same ratios to their
+/// first entry; the caller checks proportionality exactly. Groups and members are ascending.
+priv fn pre_parallel_groups(vecs: Vec<Vec<(u64, f64)>>, which: [u64]) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = []
+    let index = Map.new<Vec<(u64, i64)>, u64>()
+    for j in which {
+        let v0 = vecs[j][0].1
+        let key: Vec<(u64, i64)> = Vec.with_capacity(vecs[j].len())
+        for (i, v) in vecs[j] { key.push((i, pre_int_key(std.f64.round((v / v0) * 1e9)))) }
+        let g = index.lookup(key) ?? NONE
+        if g != NONE { groups[g].push(j) } else {
+            index.insert(move key, groups.len())
+            groups.push([j])
+        }
+    }
+    groups.retain { g => g.len() > 1 }
+    groups
+}
+
+/// Whether `b = lambda * a` entry for entry, without rounding. Both are sorted.
+priv fn pre_proportional(a: [(u64, f64)], b: [(u64, f64)], lambda: f64) -> bool {
+    if a.len() != b.len() { return false }
+    for p in 0..a.len() {
+        if a[p].0 != b[p].0 || !exact_product(lambda, a[p].1, b[p].1) { return false }
+    }
+    true
+}
+
+/// Parallel columns `A_k = lambda A_j` (Andersen & Andersen 1995, Sec. 3.5). With proportional
+/// costs two continuous columns become one. Otherwise `d_k = (c_k - lambda c_j) + lambda d_j`,
+/// and when the sign of `d_j` is known from an infinite bound, one of them is fixed.
+priv fn PreWork.duplicate_columns(mut w: PreWork) -> bool fails { PreAbandon } {
+    let which: Vec<u64> = []
+    for j in 0..w.cols.len() {
+        if !w.col_alive[j] || w.cols[j].is_empty() || w.cl[j] == w.cu[j] { continue }
+        pre_sort_entries(mut w.cols[j])
+        which.push(j)
+    }
+    let changed = false
+    for cols in pre_parallel_groups(w.cols, which) {
+        // The representative, replaced when it is fixed.
+        let j = cols[0]
+        for at in 1..cols.len() {
+            let k = cols[at]
+            if !w.col_alive[j] {
+                j = k
+                continue
+            }
+            if !w.col_alive[k] || w.cols[j].len() != w.cols[k].len() { continue }
+            let lambda = w.cols[k][0].1 / w.cols[j][0].1
+            if !lambda.is_finite() || lambda == 0.0 || !pre_proportional(w.cols[j], w.cols[k], lambda) { continue }
+            if !exact_product(lambda, w.c[j], w.c[k]) {
+                if (w.cfg.off & PRE_NO_DOMINATED_COLS) != 0 { continue }
+                let delta = std.f64.fma(-lambda, w.c[j], w.c[k])
+                let tol = 1e-9 * (1.0 + w.c[k].abs() + (lambda * w.c[j]).abs())
+                if w.fix_dominated(k, j, delta, lambda, tol)? {
+                    changed = true
+                } else if w.fix_dominated(j, k, -delta / lambda, 1.0 / lambda, tol)? {
+                    changed = true
+                    j = k
+                }
+                continue
+            }
+            if w.integer[j] != w.integer[k] || (w.integer[j] && lambda.abs() != 1.0) { continue }
+            let bj = (w.cl[j], w.cu[j])
+            let bk = (w.cl[k], w.cu[k])
+            let nl = bj.0 + lambda * (if lambda > 0.0 { bk.0 } else { bk.1 })
+            let nu = bj.1 + lambda * (if lambda > 0.0 { bk.1 } else { bk.0 })
+            // A free merged column must come from free columns, or a non-basic merged value could
+            // not be split into non-basic parts.
+            let parts_free = !(bj.0.is_finite() || bj.1.is_finite() || bk.0.is_finite() || bk.1.is_finite())
+            if !nl.is_finite() && !nu.is_finite() && !parts_free { continue }
+            w.cl[j] = if nl.is_nan() { std.f64.NEG_INFINITY } else { nl }
+            w.cu[j] = if nu.is_nan() { INF } else { nu }
+            w.ops.push(PreOp.DupCol { j, k, lambda, bj, bk })
+            w.remove_col(k)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Fixes `k` at a bound if `d_k = delta + mu d_j` has a strict sign for every `d_j` allowed by
+/// the infinite bounds of `x_j`.
+priv fn PreWork.fix_dominated(mut w: PreWork, k: u64, j: u64, delta: f64, mu: f64, tol: f64) -> bool fails { PreAbandon } {
+    let no_lower = w.cl[j] == std.f64.NEG_INFINITY
+    let no_upper = w.cu[j] == INF
+    let known = !w.integer[j] || (w.integer[k] && is_exact_int(mu))
+    let free = known && no_lower && no_upper
+    let nonneg = free || (known && ((no_upper && mu > 0.0) || (no_lower && mu < 0.0)))
+    let nonpos = free || (known && ((no_upper && mu < 0.0) || (no_lower && mu > 0.0)))
+    let (l, u) = w.rounded(k, w.cl[k], w.cu[k])
+    if l > u { fail PreAbandon {} }
+    if delta > tol && nonneg && l.is_finite() {
+        w.fix_col(k, l, .AtLower)
+        return true
+    }
+    if delta < -tol && nonpos && u.is_finite() {
+        w.fix_col(k, u, .AtUpper)
+        return true
+    }
+    false
+}
+
+/// Merges parallel rows `a_k = lambda a_i` into one with the intersection of their bounds.
+priv fn PreWork.parallel_rows(mut w: PreWork) -> bool fails { PreAbandon } {
+    let which: Vec<u64> = []
+    for i in 0..w.rows.len() {
+        if !w.row_alive[i] || w.rows[i].len() < 2 { continue }
+        pre_sort_entries(mut w.rows[i])
+        which.push(i)
+    }
+    if (w.cfg.off & PRE_NO_PARALLEL_ROWS) != 0 { return false }
+    let changed = false
+    for g in pre_parallel_groups(w.rows, which) {
+        // Keep an equality row if there is one.
+        let i = g[0]
+        for r in g {
+            if w.rl[r] == w.ru[r] {
+                i = r
+                break
+            }
+        }
+        for k in g {
+            if k == i || !w.row_alive[k] || w.rows[k].len() != w.rows[i].len() { continue }
+            let lambda = w.rows[k][0].1 / w.rows[i][0].1
+            if !pre_proportional(w.rows[i], w.rows[k], lambda) { continue }
+            let bi = (w.rl[i], w.ru[i])
+            let bk = (w.rl[k], w.ru[k])
+            let lo = if lambda > 0.0 { bk.0 } else { bk.1 }
+            let hi = if lambda > 0.0 { bk.1 } else { bk.0 }
+            let ml = lo / lambda
+            let mu = hi / lambda
+            if (lo.is_finite() && !exact_product(ml, lambda, lo)) || (hi.is_finite() && !exact_product(mu, lambda, hi)) { continue }
+            let l = std.f64.max(bi.0, ml)
+            let u = std.f64.min(bi.1, mu)
+            if l > u { fail PreAbandon {} }
+            w.rl[i] = l
+            w.ru[i] = u
+            w.ops.push(PreOp.ParallelRow { i, k, lambda, bi, bk })
+            w.remove_row(k)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Adds `-s` times an equality row `q` to another row `r` when that cancels more entries of `r`
+/// than it creates (Chang & McCormick 1992). `s` cancels the entry of one of the two shortest
+/// columns of `q`.
+priv fn PreWork.sparsify(mut w: PreWork) -> bool {
+    let m = w.rows.len()
+    let val: Vec<f64> = Vec.filled(w.cols.len(), 0.0)
+    let seen: Vec<u64> = Vec.filled(m, NONE)
+    let nnz: u64 = 0
+    for i in 0..m { nnz += w.rows[i].len() }
+    let budget = 20 * nnz.to_i64() + 100000
+    let changed = false
+    for q in 0..m {
+        if budget <= 0 { break }
+        let len = w.rows[q].len()
+        if !w.row_alive[q] || w.rl[q] != w.ru[q] || len < 2 || len > 64 { continue }
+        let q_min = INF
+        let q_max = 0.0
+        let keys: Vec<(u64, u64)> = Vec.with_capacity(len)
+        for (k, v) in w.rows[q] {
+            keys.push((w.cols[k].len(), k))
+            q_min = std.f64.min(q_min, v.abs())
+            q_max = std.f64.max(q_max, v.abs())
+        }
+        if q_max > 1e4 * q_min { continue }
+        keys.sort()
+        for (k, v) in w.rows[q] { val[k] = v }
+        let piv: Vec<u64> = []
+        for t in 0..2u64 {
+            if keys[t].0 <= 200 && val[keys[t].1].abs() >= 1e-2 * q_max { piv.push(keys[t].1) }
+        }
+        let cand: Vec<u64> = []
+        for k in piv {
+            for (r, _) in w.cols[k] {
+                if r != q && seen[r] != q {
+                    seen[r] = q
+                    cand.push(r)
+                }
+            }
+        }
+        let bq = w.rl[q]
+        // Keep the integer lattice: a fractional multiple can leave a near-zero pivot in a later
+        // integer substitution.
+        let integral = std.f64.fract(bq) == 0.0
+        for (k, a) in w.rows[q] {
+            if !w.integer[k] || std.f64.fract(a) != 0.0 { integral = false }
+        }
+        for r in cand {
+            if budget <= 0 { break }
+            if !w.row_alive[r] { continue }
+            let r_min = INF
+            let r_max = 0.0
+            for (_, v) in w.rows[r] {
+                r_min = std.f64.min(r_min, v.abs())
+                r_max = std.f64.max(r_max, v.abs())
+            }
+            if r_max > 1e4 * r_min { continue }
+            let rlen = w.rows[r].len().to_i64()
+            let s = 0.0
+            let best: i64 = 0
+            budget -= rlen
+            for k in piv {
+                let p = pre_find(w.rows[r], k)
+                if p == NONE { continue }
+                let t = w.rows[r][p].1 / val[k]
+                if integral && std.f64.fract(t) != 0.0 { continue }
+                let ta = t.abs()
+                if !(ta >= 0.1 && ta <= 10.0) || (r_max > 0.0 && (ta * q_max > 1e2 * r_max || ta * q_min < 1e-2 * r_min)) { continue }
+                let overlap: i64 = 0
+                let cancel: i64 = 0
+                budget -= rlen
+                for (j, arj) in w.rows[r] {
+                    if val[j] == 0.0 { continue }
+                    overlap += 1
+                    // The same drop rule as `add_coef`.
+                    if arj + (-t * val[j]) == 0.0 { cancel += 1 }
+                }
+                let gain = cancel - (len.to_i64() - overlap)
+                if gain > best {
+                    best = gain
+                    s = t
+                }
+            }
+            if best == 0 { continue }
+            let entries = w.rows[q].clone()
+            for (k, v) in entries { w.add_coef(r, k, -s * v) }
+            w.rl[r] -= s * bq
+            w.ru[r] -= s * bq
+            w.ops.push(PreOp.Sparsify { q, r, s })
+            changed = true
+        }
+        for (k, _) in w.rows[q] { val[k] = 0.0 }
+    }
+    changed
+}
+
+/// A row of the elimination in `dependent_equations`, with its pivot column and value.
+priv struct PrePivot {
+    col: u64
+    v: f64
+    entries: Vec<(u64, f64)>
+    rhs: f64
+}
+
+/// Removes equality rows that are linear combinations of other equality rows (Andersen 1995):
+/// sparse elimination with threshold pivoting under a work budget. A step that would round
+/// skips the row, so dependence is exact. Rows with an inconsistent right-hand side stay, and
+/// the simplex method then reports infeasibility.
+priv fn PreWork.dependent_equations(mut w: PreWork) -> bool {
+    let n = w.cols.len()
+    let eq: Vec<(u64, u64)> = []
+    for i in 0..w.rows.len() {
+        if w.row_alive[i] && w.rl[i] == w.ru[i] && w.rows[i].len() >= 2 { eq.push((w.rows[i].len(), i)) }
+    }
+    if eq.len() < 2 || (w.cfg.off & PRE_NO_DEPENDENT_ROWS) != 0 { return false }
+    eq.sort()
+    let cnt: Vec<u64> = Vec.filled(n, 0)
+    for (_, i) in eq {
+        for (j, _) in w.rows[i] { cnt[j] += 1 }
+    }
+    let piv: Vec<PrePivot> = []
+    let piv_of: Vec<u64> = Vec.filled(n, NONE)
+    let work: Vec<f64> = Vec.filled(n, 0.0)
+    let mark: Vec<bool> = Vec.filled(n, false)
+    let touched: Vec<u64> = []
+    let heap = std.BinaryHeap.new<std.Reverse<u64>>()
+    let budget: i64 = 30000000
+    let stored: u64 = 0
+    let dependent: Vec<u64> = []
+    for (_, i) in eq {
+        if budget <= 0 || stored > 20000000 { break }
+        let rhs = w.rl[i]
+        touched.clear()
+        heap.clear()
+        for (j, a) in w.rows[i] {
+            work[j] = a
+            mark[j] = true
+            touched.push(j)
+            if piv_of[j] != NONE { heap.push(std.Reverse.new(piv_of[j])) }
+        }
+        let aborted = false
+        while !aborted {
+            // Repeated entries find `work` already zero at their pivot.
+            let .Some(top) = heap.pop() else { break }
+            let t = top.value
+            let p = piv[t].col
+            let v = work[p]
+            if v == 0.0 { continue }
+            let pv = piv[t].v
+            let f = v / pv
+            if !exact_product(f, pv, v) {
+                aborted = true
+                break
+            }
+            budget -= piv[t].entries.len().to_i64()
+            for (q, aq) in piv[t].entries {
+                if q == p { continue }
+                if !mark[q] {
+                    mark[q] = true
+                    touched.push(q)
+                }
+                let was = work[q]
+                if exact_sub_product(was, f, aq) is .Some(next) {
+                    work[q] = next
+                } else {
+                    aborted = true
+                    break
+                }
+                if was == 0.0 && piv_of[q] != NONE { heap.push(std.Reverse.new(piv_of[q])) }
+            }
+            work[p] = 0.0
+            if exact_sub_product(rhs, f, piv[t].rhs) is .Some(next) { rhs = next } else { aborted = true }
+        }
+        let entries: Vec<(u64, f64)> = []
+        let vmax = 0.0
+        for q in touched {
+            if work[q] != 0.0 {
+                entries.push((q, work[q]))
+                vmax = std.f64.max(vmax, work[q].abs())
+            }
+            work[q] = 0.0
+            mark[q] = false
+        }
+        if aborted { continue }
+        if entries.is_empty() {
+            if rhs == 0.0 { dependent.push(i) }
+            continue
+        }
+        // The rarest column among the large entries.
+        let at = NONE
+        for e in 0..entries.len() {
+            if entries[e].1.abs() >= 0.1 * vmax && (at == NONE || cnt[entries[e].0] < cnt[entries[at].0]) { at = e }
+        }
+        let (col, v) = entries[at]
+        piv_of[col] = piv.len()
+        stored += entries.len()
+        piv.push(PrePivot { col, v, entries, rhs })
+    }
+    for i in dependent {
+        w.ops.push(PreOp.DependentRow { i })
+        w.remove_row(i)
+    }
+    !dependent.is_empty()
+}
+
+/// One round of the rules. The expensive ones run when the cheap ones stall, and now and then.
+priv fn PreWork.pass(mut w: PreWork) -> bool fails { PreAbandon } {
+    let changed = w.pass_rows()?
+    w.begin_stale()
+    if w.pass_cols()? { changed = true }
+    w.end_stale()
+    if w.pass_doubletons()? { changed = true }
+    let agg_now = !w.agg_idle || w.passes % 8 == 0
+    if agg_now && w.run_aggregate() { changed = true }
+    w.begin_stale()
+    if w.dual_bound_domination()? { changed = true }
+    w.end_stale()
+    if !changed || w.passes % 8 == 0 {
+        w.begin_stale()
+        if w.duplicate_columns()? { changed = true }
+        w.end_stale()
+        if w.dominated_columns()? { changed = true }
+        if w.parallel_rows()? { changed = true }
+    }
+    if !changed && !agg_now && w.run_aggregate() { changed = true }
+    w.passes += 1
+    changed
+}
+
+priv fn PreWork.new(p: Problem, cfg: PreConfig) -> PreWork {
+    let m = p.rows.len()
+    let n = p.cols.len()
+    let sign = if p.maximize { -1.0 } else { 1.0 }
+    let rows: Vec<Vec<(u64, f64)>> = Vec.from_fn(m) { _ => Vec.new<(u64, f64)>() }
+    for j in 0..n {
+        for (i, a) in p.cols[j].coefs { rows[i].push((j, a)) }
+    }
+    PreWork {
+        cfg, passes: 0, defer_rows: false, stale: [], agg_idle: false, rows
+        cols: Vec.from_fn(n) { j => p.cols[j].coefs.clone() }
+        row_alive: Vec.filled(m, true), col_alive: Vec.filled(n, true)
+        rl: Vec.from_fn(m) { i => p.rows[i].lb }, ru: Vec.from_fn(m) { i => p.rows[i].ub }
+        cl: Vec.from_fn(n) { j => p.cols[j].lb }, cu: Vec.from_fn(n) { j => p.cols[j].ub }
+        c: Vec.from_fn(n) { j => sign * p.cols[j].obj }
+        integer: Vec.from_fn(n) { j => p.cols[j].integer }
+        offset: Sum.of(sign * p.obj_offset), ops: []
+        imp_lb: Vec.filled(n, std.f64.NEG_INFINITY), imp_ub: Vec.filled(n, INF)
+        imp_l_src: Vec.filled(n, NONE), imp_u_src: Vec.filled(n, NONE), row_dirty: Vec.filled(m, true)
+    }
+}
+
+/// Rounds integer bounds and settles bounds that cross within the tolerance. False if the box
+/// is empty.
+priv fn PreWork.clean_bounds(mut w: PreWork) -> bool {
+    for j in 0..w.cols.len() {
+        let (l, u) = w.rounded(j, w.cl[j], w.cu[j])
+        w.cl[j] = l
+        w.cu[j] = u
+        if l > u {
+            if l > u + pre_cross_tol(l, u) || w.integer[j] { return false }
+            w.cu[j] = l
+        }
+    }
+    true
+}
+
+pub fn presolve(p: Problem, deadline: u64) -> Option<Presolved> needs { std.sys.Clock } { presolve_with(p, deadline, PreConfig {}) }
+
+/// Presolves the linear part of `p`. `.None` if nothing was reduced, presolve gave up, or the
+/// model has a quadratic objective, indicators, ordered sets or quadratic constraints. Passes
+/// stop at `deadline` (0: none), which leaves a valid, less reduced model.
+pub fn presolve_with(p: Problem, deadline: u64, cfg: PreConfig) -> Option<Presolved> needs { std.sys.Clock } {
+    if p.has_quadratic() || p.has_extensions() { return .None }
+    let w = PreWork.new(p, cfg)
+    if !w.clean_bounds() || !w.fixed_inputs() { return .None }
+    // Dependent equations only for LPs: in a MIP a dropped flow conservation row can break the
+    // network structure cuts need, and trigger harmful aggregations.
+    let dependent_done = p.has_integers()
+    let sparsify_done = false
+    for round in 0..200u64 {
+        if deadline != 0 && std.sys.Clock.now() >= deadline { break }
+        let changed = w.pass() catch { PreAbandon {} => return .None }
+        if changed { continue }
+        // Once the cheap reductions are exhausted, the expensive ones, each once.
+        if !dependent_done {
+            dependent_done = true
+            if w.dependent_equations() { continue }
+        }
+        if sparsify_done || (cfg.off & PRE_NO_SPARSIFY) != 0 || !w.sparsify() { break }
+        sparsify_done = true
+    }
+    if w.ops.is_empty() { return .None }
+    w.build(p)
+}
+
+priv fn pre_valid(l: f64, u: f64) -> bool { l <= u && l != INF && u != std.f64.NEG_INFINITY }
+
+/// The reduced model. `.None` if a bound, cost or the offset overflowed.
+priv fn PreWork.build(move w: PreWork, p: Problem) -> Option<Presolved> {
+    let sign = if p.maximize { -1.0 } else { 1.0 }
+    let offset = sign * w.offset.value()
+    if !offset.is_finite() { return .None }
+    let red = Problem.new(p.maximize)
+    red.obj_offset = offset
+    let row_map: Vec<u64> = []
+    let col_map: Vec<u64> = []
+    let new_row: Vec<u64> = Vec.filled(w.rows.len(), NONE)
+    for i in 0..w.rows.len() {
+        if !w.row_alive[i] { continue }
+        if !pre_valid(w.rl[i], w.ru[i]) { return .None }
+        new_row[i] = row_map.len()
+        row_map.push(i)
+        red.rows.push(Row { lb: w.rl[i], ub: w.ru[i] })
+    }
+    for j in 0..w.cols.len() {
+        if !w.col_alive[j] { continue }
+        if !pre_valid(w.cl[j], w.cu[j]) || !w.c[j].is_finite() { return .None }
+        col_map.push(j)
+        let coefs: Vec<(u64, f64)> = Vec.with_capacity(w.cols[j].len())
+        for (i, a) in w.cols[j] { coefs.push((new_row[i], a)) }
+        pre_sort_entries(mut coefs)
+        red.cols.push(Column { lb: w.cl[j], ub: w.cu[j], obj: sign * w.c[j], integer: w.integer[j], coefs })
+    }
+    .Some(Presolved { model: red, row_map, col_map, ops: move w.ops, m: p.rows.len(), n: p.cols.len() })
+}

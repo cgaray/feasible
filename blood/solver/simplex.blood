@@ -7,6 +7,9 @@ const BASIC: u8 = 3
 
 const TOL_BND: f64 = 1e-7
 const TOL_DJ: f64 = 1e-7
+/// The usual `Lu.singular`.
+pub const SINGULAR: f64 = 1e-9
+const MAX_REPAIRS: u64 = 40
 
 /// How one simplex loop ended.
 @derive(Copy, Eq)
@@ -66,7 +69,11 @@ pub struct Simplex {
     pub ray: Vec<f64>
     ray_q: u64
     ray_dir: f64
+    /// How far below zero a reduced cost may be at an optimum, by variable.
+    pub dtol: Vec<f64>
     shifted: bool
+    // Factorizations that had to put rows back since `run` began.
+    repairs: u64
     pub iters: u64
     pub deadline: u64
     pub cutoff: f64
@@ -121,14 +128,15 @@ pub fn Simplex.new(p: Lp, scale: bool) -> Simplex {
         lu: Lu.new(m)
         dse: Vec.filled(m, 1.0), dse_ok: true, devex: Vec.filled(nt, 1.0)
         wr: Vec.filled(m, 0.0), wp: Vec.filled(m, 0.0), alpha: Vec.filled(m, 0.0), tau: Vec.filled(m, 0.0)
-        rho: Vec.filled(m, 0.0), arow: Vec.filled(nt, 0.0), ray: Vec.filled(m, 0.0), ray_q: 0, ray_dir: 1.0
-        shifted: false, iters: 0, deadline: 0, cutoff: INF, seed: 2685821657736338717
+        rho: Vec.filled(m, 0.0), arow: Vec.filled(nt, 0.0), ray: Vec.filled(m, 0.0), ray_q: 0, ray_dir: 1.0, dtol: Vec.filled(nt, TOL_DJ)
+        shifted: false, repairs: 0, iters: 0, deadline: 0, cutoff: INF, seed: 2685821657736338717
     }
     z.slack_basis()
     z
 }
 
-/// Geometric-mean scaling, then equilibration, rounded to powers of two.
+/// Geometric-mean scaling, then equilibration, rounded to powers of two. Entries too small to
+/// pivot on, such as presolve leaves where values cancel, do not count towards the means.
 priv fn scale_factors(p: Lp, mut r: Vec<f64>, mut s: Vec<f64>) {
     let lo = INF
     let hi = 0.0
@@ -159,12 +167,12 @@ priv fn scale_factors(p: Lp, mut r: Vec<f64>, mut s: Vec<f64>) {
             for e in p.col_start[j]..p.col_start[j + 1] {
                 let i = p.row_idx[e]
                 let a = (p.vals[e] * s[j]).abs()
-                rmin[i] = std.f64.min(rmin[i], a)
+                if p.vals[e].abs() > 1e-11 { rmin[i] = std.f64.min(rmin[i], a) }
                 rmax[i] = std.f64.max(rmax[i], a)
             }
         }
         for i in 0..p.m {
-            if rmax[i] > 0.0 { r[i] = if last { 1.0 / rmax[i] } else { 1.0 / (rmin[i].sqrt() * rmax[i].sqrt()) } }
+            if rmax[i] > 0.0 { r[i] = if last { 1.0 / rmax[i] } else { 1.0 / (std.f64.min(rmin[i], rmax[i]).sqrt() * rmax[i].sqrt()) } }
         }
         if last { break }
         for j in 0..p.n {
@@ -173,10 +181,10 @@ priv fn scale_factors(p: Lp, mut r: Vec<f64>, mut s: Vec<f64>) {
             let b = 0.0
             for e in p.col_start[j]..p.col_start[j + 1] {
                 let v = (p.vals[e] * r[p.row_idx[e]]).abs()
-                a = std.f64.min(a, v)
+                if p.vals[e].abs() > 1e-11 { a = std.f64.min(a, v) }
                 b = std.f64.max(b, v)
             }
-            if b > 0.0 { s[j] = 1.0 / (a.sqrt() * b.sqrt()) }
+            if b > 0.0 { s[j] = 1.0 / (std.f64.min(a, b).sqrt() * b.sqrt()) }
         }
     }
     for i in 0..p.m { r[i] = pow2(r[i]) }
@@ -280,6 +288,12 @@ pub fn Simplex.refactor(mut s: Simplex) -> bool {
             s.compute_d()
             return true
         }
+        // A repair can undo the pivot just made, which the loops would then make again and again.
+        // A basis called singular that often is only badly scaled: accept smaller pivots, and
+        // give up when that doesn't help. Answers are proven in the unscaled model regardless.
+        s.repairs += 1
+        if s.repairs == MAX_REPAIRS / 2 { s.lu.singular = 1e-13 }
+        if s.repairs >= MAX_REPAIRS { return false }
         for q in 0..s.lu.bad_pos.len() {
             let p = s.lu.bad_pos[q]
             let out = s.head[p]
@@ -629,7 +643,8 @@ priv fn Simplex.primal_loop(mut s: Simplex, max: u64) -> End needs { std.sys.Clo
             let t = s.stat[k]
             if t == BASIC || s.lb[k] == s.ub[k] { continue }
             let d = s.d[k]
-            if (d < 0.0 - TOL_DJ && t != UPPER) || (d > TOL_DJ && t != LOWER) {
+            let tol = if phase1 { TOL_DJ } else { s.dtol[k] }
+            if (d < 0.0 - tol && t != UPPER) || (d > tol && t != LOWER) {
                 if d * d > top * s.devex[k] {
                     top = d * d / s.devex[k]
                     q = k
@@ -850,13 +865,17 @@ priv fn Simplex.verify_unbounded(s: Simplex, p: Lp) -> bool {
 pub fn Simplex.verify_infeasible(s: Simplex, p: Lp) -> bool {
     let lb: Vec<f64> = Vec.from_fn(s.nt) { k => if k < s.m { s.lb0[k] / s.rscale[k] } else { s.lb0[k] * s.cscale[k - s.m] } }
     let ub: Vec<f64> = Vec.from_fn(s.nt) { k => if k < s.m { s.ub0[k] / s.rscale[k] } else { s.ub0[k] * s.cscale[k - s.m] } }
-    farkas_proves_infeasible(p, lb, ub, s.ray, TOL_BND, 1e-9)
+    // No tolerance for a multiplier on the side of a missing bound: a free column with a tiny
+    // coefficient can be what makes the model feasible.
+    farkas_proves_infeasible(p, lb, ub, s.ray, TOL_BND, 0.0)
 }
 
 /// Solves from the current basis. An answer other than `Limit` or `Failed` holds for the
 /// bounds and costs without shifts, and infeasible and unbounded are proven.
 pub fn Simplex.run(mut s: Simplex, p: Lp, max: u64) -> LpStatus needs { std.sys.Clock } {
     let end = s.iters + max
+    s.repairs = 0
+    s.lu.singular = SINGULAR
     for k in 0..s.nt {
         if s.lb0[k] > s.ub0[k] { return .Infeasible }
     }
@@ -871,7 +890,7 @@ pub fn Simplex.run(mut s: Simplex, p: Lp, max: u64) -> LpStatus needs { std.sys.
         }
         let dbad: u64 = 0
         for k in 0..s.nt {
-            if s.dual_bad(k, TOL_DJ) { dbad += 1 }
+            if s.dual_bad(k, s.dtol[k]) { dbad += 1 }
         }
         if !pbad && dbad == 0 { return .Optimal }
         let r: End = .Trouble

@@ -99,3 +99,74 @@ test "each LP method gives the same optimum, and an unported one is an error" {
         assert try { let _ = p.solve(feasible.Options { method: .Primal })?; false } catch { feasible.Error.Unsupported { .. } => true, _ => false }
     }
 }
+
+/// A model whose basis looks singular only because its columns are badly scaled: the repair
+/// undid the same pivot forever.
+priv fn looping_model() -> feasible.Problem fails { feasible.Error } {
+    let p = feasible.Problem.new(true)
+    let _ = p.add_var(-2000000.0, 4500000.0, -7.5e-07)?
+    let _ = p.add_var(0.0, feasible.INF, -4.853648571297526e-06)?
+    let _ = p.add_var(std.f64.NEG_INFINITY, 3.0, -7.0)?
+    let _ = p.add_var(std.f64.NEG_INFINITY, 30.0, 0.7571428571428571)?
+    let _ = p.add_var(std.f64.NEG_INFINITY, 300000.0, -6.4822962507605555e-06)?
+    let _ = p.add_constr(feasible.Expr.of([(2, -2.25e-05)]), -3.2500000000000004e-05, -2.5e-06)?
+    let _ = p.add_constr(feasible.Expr.of([(0, -4.3857142857142854e-11)]), std.f64.NEG_INFINITY, 1e-06)?
+    let _ = p.add_constr(feasible.Expr.of([(2, 4.0), (3, 3.657142857142857), (4, -3.960670353844762e-05)]), std.f64.NEG_INFINITY, 39.61075821758381)?
+    let _ = p.add_constr(feasible.Expr.of([(3, -0.001191023113206029), (4, -8.000000000000001e-07)]), -0.09191023113206029, feasible.INF)?
+    let _ = p.add_constr(feasible.Expr.of([(0, 1e-06), (1, 1e-06), (2, 1.0), (3, 0.1), (4, 1e-05)]), 1.0, feasible.INF)?
+    let _ = p.add_constr(feasible.Expr.of([(0, 1.0), (1, 1.0), (2, 1000000.0), (3, 100000.0), (4, 10.0)]), std.f64.NEG_INFINITY, 999999.9990686774)?
+    p
+}
+
+test "a badly scaled infeasible model does not loop" {
+    provide { std.sys.Clock.Fixed } {
+        // The clock stands still, so only the solver itself can stop this.
+        for scale in [true, false] {
+            let p = looping_model()?.to_lp()
+            let s = feasible.Simplex.new(p, scale)
+            let st = s.run(p, 100000)
+            assert (st == .Infeasible || st == .Failed) && s.iters < 10000
+        }
+        let out = looping_model()?.solve(feasible.Options {})?
+        assert out is .Infeasible
+    }
+}
+
+test "a tiny coefficient on a free column is not ignored in a proof of infeasibility" {
+    // Row 0 can only be met by x_1 at about -7e6 (its coefficient is -7e-12). Unbounded.
+    let p = feasible.Problem.new(false)
+    let _ = p.add_var(-100.0, 350.0, 0.015)?
+    let _ = p.add_var(std.f64.NEG_INFINITY, feasible.INF, 6.8e-05)?
+    let _ = p.add_var(4.706601267680526e-05, 4.706601267680526e-05, 75000.0)?
+    let _ = p.add_var(0.0, feasible.INF, -0.01)?
+    let _ = p.add_var(-90.0, -90.0, -0.1497133830562234)?
+    let _ = p.add_constr(feasible.Expr.of([(1, -7e-12), (2, -0.16249999999999998)]), 4.135177294001914e-05, 4.135177294001914e-05)?
+    let _ = p.add_constr(feasible.Expr.of([(1, 2.375)]), -16625000.0, feasible.INF)?
+    let _ = p.add_constr(feasible.Expr.of([(0, 1.625e-07), (4, -1.3750000000000002e-06)]), 0.00010375000000000001, feasible.INF)?
+    provide { std.sys.Clock.Fixed } {
+        let r = feasible.solve_core(p.to_lp(), feasible.Limits {})
+        assert r.status != .Infeasible && r.status != .Optimal
+        let e = p.solve_exact(feasible.Options {})?
+        assert e is .Unbounded { .. }
+    }
+}
+
+test "a corrupted optimum is settled exactly, within the original limits" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let x = p.add_var(0.0, 2.0, 1.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0)]), 1.0, 1.0)?
+        let out = p.solve(feasible.Options { presolve: false })?
+        let .Optimal { sol } = out else { assert false; return }
+        let bad = sol.clone()
+        bad.x[0] = 0.0
+        let fixed = feasible.checked(p, feasible.Options {}, .Optimal { sol: bad.clone() })?
+        let .Optimal { sol: good } = fixed else { assert false; return }
+        assert good.x[0] == 1.0 && good.objective == 1.0
+        bad.stats.solve_ns = 1000
+        let late = feasible.checked(p, feasible.Options { time_limit_ns: .Some(500) }, .Optimal { sol: bad.clone() })?
+        assert late is .Stopped { limit: .Time, best: .None }
+        bad.basis = .None
+        assert try { let _ = feasible.checked(p, feasible.Options {}, .Optimal { sol: bad })?; false } catch { feasible.Error.Numerical { .. } => true, _ => false }
+    }
+}
