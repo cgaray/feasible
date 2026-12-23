@@ -22,8 +22,20 @@ pub fn Problem.solve_presolved(p: Problem, opts: Options) -> Outcome needs { std
     if opts.warm_start is .Some(b) { b.check_dimensions(p.rows.len(), p.cols.len())? }
     let q = p.clone()
     for c in mut q.cols { c.integer = false }
-    let out = q.solve_linear(opts)?
-    checked(p, opts, move out)?
+    let start = std.sys.Clock.now()
+    try { return checked(p, opts, q.solve_linear(opts)?)? } catch { e => {
+        // A reduction can lose an answer to rounding, where two coefficients nearly cancel and
+        // what is left is pivoted on. The model itself may still have one.
+        if !opts.presolve { fail e }
+        let rest = opts
+        rest.presolve = false
+        if opts.time_limit_ns is .Some(t) {
+            let used = std.sys.Clock.now() - start
+            if used >= t { return .Stopped { limit: .Time, best: .None } }
+            rest.time_limit_ns = .Some(t - used)
+        }
+        checked(p, rest, q.solve_linear(rest)?)?
+    } }
 }
 
 /// Nanoseconds left until `deadline`, at least 1; 0 when there is none.
