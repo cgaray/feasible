@@ -1253,3 +1253,244 @@ fn closed_network_fva_warm_starts_all_finish() {
     }
     eprintln!("{} solves in {:.1?}", tasks.len(), t.elapsed());
 }
+
+/// Integer models whose answer presolve changed by its own rounding. The optima are those of
+/// the exact solver.
+#[test]
+fn presolve_rounding_keeps_the_optimum_of_integer_models() {
+    let cases = [
+        // an equation `= -2.999999999999999` left by a substitution had one side rounded past the other
+        (
+            15.0,
+            "\
+NAME r\n\
+OBJSENSE\n\
+\x20MIN\n\
+ROWS\n\
+\x20N obj\n\
+\x20E r0\n\
+\x20E r1\n\
+\x20E r2\n\
+\x20L r3\n\
+COLUMNS\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x0 obj -2.0\n\
+\x20x0 r2 3.0\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x1 obj 3.0\n\
+\x20x1 r0 3.0\n\
+\x20x1 r1 2.0\n\
+\x20x1 r2 -1.0\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x2 obj -3.0\n\
+\x20x2 r2 3.0\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x3 obj -1.0\n\
+\x20x3 r1 2.0\n\
+\x20x3 r3 -1.0\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x4 obj -2.0\n\
+\x20x4 r0 1.0\n\
+\x20x4 r1 -2.0\n\
+\x20x4 r2 3.0\n\
+\x20x4 r3 4.0\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20x5 obj 0.0\n\
+\x20x5 r0 -1.0\n\
+\x20x5 r1 -3.0\n\
+\x20x5 r2 -3.0\n\
+\x20x5 r3 5.0\n\
+\x20x6 obj 2.0\n\
+\x20x6 r1 -1.0\n\
+\x20x6 r2 2.0\n\
+\x20x6 r3 -4.0\n\
+\x20x7 obj 3.0\n\
+\x20x7 r2 -1.0\n\
+RHS\n\
+\x20rhs r0 2.0\n\
+\x20rhs r1 -3.0\n\
+\x20rhs r2 -3.0\n\
+\x20rhs r3 5.0\n\
+RANGES\n\
+\x20rng r3 11.0\n\
+BOUNDS\n\
+\x20LO b x0 -1.0\n\
+\x20PL b x0\n\
+\x20LO b x1 0.0\n\
+\x20UP b x1 2.0\n\
+\x20LO b x2 1.0\n\
+\x20UP b x2 4.0\n\
+\x20LO b x3 -1.0\n\
+\x20UP b x3 2.0\n\
+\x20MI b x4\n\
+\x20UP b x4 2.0\n\
+\x20LO b x5 -6.0\n\
+\x20UP b x5 2.0\n\
+\x20LO b x6 0.0\n\
+\x20UP b x6 12.0\n\
+\x20LO b x7 -1.6\n\
+\x20UP b x7 8.4\n\
+ENDATA\n\
+",
+        ),
+        // the same, in a maximization
+        (
+            205.0 / 3.0,
+            "\
+NAME r\n\
+OBJSENSE\n\
+\x20   MAX\n\
+ROWS\n\
+\x20N obj\n\
+\x20G r0\n\
+\x20E r1\n\
+\x20G r2\n\
+\x20E r3\n\
+\x20G r4\n\
+COLUMNS\n\
+\x20x0 obj 4\n\
+\x20x0 r4 7\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x1 obj -5\n\
+\x20x1 r0 3\n\
+\x20x1 r2 1\n\
+\x20x1 r3 -7\n\
+\x20x1 r4 3\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x2 obj -2\n\
+\x20x2 r1 -4\n\
+\x20x2 r2 -7\n\
+\x20x2 r3 -5\n\
+\x20x2 r4 5\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x3 obj 5\n\
+\x20x3 r1 -6\n\
+\x20x3 r2 -3\n\
+\x20x3 r3 -2\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x4 obj -5\n\
+\x20x4 r0 8\n\
+\x20x4 r2 2\n\
+\x20x4 r3 1\n\
+\x20x4 r4 -3\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x5 obj -5\n\
+\x20x5 r0 8\n\
+\x20x5 r2 4\n\
+\x20x5 r4 -9\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20x6 obj 1\n\
+\x20x6 r0 -4\n\
+\x20x6 r1 -6\n\
+\x20x6 r3 9\n\
+RHS\n\
+\x20rhs r0 -3\n\
+\x20rhs r1 -2\n\
+\x20rhs r2 12\n\
+\x20rhs r3 18\n\
+\x20rhs r4 -10\n\
+BOUNDS\n\
+\x20MI b x0\n\
+\x20UP b x0 8\n\
+\x20LO b x1 0\n\
+\x20UP b x1 5\n\
+\x20LO b x2 -6\n\
+\x20UP b x2 9\n\
+\x20LO b x3 -4\n\
+\x20UP b x3 7\n\
+\x20LO b x4 1\n\
+\x20UP b x4 9\n\
+\x20LO b x5 -4\n\
+\x20UP b x5 7\n\
+\x20FR b x6\n\
+ENDATA\n\
+",
+        ),
+        // a coefficient of 4e-11 that is only rounding became an integer bound
+        (
+            6.0,
+            "\
+NAME r\n\
+OBJSENSE\n\
+\x20MIN\n\
+ROWS\n\
+\x20N obj\n\
+\x20L r0\n\
+\x20E r1\n\
+\x20G r2\n\
+COLUMNS\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x0 obj 3.0\n\
+\x20x0 r1 -6.0\n\
+\x20x0 r2 -5.0\n\
+\x20M 'MARKER' 'INTEND'\n\
+\x20x1 obj -3.0\n\
+\x20x1 r0 3.0\n\
+\x20x1 r1 5.0\n\
+\x20x1 r2 4.0\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x2 obj 3.0\n\
+\x20x2 r0 -3.0\n\
+\x20x2 r1 -5.0\n\
+\x20x2 r2 -4.0\n\
+\x20M 'MARKER' 'INTEND'\n\
+RHS\n\
+\x20rhs r0 0.0\n\
+\x20rhs r1 -11.0\n\
+\x20rhs r2 -9.0\n\
+BOUNDS\n\
+\x20LO b x0 -1.0\n\
+\x20PL b x0\n\
+\x20LO b x1 -3.0\n\
+\x20UP b x1 -1.0\n\
+\x20LO b x2 0.0\n\
+\x20UP b x2 0.0\n\
+ENDATA\n\
+",
+        ),
+        // a side of 1e10 was moved by whole units
+        (
+            1e10,
+            "\
+NAME g\n\
+ROWS\n\
+\x20N obj\n\
+\x20E c\n\
+\x20L d\n\
+COLUMNS\n\
+\x20M 'MARKER' 'INTORG'\n\
+\x20x obj 1\n\
+\x20x c 2\n\
+\x20y obj 1\n\
+\x20y c 2\n\
+\x20M 'MARKER' 'INTEND'\n\
+RHS\n\
+\x20rhs c 20000000000\n\
+BOUNDS\n\
+\x20UP b x 20000000000\n\
+\x20UP b y 20000000000\n\
+ENDATA\n\
+",
+        ),
+    ];
+    for (want, text) in cases {
+        let m = feasible::io::mps::parse(text, feasible::io::MpsFormat::Free).unwrap();
+        for presolve in [true, false] {
+            match m.solve(&Options::default().presolve(presolve)).unwrap() {
+                Outcome::Optimal(sol) => {
+                    let z = sol.objective();
+                    assert!((z - want).abs() <= 1e-9 * (1.0 + want.abs()), "presolve {presolve}: {z} instead of {want}");
+                }
+                other => panic!("presolve {presolve}: {other:?} instead of {want}"),
+            }
+        }
+    }
+}
