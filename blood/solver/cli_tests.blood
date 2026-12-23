@@ -1,0 +1,336 @@
+/// The command line from arguments to output, on files in memory. After `tests/cli.rs`.
+namespace feasible.cli_tests
+
+/// What a run printed and its exit code.
+priv struct Ran { code: u8, out: str, err: str }
+
+/// Runs the command line on `stdin`.
+priv fn run_bytes(args: [str], stdin: [u8]) -> Ran needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Signals.Test, std.sys.Process.Test } {
+        std.sys.Stdio.Capture.feed(stdin)
+        let code = feasible.cli_main(args)
+        Ran { code, out: std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes()), err: std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes()) }
+    }
+}
+
+priv fn run(args: [str], stdin: str) -> Ran needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { run_bytes(args, stdin) }
+
+/// A run without files.
+priv fn alone(args: [str], stdin: str) -> Ran needs { std.sys.Clock, std.tasks.Tasks } { provide { std.sys.MemFs() } { run(args, stdin) } }
+
+priv fn parsed(r: Ran) -> feasible.JsonObject {
+    let j = feasible.Json.parse(r.out) catch { _ => return feasible.JsonObject.new() }
+    match j {
+        .Object { o } => o
+        _ => feasible.JsonObject.new()
+    }
+}
+
+priv fn status(r: Ran) -> str { parsed(r).text_of("status") ?? "" }
+
+priv fn objective(r: Ran) -> f64 { (parsed(r).get("objective") ?? feasible.Json.Null).as_f64() ?? std.f64.NAN }
+
+const MIP: str = "Maximize\n obj: 5 x + 8 y\nSubject To\n c1: x + y <= 6\n c2: 5 x + 9 y <= 45\nGenerals\n x y\nEnd\n"
+
+const MPS: str = "* leading MPS comment\nNAME T\nROWS\n N obj\n L c1\nCOLUMNS\n x obj -2 c1 1\nRHS\n RHS c1 4\nENDATA\n"
+
+const LP: str = "Maximize\n obj: 3 x + 2 y\nSubject To\n c1: x + y <= 4\n c2: 2 x + y <= 6\nEnd\n"
+
+test "standard input can be LP, MPS and gzip" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert objective(run(["-", "--format", "json"], "\\ leading LP comment\n$MIP")) == 40.0
+        assert objective(run(["solve", "-", "--format", "json"], MPS)) == -8.0
+        let packed = std.compress.gzip.compress(MPS)
+        assert objective(run_bytes(["-", "--format", "json"], packed)) == -8.0
+    }
+}
+
+test "info and iis read standard input" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let text = "Minimize\n obj: x\nSubject To\n c1: x >= 5\n c2: x <= 2\nEnd\n"
+        let info = alone(["info", "-"], text)
+        assert info.code == 0
+        assert info.out == "model · stdin\n  LP  2 rows · 1 columns · 2 non-zeros\n  objective   minimize\n  rows        1 ≤ · 1 ≥\n  matrix      [1e0, 1e0]\n  costs       [1e0, 1e0]\n  rhs         [2e0, 5e0]\n"
+        let iis = alone(["iis", "-"], text)
+        assert iis.code == 0 && iis.out.contains("c1             x >= 5\n") && iis.out.contains("c2             x <= 2\n")
+    }
+}
+
+test "exact refuses the options it cannot honour" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let extra: Vec<Vec<str>> = [["--sensitivity"], ["--certificate", "unused.vipr"], ["--start", "unused.sol"]]
+        for more in extra {
+            let args: Vec<str> = ["-", "--exact"]
+            for a in more { args.push(a.clone()) }
+            let r = alone(args, LP)
+            assert r.code == 2 && r.err.contains("${more[0]} cannot be used with --exact")
+        }
+    }
+}
+
+test "what is not ported says so and does not answer" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let cert = alone(["-", "--certificate", "p.vipr"], MIP)
+        assert cert.code == 1 && cert.out.starts_with("status: error\n") && cert.out.contains("ported")
+        let verify = alone(["verify", "p.vipr"], "")
+        assert verify.code == 2 && verify.out.is_empty() && verify.err.contains("ported")
+        let cases: Vec<Vec<str>> = [["--seed", "3"], ["--barrier"], ["--node-limit", "0"], ["--cutoff", "3"]]
+        for more in cases {
+            let args: Vec<str> = ["-", "-f", "json"]
+            for a in more { args.push(a.clone()) }
+            let r = alone(args, MIP)
+            assert r.code == 1 && status(r) == "error" && r.out.contains("unsupported: ")
+        }
+    }
+}
+
+test "exact reads the numbers as written" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // 0.1 + 0.2 - 0.3 is zero as written and 5.6e-17 as stored: read as stored, the last row
+        // holds only at t = 0.
+        let text = "Maximize\n obj: t\nSubject To\n ca: a - t = 0\n cb: b - t = 0\n cc: c - t = 0\n mix: 0.1 a + 0.2 b - 0.3 c = 0\nBounds\n t <= 1\n a free\n b free\n c free\nEnd\n"
+        let r = alone(["-", "--exact", "--format", "kv"], text)
+        assert r.code == 0 && r.out.contains("\nobjective_exact: 1\n")
+        // An LP whose optimum is a fraction, with every report.
+        let third = "Maximize\n obj: x + y\nSubject To\n a: 3 x + y <= 1\n b: x + 3 y <= 1\nEnd\n"
+        let kv = alone(["-", "--exact", "--check", "--print-solution", "-f", "kv"], third)
+        assert kv.out.contains("objective_exact: 1/2\n") && kv.out.ends_with("check_dual_viol: 0.000e0\nx 1/4\ny 1/4\n")
+        assert alone(["-", "--exact", "--print-solution", "-f", "json"], third).out.contains("\"solution\":{\"x\":\"1/4\",\"y\":\"1/4\"}")
+    }
+}
+
+test "decimal input never silently becomes a binary solve" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for (expr, rhs) in [("1.00000000000000001 x", "1"), ("0.1 x", "1.00000000000000001"), ("1e-500 x + x", "1")] {
+            let r = alone(["-", "--exact"], "Minimize\n obj: x\nSubject To\n c: $expr >= $rhs\nGenerals\n x\nEnd\n")
+            assert r.code != 0 && r.out.contains("precision")
+        }
+        let r = alone(["-", "--exact"], "Minimize\n obj: x\nSubject To\n c: 1e-17 x >= 1\nEnd\n")
+        assert r.code != 0 && r.out.contains("2^53")
+        assert alone(["-", "--exact"], "Minimize\n obj: 0.1 x + 0.2 x\nSubject To\n c: 0.1 x + 0.2 x + 0.1 >= 0.4\nEnd\n").out.contains("objective_exact: 3/10\n")
+    }
+}
+
+test "completions and help" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for (shell, marker) in [("bash", "_feasible"), ("zsh", "#compdef feasible"), ("fish", "complete -c feasible")] {
+            let r = alone(["completions", shell.clone()], "")
+            assert r.code == 0 && r.out.contains(marker)
+        }
+        assert alone(["completions", "tcsh"], "").code == 2
+        for sub in ["solve", "info", "iis", "convert", "verify", "mcp", "completions"] {
+            let r = alone([sub.clone(), "--help"], "")
+            assert r.code == 0 && r.out.starts_with("feasible: solve linear")
+        }
+        assert alone(["-V"], "").out == "feasible 0.5.4\n"
+    }
+}
+
+test "JSON reports with checks, ranges and pools" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let r = parsed(alone(["-", "--format", "json", "--check", "--print-solution"], MIP))
+        let .Some(.Object { o: check }) = r.get("check") else { fail feasible.Error.Io { msg: "no check" } }
+        assert ((check.get("int_viol") ?? feasible.Json.Null).as_f64() ?? 1.0) <= 1e-6
+        assert (r.get("solution") ?? feasible.Json.Null).text() == "{\"x\":0.0,\"y\":5.0}" || (r.get("solution") ?? feasible.Json.Null).text() == "{\"y\":5.0}"
+        // At x = 2, y = 2 the objective of x can be 2 to 4 and the right-hand side of c1 3 to 6.
+        let s = (parsed(alone(["-", "--format", "json", "--sensitivity"], LP)).get("sensitivity") ?? feasible.Json.Null).text()
+        assert s == "{\"constr_range\":{\"c1\":[3.0,6.0],\"c2\":[4.0,8.0]},\"obj_range\":{\"x\":[2.0,4.0],\"y\":[1.5,3.0]}}"
+        let pool = "Maximize\n obj: x + y\nSubject To\n c1: x + y <= 1\nBinary\n x y\nEnd\n"
+        let .Some(.List { items }) = parsed(alone(["-", "--format", "json", "--pool-limit", "3", "--print-solution"], pool)).get("pool") else { fail feasible.Error.Io { msg: "no pool" } }
+        assert items.len() == 3
+        // An LP has its one solution.
+        assert alone(["-", "--pool-limit", "3"], LP).out.contains("pool_count: 1\n")
+    }
+}
+
+test "the kv and human reports" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let kv = alone(["-", "--sensitivity", "--check", "--print-solution"], LP).out
+        assert kv.starts_with("status: optimal\nobjective: 1.000000000000e1\niterations: ")
+        assert kv.contains("sens_obj x: [2, 4]\nsens_obj y: [1.5, 3]\nsens_rhs c1: [3, 6]\nsens_rhs c2: [4, 8]\ncheck_bound_viol: 0.000e0 (rel 0.000e0)\n")
+        assert kv.contains("check_dual_viol: 0.000e0\ncertified_bound: 1.00000000000000") && kv.ends_with(")\nx 2\ny 2\n")
+        let human = alone(["-", "-f", "human"], LP).out
+        assert human.starts_with("feasible 0.5.4 · stdin\n  LP  2 rows · 2 columns · 4 non-zeros\n\n  ✓ optimal  10\n    ")
+        let none = alone(["-", "-f", "human", "-o", "x"], "Minimize\n obj: x\nSubject To\n c1: x >= 5\n c2: x <= 2\nEnd\n").out
+        assert none.contains("✗ infeasible\n") && none.contains("run `feasible iis FILE`") && none.ends_with("  no solution to write\n")
+    }
+}
+
+/// A knapsack that the root LP does not settle.
+priv fn knapsack() -> str {
+    let obj: Vec<str> = []
+    let cap: Vec<str> = []
+    let names: Vec<str> = []
+    let sum: u64 = 0
+    for i in 0..60u64 {
+        let w = 20 + (i * 37 + 11) % 80
+        sum += w
+        obj.push("${w + 1 + i % 9} x$i")
+        cap.push("$w x$i")
+        names.push("x$i")
+    }
+    "Maximize\n obj: ${std.text.join(obj, " + ")}\nSubject To\n cap: ${std.text.join(cap, " + ")} <= ${sum / 2 + 1}\nBinaries\n ${std.text.join(names, " ")}\nEnd\n"
+}
+
+test "a time limit of zero stops at once" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert status(alone(["-", "-t", "0", "-j", "1", "--format", "json"], knapsack())) == "time_limit"
+        assert status(alone(["-", "-j", "1", "--format", "json"], knapsack())) == "optimal"
+    }
+}
+
+test "Ctrl-C stops the solve and names itself" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test, std.sys.Process.Test, std.tasks.PoolTasks } {
+        // A market share model: its bound stays at 0, so the search has no end in sight.
+        let p = feasible.Problem.new(false)
+        let seed: u64 = 1
+        for j in 0..50u64 { let _ = p.add_bin_var(0.0)? }
+        for i in 0..6u64 {
+            let sum = 0.0
+            let e = feasible.Expr.new()
+            for j in 0..50u64 {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                let a = (seed / 65536 % 100).to_f64()
+                sum += a
+                e.add_term(j, a)
+            }
+            e.add_term(p.add_var(0.0, feasible.INF, 1.0)?, 1.0)
+            e.add_term(p.add_var(0.0, feasible.INF, 1.0)?, -1.0)
+            let half = std.f64.floor(sum / 2.0)
+            let _ = p.add_constr(e, half, half)?
+        }
+        // The signal comes once the solve is under way, as one before it would not be seen.
+        let (answer, secs) = scope {
+            let signal = fork {
+                std.sys.Clock.sleep(std.time.millis(300))
+                std.sys.Signals.Test.inject(.Int)
+            }
+            let r = feasible.cli_answer_stoppable(p, feasible.Options { time_limit_ns: .Some(20000000000) }, false)
+            std.tasks.Task.join_ok(move signal)
+            r
+        }
+        assert secs < 10.0
+        assert answer is .Float { out: .Stopped { limit: .Interrupted, .. } }
+        assert std.sys.Stdio.Capture.stderr_text()? == "\ninterrupted: stopping (Ctrl-C again to quit)\n"
+    }
+}
+
+test "two different methods are refused" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for (a, b) in [("--barrier", "--pdlp"), ("--pdlp", "--barrier")] {
+            let r = alone(["-", a.clone(), b.clone()], LP)
+            assert r.code == 2 && r.err == "error: $a and $b choose different methods: give one\nrun `feasible --help` for usage\n"
+        }
+        assert alone(["-", "--pdlp", "--pdlp"], LP).code == 0
+    }
+}
+
+test "convert writes only the formats its extension names" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.sys.write_text("in.lp", MIP)?
+        for bad in ["out.txt", "out", "out.mps.gz", ".lp"] {
+            assert run(["convert", "in.lp", bad.clone()], "").code == 2
+            assert !std.sys.Fs.exists(bad)?
+        }
+        assert run(["convert", "in.lp", "out.MPS"], "").out == "✓ in.lp → out.MPS  MIP  2 rows · 2 columns (2 integer) · 4 non-zeros\n"
+        assert run(["convert", "out.MPS", "out.lp"], "").code == 0
+        assert objective(run(["out.lp", "-f", "json"], "")) == 40.0 && objective(run(["out.MPS", "-f", "json"], "")) == 40.0
+    }
+}
+
+test "solution files are written and read back" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.sys.write_text("m.lp", MIP)?
+        assert run(["m.lp", "-o", "m.sol"], "").code == 0
+        assert std.sys.Fs.read_text("m.sol")? == "# feasible 0.5.4\n# status optimal\n# objective 4.00000000000000000e1\nx 0.00000000000000000e0\ny 5.00000000000000000e0\n"
+        std.sys.write_text("bad.sol", "x nan\n")?
+        std.sys.write_text("none.sol", "z 1\n# y 2\n")?
+        assert run(["m.lp", "--start", "bad.sol"], "").err == "error: bad.sol:1: non-finite value 'nan' for 'x'\n"
+        assert run(["m.lp", "--start", "none.sol"], "").err == "error: none.sol: no `name value` lines for this model's variables\n"
+        assert run(["m.lp", "--start", "gone.sol"], "").err == "error: gone.sol: No such file or directory (os error 2)\n"
+        // Used as a relaxation the model takes no start, as in Rust.
+        assert run(["m.lp", "--start", "m.sol", "--relax"], "").code == 0
+        assert run(["m.lp", "--start", "m.sol"], "").code == 1
+        assert run(["gone.lp"], "").out == "status: error\nmessage: gone.lp: No such file or directory (os error 2)\n"
+    }
+}
+
+test "integer rows keep the side of decimal boundaries" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for (op, rhs, want) in [
+            (">=", "1.00000000000000001", 2.0f64), (">=", "9.9999999999999999e-1", 1.0), (">=", "-0.99999999999999999", 0.0), (">=", "1e-14", 1.0)
+            (">=", "1e-400", 1.0), ("<=", "1e-400", 0.0), (">=", "-1e-400", 0.0), ("<=", "-1e-400", -1.0), ("<=", "0.99999999999999999", 0.0)
+        ] {
+            let up = op == ">="
+            let sense = if up { "Minimize" } else { "Maximize" }
+            let back = if up { "<=" } else { ">=" }
+            let tail = "\nBounds\n -2 <= x <= 3\nGenerals\n x\nEnd\n"
+            let texts: Vec<str> = [
+                "$sense\n obj: x\nSubject To\n r: x $op $rhs$tail", "$sense\n obj: x\nSubject To\n r: $rhs $back x$tail"
+                "NAME TEST\nOBJSENSE\n ${if up { "MIN" } else { "MAX" }}\nROWS\n N OBJ\n ${if up { "G" } else { "L" }} C\nCOLUMNS\n X OBJ 1 C 1\nRHS\n B C $rhs\nBOUNDS\n LI BND X -2\n UI BND X 3\nENDATA\n"
+            ]
+            for text in texts {
+                assert objective(alone(["-", "--format", "json"], text)) == want
+                assert objective(alone(["-", "--format", "json", "--no-presolve"], text)) == want
+            }
+        }
+    }
+}
+
+test "integer limits survive decimal shifts and bound syntax" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for (row, bounds, want) in [
+            ("x + 1 >= 1.00000000000000001", "", 1.0f64), ("x + 1e-400 >= 1e-400", "", 0.0), ("x + 0.1 + 0.2 >= 0.30000000000000001", "", 1.0)
+            ("x >= 0", "Bounds\n 1e-400 <= x <= 3\n", 1.0), ("x >= 0", "Bounds\n x >= 1.00000000000000001\n", 2.0)
+            ("x >= 0", "Bounds\n x >= 1e-400\n x >= 0\n", 0.0), ("x >= 1e-5000", "", 1.0), ("x >= 0.1", "", 1.0)
+        ] { assert objective(alone(["-", "--format", "json"], "Minimize\n obj: x\nSubject To\n c: $row\n${bounds}Generals\n x\nEnd\n")) == want }
+    }
+}
+
+test "decimal limits are preserved or rejected before solving" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for text in [
+            "Maximize\n obj: x\nSubject To\n c: 1e-400 x <= 0\nBounds\n x <= 2\nEnd\n"
+            "NAME T\nROWS\n N O\n L C\nCOLUMNS\n X O 1 C 1e-400\nRHS\n B C 0\nENDATA\n"
+            "Minimize\n obj: x\nSubject To\n c: x = 1e-400\nGenerals\n x\nEnd\n"
+            "Maximize\n obj: x\nSubject To\n c: x <= 12345678901234567891\nGenerals\n x\nEnd\n"
+        ] {
+            let r = alone(["-", "--format", "json"], text)
+            assert r.code == 1 && r.out.contains("precision")
+        }
+        for text in [
+            "Minimize\n obj: x\nSubject To\n c: 1.00000000000000001 <= x <= 4\nGenerals\n x\nEnd\n"
+            "NAME T\nROWS\n N O\n L C\nCOLUMNS\n X O 1 C 1\nRHS\n B C 2\nRANGES\n R C 0.99999999999999999\nBOUNDS\n LI B X 0\n UI B X 4\nENDATA\n"
+            "NAME T\nROWS\n N O\n L C\nCOLUMNS\n X O 1 C 1\nRHS\n B C 4\nBOUNDS\n LI B X 1.00000000000000001\nENDATA\n"
+        ] { assert objective(alone(["-", "--format", "json"], text)) == 2.0 }
+    }
+}
+
+test "integer limits must round trip at 2^53" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let base: i64 = 9007199254740992
+        for sign in [1i64, -1] {
+            for delta in -1..=3i64 {
+                let n = sign * (base + delta)
+                let kept = delta <= 0 || delta == 2
+                for (sense, op) in [("Minimize", ">="), ("Maximize", "<=")] {
+                    let r = alone(["-", "--format", "json"], "$sense\n obj: x\nSubject To\n c: x $op $n\nBounds\n x free\nGeneral\n x\nEnd\n")
+                    if kept { assert objective(r) == n.to_f64() } else { assert r.code == 1 && r.out.contains("precision") }
+                }
+            }
+        }
+    }
+}
+
+test "bad arguments exit with 2 and name the argument" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for (args, msg) in [
+            ("p -t", "-t needs a value"), ("p -t x", "invalid value for -t: x"), ("p -t -1", "invalid value for --time-limit: -1"), ("p --mip-gap inf", "invalid value for --mip-gap: inf")
+            ("p --node-limit 1.5", "invalid value for --node-limit: 1.5"), ("p --pool-limit 0", "--pool-limit must be at least 1"), ("p q", "unexpected argument q (one model file at a time)")
+            ("p -f xml", "unknown format xml (use human, kv or json)"), ("--nope", "unknown option --nope"), ("solve", "no input file"), ("info", "usage: feasible info FILE")
+        ] {
+            let r = alone(std.text.split(args, " "), "")
+            assert r.code == 2 && r.out.is_empty() && r.err == "error: $msg\nrun `feasible --help` for usage\n"
+        }
+    }
+}
