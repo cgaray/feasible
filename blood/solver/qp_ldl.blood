@@ -1,0 +1,390 @@
+/// Supernodal sparse `L D L'` factorization of a symmetric quasi-definite matrix, as in
+/// `src/qp/ldl.rs`: the ordering and supernodes of the LP interior-point method, left-looking
+/// updates between dense blocks, and pivots kept at their expected sign (Altman and Gondzio
+/// 1999). Runs on one thread; Rust may use more.
+namespace feasible
+
+pub struct QpLdl {
+    sym: CholSym
+    /// The expected sign of each pivot. This and the fields below are in pivot order.
+    sign: Vec<f64>
+    /// The lower triangle by column, sorted, every diagonal entry present.
+    ap: Vec<u64>
+    ai: Vec<u64>
+    ax: Vec<f64>
+    diag_at: Vec<u64>
+    /// One dense column-major block of the unit lower factor for each supernode.
+    val: Vec<Vec<f64>>
+    d: Vec<f64>
+    head: Vec<u64>
+    next: Vec<u64>
+    pos: Vec<u64>
+    rel: Vec<u64>
+    tmp: Vec<f64>
+    pair: Vec<f64>
+    w: Vec<f64>
+    pack: GemmPack
+}
+
+/// Prepares factorizations of matrices with the entries `pairs` (`i <= j`; repeats add up) and
+/// the pivot signs `sign`. Also returns the slot of each pair for `add_at`. None when out of time.
+pub fn QpLdl.analyze(dim: u64, pairs: [(u64, u64)], sign: [f64], deadline: u64) -> Option<(QpLdl, Vec<u64>)> needs { std.sys.Clock } {
+    let deg: Vec<u64> = Vec.filled(dim + 1, 0)
+    for (i, j) in pairs {
+        if i != j {
+            deg[i + 1] += 1
+            deg[j + 1] += 1
+        }
+    }
+    for k in 0..dim { deg[k + 1] += deg[k] }
+    let next = deg.clone()
+    let adj: Vec<u64> = Vec.filled(deg[dim], 0)
+    for (i, j) in pairs {
+        if i != j {
+            adj[next[i]] = j
+            next[i] += 1
+            adj[next[j]] = i
+            next[j] += 1
+        }
+    }
+    let .Some(order) = ipm_amd(dim, deg, adj, deadline) else { return .None }
+    let sym = CholSym.analyze(dim, deg, adj, order)
+    // Entries by column with repeats, counted first; then sorted and made unique.
+    let start: Vec<u64> = Vec.filled(dim + 1, 0)
+    for (i, j) in pairs { start[std.num.min(sym.iperm[i], sym.iperm[j]) + 1] += 1 }
+    for k in 0..dim { start[k + 1] += start[k] }
+    let raw: Vec<u64> = Vec.filled(pairs.len(), 0)
+    next = start.clone()
+    for (i, j) in pairs {
+        let c = std.num.min(sym.iperm[i], sym.iperm[j])
+        raw[next[c]] = std.num.max(sym.iperm[i], sym.iperm[j])
+        next[c] += 1
+    }
+    let ap: Vec<u64> = [0]
+    let ai: Vec<u64> = []
+    let diag_at: Vec<u64> = Vec.with_capacity(dim)
+    let buf: Vec<u64> = []
+    for c in 0..dim {
+        buf.clear()
+        buf.push(c)
+        for e in start[c]..start[c + 1] { buf.push(raw[e]) }
+        buf.sort_unstable()
+        buf.dedup()
+        diag_at.push(ai.len())
+        ai.append_copy(buf)
+        ap.push(ai.len())
+    }
+    let slots: Vec<u64> = Vec.with_capacity(pairs.len())
+    for (i, j) in pairs {
+        let c = std.num.min(sym.iperm[i], sym.iperm[j])
+        let r = std.num.max(sym.iperm[i], sym.iperm[j])
+        let lo = ap[c]
+        let hi = ap[c + 1]
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if ai[mid] < r { lo = mid + 1 } else { hi = mid }
+        }
+        slots.push(lo)
+    }
+    let ns = sym.start.len() - 1
+    let val: Vec<Vec<f64>> = Vec.with_capacity(ns)
+    for s in 0..ns { val.push(Vec.filled((sym.rs[s + 1] - sym.rs[s]) * (sym.start[s + 1] - sym.start[s]), 0.0)) }
+    let psign: Vec<f64> = Vec.from_fn(dim) { k => sign[sym.perm[k]] }
+    let nnz = ai.len()
+    let f = QpLdl {
+        sym, sign: psign, ap, ai, ax: Vec.filled(nnz, 0.0), diag_at, val
+        d: Vec.filled(dim, 0.0)
+        head: Vec.filled(ns, NONE), next: Vec.filled(ns, NONE), pos: Vec.filled(ns, 0), rel: Vec.filled(dim, 0)
+        tmp: [], pair: [], w: Vec.filled(dim, 0.0), pack: GemmPack.new()
+    }
+    .Some((f, slots))
+}
+
+pub fn QpLdl.clear_values(mut f: QpLdl) {
+    std.slice.fill(mut f.ax, 0.0)
+}
+
+pub fn QpLdl.add_at(mut f: QpLdl, slot: u64, v: f64) { f.ax[slot] += v }
+
+/// Adds `v` to the diagonal entry of index `k` in the caller's order.
+pub fn QpLdl.add_diag(mut f: QpLdl, k: u64, v: f64) { f.ax[f.diag_at[f.sym.iperm[k]]] += v }
+
+/// Factorizes the matrix, replacing every pivot that is not beyond `tol` on the expected side by
+/// `piv`. Returns how many were replaced.
+pub fn QpLdl.factorize(mut f: QpLdl, tol: f64, piv: f64) -> u64 { f.run(tol, piv, false) ?? f.sym.n }
+
+/// Factorizes the matrix without replacing pivots. False when one is on the wrong side by more
+/// than `tol`.
+pub fn QpLdl.factorize_strict(mut f: QpLdl, tol: f64) -> bool { f.run(tol, tol, true).is_some() }
+
+priv fn QpLdl.run(mut f: QpLdl, tol: f64, piv: f64, strict: bool) -> Option<u64> {
+    let ns = f.sym.start.len() - 1
+    for s in 0..ns { f.head[s] = NONE }
+    let replaced: u64 = 0
+    for s in 0..ns {
+        let c0 = f.sym.start[s]
+        let c1 = f.sym.start[s + 1]
+        let nc = c1 - c0
+        let r0 = f.sym.rs[s]
+        let nr = f.sym.rs[s + 1] - r0
+        for r in 0..nr { f.rel[f.sym.rows[r0 + r]] = r }
+        let block = std.mem.take(mut f.val[s])
+        std.slice.fill(mut block, 0.0)
+        for c in 0..nc {
+            for e in f.ap[c0 + c]..f.ap[c0 + c + 1] { block[c * nr + f.rel[f.ai[e]]] = f.ax[e] }
+        }
+        // Updates from the supernodes below in the tree that reach these columns.
+        let k = f.head[s]
+        f.head[s] = NONE
+        while k != NONE {
+            let after = f.next[k]
+            let k0 = f.sym.rs[k]
+            let nrk = f.sym.rs[k + 1] - k0
+            let ck = f.sym.start[k]
+            let nck = f.sym.start[k + 1] - ck
+            let p = f.pos[k]
+            let q: u64 = 0
+            while p + q < nrk && f.sym.rows[k0 + p + q] < c1 { q += 1 }
+            let mr = nrk - p
+            if q > 0 {
+                let lda = mr + q
+                qp_ldl_pair(mut f.pair, f.val[k], nrk, p, mr, q, nck, f.d, ck)
+                let row0 = f.sym.rows[k0 + p]
+                let to = f.rel[row0]
+                if f.rel[f.sym.rows[k0 + nrk - 1]] - to == mr - 1 && f.sym.rows[k0 + p + q - 1] - row0 == q - 1 {
+                    // The target is contiguous.
+                    ipm_gemm_sub(mut f.pack, f.pair, lda, 0, mr, mr, q, nck, mut block, (row0 - c0) * nr + to, nr)
+                } else {
+                    qp_grow(mut f.tmp, mr * q)
+                    for e in 0..mr * q { f.tmp[e] = 0.0 }
+                    ipm_gemm_sub(mut f.pack, f.pair, lda, 0, mr, mr, q, nck, mut f.tmp, 0, mr)
+                    for c in 0..q {
+                        let at = (f.sym.rows[k0 + p + c] - c0) * nr
+                        for r in c..mr { block[at + f.rel[f.sym.rows[k0 + p + r]]] += f.tmp[c * mr + r] }
+                    }
+                }
+            }
+            f.pos[k] = p + q
+            if p + q < nrk {
+                let t = f.sym.node[f.sym.rows[k0 + p + q]]
+                f.next[k] = f.head[t]
+                f.head[t] = k
+            }
+            k = after
+        }
+        let got = qp_ldl_block(mut block, nr, nc, f.sign, mut f.d, c0, tol, piv, strict, mut f.pair, mut f.pack)
+        f.val[s] = move block
+        let .Some(count) = got else { return .None }
+        replaced += count
+        if nr > nc {
+            f.pos[s] = nc
+            let t = f.sym.node[f.sym.rows[r0 + nc]]
+            f.next[s] = f.head[t]
+            f.head[t] = s
+        }
+    }
+    .Some(replaced)
+}
+
+/// Makes a buffer at least `n` long.
+priv fn qp_grow(mut v: Vec<f64>, n: u64) {
+    if v.len() < n { v = Vec.filled(n, 0.0) }
+}
+
+/// Fills `out` with the `mr` rows of `l` from row `p`, and below them the first `q` of these
+/// again, times the pivots `d[d0..]`: the two factors of an update, in one matrix.
+priv fn qp_ldl_pair(mut out: Vec<f64>, l: Vec<f64>, nr: u64, p: u64, mr: u64, q: u64, cols: u64, d: Vec<f64>, d0: u64) {
+    let lda = mr + q
+    qp_grow(mut out, lda * cols)
+    for j in 0..cols {
+        let from = j * nr + p
+        let to = j * lda
+        for r in 0..mr { out[to + r] = l[from + r] }
+        let dj = d[d0 + j]
+        for r in 0..q { out[to + mr + r] = l[from + r] * dj }
+    }
+}
+
+/// Subtracts from the columns `at..to` of a block what its columns `from..at` contribute.
+priv fn qp_ldl_update(mut b: Vec<f64>, nr: u64, from: u64, at: u64, to: u64, d: Vec<f64>, d0: u64, mut pair: Vec<f64>, mut pack: GemmPack) {
+    if at == from { return }
+    let mr = nr - at
+    let q = to - at
+    // Row `at` of column `from` on; the pair skips the columns before `from`.
+    qp_grow(mut pair, (mr + q) * (at - from))
+    for k in from..at {
+        let src = k * nr + at
+        let dst = (k - from) * (mr + q)
+        let dk = d[d0 + k]
+        for r in 0..mr { pair[dst + r] = b[src + r] }
+        for r in 0..q { pair[dst + mr + r] = b[src + r] * dk }
+    }
+    ipm_gemm_sub(mut pack, pair, mr + q, 0, mr, mr, q, at - from, mut b, at * nr + at, nr)
+}
+
+/// Factorizes a supernode's block with pivots `d[d0..]`, returning how many were replaced, or
+/// None when `strict` and one is on the wrong side.
+priv fn qp_ldl_block(mut b: Vec<f64>, nr: u64, nc: u64, sign: Vec<f64>, mut d: Vec<f64>, d0: u64, tol: f64, piv: f64, strict: bool, mut pair: Vec<f64>, mut pack: GemmPack) -> Option<u64> {
+    let replaced: u64 = 0
+    let p0: u64 = 0
+    while p0 < nc {
+        let p1 = std.num.min(p0 + CHOL_PANEL, nc)
+        qp_ldl_update(mut b, nr, 0, p0, p1, d, d0, mut pair, mut pack)
+        let c0 = p0
+        while c0 < p1 {
+            let c1 = std.num.min(c0 + CHOL_STRIP, p1)
+            qp_ldl_update(mut b, nr, p0, c0, c1, d, d0, mut pair, mut pack)
+            for j in c0..c1 {
+                let at = j * nr
+                for k in c0..j {
+                    let t = b[k * nr + j] * d[d0 + k]
+                    if t != 0.0 { chol_column(mut b, at + j, -t, k * nr + j, nr - j) }
+                }
+                let v = b[at + j]
+                let s = sign[d0 + j]
+                if strict {
+                    if !v.is_finite() || s * v < -tol { return .None }
+                    if s * v < tol { v = s * tol }
+                } else {
+                    if !v.is_finite() || s * v <= tol {
+                        v = s * piv
+                        replaced += 1
+                    }
+                }
+                d[d0 + j] = v
+                b[at + j] = 1.0
+                let inv = 1.0 / v
+                for r in j + 1..nr { b[at + r] *= inv }
+            }
+            c0 = c1
+        }
+        p0 = p1
+    }
+    .Some(replaced)
+}
+
+/// Solves with the last factorization: `x` becomes the solution for `rhs`, both in the caller's
+/// order.
+pub fn QpLdl.solve(mut f: QpLdl, rhs: [f64], mut x: Vec<f64>) {
+    let n = f.sym.n
+    let ns = f.sym.start.len() - 1
+    for k in 0..n { f.w[k] = rhs[f.sym.perm[k]] }
+    for s in 0..ns {
+        let c0 = f.sym.start[s]
+        let nc = f.sym.start[s + 1] - c0
+        let r0 = f.sym.rs[s]
+        let nr = f.sym.rs[s + 1] - r0
+        let mb = nr - nc
+        let gather = nc >= 4 && mb > 0
+        if gather {
+            qp_grow(mut f.tmp, mb)
+            for r in 0..mb { f.tmp[r] = 0.0 }
+        }
+        for c in 0..nc {
+            let at = c * nr
+            let v = f.w[c0 + c]
+            if v == 0.0 { continue }
+            ipm_axpy(mut f.w, c0 + c + 1, -v, f.val[s], at + c + 1, nc - c - 1)
+            if gather {
+                ipm_axpy(mut f.tmp, 0, v, f.val[s], at + nc, mb)
+            } else {
+                for r in nc..nr { f.w[f.sym.rows[r0 + r]] -= f.val[s][at + r] * v }
+            }
+        }
+        if gather {
+            for r in 0..mb { f.w[f.sym.rows[r0 + nc + r]] -= f.tmp[r] }
+        }
+    }
+    for k in 0..n { f.w[k] /= f.d[k] }
+    let s = ns
+    while s > 0 {
+        s -= 1
+        let c0 = f.sym.start[s]
+        let nc = f.sym.start[s + 1] - c0
+        let r0 = f.sym.rs[s]
+        let nr = f.sym.rs[s + 1] - r0
+        let mb = nr - nc
+        let gather = nc >= 4 && mb > 0
+        if gather {
+            qp_grow(mut f.tmp, mb)
+            for r in 0..mb { f.tmp[r] = f.w[f.sym.rows[r0 + nc + r]] }
+        }
+        let c = nc
+        while c > 0 {
+            c -= 1
+            let at = c * nr
+            let v = f.w[c0 + c] - ipm_dot(f.val[s], at + c + 1, f.w, c0 + c + 1, nc - c - 1)
+            if gather {
+                v -= ipm_dot(f.val[s], at + nc, f.tmp, 0, mb)
+            } else {
+                for r in nc..nr { v -= f.val[s][at + r] * f.w[f.sym.rows[r0 + r]] }
+            }
+            f.w[c0 + c] = v
+        }
+    }
+    for k in 0..n { x[f.sym.perm[k]] = f.w[k] }
+}
+
+/// Whether `sign` times the symmetric matrix with upper triangle `quad` is positive semidefinite
+/// within rounding.
+pub fn qp_is_psd(n: u64, quad: [(u64, u64, f64)], sign: f64) -> bool needs { std.sys.Clock } {
+    let qmax = 0.0
+    for (_, _, q) in quad { qmax = std.f64.max(qmax, q.abs()) }
+    if qmax == 0.0 { return true }
+    let diag: Vec<f64> = Vec.filled(n, 0.0)
+    let diag_abs: Vec<f64> = Vec.filled(n, 0.0)
+    let off: Vec<f64> = Vec.filled(n, 0.0)
+    for (i, j, q) in quad {
+        if i == j {
+            diag[i] += sign * q
+            diag_abs[i] += q.abs()
+        } else {
+            off[i] += q.abs()
+            off[j] += q.abs()
+        }
+    }
+    for i in 0..n {
+        if diag[i] < -1e-14 * diag_abs[i] { return false }
+        diag[i] = std.f64.max(diag[i], 0.0)
+        // A zero on the diagonal of a semidefinite matrix makes the whole row zero.
+        if off[i] > 0.0 && diag[i] <= 1e-15 * off[i] { return false }
+    }
+    // Scale every diagonal entry to 1. That keeps the inertia, and curvatures of different sizes
+    // cannot hide a negative eigenvalue behind the largest entry.
+    let scale: Vec<f64> = Vec.from_fn(n) { i => if diag[i] > 0.0 { 1.0 / diag[i].sqrt() } else { 0.0 } }
+    let sum: Vec<f64> = Vec.filled(n, 0.0)
+    for (i, j, q) in quad {
+        if i != j {
+            let v = q.abs() * scale[i] * scale[j]
+            sum[i] += v
+            sum[j] += v
+        }
+    }
+    let dominant = true
+    for i in 0..n {
+        if diag[i] != 0.0 && !(sum[i] <= 1.0 + 1e-11) { dominant = false }
+    }
+    if dominant { return true }
+    let id: Vec<u64> = Vec.filled(n, NONE)
+    let nq: u64 = 0
+    let pairs: Vec<(u64, u64)> = []
+    let vals: Vec<f64> = []
+    for (i, j, q) in quad {
+        let v = sign * q * scale[i] * scale[j]
+        if v == 0.0 { continue }
+        for k in [i, j] {
+            if id[k] == NONE {
+                id[k] = nq
+                nq += 1
+            }
+        }
+        pairs.push((std.num.min(id[i], id[j]), std.num.max(id[i], id[j])))
+        vals.push(v)
+    }
+    let ones: Vec<f64> = Vec.filled(nq, 1.0)
+    let .Some(t) = QpLdl.analyze(nq, pairs, ones, 0) else { return false }
+    let (f, slots) = move t
+    for e in 0..vals.len() { f.add_at(slots[e], vals[e]) }
+    for k in 0..nq { f.add_diag(k, 1e-11) }
+    f.factorize_strict(1e-9)
+}

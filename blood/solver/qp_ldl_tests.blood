@@ -1,0 +1,137 @@
+namespace feasible.qp_ldl_tests
+
+@derive(Copy)
+priv struct Rng { s: u64 }
+
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.s = r.s ^ (r.s << 13)
+    r.s = r.s ^ (r.s >> 7)
+    r.s = r.s ^ (r.s << 17)
+    r.s
+}
+
+priv fn Rng.int(mut r: Rng, lo: i64, hi: i64) -> f64 { (lo + (r.next() % (hi - lo + 1).to_u64()).to_i64()).to_f64() }
+
+/// The largest error of the solution for a known `x`.
+priv fn solve_error(n: u64, pairs: Vec<(u64, u64)>, vals: Vec<f64>, sign: Vec<f64>) -> f64 needs { std.sys.Clock } {
+    let .Some(t) = feasible.QpLdl.analyze(n, pairs, sign, 0) else { return feasible.INF }
+    let (f, slots) = move t
+    let truth: Vec<f64> = Vec.from_fn(n) { i => i.to_f64() - 5.5 }
+    let rhs: Vec<f64> = Vec.filled(n, 0.0)
+    for e in 0..pairs.len() {
+        let (i, j) = pairs[e]
+        rhs[i] += vals[e] * truth[j]
+        if i != j { rhs[j] += vals[e] * truth[i] }
+    }
+    let worst = 0.0
+    // The second round reuses the analysis and the buffers.
+    for round in 0..2u64 {
+        f.clear_values()
+        for e in 0..vals.len() { f.add_at(slots[e], vals[e]) }
+        if f.factorize(1e-12, 1e-12) != 0 { return feasible.INF }
+        let x: Vec<f64> = Vec.filled(n, 0.0)
+        f.solve(rhs, mut x)
+        for i in 0..n { worst = std.f64.max(worst, (x[i] - truth[i]).abs()) }
+    }
+    worst
+}
+
+test "a dense quasi-definite system" {
+    provide { std.sys.Clock.Fixed } {
+        for n in [1u64, 2, 12, 130] {
+            let pairs: Vec<(u64, u64)> = []
+            let vals: Vec<f64> = []
+            let sign: Vec<f64> = Vec.from_fn(n) { i => if i < n / 2 { -1.0 } else { 1.0 } }
+            for i in 0..n {
+                pairs.push((i, i))
+                vals.push(sign[i] * (10.0 + i.to_f64()))
+                for j in i + 1..n {
+                    pairs.push((i, j))
+                    vals.push(0.25 / (i + j + 1).to_f64())
+                }
+            }
+            assert solve_error(n, pairs, vals, sign) < 1e-10
+        }
+    }
+}
+
+test "sparse quasi-definite systems with repeated entries" {
+    provide { std.sys.Clock.Fixed } {
+        let r = Rng { s: 0x9e3779b97f4a7c15 }
+        for trial in 0..40u64 {
+            let n = 20 + r.next() % 150
+            let half = n / 2
+            let sign: Vec<f64> = Vec.from_fn(n) { i => if i < half { -1.0 } else { 1.0 } }
+            let pairs: Vec<(u64, u64)> = []
+            let vals: Vec<f64> = []
+            for i in 0..n {
+                pairs.push((i, i))
+                vals.push(sign[i] * 30.0)
+            }
+            for e in 0..2 * n {
+                let i = r.next() % n
+                let j = r.next() % n
+                pairs.push((std.num.min(i, j), std.num.max(i, j)))
+                vals.push(if i == j { sign[i] } else { r.int(-3, 3) })
+            }
+            assert solve_error(n, pairs, vals, sign) < 1e-9
+        }
+    }
+}
+
+test "pivots on the wrong side are replaced and counted" {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(t) = feasible.QpLdl.analyze(2, [(0, 0), (1, 1)], [1.0, -1.0], 0) else {
+            assert false
+            return
+        }
+        let (f, slots) = move t
+        f.add_at(slots[0], -4.0)
+        f.add_at(slots[1], -2.0)
+        assert f.factorize(1e-12, 1e-3) == 1
+        let x: Vec<f64> = [0.0, 0.0]
+        f.solve([1.0, 1.0], mut x)
+        assert (x[0] - 1000.0).abs() < 1e-9 && x[1] == -0.5
+        assert !f.factorize_strict(1e-9)
+        f.add_at(slots[0], 5.0)
+        assert f.factorize_strict(1e-9)
+    }
+}
+
+test "semidefinite matrices are told from indefinite ones" {
+    provide { std.sys.Clock.Fixed } {
+        assert feasible.qp_is_psd(2, [], 1.0)
+        // Eigenvalues 3 and -1; 2 and 0; and the same scaled apart.
+        assert !feasible.qp_is_psd(2, [(0, 0, 1.0), (1, 1, 1.0), (0, 1, 2.0)], 1.0)
+        assert feasible.qp_is_psd(2, [(0, 0, 1.0), (1, 1, 1.0), (0, 1, 1.0)], 1.0)
+        assert feasible.qp_is_psd(2, [(0, 0, -1.0), (1, 1, -1.0), (0, 1, 1.0)], -1.0)
+        assert !feasible.qp_is_psd(2, [(0, 0, -1e-8), (1, 1, 1e6)], 1.0)
+        assert !feasible.qp_is_psd(1, [(0, 0, -1e-9)], 1.0)
+        assert !feasible.qp_is_psd(2, [(0, 0, 1e6), (0, 1, 1e-3)], 1.0)
+        // Three vectors in the plane 120 degrees apart, and a little more than that.
+        assert feasible.qp_is_psd(3, [(0, 0, 1.0), (1, 1, 1.0), (2, 2, 1.0), (0, 1, -0.5), (0, 2, -0.5), (1, 2, -0.5)], 1.0)
+        assert !feasible.qp_is_psd(3, [(0, 0, 1.0), (1, 1, 1.0), (2, 2, 1.0), (0, 1, -0.51), (0, 2, -0.51), (1, 2, -0.51)], 1.0)
+        // Random Gram matrices, and the same with one diagonal entry pushed below what is allowed.
+        let r = Rng { s: 77 }
+        for trial in 0..100u64 {
+            let n = 2 + r.next() % 6
+            let rank = 1 + r.next() % n
+            let b: Vec<f64> = Vec.filled(n * rank, 0.0)
+            for e in 0..b.len() { b[e] = r.int(-3, 3) }
+            let q: Vec<(u64, u64, f64)> = []
+            for i in 0..n {
+                for j in i..n {
+                    let s = 0.0
+                    for k in 0..rank { s += b[k * n + i] * b[k * n + j] }
+                    if s != 0.0 { q.push((i, j, s)) }
+                }
+            }
+            assert feasible.qp_is_psd(n, q, 1.0)
+            // Adding -(|v|^2 + 1) to entry (i, i) makes it negative.
+            if q.is_empty() { continue }
+            q.push((q[0].0, q[0].0, -q[0].2.abs() - 1000.0))
+            assert !feasible.qp_is_psd(n, q, 1.0)
+        }
+    }
+}
