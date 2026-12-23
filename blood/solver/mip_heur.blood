@@ -443,33 +443,42 @@ priv fn Tree.search_model(mut w: Tree, sub: Lp, nodes: u64, seconds: f64) -> boo
     let limit = std.f64.min(std.f64.clamp(0.25 * w.elapsed(), seconds, 5.0), 0.5 * w.left())
     if w.opts.tune.force { limit = 1.0 }
     if limit < 0.05 { return false }
-    let end = w.after(limit)
     let opts = MipOptions {
         limits: Limits { nodes, gap: w.opts.limits.gap, cuts: false, time_ns: (limit * SECOND).to_u64() }
-        branching: w.opts.branching, node_selection: w.opts.node_selection, depth: w.opts.depth + 1, seed: w.opts.seed, tune: w.opts.tune
+        branching: w.opts.branching, node_selection: w.opts.node_selection, depth: w.opts.depth + 1, seed: w.opts.seed, int_tol: w.opts.int_tol, tune: w.opts.tune
     }
     opts.tune.record = false
     if w.target() < INF { opts.cutoff = .Some(w.sign * w.target() + w.p.offset) }
-    let model = sub.to_problem()
-    let x: Vec<f64> = []
-    match presolve_mip(model, end) {
-        .Infeasible => return false
-        .Unchanged => {
-            let a = solve_core_with(sub, opts)
-            w.l.s.iters += a.iterations
-            if !a.has_point { return false }
-            x = a.x.clone()
-        }
-        .Reduced { pre } => {
-            let a = solve_core_with(pre.model.to_lp(), opts)
-            w.l.s.iters += a.iterations
-            if !a.has_point { return false }
-            x = pre.restore(model, a.x)
-        }
-    }
+    let .Some(a) = solve_presolving(sub, opts) else { return false }
+    w.l.s.iters += a.iterations
+    if !a.has_point { return false }
+    let x = a.x
     let was = w.best
     if !w.try_point(x) { w.complete(x, []) }
     w.best < was
+}
+
+/// Solves `p` through presolve, with the point of the answer in the columns of `p`, which it need not
+/// satisfy exactly. None if no time is left after presolve.
+fn solve_presolving(p: Lp, opts: MipOptions) -> Option<Answer> needs { std.sys.Clock } {
+    let model = p.to_problem()
+    // Presolve gets a tenth of the time.
+    let now = std.sys.Clock.now()
+    match presolve_mip(model, if opts.limits.time_ns == 0 { 0 } else { now + opts.limits.time_ns / 10 + 1 }) {
+        .Infeasible => .Some(Answer.none(.Infeasible, 0))
+        .Unchanged => .Some(solve_core_with(p, opts))
+        .Reduced { pre } => {
+            let rest = opts.clone()
+            if rest.limits.time_ns != 0 {
+                let spent = std.sys.Clock.now() - now
+                if spent >= rest.limits.time_ns { return .None }
+                rest.limits.time_ns -= spent
+            }
+            let a = solve_core_with(pre.model.to_lp(), rest)
+            if a.has_point { a.x = pre.restore(model, a.x) }
+            .Some(a)
+        }
+    }
 }
 
 /// Searches one neighbourhood of the best point: RINS (columns where it agrees with the LP point), DINS

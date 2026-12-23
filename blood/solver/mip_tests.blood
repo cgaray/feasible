@@ -120,7 +120,7 @@ pub fn any_options(mut r: feasible.cuts_tests.Rng) -> feasible.MipOptions {
     let opts = feasible.MipOptions { limits: feasible.Limits { gap: 0.0, cuts: r.chance(30) }, symmetry: r.chance(70) }
     opts.branching = [feasible.Branching.Pseudocost, .Pseudocost, .FirstFractional, .MostFractional, .LastFractional][r.count(0, 4)]
     opts.node_selection = [feasible.NodeSelection.Hybrid, .Hybrid, .DepthFirst, .BestBound][r.count(0, 3)]
-    opts.tune = feasible.MipTuning { learn: r.chance(70), costs: r.chance(70), heuristics: r.chance(60), force: r.chance(50) }
+    opts.tune = feasible.MipTuning { learn: r.chance(70), costs: r.chance(70), heuristics: r.chance(60), force: r.chance(50), restart: r.chance(40) }
     opts
 }
 
@@ -142,6 +142,26 @@ pub fn wrong_result(p: feasible.Lp, want: Vec<f64>, opts: feasible.MipOptions) -
     ""
 }
 
+/// `p` with decimal costs, or with rows of decimals that a column with a cost can exceed.
+fn with_decimals(p: feasible.Lp, mut r: feasible.cuts_tests.Rng) -> feasible.Lp {
+    let q = p.clone()
+    let unit = [0.1f64, 0.01, 0.25][r.count(0, 2)]
+    for j in 0..q.n { q.obj[j] = std.f64.round(q.obj[j]) * unit }
+    if r.chance(60) || q.m == 0 { return q }
+    let i = r.count(0, q.m - 1)
+    let tenth = r.chance(50)
+    if tenth {
+        for e in 0..q.vals.len() {
+            if q.row_idx[e] == i { q.vals[e] = q.vals[e] / 10.0 }
+        }
+        q.row_lb[i] = q.row_lb[i] / 10.0
+        q.row_ub[i] = q.row_ub[i] / 10.0
+    }
+    let up = q.row_ub[i].is_finite()
+    let _ = q.add_col((if q.maximize { -1.0 } else { 1.0 }) * r.int(1, 5), 0.0, r.int(1, 40), false, [i], [if up { -1.0 } else { 1.0 }])
+    q
+}
+
 /// Random models with random options and cutoffs. Returns what went wrong, and the models and nodes.
 pub fn check_answers(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std.sys.Clock } {
     let r = feasible.cuts_tests.Rng.new(seed)
@@ -150,6 +170,7 @@ pub fn check_answers(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std
         let p = feasible.cuts_tests.structured(mut r, trial % 10)
         if trial % 3 == 1 { p = feasible.cuts_tests.with_costs(p, mut r) }
         if trial % 3 == 2 { p = knapsacks(mut r, trial % 2) }
+        if trial % 5 == 4 { p = with_decimals(p, mut r) }
         let sums = p.clone()
         if trial % 16 == 15 {
             let (deep, flat) = feasible.cuts_tests.tree_model(mut r)
@@ -271,5 +292,90 @@ test "dives and the pump find points" {
             let (found, tried) = points_found(which, 5)
             assert tried > 20 && 4 * found > 3 * tried
         }
+    }
+}
+
+test "the spacing of objectives" {
+    // Costs with the divisor 5.
+    let b = feasible.cuts_tests.Build { cols: [], rows: [] }
+    b.bin(10.0)
+    b.bin(15.0)
+    b.row([(0, 1.0), (1, 1.0)], 1.0, INF)
+    assert (feasible.objective_grid(b.lp(false), true) - 5.0).abs() < 1e-12
+    // A column that pays for what is over 6.5, with weights in hundredths.
+    let c = feasible.cuts_tests.Build { cols: [], rows: [] }
+    c.col(1.0, 0.0, INF, false)
+    c.bin(0.0)
+    c.bin(0.0)
+    c.row([(1, 5.43), (2, 5.56), (0, -1.0)], NEG, 6.5)
+    c.row([(1, 1.0), (2, 1.0)], 1.0, INF)
+    assert (feasible.objective_grid(c.lp(false), false) - 0.01).abs() < 1e-12
+    assert feasible.objective_grid(c.lp(false), true) == 0.0
+    c.rows[0].0[0].1 = 3.141592653589793
+    assert feasible.objective_grid(c.lp(false), false) == 0.0
+}
+
+fn outcome_name(o: feasible.Outcome) -> (str, f64, f64) {
+    match o {
+        .Optimal { sol } => ("optimal", sol.objective, sol.stats.best_bound)
+        .Infeasible => ("infeasible", 0.0, 0.0)
+        .Unbounded => ("unbounded", 0.0, 0.0)
+        .Stopped { limit, best } => ("stopped", 0.0, 0.0)
+    }
+}
+
+/// Models through `Problem.solve` with random options, starts and cutoffs. Returns what went wrong and
+/// the numbers of models, of starts that are points, and of those that are optimal.
+pub fn check_options(seed: u64, trials: u64) -> (str, u64, u64, u64) needs { std.sys.Clock } {
+    let r = feasible.cuts_tests.Rng.new(seed)
+    let models: u64 = 0
+    let starts: u64 = 0
+    let best: u64 = 0
+    for trial in 0..trials {
+        let p = if trial % 2 == 0 { knapsacks(mut r, trial / 2 % 2) } else { feasible.sym_tests.symmetric(mut r, trial / 2 % 9) }
+        let bounded = true
+        for j in 0..p.n {
+            if !(p.col_ub[j] - p.col_lb[j]).is_finite() { bounded = false }
+        }
+        if !bounded { continue }
+        if r.chance(20) { p.offset = r.int(-1000, 1000) }
+        let want = feasible.cuts_tests.values(p) ?? []
+        let q = p.to_problem()
+        models += 1
+        let o = feasible.Options { mip_gap: 0.0, presolve: r.chance(60), cuts: r.chance(50), symmetry: r.chance(70), seed: r.next() | 1 }
+        o.branching = [feasible.Branching.Pseudocost, .FirstFractional, .MostFractional, .LastFractional][r.count(0, 3)]
+        o.node_selection = [feasible.NodeSelection.Hybrid, .DepthFirst, .BestBound][r.count(0, 2)]
+        if !want.is_empty() && r.chance(40) { o.objective_cutoff = .Some(want[std.num.min(r.count(0, 4), want.len() - 1)] + 0.5 * r.int(-1, 1)) }
+        if r.chance(60) {
+            // A random point of the box, or one that satisfies the model.
+            let x: Vec<f64> = Vec.from_fn(p.n) { j => r.int(p.col_lb[j].to_i64(), p.col_ub[j].to_i64()) }
+            if r.chance(70) && feasible.feasibility_jump(p, 0, 5000, r.next()) is .Some(y) { x = y.clone() }
+            if feasible.violation(p, x, true) <= 1e-9 { starts += 1 }
+            if !want.is_empty() && feasible.violation(p, x, true) <= 1e-9 && p.objective(x) == want[0] { best += 1 }
+            o.mip_start = .Some(x)
+        }
+        let got = outcome_name(q.solve(o) catch { e => return ("seed $seed trial $trial: ${e.message()}", models, starts, best) })
+        let none = want.is_empty()
+        if o.objective_cutoff is .Some(c) && !none { none = !(if p.maximize { want[0] > c } else { want[0] < c }) }
+        let ok = if none { got.0 == "infeasible" } else { got.0 == "optimal" && feasible.cuts_tests.near(got.1, want[0]) && feasible.cuts_tests.near(got.2, want[0]) }
+        if !ok { return ("seed $seed trial $trial: ${got.0} ${got.1} bound ${got.2}, cutoff ${o.objective_cutoff}, start ${o.mip_start.is_some()}, values $want", models, starts, best) }
+    }
+    ("", models, starts, best)
+}
+
+test "options, starts and cutoffs match enumeration" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+        let (bad, models, starts, best) = check_options(seed + 40, 60)
+        assert bad == "" && models > 30 && starts > 5 && best > 0
+    }
+}
+
+test "an equation that no integers satisfy" {
+    provide { std.sys.Clock.Fixed } {
+        let b = feasible.cuts_tests.Build { cols: [], rows: [] }
+        for _ in 0..3u64 { b.col(1.0, -1000000.0, 1000000.0, true) }
+        b.row([(0, 6.0), (1, 10.0), (2, -14.0)], 7.0, 7.0)
+        let a = feasible.solve_core(b.lp(false), feasible.Limits {})
+        assert a.status == .Infeasible && a.nodes == 0
     }
 }

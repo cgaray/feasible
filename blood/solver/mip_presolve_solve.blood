@@ -5,6 +5,7 @@ namespace feasible
 
 /// Rounds of MIP presolve followed by LP presolve. Each exposes reductions for the other.
 const MPRE_ROUNDS: u64 = 3
+const NAN: f64 = std.f64.NAN
 
 /// A model reduced by presolve, and the steps that lead back.
 pub struct MipPresolved {
@@ -63,6 +64,65 @@ pub fn MipPresolved.summary(pre: MipPresolved, p: Problem) -> str {
 
 /// Solves a linear model with integer columns. The MIP path of `Problem.solve`.
 fn Problem.solve_integer(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
+    let bound = NAN
+    let .Some(x) = opts.mip_start else { return p.solve_below(opts, mut bound)? }
+    let begin = std.sys.Clock.now()
+    let rest = opts.clone()
+    rest.mip_start = .None
+    let start = p.complete_start(opts, x)
+    let now = std.sys.Clock.now()
+    if opts.time_limit_ns is .Some(t) { rest.time_limit_ns = .Some(if now - begin < t { t - (now - begin) } else { 1 }) }
+    let .Some(sol) = start else { return p.solve_below(rest, mut bound)? }
+    if opts.objective_cutoff is .Some(c) && !p.beats(sol.objective, c) { return p.solve_below(rest, mut bound)? }
+    // From here on only something better counts, and if there is nothing the start is the optimum.
+    rest.objective_cutoff = .Some(sol.objective)
+    let out = p.solve_below(rest, mut bound)?
+    match out {
+        .Infeasible => {
+            sol.stats = Stats { solve_ns: std.sys.Clock.now() - begin, best_bound: sol.objective }
+            sol.pool = [(sol.objective, sol.x.clone())]
+            checked(p, opts, .Optimal { sol })?
+        }
+        .Stopped { limit, best: .None } => {
+            if bound != bound { bound = if p.maximize { INF } else { NEG_INF } }
+            bound = if p.maximize { std.f64.max(bound, sol.objective) } else { std.f64.min(bound, sol.objective) }
+            sol.stats = Stats { solve_ns: std.sys.Clock.now() - begin, best_bound: bound }
+            sol.pool = [(sol.objective, sol.x.clone())]
+            checked(p, opts, .Stopped { limit, best: .Some(sol) })?
+        }
+        _ => out
+    }
+}
+
+/// Whether the objective `z` is strictly better than `c`.
+priv fn Problem.beats(p: Problem, z: f64, c: f64) -> bool { if p.maximize { z > c } else { z < c } }
+
+/// The best point with the integers of `x`, rounded into their bounds. None if there is no such point.
+priv fn Problem.complete_start(p: Problem, opts: Options, x: Vec<f64>) -> Option<Solution> needs { std.sys.Clock } {
+    if x.len() != p.cols.len() { return .None }
+    let fixed = p.clone()
+    for j in 0..x.len() {
+        if !p.cols[j].integer { continue }
+        let l = std.f64.ceil(p.cols[j].lb - opts.primal_tol * (1.0 + p.cols[j].lb.abs()))
+        let u = std.f64.floor(p.cols[j].ub + opts.primal_tol * (1.0 + p.cols[j].ub.abs()))
+        if !x[j].is_finite() || l > u { return .None }
+        let v = std.f64.clamp(std.f64.round(x[j]), l, u)
+        fixed.cols[j].lb = v
+        fixed.cols[j].ub = v
+        fixed.cols[j].integer = false
+    }
+    let sub = Options { time_limit_ns: opts.time_limit_ns, primal_tol: opts.primal_tol, dual_tol: opts.dual_tol }
+    let out = fixed.solve_presolved(sub) catch { _ => return .None }
+    let .Optimal { sol } = out else { return .None }
+    for j in 0..x.len() {
+        if p.cols[j].integer { sol.x[j] = fixed.cols[j].lb }
+    }
+    .Some(Solution { objective: p.eval_objective(sol.x), activities: p.eval_activities(sol.x), x: sol.x.clone() })
+}
+
+/// Solves the model for points better than `opts.objective_cutoff`; `Infeasible` when there are none.
+/// `bound` gets the bound of a search that a limit stopped.
+priv fn Problem.solve_below(p: Problem, opts: Options, mut bound: f64) -> Outcome needs { std.sys.Clock } fails { Error } {
     let start = std.sys.Clock.now()
     let units = integer_units(p) catch { MipInfeasible {} => return .Infeasible }
     let work = units ?? p.clone()
@@ -76,14 +136,27 @@ fn Problem.solve_integer(p: Problem, opts: Options) -> Outcome needs { std.sys.C
             .Unchanged => {}
             .Reduced { pre } => {
                 let r = pre.model.search(opts, end)
-                if p.settle(opts, pre, r, start, end) is .Some(out) { return out }
+                bound = r.bound
+                if p.settle(opts, pre, r, start, end) is .Some(out) { return p.only_below(opts, out) }
                 // The reduced model gave no answer that holds in the original one.
                 if end != 0 && std.sys.Clock.now() >= end { return .Stopped { limit: .Time, best: .None } }
             }
         }
     }
     let r = work.search(opts, end)
-    checked(p, opts, p.outcome(r, r.x, start)?)?
+    bound = r.bound
+    p.only_below(opts, checked(p, opts, p.outcome(r, r.x, start)?)?)
+}
+
+/// Without a point that mapping it back has made no better than the cutoff.
+priv fn Problem.only_below(p: Problem, opts: Options, move out: Outcome) -> Outcome {
+    let .Some(c) = opts.objective_cutoff else { return out }
+    match out {
+        .Optimal { sol } => if !p.beats(sol.objective, c) { return .Infeasible }
+        .Stopped { limit, best: .Some(sol) } => if !p.beats(sol.objective, c) { return .Stopped { limit, best: .None } }
+        _ => {}
+    }
+    out
 }
 
 /// The time `ns` after `start`; 0, for never, when `ns` is 0.
@@ -97,7 +170,10 @@ priv fn Problem.search(p: Problem, opts: Options, end: u64) -> Answer needs { st
         let now = std.sys.Clock.now()
         left = if now < end { end - now } else { 1 }
     }
-    solve_core(p.to_lp(), Limits { time_ns: left, nodes: opts.node_limit ?? 0, gap: opts.mip_gap, cuts: opts.cuts, pool_limit: opts.pool_limit })
+    solve_core_with(p.to_lp(), MipOptions {
+        limits: Limits { time_ns: left, nodes: opts.node_limit ?? 0, gap: opts.mip_gap, cuts: opts.cuts, pool_limit: opts.pool_limit }
+        branching: opts.branching, node_selection: opts.node_selection, cutoff: opts.objective_cutoff, seed: opts.seed, symmetry: opts.symmetry, int_tol: opts.int_tol
+    })
 }
 
 /// The core's answer `r` with the point `x`, in the terms of `p`.

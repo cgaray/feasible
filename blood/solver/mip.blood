@@ -2,6 +2,8 @@
 namespace feasible
 
 const INT_TOL: f64 = 1e-6
+/// Conflicts of probing that become clauses.
+const MAX_CONFLICTS: u64 = 2048
 const FEAS_TOL: f64 = 1e-6
 /// Open nodes above which new ones are kept without a basis.
 const BASIS_LIMIT: u64 = 100000
@@ -21,6 +23,8 @@ struct MipTuning {
     heuristics: bool = true
     /// Run every heuristic on small models too, whatever the clock says.
     force: bool = false
+    /// Restart once after the root whatever got fixed there, and at a few nodes early on.
+    restart: bool = false
     /// Keep what is learned, with the bounds of the whole tree at the end.
     record: bool = false
 }
@@ -38,6 +42,10 @@ struct MipOptions {
     symmetry: bool = true
     /// 1 in the search of a neighbourhood, which doesn't search others.
     depth: u64 = 0
+    /// How far from an integer an integral column of an LP point can be.
+    int_tol: f64 = INT_TOL
+    /// Whether the search may start over on the model with the bounds it found.
+    restarts: bool = true
     tune: MipTuning = MipTuning {}
 }
 
@@ -109,6 +117,9 @@ struct Tree {
     start: u64
     deadline: u64
     stop: Status
+    /// How many integer columns were fixed at the start, and whether a restart is due.
+    fixed_before: u64
+    again: bool
     /// The answer of a model whose relaxation is unbounded.
     early: Option<Answer>
     learned: Vec<Learned>
@@ -189,22 +200,116 @@ priv fn snap(v: f64, l: f64, u: f64) -> f64 {
     v
 }
 
-/// The spacing of objective values when every column with a cost is integer: the costs'
-/// greatest common divisor, for integral costs.
-priv fn objective_grid(p: Lp) -> f64 {
-    let g: u64 = 0
+/// Whether `v` is a whole number but for the rounding of a decimal, with an error that stays small
+/// times values up to `most`.
+priv fn whole_but_rounding(v: f64, most: f64) -> bool {
+    if !v.is_finite() { return true }
+    if v.abs() > 1e12 { return false }
+    let err = off_whole(v)
+    let size = std.f64.max(v.abs(), 1.0)
+    if !most.is_finite() { return err <= 4.0 * std.f64.EPSILON * size }
+    err <= 1e-12 * size && err * std.f64.max(most, 1.0) <= 1e-10
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    let g = a
+    let r = b
+    while r != 0 {
+        let t = g % r
+        g = r
+        r = t
+    }
+    g
+}
+
+/// The spacing of the objective values of the points worth finding, without the offset: the greatest
+/// common divisor of the costs, taken as decimals. A continuous column with a cost has to be alone
+/// among the integers of a single row, whose sides and bounds then give its best values; that is
+/// so at the best points only, so not with `all`. 0 if there is none.
+fn objective_grid(p: Lp, all: bool) -> f64 {
+    let rows: Option<RowCopy> = .None
+    // Each cost with the largest size of its column.
+    let terms: Vec<(f64, f64)> = []
     for j in 0..p.n {
         let c = p.obj[j].abs()
         if c == 0.0 { continue }
-        if !p.integer[j] || c != std.f64.floor(c) || c > 1e9 { return 0.0 }
-        let a = c.to_u64()
-        while a != 0 {
-            let t = g % a
-            g = a
-            a = t
+        let most = std.f64.max(p.col_lb[j].abs(), p.col_ub[j].abs())
+        if p.integer[j] {
+            terms.push((c, most))
+            continue
         }
+        if all || p.col_start[j + 1] - p.col_start[j] != 1 { return 0.0 }
+        let i = p.row_idx[p.col_start[j]]
+        let a = p.vals[p.col_start[j]]
+        if a == 0.0 { return 0.0 }
+        if rows.is_none() { rows = .Some(p.by_rows()) }
+        let .Some(r) = rows else { return 0.0 }
+        let found = 0.0
+        for s in [1.0f64, 10.0, 100.0, 1000.0] {
+            let ok = true
+            for v in [p.col_lb[j], p.col_ub[j], p.row_lb[i] / a, p.row_ub[i] / a] {
+                if !whole_but_rounding(s * v, 1.0) { ok = false }
+            }
+            for e in r.start[i]..r.start[i + 1] {
+                let k = r.col[e]
+                if k == j { continue }
+                if !p.integer[k] { return 0.0 }
+                if !whole_but_rounding(s * (r.val[e] / a), std.f64.max(p.col_lb[k].abs(), p.col_ub[k].abs())) { ok = false }
+            }
+            if ok {
+                found = s
+                break
+            }
+        }
+        if found == 0.0 { return 0.0 }
+        terms.push((c / found, most * found))
     }
-    g.to_f64()
+    for s in [1.0f64, 10.0, 100.0, 1000.0, 10000.0] {
+        let g: u64 = 0
+        let ok = true
+        let off = 0.0
+        for (c, most) in terms {
+            let v = c * s
+            if !(v <= 1e12) {
+                ok = false
+                break
+            }
+            // Only the rounding of a decimal, not a number that is close to another.
+            let err = off_whole(v)
+            if err > 1e-12 * std.f64.max(v, 1.0) || (!most.is_finite() && err > 4.0 * std.f64.EPSILON * std.f64.max(v, 1.0)) {
+                ok = false
+                break
+            }
+            if most.is_finite() { off += err / s * most }
+            g = gcd(g, std.f64.round(v).to_u64())
+        }
+        if !ok || g == 0 { continue }
+        let step = g.to_f64() / s
+        if step >= 1e-4 && off <= 1e-9 * step { return step }
+    }
+    0.0
+}
+
+/// Whether an equation over integer columns can't hold since the divisor of its coefficients doesn't
+/// divide its side.
+priv fn divisor_contradiction(p: Lp) -> bool {
+    let r = p.by_rows()
+    for i in 0..p.m {
+        let side = p.row_lb[i]
+        if side != p.row_ub[i] || side.abs() >= 1e15 || side != std.f64.round(side) { continue }
+        let g: u64 = 0
+        let ok = true
+        for e in r.start[i]..r.start[i + 1] {
+            let a = r.val[e].abs()
+            if !p.integer[r.col[e]] || a >= 1e15 || a != std.f64.round(a) {
+                ok = false
+                break
+            }
+            g = gcd(g, a.to_u64())
+        }
+        if ok && g > 1 && side.abs().to_u64() % g != 0 { return true }
+    }
+    false
 }
 
 /// The objective a subproblem must stay below to be worth exploring.
@@ -444,6 +549,7 @@ fn Tree.of(p: Lp, opts: MipOptions, deadline: u64) -> Option<(Tree, Vec<u8>)> ne
             if q.col_lb[j] > q.col_ub[j] { return .None }
         }
     }
+    if divisor_contradiction(p) { return .None }
     let s = Simplex.new(p, true)
     let g = Propagator.new(q, s.rscale)
     let trail = Trail.new(p.n)
@@ -462,7 +568,7 @@ fn Tree.of(p: Lp, opts: MipOptions, deadline: u64) -> Option<(Tree, Vec<u8>)> ne
         q.col_lb[j] = lb[j]
         q.col_ub[j] = ub[j]
     }
-    let grid = objective_grid(p)
+    let grid = objective_grid(p, limits.pool_limit > 1)
     let rows = CutRows.from_lp(q)
     let sep = SepData.empty()
     let stat = s.stat.clone()
@@ -514,10 +620,41 @@ fn Tree.of(p: Lp, opts: MipOptions, deadline: u64) -> Option<(Tree, Vec<u8>)> ne
         p: p.clone(), sign, opts: opts.clone(), ints, whole, num_whole, zero_obj, first: (q.col_lb.clone(), q.col_ub.clone())
         g: move g, trail: Trail.new(p.n), scratch: Trail.new(p.n), pc: PseudoCosts.new(p.n, sym), l: move l, store: move store, sepr: move sepr, fix: move fix
         open: [], forks: [], best: goal, goal, best_x: [], has_best: false, pool: [], grid, root: .None, heur: Heuristics.new(q), lost: INF, nodes: 0
-        root_iters: iters, probe_iters: 0, start, deadline, stop: .Optimal, early: .None, learned: []
+        root_iters: iters, probe_iters: 0, start, deadline, stop: .Optimal, fixed_before: 0, again: false, early: .None, learned: []
     }
+    w.fixed_before = w.count_fixed()
+    w.add_conflicts()
     .Some((move w, stat))
 }
+
+/// The integer columns that have one value in the whole tree.
+priv fn Tree.count_fixed(w: Tree) -> u64 {
+    let k: u64 = 0
+    for j in 0..w.p.n {
+        if w.whole[j] && w.g.lb[j] == w.g.ub[j] { k += 1 }
+    }
+    k
+}
+
+/// Takes the conflicts that probing found for clauses, those of the literals with most first.
+priv fn Tree.add_conflicts(mut w: Tree) {
+    let degree: Vec<u64> = Vec.filled(2 * w.p.n, 0)
+    let pairs: Vec<(u64, u64)> = []
+    for (a, b) in w.sepr.sep.conflicts {
+        if a / 2 == b / 2 || a >= 2 * w.p.n || b >= 2 * w.p.n { continue }
+        degree[a] += 1
+        degree[b] += 1
+        if w.whole[a / 2] && w.whole[b / 2] && w.binary_split(a / 2, 0.0) && w.binary_split(b / 2, 0.0) { pairs.push((a, b)) }
+    }
+    if pairs.len() > MAX_CONFLICTS {
+        pairs.sort_by { x, y => (degree[y.0] + degree[y.1]).cmp(degree[x.0] + degree[x.1]) }
+        pairs.truncate(MAX_CONFLICTS)
+    }
+    for (a, b) in pairs { w.g.new_clauses.push(Clause { lits: [not_literal(a), not_literal(b)] }) }
+}
+
+/// What denies the literal `l`, which is `x = 1` for even and `x = 0` for odd numbers.
+priv fn not_literal(l: u64) -> Lit { if l % 2 == 0 { Lit { col: l / 2, ge: false, v: 0.0 } } else { Lit { col: l / 2, ge: true, v: 1.0 } } }
 
 priv fn Tree.changed(w: Tree, j: u64) -> bool { w.g.lb[j] > w.first.0[j] || w.g.ub[j] < w.first.1[j] }
 
@@ -540,13 +677,74 @@ priv fn Tree.search(mut w: Tree, stat: Vec<u8>) needs { std.sys.Clock } {
             w.sweep_forks(mut node)
             sweep_at = std.num.max(100000, 2 * w.forks.len())
         }
+        let bound = node.bound
         next = w.visit(move node)
         if w.early.is_some() { break }
+        if next is .Some(c) { bound = c.bound }
+        if w.stop == .Optimal && (next.is_some() || !w.open.is_empty()) && w.should_restart(bound) && w.restart(bound) { break }
         if w.stop != .Optimal {
             if std.mem.take(mut next) is .Some(rest) { w.push(rest.clone()) }
             break
         }
     }
+}
+
+/// Whether so many columns got fixed that a new root is worth it: after the root, or at two later nodes.
+/// `z` bounds the objective of the last node.
+priv fn Tree.should_restart(w: Tree, z: f64) -> bool {
+    let force = w.opts.tune.restart
+    if !w.opts.restarts || w.opts.depth > 0 || w.opts.tune.record || w.opts.limits.pool_limit > 1 || w.g.sym.is_some() { return false }
+    if force { return w.nodes == 1 || w.nodes == 4 }
+    if w.nodes != 1 && w.nodes != 1000 && w.nodes != 2000 { return false }
+    if w.num_whole < 200 && w.best < INF && z.is_finite() && std.f64.max(w.best - z, 0.0) <= 0.02 * std.f64.max(std.f64.max(w.best.abs(), z.abs()), 1.0) { return false }
+    let fixed = w.count_fixed()
+    fixed >= w.fixed_before && (fixed - w.fixed_before).to_f64() >= std.f64.max(0.1 * w.num_whole.to_f64(), 10.0)
+}
+
+/// Solves the model with the bounds of the tree and the root's cuts from the start, for what is better
+/// than the best point. The bounds can leave out that point, so there being none proves it is the best.
+/// `z` bounds what is left of the current subtree. False if the answer can't be used: then the search
+/// goes on.
+priv fn Tree.restart(mut w: Tree, z: f64) -> bool needs { std.sys.Clock } {
+    w.opts.restarts = false
+    let q = w.l.base.clone()
+    q.integer = w.p.integer.clone()
+    for j in 0..q.n {
+        if !w.whole[j] { continue }
+        q.col_lb[j] = w.g.lb[j]
+        q.col_ub[j] = w.g.ub[j]
+    }
+    let opts = w.opts.clone()
+    if w.best < INF { opts.cutoff = .Some(w.p.offset + w.sign * w.best) }
+    let limits = w.opts.limits
+    if limits.nodes != 0 {
+        if w.nodes >= limits.nodes { return false }
+        opts.limits.nodes = limits.nodes - w.nodes
+    }
+    if w.deadline != 0 {
+        let now = std.sys.Clock.now()
+        if now >= w.deadline { return false }
+        opts.limits.time_ns = w.deadline - now
+    }
+    let .Some(a) = solve_presolving(q, opts) else { return false }
+    w.nodes += a.nodes
+    w.l.s.iters += a.iterations
+    if a.status == .Unbounded || a.status == .Unproven { return false }
+    if a.has_point {
+        let was = w.best
+        if !w.try_point(a.x) { w.complete(a.x, []) }
+        if w.best >= was { return false }
+        // Another point of the same integers can be better, but not worse.
+        if a.status == .Optimal && w.best > w.sign * (a.objective - w.p.offset) + 1e-6 * (1.0 + w.best.abs()) { return false }
+    }
+    if a.status == .TimeLimit || a.status == .NodeLimit {
+        w.stop = a.status
+        let low = std.f64.min(w.lost, z)
+        for node in w.open { low = std.f64.min(low, node.bound) }
+        w.lost = std.f64.max(low, w.sign * (a.bound - w.p.offset))
+    }
+    w.open.clear()
+    true
 }
 
 priv fn Tree.answer(mut w: Tree) -> Answer needs { std.sys.Clock } {
@@ -661,7 +859,7 @@ priv fn Tree.visit(mut w: Tree, move node: Node) -> Option<Node> needs { std.sys
         r = w.l.solve(w.target())
     }
     if node.col != NONE && r.0 == .Optimal { w.pc.record(node.col, node.up, node.dist, r.1 - node.from) }
-    if r.0 == .Optimal && r.1 < w.target() && !w.fractional(w.l.s.solution(), INT_TOL).is_empty() && w.sepr.wanted(node.depth, w.nodes, w.pc.branch_gain()) {
+    if r.0 == .Optimal && r.1 < w.target() && !w.fractional(w.l.s.solution(), w.opts.int_tol).is_empty() && w.sepr.wanted(node.depth, w.nodes, w.pc.branch_gain()) {
         if w.store.stored() >= w.store.sweep_at { w.sweep_cuts() }
         w.sepr.lb = w.g.lb.clone()
         w.sepr.ub = w.g.ub.clone()
@@ -708,7 +906,7 @@ priv fn Tree.visit(mut w: Tree, move node: Node) -> Option<Node> needs { std.sys
         w.fix_by_root_costs()
         w.g.settle_tree(w.first)
     }
-    let frac = w.fractional(x, INT_TOL)
+    let frac = w.fractional(x, w.opts.int_tol)
     let whole = frac.is_empty()
     let y = w.l.s.duals()
     if whole {
