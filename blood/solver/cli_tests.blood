@@ -68,12 +68,24 @@ test "exact refuses the options it cannot honour" {
     }
 }
 
+test "a certificate is written and holds until it is changed" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs() } {
+            let r = run(["-", "--certificate", "p.vipr", "-f", "kv"], MIP)
+            assert r.code == 0 && r.out.contains("status: optimal\nobjective: 4.0") && r.err.contains("derivations")
+            let good = run(["verify", "p.vipr"], "")
+            assert good.code == 0 && good.out.contains("VALID: objective in [40, 40], best solution 40 (")
+            let text = Vec.into_str(std.sys.Fs.read("p.vipr") catch { _ => [] }) catch { _ => "" }
+            let changed = run(["verify", "-"], std.text.replace(text, "RTP range 40 40", "RTP range 39 39"))
+            assert changed.code == 1 && changed.out.contains("INVALID: ")
+            let missing = run(["verify", "none.vipr"], "")
+            assert missing.code == 1 && missing.out.is_empty() && missing.err.contains("none.vipr: No such file")
+        }
+    }
+}
+
 test "what is not ported says so and does not answer" {
     provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
-        let cert = alone(["-", "--certificate", "p.vipr"], MIP)
-        assert cert.code == 1 && cert.out.starts_with("status: error\n") && cert.out.contains("ported")
-        let verify = alone(["verify", "p.vipr"], "")
-        assert verify.code == 2 && verify.out.is_empty() && verify.err.contains("ported")
         let cases: Vec<Vec<str>> = [["--seed", "3"], ["--barrier"], ["--node-limit", "0"], ["--cutoff", "3"]]
         for more in cases {
             let args: Vec<str> = ["-", "-f", "json"]
@@ -205,7 +217,7 @@ test "Ctrl-C stops the solve and names itself" {
                 std.sys.Clock.sleep(std.time.millis(300))
                 std.sys.Signals.Test.inject(.Int)
             }
-            let r = feasible.cli_answer_stoppable(p, feasible.Options { time_limit_ns: .Some(20000000000) }, false)
+            let r = feasible.cli_answer_stoppable(p, feasible.Options { time_limit_ns: .Some(20000000000) }, false, .None)
             std.tasks.Task.join_ok(move signal)
             r
         }

@@ -294,12 +294,12 @@ test "unbounded LPs" {
     }
 }
 
-test "integer models are refused unless relaxed" {
+test "integrality can be relaxed" {
     provide { std.sys.Clock.Fixed } {
         let p = feasible.Problem.new(true)
         let _ = p.add_int_var(0.0, 10.0, 1.0)?
         row(mut p, [(0, 2.0)], FREE_LO, 7.0)?
-        assert try { let _ = p.solve_exact(feasible.Options {})?; false } catch { feasible.Error.Unsupported { .. } => true, _ => false }
+        assert p.solve_exact(feasible.Options {})? is .Optimal { sol } && sol.value(0) == frac(3, 1)
         assert optimum_with(p, feasible.Options { relax_integrality: true })?.value(0) == frac(7, 2)
     }
 }

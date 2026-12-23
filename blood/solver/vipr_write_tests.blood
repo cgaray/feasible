@@ -1,0 +1,217 @@
+/// Tests of written certificates, as in `tests/certificate.rs`: the independent checker accepts
+/// them, their claims match exact solves, and a stronger claim is refused.
+namespace feasible.vipr_write_tests
+
+const FREE: f64 = std.f64.INFINITY
+
+priv struct Rng { s: u64 }
+
+priv fn Rng.int(mut r: Rng, lo: i64, hi: i64) -> i64 {
+    r.s ^= r.s << 13u64
+    r.s ^= r.s >> 7u64
+    r.s ^= r.s << 17u64
+    lo + (r.s % (hi - lo + 1).to_u64()).to_i64()
+}
+
+/// A small mixed model with decimals, fractional and missing bounds, ranges and equations.
+priv fn random_model(mut r: Rng) -> feasible.Problem fails { feasible.Error } {
+    let p = feasible.Problem.new(r.int(0, 1) == 1)
+    let n = r.int(2, 5).to_u64()
+    for _ in 0..n {
+        let cost = r.int(-30, 30).to_f64() / 10.0
+        let l = r.int(-7, 3).to_f64() / 2.0
+        let u = l + r.int(1, 12).to_f64() / 2.0
+        match r.int(0, 5) {
+            0 => { let _ = p.add_var(l, u, cost)? }
+            1 => { let _ = p.add_var(-FREE, u, cost)? }
+            2 => { let _ = p.add_int_var(l, FREE, cost)? }
+            3 => { let _ = p.add_bin_var(cost)? }
+            _ => { let _ = p.add_int_var(l, u, cost)? }
+        }
+    }
+    p.obj_offset = r.int(-9, 9).to_f64() / 4.0
+    for _ in 0..r.int(1, 4).to_u64() {
+        let e = feasible.Expr.new()
+        for j in 0..n { e.add_term(j, r.int(-50, 50).to_f64() / 10.0) }
+        let b = r.int(-60, 60).to_f64()
+        let kind = r.int(0, 5)
+        let _ = p.add_constr(e, if kind < 3 { -FREE } else { b / 10.0 }, if kind == 3 { FREE } else { if kind == 5 { (b + 7.0) / 10.0 } else { b / 10.0 } })?
+    }
+    p
+}
+
+priv fn number(v: Option<feasible.ViprNumber>) -> feasible.Rational {
+    let .Some(q) = v else { assert false; return feasible.Rational.zero() }
+    feasible.Rational.new(q.num, q.den)
+}
+
+/// The proven range of the objective, without the offset; `.None` for infeasible.
+priv fn range_of(text: str) -> Option<(feasible.Rational, feasible.Rational)> fails { feasible.Error } {
+    let s = feasible.verify_vipr(text)?
+    match s.claim {
+        .Infeasible => .None
+        .Range { lower, upper } => .Some((number(lower), number(upper)))
+    }
+}
+
+priv fn frac(n: i64, d: i64) -> feasible.Rational { feasible.Rational.frac(n, d) }
+
+/// Certifies random models; counts optimal and infeasible ones.
+priv fn random_certificates(seed: u64, count: u64, gap: f64) -> (u64, u64) needs { std.sys.Clock } fails { feasible.Error } {
+    let r = Rng { s: seed }
+    let optimal: u64 = 0
+    let infeasible: u64 = 0
+    for _ in 0..count {
+        let p = random_model(mut r)?
+        let exact: feasible.ExactOutcome = p.solve_exact(feasible.Options { exact_decimal: true, node_limit: .Some(2000) })?
+        // Of the others there is no certificate.
+        if exact is .Unbounded { .. } || exact is .Stopped { .. } { continue }
+        let c: feasible.Certified = p.write_certificate(feasible.Options { mip_gap: gap })?
+        let claim = range_of(c.text)?
+        if exact is .Optimal { sol } {
+            optimal += 1
+            let .Some(z) = claim else { assert false; return (0, 0) }
+            let opt = sol.objective.sub(feasible.Decimal.of(p.obj_offset).to_rational())
+            assert z.0.cmp(opt) != .Greater && opt.cmp(z.1) != .Greater
+            assert z.1.sub(z.0).to_f64() <= 1.01 * std.f64.max(gap, 1e-9) * (1.0 + opt.to_f64().abs() + sol.objective.to_f64().abs())
+            // The same proof doesn't show more.
+            let shift = if p.maximize { -1 } else { 1 }
+            let old = "RTP range ${z.0.text()} ${z.1.text()}\n"
+            let new = "RTP range ${z.0.add(frac(std.num.max(shift, 0), 1)).text()} ${z.1.add(frac(std.num.min(shift, 0), 1)).text()}\n"
+            assert c.text.split(old).len() == 2
+            assert try { let _ = feasible.verify_vipr(c.text.replace(old, new))?; false } catch { _ => true }
+        } else {
+            infeasible += 1
+            assert claim.is_none()
+        }
+    }
+    (optimal, infeasible)
+}
+
+test "random certificates hold and claim the optimum" {
+    provide { std.sys.Clock.Fixed } {
+        let (a, b) = random_certificates(0x2545F4914F6CDD1D, 120, 1e-6)?
+        assert a > 30 && b > 15
+    }
+}
+
+test "random certificates without a gap" {
+    provide { std.sys.Clock.Fixed } {
+        let (a, b) = random_certificates(0x5DEECE66D1234567, 120, 0.0)?
+        assert a > 30 && b > 15
+    }
+}
+
+test "the relaxation is certified on request" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        let x = p.add_int_var(0.0, 10.0, 1.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 2.0)]), -FREE, 7.0)?
+        let c = p.write_certificate(feasible.Options { relax_integrality: true, mip_gap: 0.0 })?
+        assert range_of(c.text)? is .Some(z) && z.0 == frac(7, 2) && z.1 == frac(7, 2)
+        let d = p.write_certificate(feasible.Options {})?
+        assert range_of(d.text)? is .Some(z) && z.0 == frac(3, 1) && z.1 == frac(3, 1)
+    }
+}
+
+test "no solution although the relaxation is unbounded" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let x = p.add_bin_var(0.0)?
+        let _ = p.add_var(0.0, FREE, -1.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 2.0)]), 1.0, 1.0)?
+        assert range_of(p.write_certificate(feasible.Options {})?.text)?.is_none()
+        // No integer between the bounds.
+        let q = feasible.Problem.new(false)
+        let _ = q.add_int_var(0.2, 0.9, 1.0)?
+        assert range_of(q.write_certificate(feasible.Options {})?.text)?.is_none()
+    }
+}
+
+test "a wide gap is claimed as such" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let e = feasible.Expr.new()
+        for c in [10.0f64, 12.0, 15.0] { e.add_term(p.add_bin_var(c)?, 1.0) }
+        let _ = p.add_constr(e, 2.0, FREE)?
+        let c = p.write_certificate(feasible.Options { mip_gap: 0.5 })?
+        assert range_of(c.text)? is .Some(z) && z.0.cmp(frac(22, 1)) != .Greater && frac(22, 1).cmp(z.1) != .Greater
+    }
+}
+
+test "probing fixes a binary" {
+    provide { std.sys.Clock.Fixed } {
+        // y = 1 forces w >= 4 and w <= 2.
+        let p = feasible.Problem.new(false)
+        let y = p.add_bin_var(-5.0)?
+        let w = p.add_var(0.0, 10.0, 1.0)?
+        let x = p.add_int_var(0.0, 10.0, 2.0)?
+        let _ = p.add_constr(feasible.Expr.of([(w, 1.0), (y, -4.0)]), 0.0, FREE)?
+        let _ = p.add_constr(feasible.Expr.of([(w, 1.0), (y, 8.0)]), -FREE, 10.0)?
+        let _ = p.add_constr(feasible.Expr.of([(w, 1.0), (x, 1.0)]), 3.0, FREE)?
+        let c = p.write_certificate(feasible.Options {})?
+        assert range_of(c.text)? is .Some(z) && z.1 == frac(3, 1)
+        assert c.text.contains("\nprb")
+    }
+}
+
+test "cuts and tighter rows shorten the proof" {
+    provide { std.sys.Clock.Fixed } {
+        // Lot sizing: demands from stock and production, which costs a setup.
+        let p = feasible.Problem.new(false)
+        let stock = p.add_var(0.0, 0.0, 0.0)?
+        for t in 0..8u64 {
+            let demand = (7 + t * 5 % 11).to_f64()
+            let make = p.add_var(0.0, 100.0, 1.0 + (t % 3).to_f64() * 0.1)?
+            let setup = p.add_bin_var(30.0 + (t * 7 % 5).to_f64())?
+            let next = p.add_var(0.0, 100.0, 0.5)?
+            let _ = p.add_constr(feasible.Expr.of([(stock, 1.0), (make, 1.0), (next, -1.0)]), demand, demand)?
+            let _ = p.add_constr(feasible.Expr.of([(make, 1.0), (setup, -100.0)]), -FREE, 0.0)?
+            stock = next
+        }
+        let c = p.write_certificate(feasible.Options {})?
+        let d = p.write_certificate(feasible.Options { cuts: false })?
+        assert range_of(c.text)?.is_some() && range_of(d.text)?.is_some()
+        assert c.stats.nodes < d.stats.nodes && c.text.contains("\ncut")
+    }
+}
+
+test "a row tightened on reading is tightened in the proof" {
+    provide { std.sys.Clock.Fixed } {
+        // No binary64 is the right side as written, but 3 x is an integer, so 10 does.
+        let text = "ROWS\n N obj\n L r\nCOLUMNS\n M1 'MARKER' 'INTORG'\n x obj -1\n x r 3\n M2 'MARKER' 'INTEND'\nRHS\n RHS r 10.4999999999999999999\nBOUNDS\n UP BND x 9\nENDATA\n"
+        let d = feasible.DecimalModel.parse(text, .Some(.Free), false)?
+        assert d.original.len() == 1
+        let c = d.write_certificate(feasible.Options {})?
+        assert range_of(c.text)? is .Some(z) && z.0 == frac(-3, 1) && c.text.contains("L 104999999999999999999/10000000000000000000 ") && c.text.contains("\ntight0 L 10 ")
+        assert try { let _ = d.write_certificate(feasible.Options { relax_integrality: true })?; false } catch { _ => true }
+    }
+}
+
+test "an objective defined by an equation lies on a grid" {
+    provide { std.sys.Clock.Fixed } {
+        // max z = 3/2 a + 1/2 b - 1/4 with a, b in 0..5 and 2 a + 2 b <= 7.
+        let p = feasible.Problem.new(true)
+        let z = p.add_var(-FREE, FREE, 1.0)?
+        let a = p.add_int_var(0.0, 5.0, 0.0)?
+        let b = p.add_int_var(0.0, 5.0, 0.0)?
+        let _ = p.add_constr(feasible.Expr.of([(z, 1.0), (a, -1.5), (b, -0.5)]), -0.25, -0.25)?
+        let _ = p.add_constr(feasible.Expr.of([(a, 2.0), (b, 2.0)]), -FREE, 7.0)?
+        assert range_of(p.write_certificate(feasible.Options {})?.text)? is .Some(r) && r.0 == frac(17, 4) && r.1 == frac(17, 4)
+    }
+}
+
+test "without a full proof there is an error" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        let _ = p.add_int_var(0.0, FREE, 1.0)?
+        assert try { let _ = p.write_certificate(feasible.Options {})?; false } catch { feasible.Error.Unsupported { .. } => true, _ => false }
+        let q = feasible.Problem.new(true)
+        let e = feasible.Expr.new()
+        for j in 0..9u64 { e.add_term(q.add_bin_var((10 + j * 7 % 5).to_f64())?, 2.0) }
+        let _ = q.add_constr(e, -FREE, 7.0)?
+        let c = q.write_certificate(feasible.Options { cuts: false })?
+        assert range_of(c.text)?.is_some() && c.stats.nodes > 1
+        assert try { let _ = q.write_certificate(feasible.Options { cuts: false, node_limit: .Some(1) })?; false } catch { feasible.Error.Unsupported { .. } => true, _ => false }
+    }
+}

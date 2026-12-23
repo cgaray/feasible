@@ -1,0 +1,170 @@
+/// Cuts for certificates, each with the split that proves it. The solver's own separators keep no
+/// splits, and theirs take care to be valid; here the proof takes care of that, so plain floating
+/// point does. In place of the crate's separators there are Gomory cuts from the tableau and
+/// mixed-integer rounding of single rows; implied bound and cutset cuts are left out.
+namespace feasible
+
+/// Fractional parts closer than this to an integer make no cut.
+const VIPR_AWAY: f64 = 0.01
+
+/// Finishes a cut `a x >= b` that `x` violates by enough. The coefficients are rounded to about
+/// seven digits, which keeps the numbers of the proof short.
+priv fn vipr_cut(a: [f64], b: f64, pi0: [f64], k: f64, x: [f64]) -> Option<ViprCut> {
+    let hi = 0.0
+    for v in a { hi = std.f64.max(hi, v.abs()) }
+    if !(hi > 0.0) || !hi.is_finite() || !(k.abs() < EX_MAX_INT) { return .None }
+    let places = std.f64.clamp(6.0 - std.f64.floor(std.f64.log10(hi)), 0.0, 15.0)
+    let unit = std.f64.round(std.f64.pow(10.0, places))
+    let r = ViprCut { coefs: [], pi: [], k, efficacy: 0.0 }
+    let act = 0.0
+    let norm = 0.0
+    for j in 0..a.len() {
+        act += a[j] * x[j]
+        norm += a[j] * a[j]
+        let v = std.f64.round(a[j] * unit) / unit
+        if v != 0.0 { r.coefs.push((j, v)) }
+        if pi0[j] != 0.0 {
+            if !cut_whole(pi0[j]) || pi0[j].abs() > 1e9 { return .None }
+            r.pi.push((j, pi0[j]))
+        }
+    }
+    r.efficacy = (b - act) / std.f64.sqrt(norm)
+    if r.efficacy > 1e-4 && !r.pi.is_empty() { .Some(r) } else { .None }
+}
+
+/// The part of `s >= 0` with coefficient `a` in `y + sum a s = b`, where `y` is an integer and
+/// `f0` the fractional part of `b`: its integer coefficient in the split, and the one in the cut.
+priv fn vipr_round(a: f64, f0: f64) -> (f64, f64) {
+    let f = a - std.f64.floor(a)
+    if f <= f0 { (std.f64.floor(a), f / f0) } else { (std.f64.ceil(a), (1.0 - f) / (1.0 - f0)) }
+}
+
+/// Gomory mixed-integer cuts from the basis `stat` of the working model.
+fn Certifier.gomory_cuts(c: Certifier, stat: [u8], x: [f64], max: u64) -> Vec<ViprCut> {
+    let cuts: Vec<ViprCut> = []
+    let f = Simplex.new(c.w, false)
+    f.set_basis(stat.to_vec())
+    if !f.refactor() { return cuts }
+    let m = f.m
+    let rows: Vec<(f64, u64)> = []
+    for p in 0..m {
+        let k = f.head[p]
+        if k < m || !c.p.integer[k - m] { continue }
+        let d = (f.x[k] - std.f64.floor(f.x[k]) - 0.5).abs()
+        if d < 0.5 - VIPR_AWAY { rows.push((d, p)) }
+    }
+    rows.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { cut_ascending(a.0, b.0) } }
+    // Rows whose activity is an integer at integer points.
+    let whole: Vec<bool> = Vec.from_fn(m) { i => c.rows[i].view_of().all { e => c.p.integer[e.0] && cut_whole(e.1) } }
+    for q in 0..std.num.min(rows.len(), 2 * max) {
+        let p = rows[q].1
+        let b = f.head[p]
+        f.unit_row(p)
+        f.price()
+        let f0 = f.x[b] - std.f64.floor(f.x[b])
+        // Over the row activities and columns; the cut is `sum g x >= rhs`.
+        let g: Vec<f64> = Vec.filled(f.nt, 0.0)
+        let pi: Vec<f64> = Vec.filled(f.nt, 0.0)
+        pi[b] = 1.0
+        let k = std.f64.floor(f.x[b])
+        let rhs = 1.0
+        let ok = true
+        for v in 0..f.nt {
+            let a = f.arow[v]
+            if a.abs() < 1e-11 || f.stat[v] == BASIC || f.lb0[v] == f.ub0[v] { continue }
+            if f.stat[v] == FREE {
+                ok = false
+                break
+            }
+            // `x_v = bound + dir s`. (Fixed ones have `s = 0` and were passed over.)
+            let dir = if f.stat[v] == UPPER { -1.0 } else { 1.0 }
+            let bound = f.x[v]
+            let t = 0.0
+            if cut_whole(bound) && (if v < m { whole[v] } else { c.p.integer[v - m] }) {
+                let (r, u) = vipr_round(a * dir, f0)
+                t = u
+                pi[v] = r * dir
+                k += r * dir * bound
+            } else { t = if a * dir > 0.0 { a * dir / f0 } else { -a * dir / (1.0 - f0) } }
+            g[v] = t * dir
+            rhs += t * dir * bound
+        }
+        if !ok { continue }
+        let a: Vec<f64> = g[m..].to_vec()
+        let s: Vec<f64> = pi[m..].to_vec()
+        for i in 0..m {
+            if g[i] == 0.0 && pi[i] == 0.0 { continue }
+            for (j, v) in c.rows[i] {
+                a[j] += g[i] * v
+                s[j] += pi[i] * v
+            }
+        }
+        if vipr_cut(a, rhs, s, std.f64.round(k), x) is .Some(cut) { cuts.push(cut.clone()) }
+        if cuts.len() >= max { break }
+    }
+    cuts
+}
+
+/// A term of a row in `s >= 0`: the column is `bound + dir s`.
+@derive(Copy)
+priv struct ViprTerm { j: u64, a: f64, dir: f64, bound: f64 }
+
+/// Mixed-integer rounding of the rows, divided by the coefficients of integer columns that are
+/// strictly within their bounds at `x`.
+fn Certifier.rounding_cuts(c: Certifier, x: [f64], max: u64) -> Vec<ViprCut> {
+    let cuts: Vec<ViprCut> = []
+    for i in 0..c.p.m {
+        for sign in [1.0f64, -1.0] {
+            let b = if sign > 0.0 { c.w.row_ub[i] } else { -c.w.row_lb[i] }
+            if !b.is_finite() { continue }
+            let terms: Vec<ViprTerm> = []
+            let by: Vec<f64> = []
+            let ok = true
+            for (j, v) in c.rows[i] {
+                let l = c.w.col_lb[j]
+                let u = c.w.col_ub[j]
+                let a = sign * v
+                if !l.is_finite() && !u.is_finite() {
+                    ok = false
+                    break
+                }
+                let upper = u.is_finite() && (!l.is_finite() || u - x[j] < x[j] - l)
+                let t = ViprTerm { j, a: if upper { -a } else { a }, dir: if upper { -1.0 } else { 1.0 }, bound: if upper { u } else { l } }
+                b -= a * t.bound
+                terms.push(t)
+                if c.p.integer[j] && x[j] > l + 1e-6 && x[j] < u - 1e-6 && by.len() < 8 && !by.contains(a.abs()) { by.push(a.abs()) }
+            }
+            if !ok { continue }
+            let best: Option<ViprCut> = .None
+            for d in by {
+                let k = std.f64.floor(b / d)
+                let f0 = b / d - k
+                if f0 < VIPR_AWAY || f0 > 1.0 - VIPR_AWAY { continue }
+                // `sum r s <= k` with `r = floor(a) + max(0, frac(a) - f0) / (1 - f0)`, and
+                // `min(0, a) / (1 - f0)` for a continuous column.
+                let cut: Vec<f64> = Vec.filled(c.w.n, 0.0)
+                let pi: Vec<f64> = Vec.filled(c.w.n, 0.0)
+                let rhs = -k
+                for t in terms {
+                    let a = t.a / d
+                    let r = std.f64.min(a, 0.0) / (1.0 - f0)
+                    if c.p.integer[t.j] {
+                        let f = a - std.f64.floor(a)
+                        r = std.f64.floor(a) + std.f64.max(f - f0, 0.0) / (1.0 - f0)
+                        let p = if f <= f0 { std.f64.floor(a) } else { std.f64.ceil(a) }
+                        pi[t.j] = p * t.dir
+                        k += p * t.dir * t.bound
+                    }
+                    cut[t.j] = -r * t.dir
+                    rhs -= r * t.dir * t.bound
+                }
+                let .Some(v) = vipr_cut(cut, rhs, pi, std.f64.round(k), x) else { continue }
+                if best is .Some(o) && o.efficacy >= v.efficacy { continue }
+                best = .Some(v.clone())
+            }
+            if best is .Some(v) { cuts.push(v.clone()) }
+        }
+    }
+    vipr_best(mut cuts, max)
+    cuts
+}

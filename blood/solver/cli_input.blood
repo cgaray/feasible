@@ -89,6 +89,13 @@ pub fn cli_read_text(file: str, fixed: bool) -> (str, Option<MpsFormat>) needs {
     (text, format)
 }
 
+/// The text of a certificate, from a file or standard input.
+pub fn cli_read_proof(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if file == "-" { return cli_unpack_text(cli_read_stdin()?, "stdin", "")? }
+    let data = cli_read_file(file)?
+    Vec.into_str(move data) catch { _ => fail CliError.Runtime { msg: "$file: stream did not contain valid UTF-8" } }
+}
+
 /// A model for the commands that do not solve it.
 pub fn cli_read_model(file: str, fixed: bool) -> Model needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     let (text, format) = cli_read_text(file, fixed)?

@@ -1,0 +1,218 @@
+/// VIPR certificates of a solve, as in `src/exact/vipr/mod.rs` and `src/api/certificate.rs`: the
+/// model is solved as usual, and a separate, simple search then proves the result anew, so that
+/// the proof depends on nothing the solver did but its solution.
+///
+/// The text is built in memory; the crate writes it out as it goes.
+namespace feasible
+
+/// Rounds of cuts at the root of the proof's search.
+const VIPR_CUT_ROUNDS: u64 = 40
+
+/// A solve with the certificate of its result.
+pub struct Certified {
+    pub outcome: Outcome
+    pub stats: CertificateStats
+    /// The certificate, as `verify_vipr` and other checkers read it.
+    pub text: str
+}
+
+/// Solves the model and proves the result: for an optimum, that no solution is better by more
+/// than `opts.mip_gap` (relative; none at all when the objective only takes values on a grid), or
+/// that there is none. `opts.time_limit_ns` covers the solve and the proof, `opts.node_limit` also
+/// the nodes of the proof. Fails when either ends early, for any other outcome, and for quadratic
+/// models and those with indicators or SOS.
+pub fn Problem.write_certificate(p: Problem, opts: Options) -> Certified needs { std.sys.Clock } fails { Error } {
+    p.certify_input(opts, std.Map.new<u64, Decimal>())?
+}
+
+pub fn Model.write_certificate(m: Model, opts: Options) -> Certified needs { std.sys.Clock } fails { Error } { m.prob.write_certificate(opts)? }
+
+/// Certifies the model as its file states it: rows that were tightened on reading are tightened
+/// in the proof.
+pub fn DecimalModel.write_certificate(d: DecimalModel, opts: Options) -> Certified needs { std.sys.Clock } fails { Error } {
+    d.check_options(opts)?
+    d.model.prob.certify_input(opts, d.original)?
+}
+
+priv fn Problem.certify_input(p: Problem, opts: Options, original: Map<u64, Decimal>) -> Certified needs { std.sys.Clock } fails { Error } {
+    if p.has_quadratic() || p.has_extensions() { fail Error.Unsupported { msg: "certificates do not support quadratic, indicator, or SOS constraints" } }
+    let t0 = std.sys.Clock.now()
+    let outcome = p.solve(opts)?
+    let deadline: u64 = 0
+    if opts.time_limit_ns is .Some(t) { deadline = std.num.max(if t > NONE - t0 { NONE } else { t0 + t }, 1) }
+    let q = p.to_lp()
+    if opts.relax_integrality {
+        for j in 0..q.n { q.integer[j] = false }
+    }
+    let c = Certifier.new(q, opts, deadline, original)
+    let text: str = match outcome {
+        .Optimal { sol } => c.certify_optimal(sol.x)?
+        .Infeasible => c.certify_infeasible()?
+        _ => fail Error.Unsupported { msg: "certificates need an optimal or infeasible result" }
+    }
+    Certified { outcome, stats: c.stats, text }
+}
+
+priv fn Certifier.set_target(mut c: Certifier, t: Rational) {
+    c.target_f = t.to_f64()
+    c.target = .Some(t.clone())
+}
+
+priv fn Certifier.certify_infeasible(mut c: Certifier) -> str needs { std.sys.Clock } fails { Error } {
+    for j in 0..c.w.n { c.w.obj[j] = 0.0 }
+    c.rescale()
+    c.round_bounds()
+    c.strengthen()?
+    if c.absurd == NONE { let _ = c.prove()? }
+    c.render("infeas", [])
+}
+
+priv fn Rational.abs(a: Rational) -> Rational { if a.signum() < 0 { a.neg() } else { a.clone() } }
+
+priv fn Rational.max(a: Rational, b: Rational) -> Rational { if a.cmp(b) == .Less { b.clone() } else { a.clone() } }
+
+priv fn Certifier.certify_optimal(mut c: Certifier, x0: [f64]) -> str needs { std.sys.Clock } fails { Error } {
+    let x: Vec<Rational> = c.exact_solution(x0)?
+    // The format has no constant term in the objective.
+    let z = Rational.zero()
+    for j in 0..c.p.n { z = z.add(vipr_read(c.p.obj[j]).mul(x[j])) }
+    let best = if c.p.maximize { z.neg() } else { z.clone() }
+    let size = z.add(vipr_read(c.p.offset)).abs()
+    let gap = vipr_read(c.opts.mip_gap).mul(size)
+    c.round_bounds()
+    if gap.is_zero() {
+        // First the optimum itself.
+        let lines = c.der.len()
+        let lo = c.lo.clone()
+        let up = c.up.clone()
+        c.set_target(best)
+        let done = try { let _ = c.prove()?; true } catch { _ => false }
+        if done { return c.render("range ${z.text()} ${z.text()}", x) }
+        c.out_of_time()?
+        c.der.truncate(lines)
+        c.lo = lo
+        c.up = up
+        c.stats.nodes = 0
+    }
+    // On a grid of objective values a bound above the next better one proves the optimum.
+    let grid = c.objective_grid()
+    if grid is .Some(g) && g.step.cmp(gap) == .Less { grid = .None }
+    let least = Rational.frac(1, 1000000000).mul(Rational.frac(1, 1).add(best.abs().max(size)))
+    let t = if grid is .Some(g) { best.sub(g.step.mul(Rational.frac(999999, 1000000))) } else { best.sub(gap.max(least)) }
+    c.set_target(t)
+    c.strengthen()?
+    if c.absurd != NONE { fail Error.Numerical { msg: "certificate: a model with a solution looks infeasible" } }
+    let last = c.prove()?
+    let (sense, bound) = c.goal(t)
+    if grid is .Some(g) {
+        // Of `w x = (c x) / step + nu row`, which is an integer.
+        let r = bound.div(g.step).add(g.nu.mul(g.rhs))
+        r = Rational.int(if c.p.maximize { r.floor() } else { r.ceil() })
+        let per = Rational.frac(1, 1).div(g.step)
+        let more = g.row != NONE
+        let refs: Vec<u64> = [last]
+        if more { refs.push(g.row) }
+        last = c.derived("round", sense, r, g.lhs, if more { "rnd 2 $last ${per.text()} ${g.row} ${g.nu.text()}" } else { "rnd 1 $last ${per.text()}" }, refs)
+        let back = g.step.mul(g.nu).neg()
+        bound = g.step.mul(r).add(back.mul(g.rhs))
+        if more || !(g.step == Rational.frac(1, 1)) {
+            refs[0] = last
+            let _ = c.derived("lattice", sense, bound, "OBJ", if more { "lin 2 $last ${g.step.text()} ${g.row} ${back.text()}" } else { "lin 1 $last ${g.step.text()}" }, refs)
+        }
+    }
+    c.render(if c.p.maximize { "range ${z.text()} ${bound.text()}" } else { "range ${bound.text()} ${z.text()}" }, x)
+}
+
+/// The objective takes only the values `step (w x - nu rhs)` with an integer `w x`, written in
+/// `lhs`. `row` is the equation that says so when the objective is one column defined by it.
+priv struct ViprGrid { step: Rational, lhs: str, row: u64, nu: Rational, rhs: Rational }
+
+/// The greatest number of which all coefficients are multiples, and the multiples.
+priv fn vipr_multiples(v: [(u64, Rational)]) -> Option<(Rational, str)> {
+    let num = std.bigint.BigInt.zero()
+    let den = std.bigint.BigInt.one()
+    for (_, a) in v {
+        num = big_gcd(num, a.num)
+        den = vipr_lcm(den, a.den)
+    }
+    if num.is_zero() { return .None }
+    let step = Rational.new(num, den)
+    let s = "${v.len()}"
+    for (j, a) in v {
+        let k = a.div(step)
+        s.push(" $j ${k.text()}")
+    }
+    .Some((step, s))
+}
+
+priv fn Certifier.objective_grid(c: Certifier) -> Option<ViprGrid> {
+    let p = c.p
+    let cost: Vec<(u64, Rational)> = []
+    let whole = true
+    for j in 0..p.n {
+        if p.obj[j] == 0.0 { continue }
+        cost.push((j, vipr_read(p.obj[j])))
+        whole = whole && p.integer[j]
+    }
+    if whole {
+        let .Some(g) = vipr_multiples(cost) else { return .None }
+        return .Some(ViprGrid { step: g.0.clone(), lhs: g.1.clone(), row: NONE, nu: Rational.zero(), rhs: Rational.zero() })
+    }
+    if cost.len() != 1 { return .None }
+    // An equation through the column whose other columns are integer.
+    let z = cost[0].0
+    for i in 0..p.m {
+        if !c.eq[i] || !p.row_lb[i].is_finite() { continue }
+        let az = Rational.zero()
+        let fits = true
+        for (j, a) in c.rows[i] {
+            if j == z { az = vipr_read(a) } else { fits = fits && p.integer[j] }
+        }
+        if az.is_zero() || !fits { continue }
+        let r = cost[0].1.div(az)
+        let u: Vec<(u64, Rational)> = []
+        for (j, a) in c.rows[i] {
+            if j != z { u.push((j, r.mul(vipr_read(a)).neg())) }
+        }
+        let .Some(g) = vipr_multiples(u) else { continue }
+        return .Some(ViprGrid { step: g.0.clone(), lhs: g.1.clone(), row: c.ge[i], nu: r.div(g.0).neg(), rhs: vipr_read(p.row_lb[i]) })
+    }
+    .None
+}
+
+/// An exactly feasible solution near `x0`: the point as it is, with its integers rounded, or else
+/// the best one with these integers.
+priv fn Certifier.exact_solution(c: Certifier, x0: [f64]) -> Vec<Rational> needs { std.sys.Clock } fails { Error } {
+    let r: Vec<f64> = Vec.from_fn(c.p.n) { j => if c.p.integer[j] { std.f64.round(x0[j]) } else { x0[j] } }
+    for v in r {
+        if !v.is_finite() { fail Error.Numerical { msg: "certificate: non-finite primal value" } }
+    }
+    if c.p.num_int() > 0 || c.opts.mip_gap > 0.0 {
+        let x: Vec<Rational> = Vec.from_fn(r.len()) { j => vipr_read(r[j]) }
+        if c.holds(x) { return x }
+    }
+    let q = c.p.clone()
+    for j in 0..q.n {
+        if !q.integer[j] { continue }
+        if r[j] < q.col_lb[j] || r[j] > q.col_ub[j] { fail Error.Numerical { msg: "certificate: rounded integer violates variable bounds" } }
+        q.col_lb[j] = r[j]
+        q.col_ub[j] = r[j]
+        q.integer[j] = false
+    }
+    let f = c.float_lp(q, [])
+    if f.status == .Optimal {
+        if c.exact_primal(f.stat, q.col_lb, q.col_ub) is .Some(x) {
+            if c.holds(x) { return x.clone() }
+        }
+    }
+    let o = Options { relax_integrality: true, exact_decimal: true }
+    if c.deadline != 0 {
+        let now = std.sys.Clock.now()
+        o.time_limit_ns = .Some(if now < c.deadline { c.deadline - now } else { 1 })
+    }
+    if q.solve_exact(o)? is .Optimal { sol } {
+        let x = sol.values()
+        if c.holds(x) { return x }
+    }
+    fail Error.Numerical { msg: "certificate: no exactly feasible version of the solution" }
+}

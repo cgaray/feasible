@@ -34,14 +34,25 @@ priv fn scaled_bound(v: f64, k: u64) -> f64 fails { Error } {
     integer_f64(read_decimal(v)?.times_pow10(k))?
 }
 
-/// Solves the LP with its numbers read as decimals.
+/// Solves the model with its numbers read as decimals.
 pub fn ex_solve_decimal(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
     let q = p.clone()
     q.offset = 0.0
-    // Column j is counted in units of 10^-col[j], which make both its bounds integers. (Only
-    // LPs get here, so no column has to keep its unit for integrality.)
+    // Column j is counted in units of 10^-col[j], which make both its bounds integers. An integer
+    // column keeps its unit, and its bounds are rounded inwards, which leaves the same integers.
     let col: Vec<u64> = []
     for j in 0..p.n {
+        if q.integer[j] && !opts.relax_integrality {
+            q.col_lb[j] = std.f64.ceil(p.col_lb[j])
+            q.col_ub[j] = std.f64.floor(p.col_ub[j])
+            // No integer in between.
+            if q.col_lb[j] > q.col_ub[j] { return .Infeasible { cert: InfeasibilityCertificate { farkas: [], stats: ExactStats {} } } }
+            for v in [q.col_lb[j], q.col_ub[j]] {
+                if v.is_finite() { let _ = integer_f64(read_decimal(v)?.digits)? }
+            }
+            col.push(0)
+            continue
+        }
         q.integer[j] = false
         let k = std.num.max(bound_places(p.col_lb[j])?, bound_places(p.col_ub[j])?)
         q.col_lb[j] = scaled_bound(p.col_lb[j], k)?
@@ -104,7 +115,7 @@ pub fn ex_solve_decimal(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Cl
             o.time_limit_ns = .Some(t - spent)
         }
     }
-    match ex_solve_lp(q, o)? {
+    match ex_solve_binary(q, o)? {
         .Optimal { sol } => {
             let s = sol.clone()
             s.stats.float_solves += first
@@ -125,7 +136,7 @@ pub fn ex_solve_decimal(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Cl
             let c = cert.clone()
             c.stats.float_solves += first
             c.stats.simplex_iterations += used
-            for i in 0..p.m { c.farkas[i] = c.farkas[i].mul(Rational.int(big_pow10(row[i]))) }
+            for i in 0..c.farkas.len() { c.farkas[i] = c.farkas[i].mul(Rational.int(big_pow10(row[i]))) }
             .Infeasible { cert: c }
         }
         .Unbounded { cert } => {

@@ -1,0 +1,647 @@
+/// An independent checker for VIPR 1.0 certificates, as in `src/exact/vipr_check.rs`, after
+/// Cheung, Gleixner & Steffy, "Verifying Integer Programming Results" (IPCO 2017).
+///
+/// It shares nothing with the solver or the certificate writer but the integer type and the
+/// error type; it even has its own rationals. Everything a certificate says is checked in exact
+/// arithmetic, and whatever is not understood is refused.
+///
+/// Stricter than the Rust checker: text after the last derivation and exponents beyond
+/// `VCK_MAX_EXP` are refused. (Rust keeps 32 bits of an exponent, so it reads `1e4294967296`
+/// as 1.)
+namespace feasible
+
+const VCK_MAX_EXP: i64 = 100000
+
+/// A rational of a certificate, in lowest terms with a positive denominator, so equal numbers
+/// are equal structures.
+@derive(Eq)
+pub struct ViprNumber {
+    pub num: std.bigint.BigInt
+    pub den: std.bigint.BigInt
+}
+
+/// What a valid certificate proves about its model.
+@derive(Eq)
+pub enum ViprClaim {
+    Infeasible
+    /// The optimal value lies in `lower..upper`; `.None` is infinite.
+    Range { lower: Option<ViprNumber>, upper: Option<ViprNumber> }
+}
+
+pub struct ViprSummary {
+    pub version: str
+    pub claim: ViprClaim
+    /// The best objective among the solutions listed, all of them feasible.
+    pub best_objective: Option<ViprNumber>
+    pub derivations: u64
+}
+
+/// `n/d`, or `n` for an integer.
+pub fn ViprNumber.text(a: ViprNumber) -> str {
+    if a.is_whole() { a.num.to_str() } else { "${a.num.to_str()}/${a.den.to_str()}" }
+}
+
+// ----- rationals -----
+
+priv fn vck_quotient(a: std.bigint.BigInt, b: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    a.div_rem(b) catch {
+        std.DivByZero => {
+            // No caller passes 0; a trap is better than a made-up value.
+            assert false
+            (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+        }
+    }
+}
+
+priv fn vck_gcd(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    let x = a.abs()
+    let y = b.abs()
+    while !y.is_zero() {
+        if x.bit_len() <= 64 && y.bit_len() <= 64 {
+            let u = x.to_u64_wrapping()
+            let v = y.to_u64_wrapping()
+            while v != 0 {
+                let r = u % v
+                u = v
+                v = r
+            }
+            return std.bigint.BigInt.from_u64(u)
+        }
+        let r = vck_quotient(x, y).1
+        x = move y
+        y = move r
+    }
+    x
+}
+
+/// `num / den` in lowest terms, for `den > 0`.
+priv fn ViprNumber.reduce(num: std.bigint.BigInt, den: std.bigint.BigInt) -> ViprNumber {
+    if den == std.bigint.BigInt.one() { return ViprNumber { num: num.clone(), den: den.clone() } }
+    if num.is_zero() { return ViprNumber.whole(num) }
+    let g = vck_gcd(num, den)
+    ViprNumber { num: vck_quotient(num, g).0, den: vck_quotient(den, g).0 }
+}
+
+priv fn ViprNumber.whole(v: std.bigint.BigInt) -> ViprNumber { ViprNumber { num: v.clone(), den: std.bigint.BigInt.one() } }
+
+priv fn ViprNumber.is_whole(a: ViprNumber) -> bool { a.den == std.bigint.BigInt.one() }
+
+priv fn ViprNumber.is_zero(a: ViprNumber) -> bool { a.num.is_zero() }
+
+priv fn ViprNumber.compare(a: ViprNumber, b: ViprNumber) -> Ordering {
+    if a.den == b.den { a.num.cmp(b.num) } else { a.num.mul(b.den).cmp(b.num.mul(a.den)) }
+}
+
+priv fn ViprNumber.at_most(a: ViprNumber, b: ViprNumber) -> bool { a.compare(b) != .Greater }
+
+/// Rounds down, or up with `up`.
+priv fn ViprNumber.rounded(a: ViprNumber, up: bool) -> ViprNumber {
+    let (q, r) = vck_quotient(a.num, a.den)
+    // The division truncates towards zero.
+    if up && r.is_pos() { return ViprNumber.whole(q.add(std.bigint.BigInt.one())) }
+    if !up && r.is_neg() { return ViprNumber.whole(q.sub(std.bigint.BigInt.one())) }
+    ViprNumber.whole(q)
+}
+
+/// A sum of products, not reduced until it is read.
+priv struct VckSum { num: std.bigint.BigInt, den: std.bigint.BigInt }
+
+priv fn VckSum.zero() -> VckSum { VckSum { num: std.bigint.BigInt.zero(), den: std.bigint.BigInt.one() } }
+
+/// `s += a * b`.
+priv fn VckSum.product(mut s: VckSum, a: ViprNumber, b: ViprNumber) {
+    let n = a.num.mul(b.num)
+    if n.is_zero() { return }
+    let d = a.den.mul(b.den)
+    if d == s.den {
+        s.num = s.num.add(n)
+        return
+    }
+    let g = vck_gcd(d, s.den)
+    let up = vck_quotient(d, g).0
+    s.num = s.num.mul(up).add(n.mul(vck_quotient(s.den, g).0))
+    s.den = s.den.mul(up)
+}
+
+priv fn VckSum.value(s: VckSum) -> ViprNumber { ViprNumber.reduce(s.num, s.den) }
+
+// ----- reading -----
+
+priv fn vck_blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+priv struct VckReader {
+    text: view str
+    pos: u64
+    line: u64
+}
+
+priv fn VckReader.bad(r: VckReader, msg: str) -> Error { Error.Parse { line: r.line, msg: "invalid VIPR certificate: $msg" } }
+
+/// Moves to the next token, over blanks and lines that begin with `%`. False at the end.
+priv fn VckReader.skip(mut r: VckReader) -> bool {
+    let b: [u8] = r.text
+    // Whether only blanks came before on this line.
+    let fresh = r.pos == 0
+    while r.pos < b.len() {
+        let c = b[r.pos]
+        if c == '\n' {
+            r.line += 1
+            fresh = true
+        } else {
+            if !vck_blank(c) {
+                if c != '%' || !fresh { return true }
+                while r.pos < b.len() && b[r.pos] != '\n' { r.pos += 1 }
+                continue
+            }
+        }
+        r.pos += 1
+    }
+    false
+}
+
+priv fn VckReader.token(mut r: VckReader) -> str fails { Error } {
+    if !r.skip() { fail r.bad("unexpected end") }
+    let b: [u8] = r.text
+    let from = r.pos
+    while r.pos < b.len() && !vck_blank(b[r.pos]) { r.pos += 1 }
+    r.text[from..r.pos].clone()
+}
+
+priv fn VckReader.expect(mut r: VckReader, word: str) fails { Error } {
+    let t = r.token()?
+    if t != word { fail r.bad("expected '$word', found '$t'") }
+}
+
+/// Whether `s` is one or more digits.
+priv fn vck_digits(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c < '0' || c > '9' { return false }
+    }
+    b.len() > 0
+}
+
+/// A count or an index.
+priv fn VckReader.index(mut r: VckReader) -> u64 fails { Error } {
+    let t = r.token()?
+    r.index_of(t)?
+}
+
+priv fn VckReader.index_of(r: VckReader, t: str) -> u64 fails { Error } {
+    if !vck_digits(t) { fail r.bad("invalid non-negative integer '$t'") }
+    std.num.parse_u64(t) catch { _ => fail r.bad("invalid non-negative integer '$t'") }
+}
+
+priv fn VckReader.number(mut r: VckReader) -> ViprNumber fails { Error } {
+    let t = r.token()?
+    r.number_of(t)?
+}
+
+priv fn vck_integer(digits: str, neg: bool) -> Option<std.bigint.BigInt> {
+    if !vck_digits(digits) { return .None }
+    let v = std.bigint.BigInt.parse(digits) catch { _ => return .None }
+    .Some(if neg { v.neg() } else { v })
+}
+
+/// An integer, `p/q` or a decimal with an optional exponent, exactly.
+priv fn VckReader.number_of(r: VckReader, t: str) -> ViprNumber fails { Error } {
+    let b: [u8] = t
+    let neg = b.len() > 0 && b[0] == '-'
+    let from: u64 = if b.len() > 0 && (b[0] == '-' || b[0] == '+') { 1 } else { 0 }
+    let slash = NONE
+    let point = NONE
+    let e = NONE
+    for k in from..b.len() {
+        let c = b[k]
+        if c == '/' && slash == NONE { slash = k }
+        if c == '.' && point == NONE && e == NONE { point = k }
+        if (c == 'e' || c == 'E') && e == NONE { e = k }
+    }
+    if slash != NONE {
+        let .Some(p) = vck_integer(t[from..slash], neg) else { fail r.bad("invalid numerator in '$t'") }
+        let .Some(q) = vck_integer(t[slash + 1..], false) else { fail r.bad("invalid denominator in '$t'") }
+        if q.is_zero() { fail r.bad("invalid denominator in '$t'") }
+        return ViprNumber.reduce(p, q)
+    }
+    let end = if e == NONE { b.len() } else { e }
+    let digits = ""
+    let places: i64 = 0
+    if point == NONE { digits.push(t[from..end]) } else {
+        digits.push(t[from..point])
+        digits.push(t[point + 1..end])
+        places = (end - point - 1).to_i64()
+    }
+    let .Some(n) = vck_integer(digits, neg) else { fail r.bad("invalid number '$t'") }
+    let exp: i64 = 0
+    if e != NONE {
+        let sign = e + 1 < b.len() && (b[e + 1] == '-' || b[e + 1] == '+')
+        let s = if sign { t[e + 2..].clone() } else { t[e + 1..].clone() }
+        // Seven digits hold every exponent that is accepted.
+        if !vck_digits(s) || s.len() > 7 { fail r.bad("invalid exponent in '$t'") }
+        exp = std.num.parse_i64(s) catch { _ => fail r.bad("invalid exponent in '$t'") }
+        if sign && b[e + 1] == '-' { exp = 0 - exp }
+    }
+    let shift = exp - places
+    if shift > VCK_MAX_EXP || shift < 0 - VCK_MAX_EXP { fail r.bad("exponent out of range in '$t'") }
+    let ten = std.bigint.BigInt.from_u64(10)
+    if shift >= 0 { return ViprNumber.whole(n.mul(ten.pow(shift.to_u32()))) }
+    ViprNumber.reduce(n, ten.pow((0 - shift).to_u32()))
+}
+
+// ----- constraints -----
+
+@derive(Copy, Eq)
+priv enum VckSense { E, L, G }
+
+priv struct VckCon {
+    sense: VckSense
+    rhs: ViprNumber
+    /// The left side is the objective, and `coefs` is empty.
+    obj: bool
+    /// Sorted by variable, one entry each, without zeros.
+    coefs: Vec<(u64, ViprNumber)>
+    /// The assumptions it depends on, sorted.
+    asm: Vec<u64>
+}
+
+priv struct Vck {
+    r: VckReader
+    n: u64
+    integer: Vec<bool>
+    minimize: bool
+    objective: Vec<(u64, ViprNumber)>
+    /// Problem constraints, then derived ones, and which are discarded.
+    cons: Vec<VckCon>
+    gone: Vec<bool>
+    /// Work space of `combine`: a sum per variable, and which are in use.
+    sums: Vec<VckSum>
+    used: Vec<bool>
+}
+
+/// Sorts by variable, adds repeated ones up and drops zeros.
+priv fn vck_canonical(move raw: Vec<(u64, ViprNumber)>) -> Vec<(u64, ViprNumber)> {
+    raw.sort_by_key { e => e.0 }
+    let out: Vec<(u64, ViprNumber)> = []
+    let one = ViprNumber.whole(std.bigint.BigInt.one())
+    let k: u64 = 0
+    while k < raw.len() {
+        let j = raw[k].0
+        let s = VckSum.zero()
+        while k < raw.len() && raw[k].0 == j {
+            s.product(raw[k].1, one)
+            k += 1
+        }
+        if !s.num.is_zero() { out.push((j, s.value())) }
+    }
+    out
+}
+
+/// `k` pairs of a variable and a number.
+priv fn Vck.terms(mut c: Vck, k: u64) -> Vec<(u64, ViprNumber)> fails { Error } {
+    let raw: Vec<(u64, ViprNumber)> = []
+    for _ in 0..k {
+        let j = c.r.index()?
+        if j >= c.n { fail c.r.bad("variable index $j out of range 0..${c.n}") }
+        raw.push((j, c.r.number()?))
+    }
+    raw
+}
+
+/// `NAME SENSE RHS` and `OBJ` or the terms.
+priv fn Vck.constraint(mut c: Vck) -> VckCon fails { Error } {
+    let name = c.r.token()?
+    let sense: VckSense = match c.r.token()? {
+        "E" => .E
+        "L" => .L
+        "G" => .G
+        _ => fail c.r.bad("$name: invalid constraint sense")
+    }
+    let rhs = c.r.number()?
+    let t = c.r.token()?
+    if t == "OBJ" { return VckCon { sense, rhs, obj: true, coefs: [], asm: [] } }
+    let k = c.r.index_of(t)?
+    VckCon { sense, rhs, obj: false, coefs: vck_canonical(move c.terms(k)?), asm: [] }
+}
+
+priv fn Vck.coefs(c: Vck, a: VckCon) -> [(u64, ViprNumber)] from { c, a } { if a.obj { c.objective } else { a.coefs } }
+
+/// Whether two left sides are the same.
+priv fn Vck.same_left(c: Vck, a: VckCon, b: VckCon) -> bool {
+    if a.obj && b.obj { return true }
+    let x = c.coefs(a)
+    let y = c.coefs(b)
+    if x.len() != y.len() { return false }
+    for k in 0..x.len() {
+        if x[k].0 != y[k].0 || x[k].1 != y[k].1 { return false }
+    }
+    true
+}
+
+/// Whether no point satisfies the constraint, for its left side is empty.
+priv fn Vck.absurd(c: Vck, a: VckCon) -> bool {
+    if c.coefs(a).len() > 0 { return false }
+    match a.sense {
+        .G => a.rhs.num.is_pos()
+        .L => a.rhs.num.is_neg()
+        .E => !a.rhs.is_zero()
+    }
+}
+
+/// Whether every point that satisfies `a` plainly satisfies `b`.
+priv fn Vck.implies(c: Vck, a: VckCon, b: VckCon) -> bool {
+    if c.absurd(a) { return true }
+    if !c.same_left(a, b) { return false }
+    match b.sense {
+        .G => a.sense != .L && b.rhs.at_most(a.rhs)
+        .L => a.sense != .G && a.rhs.at_most(b.rhs)
+        .E => a.sense == .E && a.rhs == b.rhs
+    }
+}
+
+/// The constraint `k` if it can be referred to by the derived constraint `at`.
+priv fn Vck.reference(c: Vck, at: u64, k: u64) -> view VckCon from { c } fails { Error } {
+    if k >= at { fail c.r.bad("constraint $at refers to $k") }
+    if c.gone[k] { fail c.r.bad("constraint $at refers to $k, which was discarded") }
+    c.cons[k]
+}
+
+priv fn Vck.add(mut c: Vck, move x: VckCon) {
+    c.cons.push(move x)
+    c.gone.push(false)
+}
+
+/// Frees a constraint nothing may refer to any more.
+priv fn Vck.discard(mut c: Vck, k: u64) {
+    c.gone[k] = true
+    c.cons[k].coefs = []
+    c.cons[k].asm = []
+}
+
+/// Whether the left side has integer coefficients on integer variables only.
+priv fn Vck.integral(c: Vck, a: [(u64, ViprNumber)]) -> bool {
+    for (j, v) in a {
+        if !c.integer[j] || !v.is_whole() { return false }
+    }
+    true
+}
+
+/// The sum of the constraints times their multipliers, under the assumptions of all of them.
+priv fn Vck.combine(mut c: Vck, at: u64, pairs: [(u64, ViprNumber)]) -> VckCon fails { Error } {
+    let rhs = VckSum.zero()
+    let sense: VckSense = .E
+    let touched: Vec<u64> = []
+    let asm: Vec<u64> = []
+    for (k, lam) in pairs {
+        let x = c.reference(at, k)?.to_owned()
+        asm.append_copy(x.asm)
+        if lam.is_zero() { continue }
+        if x.sense != .E {
+            // A negative multiplier turns an inequality around.
+            let s: VckSense = if (x.sense == .G) == lam.num.is_pos() { .G } else { .L }
+            if sense != .E && sense != s { fail c.r.bad("the multipliers of constraint $at mix <= and >=") }
+            sense = s
+        }
+        if x.obj { x.coefs = c.objective.clone() }
+        for (j, a) in x.coefs {
+            if !c.used[j] {
+                c.used[j] = true
+                touched.push(j)
+            }
+            c.sums[j].product(lam, a)
+        }
+        rhs.product(lam, x.rhs)
+    }
+    touched.sort()
+    asm.sort()
+    asm.dedup()
+    let coefs: Vec<(u64, ViprNumber)> = []
+    for j in touched {
+        if !c.sums[j].num.is_zero() { coefs.push((j, c.sums[j].value())) }
+        c.sums[j] = VckSum.zero()
+        c.used[j] = false
+    }
+    VckCon { sense, rhs: rhs.value(), obj: false, coefs, asm }
+}
+
+/// Checks the reason of the derived constraint `x` with index `at`, up to the closing brace, and
+/// returns the assumptions it depends on.
+priv fn Vck.reason(mut c: Vck, at: u64, x: VckCon, best: Option<ViprNumber>) -> Vec<u64> fails { Error } {
+    let kind = c.r.token()?
+    match kind {
+        "asm" => [at]
+        "lin" | "rnd" => {
+            let k = c.r.index()?
+            let pairs: Vec<(u64, ViprNumber)> = []
+            let seen: Set<u64> = Set.new()
+            for _ in 0..k {
+                let i = c.r.index()?
+                if !seen.insert(i) { fail c.r.bad("constraint $at refers to $i twice") }
+                pairs.push((i, c.r.number()?))
+            }
+            let sum = c.combine(at, pairs)?
+            if kind == "rnd" {
+                if sum.sense == .E { fail c.r.bad("constraint $at rounds an equality") }
+                if !c.integral(sum.coefs) { fail c.r.bad("constraint $at rounds a sum that need not be an integer") }
+                sum.rhs = sum.rhs.rounded(sum.sense == .G)
+            }
+            if !c.implies(sum, x) { fail c.r.bad("constraint $at does not follow from its combination") }
+            sum.asm
+        }
+        "uns" => {
+            let i1 = c.r.index()?
+            let l1 = c.r.index()?
+            let i2 = c.r.index()?
+            let l2 = c.r.index()?
+            let a = c.reference(at, i1)?
+            let b = c.reference(at, i2)?
+            if !c.implies(a, x) || !c.implies(b, x) { fail c.r.bad("constraint $at does not follow from both of its branches") }
+            let p = c.reference(at, l1)?
+            let q = c.reference(at, l2)?
+            let turned = p.sense == .G
+            let low = if turned { q } else { p }
+            let high = if turned { p } else { q }
+            let next = ViprNumber.whole(low.rhs.num.add(std.bigint.BigInt.one()))
+            let adjacent = low.rhs.is_whole() && high.rhs == next
+            if low.sense != .L || high.sense != .G || !c.same_left(low, high) || !adjacent || !c.integral(c.coefs(low)) {
+                fail c.r.bad("$l1 and $l2 do not cover every integer point")
+            }
+            let asm: Vec<u64> = []
+            for v in a.asm {
+                if v != l1 { asm.push(v) }
+            }
+            for v in b.asm {
+                if v != l2 { asm.push(v) }
+            }
+            asm.sort()
+            asm.dedup()
+            asm
+        }
+        "sol" => {
+            let .Some(z) = best else { fail c.r.bad("constraint $at relies on a solution and there is none") }
+            let bound = VckCon { sense: if c.minimize { .L } else { .G }, rhs: z.clone(), obj: true, coefs: [], asm: [] }
+            if x.sense != bound.sense || !c.same_left(bound, x) || !c.implies(bound, x) {
+                fail c.r.bad("constraint $at does not follow from the solutions")
+            }
+            []
+        }
+        _ => fail c.r.bad("unknown reason '$kind' of constraint $at")
+    }
+}
+
+/// A bound of the claim: `.None` for the infinity `inf`, with or without its sign as `lower` has it.
+priv fn Vck.claim_bound(mut c: Vck, lower: bool) -> Option<ViprNumber> fails { Error } {
+    let t = c.r.token()?
+    match t {
+        "inf" | "+inf" => {
+            if lower { fail c.r.bad("a lower bound of +inf") }
+            .None
+        }
+        "-inf" => {
+            if !lower { fail c.r.bad("an upper bound of -inf") }
+            .None
+        }
+        _ => .Some(c.r.number_of(t)?)
+    }
+}
+
+/// Reads one solution, checks it against the first `m` constraints and returns its objective.
+priv fn Vck.solution(mut c: Vck, m: u64) -> ViprNumber fails { Error } {
+    let name = c.r.token()?
+    let k = c.r.index()?
+    let zero = ViprNumber.whole(std.bigint.BigInt.zero())
+    let x: Vec<ViprNumber> = Vec.filled(c.n, zero)
+    let given: Vec<bool> = Vec.filled(c.n, false)
+    for (j, v) in c.terms(k)? {
+        if given[j] { fail c.r.bad("solution $name gives variable $j twice") }
+        given[j] = true
+        if c.integer[j] && !v.is_whole() { fail c.r.bad("solution $name: variable $j is not an integer") }
+        x[j] = v.clone()
+    }
+    for i in 0..m {
+        let a = c.reference(m, i)?
+        let act = VckSum.zero()
+        for (j, v) in c.coefs(a) { act.product(v, x[j]) }
+        let order = act.value().compare(a.rhs)
+        let ok = match a.sense {
+            .E => order == .Equal
+            .L => order != .Greater
+            .G => order != .Less
+        }
+        if !ok { fail c.r.bad("solution $name violates constraint $i") }
+    }
+    let z = VckSum.zero()
+    for (j, v) in c.objective { z.product(v, x[j]) }
+    z.value()
+}
+
+/// Checks a VIPR 1.0 certificate and returns what it proves; fails unless every step holds.
+///
+/// The claim is about the model written in the certificate. That this is the model you meant is
+/// for you to compare.
+pub fn verify_vipr(text: str) -> ViprSummary fails { Error } {
+    let r = VckReader { text, pos: 0, line: 1 }
+    r.expect("VER")?
+    let version = r.token()?
+    if !version.starts_with("1.") { fail r.bad("unsupported version '$version'") }
+    r.expect("VAR")?
+    let n = r.index()?
+    let c = Vck { r, n, integer: [], minimize: true, objective: [], cons: [], gone: [], sums: [], used: [] }
+    for _ in 0..n {
+        // One at a time: a wrong count must not reserve memory.
+        let _ = c.r.token()?
+        c.integer.push(false)
+        c.used.push(false)
+        c.sums.push(VckSum.zero())
+    }
+    c.r.expect("INT")?
+    let ints = c.r.index()?
+    for _ in 0..ints {
+        let j = c.r.index()?
+        if j >= n { fail c.r.bad("integer variable $j out of range 0..$n") }
+        c.integer[j] = true
+    }
+    c.r.expect("OBJ")?
+    match c.r.token()? {
+        "min" => {}
+        "max" => c.minimize = false
+        _ => fail c.r.bad("the objective is neither min nor max")
+    }
+    let terms = c.r.index()?
+    c.objective = vck_canonical(move c.terms(terms)?)
+    c.r.expect("CON")?
+    let m = c.r.index()?
+    // How many of them are bounds, which proves nothing.
+    let _ = c.r.index()?
+    for _ in 0..m { c.add(move c.constraint()?) }
+
+    c.r.expect("RTP")?
+    let claim: ViprClaim = match c.r.token()? {
+        "infeas" => .Infeasible
+        "range" => {
+            let lower = c.claim_bound(true)?
+            let upper = c.claim_bound(false)?
+            if lower is .Some(l) && upper is .Some(u) && !l.at_most(u) { fail c.r.bad("the claimed lower bound exceeds the upper one") }
+            .Range { lower, upper }
+        }
+        _ => fail c.r.bad("unknown claim")
+    }
+
+    c.r.expect("SOL")?
+    let sols = c.r.index()?
+    if sols > 0 && claim is .Infeasible { fail c.r.bad("solutions of a model claimed to be infeasible") }
+    let best: Option<ViprNumber> = .None
+    for _ in 0..sols {
+        let z = c.solution(m)?
+        let better = if best is .Some(b) { z.compare(b) == (if c.minimize { .Less } else { .Greater }) } else { true }
+        if better { best = .Some(z) }
+    }
+    // The side of the range that a solution has to attain, and what the last derived constraint
+    // has to say.
+    let goal = VckCon { sense: .G, rhs: ViprNumber.whole(std.bigint.BigInt.one()), obj: false, coefs: [], asm: [] }
+    let proof = true
+    if claim is .Range { lower, upper } {
+        let primal = if c.minimize { upper } else { lower }
+        let dual = if c.minimize { lower } else { upper }
+        if primal is .Some(p) {
+            let .Some(z) = best else { fail c.r.bad("a finite primal bound needs a solution") }
+            if !(if c.minimize { z.at_most(p) } else { p.at_most(z) }) { fail c.r.bad("no solution attains the claimed primal bound") }
+        }
+        proof = dual.is_some()
+        if dual is .Some(d) { goal = VckCon { sense: if c.minimize { .G } else { .L }, rhs: d.clone(), obj: true, coefs: [], asm: [] } }
+    }
+
+    c.r.expect("DER")?
+    let total = c.r.index()?
+    let drops: Map<u64, Vec<u64>> = Map.new()
+    for k in 0..total {
+        let at = m + k
+        let x = c.constraint()?
+        c.r.expect("{")?
+        x.asm = c.reason(at, x, best)?
+        c.r.expect("}")?
+        // The last constraint to refer to it, or a negative number when none does.
+        let t = c.r.token()?
+        let unused = t.starts_with("-")
+        let last = c.r.index_of(if unused { t[1..].clone() } else { t.clone() })?
+        // Nothing follows the last one, which has to stay.
+        let keep = k + 1 == total
+        if !keep && !unused {
+            if last <= at { fail c.r.bad("constraint $at is last used by $last") }
+            let list = drops.remove(last) ?? []
+            list.push(at)
+            drops.insert(last, list)
+        }
+        c.add(move x)
+        if unused && !keep { c.discard(at) }
+        for i in drops.remove(at) ?? [] { c.discard(i) }
+    }
+    if c.r.skip() { fail c.r.bad("text after the last derived constraint") }
+    if proof {
+        if total == 0 { fail c.r.bad("the claim needs a proof and there is none") }
+        let x = c.cons[m + total - 1]
+        if !x.asm.is_empty() { fail c.r.bad("the last derived constraint still depends on assumptions") }
+        let ok = if claim is .Infeasible { c.absurd(x) } else { c.implies(x, goal) }
+        if !ok { fail c.r.bad("the last derived constraint does not prove the claim") }
+    }
+    ViprSummary { version, claim, best_objective: best, derivations: total }
+}

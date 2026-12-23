@@ -1,0 +1,395 @@
+/// The search that proves a result for a VIPR certificate, as in `src/exact/vipr/mod.rs`: a branch
+/// and bound with only steps a checker can follow. Each leaf is a combination of rows and bounds
+/// that reaches the target or contradicts itself; the two sides of a branching are joined again.
+///
+/// Unlike the crate it doesn't recurse, first rounds fractional bounds of integer columns, and
+/// chooses branchings by strong branching only: the crate also repeats those of its solver, which
+/// the solver here doesn't record.
+namespace feasible
+
+/// Depth of the search at which it gives up; every level holds a copy of the bounds.
+const VIPR_DEPTH: u64 = 20000
+
+/// A branching on the way to the current node.
+priv struct ViprFrame {
+    j: u64
+    k: f64
+    lb: Vec<f64>
+    ub: Vec<f64>
+    stat: Vec<u8>
+    /// The line that bounded column `j` before.
+    before: u64
+    /// The assumptions, and the proof of the lower side once done.
+    down_asm: u64
+    down: u64
+    up_asm: u64
+}
+
+priv enum ViprStep {
+    /// Proven by this line.
+    Done { line: u64 }
+    /// To be split at `x_j <= k` and `x_j >= k + 1`.
+    Split { j: u64, k: f64, stat: Vec<u8> }
+}
+
+fn Certifier.out_of_time(c: Certifier) needs { std.sys.Clock } fails { Error } {
+    if c.deadline != 0 && std.sys.Clock.now() >= c.deadline { fail Error.Unsupported { msg: "certificate: time limit reached before the proof was complete" } }
+}
+
+/// Runs a solver from a basis, or from the slack basis if `start` is empty.
+priv fn vipr_run(mut f: Simplex, p: Lp, start: [u8], max: u64) -> ViprLp needs { std.sys.Clock } {
+    if start.len() == f.nt { f.set_basis(start.to_vec()) } else { f.slack_basis() }
+    for k in 0..f.nt {
+        if f.stat[k] != BASIC { f.stat[k] = f.rest_status(k, f.stat[k]) }
+    }
+    let st = f.run(p, max)
+    let r = ViprLp { status: st, obj: 0.0, x: [], y: [], stat: f.stat.clone() }
+    if st == .Infeasible { r.y = f.ray.clone() }
+    if st == .Optimal {
+        r.obj = f.obj()
+        r.x = f.solution()
+        r.y = f.duals()
+    }
+    r
+}
+
+/// Solves an LP in floating point, in up to three ways.
+fn Certifier.float_lp(c: Certifier, p: Lp, start: [u8]) -> ViprLp needs { std.sys.Clock } {
+    let r = ViprLp { status: .Failed, obj: 0.0, x: [], y: [], stat: [] }
+    for attempt in 0..3u64 {
+        if attempt == 0 && start.is_empty() { continue }
+        let f = Simplex.new(p, attempt < 2)
+        f.deadline = c.deadline
+        let from: Vec<u8> = if attempt == 0 { start.to_vec() } else { [] }
+        r = vipr_run(mut f, p, from, 20000 + 50 * f.nt)
+        if r.status != .Failed && r.status != .Limit { return r }
+    }
+    r
+}
+
+/// Solves the working model over `lb..ub` in floating point, keeping the solver for the next call.
+fn Certifier.node_lp(mut c: Certifier, lb: [f64], ub: [f64], start: [u8], max: u64) -> ViprLp needs { std.sys.Clock } {
+    if !c.eng_ok {
+        c.eng = Simplex.new(c.w, true)
+        c.eng.deadline = c.deadline
+        c.eng_ok = true
+    }
+    for j in 0..c.w.n {
+        c.eng.lb0[c.w.m + j] = lb[j] / c.eng.cscale[j]
+        c.eng.ub0[c.w.m + j] = ub[j] / c.eng.cscale[j]
+    }
+    vipr_run(mut c.eng, c.w, start, max)
+}
+
+/// Rounds fractional bounds of integer columns inwards.
+fn Certifier.round_bounds(mut c: Certifier) {
+    for j in 0..c.w.n {
+        if !c.p.integer[j] { continue }
+        for up in [false, true] {
+            let line = if up { c.up[j] } else { c.lo[j] }
+            if line == NONE || c.rhs(line).is_integer() { continue }
+            let v = Rational.int(if up { c.rhs(line).floor() } else { c.rhs(line).ceil() })
+            let k = c.derived("ir$j", if up { "L" } else { "G" }, v, vipr_unit(j), "rnd 1 $line 1", [line])
+            if up {
+                c.up[j] = k
+                c.w.col_ub[j] = v.to_f64()
+            } else {
+                c.lo[j] = k
+                c.w.col_lb[j] = v.to_f64()
+            }
+        }
+        if c.crossed(j) { return }
+    }
+}
+
+/// Whether the bounds of column `j` contradict each other; then that is derived.
+fn Certifier.crossed(mut c: Certifier, j: u64) -> bool {
+    if c.lo[j] == NONE || c.up[j] == NONE || c.rhs(c.lo[j]).cmp(c.rhs(c.up[j])) != .Greater { return false }
+    let gap = c.rhs(c.lo[j]).sub(c.rhs(c.up[j]))
+    c.absurd = c.derived("cross$j", "G", gap, "0", "lin 2 ${c.lo[j]} 1 ${c.up[j]} -1", [c.lo[j], c.up[j]])
+    true
+}
+
+/// Proves the target, or infeasibility without one, over the bounds of the working model.
+fn Certifier.prove(mut c: Certifier) -> u64 needs { std.sys.Clock } fails { Error } {
+    let stack: Vec<ViprFrame> = []
+    let lb = c.w.col_lb.clone()
+    let ub = c.w.col_ub.clone()
+    let start: Vec<u8> = []
+    loop {
+        match c.node(lb, ub, start)? {
+            .Split { j, k, stat } => {
+                if stack.len() >= VIPR_DEPTH { fail Error.Unsupported { msg: "certificate: the search went too deep" } }
+                let a = c.assume(j, false, k)
+                stack.push(ViprFrame { j, k, lb: lb.clone(), ub: ub.clone(), stat: stat.clone(), before: c.up[j], down_asm: a, down: NONE, up_asm: NONE })
+                c.up[j] = a
+                ub[j] = k
+                start = stat.clone()
+            }
+            .Done { line } => {
+                let done = line
+                loop {
+                    if stack.is_empty() { return done }
+                    let f: ViprFrame = stack.pop() catch { _ => return done }
+                    if f.down != NONE {
+                        c.lo[f.j] = f.before
+                        done = c.join(f.down, f.down_asm, done, f.up_asm)
+                        continue
+                    }
+                    c.up[f.j] = f.before
+                    f.down = done
+                    f.up_asm = c.assume(f.j, true, f.k + 1.0)
+                    f.before = c.lo[f.j]
+                    c.lo[f.j] = f.up_asm
+                    lb = f.lb.clone()
+                    ub = f.ub.clone()
+                    lb[f.j] = f.k + 1.0
+                    start = f.stat.clone()
+                    stack.push(move f)
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn Certifier.assume(mut c: Certifier, j: u64, up: bool, k: f64) -> u64 {
+    c.derived("a${c.next()}", if up { "G" } else { "L" }, vipr_read(k), vipr_unit(j), "asm", [])
+}
+
+/// The model's objective as the target asks for it: sense and right-hand side.
+fn Certifier.goal(c: Certifier, b: Rational) -> (str, Rational) { if c.p.maximize { ("L", b.neg()) } else { ("G", b.clone()) } }
+
+/// Joins the proofs of the two sides of a branching.
+priv fn Certifier.join(mut c: Certifier, down: u64, down_asm: u64, up: u64, up_asm: u64) -> u64 {
+    let reason = "uns $down $down_asm $up $up_asm"
+    let refs = [down, down_asm, up, up_asm]
+    if c.target is .Some(t) {
+        let (sense, rhs) = c.goal(t)
+        return c.derived("u${c.next()}", sense, rhs, "OBJ", reason, refs)
+    }
+    // Both sides hold a contradiction, from which anything follows.
+    c.derived("u${c.next()}", "G", Rational.frac(1, 1), "0", reason, refs)
+}
+
+/// The target from row multipliers, if they are good enough.
+priv fn Certifier.try_bound(mut c: Certifier, y: ViprMult) -> Option<u64> {
+    let .Some(t) = c.target.clone() else { return .None }
+    let .Some(s) = c.derive(c.cost_i, y) else { return .None }
+    if s.beta.cmp(t) == .Less { return .None }
+    .Some(c.combine("b", s, c.p.maximize, "OBJ", t))
+}
+
+/// The target from an LP optimum: with its duals rounded coarsely, finely, repaired, and at last
+/// those of its basis in exact arithmetic.
+priv fn Certifier.bound_leaf(mut c: Certifier, r: ViprLp) -> Option<u64> {
+    if c.try_bound(vipr_mult(r.y, 1.0, 12)) is .Some(k) { return .Some(k) }
+    let y = vipr_mult(r.y, 1.0, 32)
+    if c.try_bound(y) is .Some(k) { return .Some(k) }
+    if c.try_bound(c.repair(c.cost_i, y)) is .Some(k) { return .Some(k) }
+    c.stats.exact_lps += 1
+    let .Some(z) = vipr_exact_duals(c.w.m, r.stat, c.columns(), c.cost_i) else { return .None }
+    if c.try_bound(z) is .Some(k) { return .Some(k) }
+    c.try_bound(c.repair(c.cost_i, z))
+}
+
+/// A contradiction from the rows and the current bounds; `ray` is a guess at the multipliers.
+fn Certifier.infeasible_leaf(mut c: Certifier, lb: [f64], ub: [f64], ray: [f64]) -> Option<u64> needs { std.sys.Clock } {
+    let zero: Vec<std.bigint.BigInt> = Vec.filled(c.w.n, std.bigint.BigInt.zero())
+    let hi = 0.0
+    for v in ray { hi = std.f64.max(hi, v.abs()) }
+    if hi > 0.0 && hi.is_finite() {
+        for bits in [12u64, 32] {
+            for sign in [1.0f64, -1.0] {
+                if c.contradiction(zero, vipr_mult(ray, sign / hi, bits)) is .Some(k) { return .Some(k) }
+            }
+        }
+    }
+    // The LP that allows each row to be missed at unit cost. Its duals combine the rows to a
+    // contradiction, and what they leave is on columns at finite bounds.
+    c.stats.exact_lps += 1
+    let p = c.w.clone()
+    p.col_lb = lb.to_vec()
+    p.col_ub = ub.to_vec()
+    let cols = c.columns()
+    let cost = zero.clone()
+    for j in 0..p.n { p.obj[j] = 0.0 }
+    for i in 0..p.m {
+        for dir in [1.0f64, -1.0] {
+            if !(if dir > 0.0 { p.row_lb[i] } else { p.row_ub[i] }).is_finite() { continue }
+            let _ = p.add_col(1.0, 0.0, INF, false, [i], [dir])
+            cols.push([(i, if dir > 0.0 { c.scale.clone() } else { c.scale.neg() })])
+            cost.push(c.scale.clone())
+        }
+    }
+    let r = c.float_lp(p, [])
+    if r.status != .Optimal { return .None }
+    for bits in [12u64, 32] {
+        if c.contradiction(zero, vipr_mult(r.y, 1.0, bits)) is .Some(k) { return .Some(k) }
+    }
+    let .Some(y) = vipr_exact_duals(p.m, r.stat, cols, cost) else { return .None }
+    if c.contradiction(zero, y) is .Some(k) { return .Some(k) }
+    c.contradiction(zero, c.repair(zero, y))
+}
+
+priv fn Certifier.contradiction(mut c: Certifier, zero: [std.bigint.BigInt], y: ViprMult) -> Option<u64> {
+    let .Some(s) = c.derive(zero, y) else { return .None }
+    if s.beta.signum() <= 0 { return .None }
+    .Some(c.combine("f", s, false, "0", s.beta))
+}
+
+/// Settles a node or says how to split it.
+priv fn Certifier.node(mut c: Certifier, lb: [f64], ub: [f64], start: [u8]) -> ViprStep needs { std.sys.Clock } fails { Error } {
+    c.stats.nodes += 1
+    if c.opts.node_limit is .Some(k) && c.stats.nodes > k { fail Error.Unsupported { msg: "certificate: node limit reached before the proof was complete" } }
+    c.out_of_time()?
+    let r = c.node_lp(lb, ub, start, 20000 + 50 * (c.w.m + c.w.n))
+    if r.status == .Failed || r.status == .Limit {
+        c.out_of_time()?
+        let p = c.w.clone()
+        p.col_lb = lb.to_vec()
+        p.col_ub = ub.to_vec()
+        r = c.float_lp(p, [])
+    }
+    if r.status == .Infeasible {
+        if c.infeasible_leaf(lb, ub, r.y) is .Some(line) { return .Done { line } }
+        return c.blind_split(lb, ub, "certificate: no proof for an infeasible node")?
+    }
+    if r.status == .Unbounded { fail Error.Unsupported { msg: "certificate: the LP of a node is unbounded" } }
+    if r.status != .Optimal {
+        c.out_of_time()?
+        return c.blind_split(lb, ub, "certificate: the LP of a node can't be solved")?
+    }
+    if c.target.is_some() && r.obj >= c.target_f - 1e-9 * (1.0 + c.target_f.abs()) {
+        if c.bound_leaf(r) is .Some(line) { return .Done { line } }
+    }
+    let cands: Vec<(f64, u64)> = []
+    for j in 0..c.w.n {
+        if !c.p.integer[j] || lb[j] >= ub[j] { continue }
+        let d = (r.x[j] - std.f64.floor(r.x[j]) - 0.5).abs()
+        if d < 0.5 - 1e-6 { cands.push((d, j)) }
+    }
+    cands.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { cut_ascending(a.0, b.0) } }
+    let j = c.strong_branch(cands, r, lb, ub)
+    if j == NONE {
+        // The bound of an integral point couldn't be proven, so the basis is awkward. Those of
+        // the halves of any integer domain are different ones.
+        for k in 0..c.w.n {
+            if c.p.integer[k] && lb[k] < ub[k] {
+                j = k
+                break
+            }
+        }
+    }
+    if j == NONE {
+        if c.prove_fixed(lb, ub) is .Some(line) { return .Done { line } }
+        fail Error.Numerical { msg: "certificate: an integral node beats the incumbent" }
+    }
+    // The bounds are integers, so each side keeps one.
+    let k = std.f64.max(std.f64.min(std.f64.floor(r.x[j]), ub[j] - 1.0), lb[j])
+    if !(k.abs() < EX_MAX_INT) { fail Error.Numerical { msg: "certificate: non-integer split value" } }
+    .Split { j, k, stat: r.stat }
+}
+
+/// Splits the widest integer domain when no LP can help.
+priv fn Certifier.blind_split(c: Certifier, lb: [f64], ub: [f64], why: str) -> ViprStep fails { Error } {
+    let j = NONE
+    let best: (u64, f64) = (0, 0.0)
+    for k in 0..c.w.n {
+        if !c.p.integer[k] || lb[k] >= ub[k] { continue }
+        let sides: u64 = (if lb[k].is_finite() { 1 } else { 0 }) + (if ub[k].is_finite() { 1 } else { 0 })
+        if j == NONE || sides > best.0 || (sides == best.0 && ub[k] - lb[k] > best.1) {
+            j = k
+            best = (sides, ub[k] - lb[k])
+        }
+    }
+    if j == NONE { fail Error.Numerical { msg: why.clone() } }
+    let k = 0.0
+    if lb[j].is_finite() { k = if ub[j].is_finite() { std.f64.min(std.f64.floor(0.5 * lb[j] + 0.5 * ub[j]), ub[j] - 1.0) } else { lb[j] } } else {
+        if ub[j].is_finite() { k = ub[j] - 1.0 }
+    }
+    if !(k.abs() < EX_MAX_INT) { fail Error.Numerical { msg: why.clone() } }
+    .Split { j, k, stat: [] }
+}
+
+/// The target at a node with every integer fixed, from the model's rows without the cuts, whose
+/// bases can be awkward.
+priv fn Certifier.prove_fixed(mut c: Certifier, lb: [f64], ub: [f64]) -> Option<u64> needs { std.sys.Clock } {
+    if c.target.is_none() { return .None }
+    let m = c.p.m
+    let p = Lp.new(m)
+    for i in 0..m { p.set_row(i, c.w.row_lb[i], c.w.row_ub[i]) }
+    let cols = c.columns()
+    for j in 0..c.w.n {
+        let idx: Vec<u64> = []
+        let vals: Vec<f64> = []
+        for e in c.w.col_start[j]..c.w.col_start[j + 1] {
+            if c.w.row_idx[e] < m {
+                idx.push(c.w.row_idx[e])
+                vals.push(c.w.vals[e])
+            }
+        }
+        let own: Vec<(u64, std.bigint.BigInt)> = []
+        for (i, a) in cols[j] {
+            if i < m { own.push((i, a.clone())) }
+        }
+        cols[j] = own
+        let _ = p.add_col(c.w.obj[j], lb[j], ub[j], c.w.integer[j], idx, vals)
+    }
+    let r = c.float_lp(p, [])
+    if r.status != .Optimal { return .None }
+    let .Some(y) = vipr_exact_duals(m, r.stat, cols, c.cost_i) else { return .None }
+    if c.try_bound(y) is .Some(k) { return .Some(k) }
+    c.try_bound(c.repair(c.cost_i, y))
+}
+
+/// The candidate whose two sides raise the LP bound most, by the product of the gains. NONE
+/// without candidates.
+priv fn Certifier.strong_branch(mut c: Certifier, cands: [(f64, u64)], r: ViprLp, lb: [f64], ub: [f64]) -> u64 needs { std.sys.Clock } {
+    if cands.is_empty() { return NONE }
+    let goal = if c.target.is_some() { c.target_f } else { INF }
+    let much = if c.target.is_some() { std.f64.max((goal - r.obj).abs(), 1e-6) * 10.0 + 1.0 } else { 1e6 }
+    let best = std.f64.NEG_INFINITY
+    let pick = cands[0].1
+    let tried: u64 = 0
+    for q in 0..std.num.min(cands.len(), 40) {
+        let j = cands[q].1
+        let f = r.x[j] - std.f64.floor(r.x[j])
+        let gain: (f64, f64) = (0.0, 0.0)
+        if c.gain_cnt[j].0 >= 2 && c.gain_cnt[j].1 >= 2 {
+            // Known well enough not to solve for it.
+            gain = (f * c.gain_sum[j].0 / c.gain_cnt[j].0.to_f64(), (1.0 - f) * c.gain_sum[j].1 / c.gain_cnt[j].1.to_f64())
+        } else {
+            if tried >= 8 { continue }
+            tried += 1
+            for up in [false, true] {
+                let l = lb.to_vec()
+                let u = ub.to_vec()
+                if up { l[j] = std.f64.ceil(r.x[j]) } else { u[j] = std.f64.floor(r.x[j]) }
+                let s = c.node_lp(l, u, r.stat, 500)
+                let g = if s.status == .Infeasible { much } else { 0.0 }
+                if s.status == .Optimal {
+                    g = std.f64.max(s.obj - r.obj, 0.0)
+                    let d = if up { 1.0 - f } else { f }
+                    if d > 1e-9 {
+                        if up {
+                            c.gain_sum[j].1 += g / d
+                            c.gain_cnt[j].1 += 1
+                        } else {
+                            c.gain_sum[j].0 += g / d
+                            c.gain_cnt[j].0 += 1
+                        }
+                    }
+                    if s.obj >= goal { g = much }
+                }
+                if up { gain.1 = g } else { gain.0 = g }
+            }
+        }
+        let score = std.f64.max(gain.0, 1e-6) * std.f64.max(gain.1, 1e-6)
+        if score > best {
+            best = score
+            pick = j
+        }
+    }
+    pick
+}

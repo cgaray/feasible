@@ -38,16 +38,17 @@ Every solve runs on one thread, whatever `-j` says.
   the crate's outer approximation, so portfolio models with a cardinality limit are much slower.
 - **Infeasible models** (`iis.blood`, `feasible iis`): a minimal set of constraints and bounds that
   cannot all hold.
-- **MCP server** (`mcp_*.blood`, `feasible mcp`): the Rust server's tools, except the one that
-  verifies certificates.
+- **MCP server** (`mcp_*.blood`, `feasible mcp`): the Rust server's tools.
+- **Exact MIPs** (`ex_mip.blood`): the exact optimum, or a proof by exhaustion that there is none.
+- **Certificates** (`vipr_*.blood`): VIPR 1.0 proofs of LP and MIP results, and a checker that shares
+  nothing with the solver but the integer type.
 - **Files** (`io*.blood`): readers and writers for MPS and LP.
 - **Checks** (`certify.blood`, `api.blood`): `optimal` needs a feasible point in the unscaled model
   (and, for an LP, a matching dual bound), `infeasible` a Farkas proof, `unbounded` a ray. An answer
   that fails its check is an error, not an answer. For conic models `infeasible` and `unbounded` rest
   on certificates that hold to a tolerance, as in Rust.
 
-Not ported yet: symmetry, conflict learning and most MIP heuristics; exact
-MIPs and VIPR certificates (`--certificate`, `feasible verify`); threads; the progress table and the
+Not ported yet: symmetry, conflict learning and most MIP heuristics; threads; the progress table and the
 solver log of `--verbose`; and the Python and WebAssembly bindings. What isn't supported is refused,
 never answered as something else: on the command line also `--seed`, and `--start`, `--cutoff`,
 `--barrier`, `--pdlp` and a `--node-limit` of 0 for linear models with integers.

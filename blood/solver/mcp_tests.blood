@@ -10,7 +10,7 @@ const INFEASIBLE: str = "Minimize\n obj: x\nSubject To\n c1: x >= 5\n c2: x <= 2
 
 const BINARY: str = "Minimize\n obj: x + 2 y\nSubject To\n r1: x + y >= 1\nBinary\n x\nEnd\n"
 
-const TOOLS: str = "solve_model,analyze_sensitivity,inspect_model,explain_infeasibility,convert_model,write_model"
+const TOOLS: str = "solve_model,analyze_sensitivity,inspect_model,explain_infeasibility,convert_model,write_model,verify_certificate"
 
 priv fn scope_of(args: [str]) -> feasible.McpScope { feasible.McpScope.parse(args) catch { _ => feasible.McpScope { read_only: true, sets: [] } } }
 
@@ -97,7 +97,7 @@ test "each tool works" {
 test "a scope shows its tools, names only them and refuses the rest" {
     provide { std.sys.MemFs(), std.sys.Clock.Live } {
         for (args, want) in [
-            ("", TOOLS), ("--read-only", "solve_model,analyze_sensitivity,inspect_model,explain_infeasibility,convert_model")
+            ("", TOOLS), ("--read-only", "solve_model,analyze_sensitivity,inspect_model,explain_infeasibility,convert_model,verify_certificate")
             ("--toolsets solve", "solve_model,analyze_sensitivity"), ("--toolsets=diagnose", "inspect_model,explain_infeasibility")
             ("--read-only --toolsets convert,diagnose", "inspect_model,explain_infeasibility,convert_model")
         ] {
@@ -108,7 +108,7 @@ test "a scope shows its tools, names only them and refuses the rest" {
             }
             assert std.text.join(names, ",") == want
             let about = text_at(request(s, "initialize", .Null), "result.instructions")
-            for tool in std.text.split("$TOOLS,verify_certificate", ",") {
+            for tool in std.text.split(TOOLS, ",") {
                 assert about.contains(tool) == names.contains(tool)
                 if !names.contains(tool) { assert text_at(call_raw(s, tool, "{}"), "error.code") == "-32602" }
             }
@@ -117,7 +117,7 @@ test "a scope shows its tools, names only them and refuses the rest" {
 }
 
 test "bad options are refused" {
-    for args in ["--toolsets nope", "--toolsets", "--toolsets=", "--toolsets verify", "--writable"] {
+    for args in ["--toolsets nope", "--toolsets", "--toolsets=", "--writable"] {
         let refused = try { let _ = feasible.McpScope.parse(std.text.split(args, " "))?; false } catch { _ => true }
         assert refused
     }

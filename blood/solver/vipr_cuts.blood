@@ -1,0 +1,449 @@
+/// Strengthening of the working model before the search of a certificate, as in
+/// `src/exact/vipr/cuts.rs`: bounds derived from rows, probing of binaries, tighter big-M rows,
+/// and rounds of cuts.
+///
+/// A cut `a x >= b` is proven from a split `pi x <= k` or `pi x >= k + 1` with integer `pi` on
+/// integer columns: the LP over each side gives a bound on `a x`, and the smaller one holds
+/// without assumptions. So nothing depends on how the cut and the split were found.
+namespace feasible
+
+/// A cut `coefs x >= ..` with the split to prove it by. Its right-hand side comes from the proof.
+struct ViprCut { coefs: Vec<(u64, f64)>, pi: Vec<(u64, f64)>, k: f64, efficacy: f64 }
+
+/// Time for the cuts at the root.
+const VIPR_CUT_NS: u64 = 300000000000
+
+fn Certifier.strengthen(mut c: Certifier) needs { std.sys.Clock } fails { Error } {
+    if c.absurd == NONE { c.propagate_bounds() }
+    if c.absurd == NONE { c.probe_binaries()? }
+    if c.absurd == NONE { c.tighten_rows()? }
+    if c.absurd == NONE && c.opts.cuts && c.p.num_int() > 0 { c.root_cuts()? }
+}
+
+/// Replaces bounds of columns by tighter ones that a row of the model and the bounds of its other
+/// columns imply, as long as that makes a clear difference.
+priv fn Certifier.propagate_bounds(mut c: Certifier) {
+    let changed_any = false
+    for _ in 0..10u64 {
+        let changed = false
+        for i in 0..c.p.m {
+            let act = Activity.of(c.rows[i], c.w.col_lb, c.w.col_ub)
+            let rl = c.w.row_lb[i]
+            let ru = c.w.row_ub[i]
+            for e in 0..c.rows[i].len() {
+                let (j, a) = c.rows[i][e]
+                // The activity is of the bounds at the start of the row; a proof uses the current ones.
+                let (rest_min, rest_max) = act.without(e)
+                for up in [true, false] {
+                    // `a x_j <= ru - min(rest)` or `a x_j >= rl - max(rest)`.
+                    let from_ub = up == (a > 0.0)
+                    let v = if from_ub { (ru - rest_min) / a } else { (rl - rest_max) / a }
+                    if !v.is_finite() { continue }
+                    let l = c.w.col_lb[j]
+                    let u = c.w.col_ub[j]
+                    let need = 1e-3 * std.f64.max(v.abs(), 1.0)
+                    if c.p.integer[j] {
+                        v = if up { std.f64.floor(v + 1e-6) } else { std.f64.ceil(v - 1e-6) }
+                        need = 0.5
+                    }
+                    let gain = if up { u - v } else { v - l }
+                    if !(gain > need) { continue }
+                    if c.imply_bound(i, j, a, up) { changed = true }
+                    if c.crossed(j) { return }
+                }
+            }
+        }
+        if !changed { break }
+        changed_any = true
+    }
+    if changed_any { c.eng_ok = false }
+}
+
+/// The least and greatest activity of a row, as finite parts and counts of infinite terms.
+priv struct Activity { lo: Vec<f64>, hi: Vec<f64>, min: f64, max: f64, min_inf: u64, max_inf: u64 }
+
+priv fn Activity.of(row: [(u64, f64)], lb: [f64], ub: [f64]) -> Activity {
+    let r = Activity { lo: [], hi: [], min: 0.0, max: 0.0, min_inf: 0, max_inf: 0 }
+    for (j, a) in row {
+        let l = if a > 0.0 { a * lb[j] } else { a * ub[j] }
+        let h = if a > 0.0 { a * ub[j] } else { a * lb[j] }
+        if l.is_finite() { r.min += l } else { r.min_inf += 1 }
+        if h.is_finite() { r.max += h } else { r.max_inf += 1 }
+        r.lo.push(l)
+        r.hi.push(h)
+    }
+    r
+}
+
+/// The range of the row without its entry `e`.
+priv fn Activity.without(r: Activity, e: u64) -> (f64, f64) {
+    let own: u64 = if r.lo[e].is_finite() { 0 } else { 1 }
+    let l = if r.min_inf != own { std.f64.NEG_INFINITY } else { if own == 0 { r.min - r.lo[e] } else { r.min } }
+    own = if r.hi[e].is_finite() { 0 } else { 1 }
+    let h = if r.max_inf != own { INF } else { if own == 0 { r.max - r.hi[e] } else { r.max } }
+    (l, h)
+}
+
+/// Derives the bound of column `j` that row `i` implies, rounded for an integer column, and takes
+/// it if it is better than the current one.
+priv fn Certifier.imply_bound(mut c: Certifier, i: u64, j: u64, a: f64, up: bool) -> bool {
+    let t: Vec<std.bigint.BigInt> = Vec.filled(c.w.n, std.bigint.BigInt.zero())
+    t[j] = if up { c.scale.neg() } else { c.scale.clone() }
+    let q = Rational.frac(if up { -1 } else { 1 }, 1).div(vipr_read(a))
+    let .Some(s) = c.derive(t, ViprMult { at: [(i, q.num.clone())], den: q.den.clone() }) else { return false }
+    let v = if up { s.beta.neg() } else { s.beta.clone() }
+    let tight = v.clone()
+    if c.p.integer[j] { tight = Rational.int(if up { v.floor() } else { v.ceil() }) }
+    let now = if up { c.up[j] } else { c.lo[j] }
+    if now != NONE && c.rhs(now).cmp(tight) != (if up { Ordering.Greater } else { Ordering.Less }) { return false }
+    let f = tight.to_f64()
+    // The working bound must not be tighter than the proven one.
+    if !tight.is_integer() || f.abs() >= EX_MAX_INT { f += (if up { 1e-9 } else { -1e-9 }) * (1.0 + f.abs()) }
+    if !f.is_finite() { return false }
+    let k = c.combine("ib", s, up, vipr_unit(j), s.beta)
+    let sense = if up { "L" } else { "G" }
+    if !(tight == v) { k = c.derived("ibr${c.next()}", sense, tight, vipr_unit(j), "rnd 1 $k 1", [k]) }
+    if up {
+        c.up[j] = k
+        c.w.col_ub[j] = f
+    } else {
+        c.lo[j] = k
+        c.w.col_lb[j] = f
+    }
+    true
+}
+
+/// Whether propagation in floating point finds no contradiction in the box. Only a hint.
+priv fn Certifier.box_open(c: Certifier, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
+    for _ in 0..6u64 {
+        let changed = false
+        for i in 0..c.rows.len() {
+            let act = Activity.of(c.rows[i], lb, ub)
+            let rl = c.w.row_lb[i]
+            let ru = c.w.row_ub[i]
+            if act.min_inf == 0 && act.min > ru + 1e-6 * (1.0 + ru.abs()) { return false }
+            if act.max_inf == 0 && act.max < rl - 1e-6 * (1.0 + rl.abs()) { return false }
+            for e in 0..c.rows[i].len() {
+                let (j, a) = c.rows[i][e]
+                let (rest_min, rest_max) = act.without(e)
+                let h = if a > 0.0 { (ru - rest_min) / a } else { (rl - rest_max) / a }
+                let l = if a > 0.0 { (rl - rest_max) / a } else { (ru - rest_min) / a }
+                if c.p.integer[j] {
+                    h = std.f64.floor(h + 1e-6)
+                    l = std.f64.ceil(l - 1e-6)
+                }
+                if h.is_finite() && h < ub[j] - 1e-3 * std.f64.max(h.abs(), 1.0) {
+                    ub[j] = h
+                    changed = true
+                }
+                if l.is_finite() && l > lb[j] + 1e-3 * std.f64.max(l.abs(), 1.0) {
+                    lb[j] = l
+                    changed = true
+                }
+                if lb[j] > ub[j] + 1e-6 * (1.0 + ub[j].abs()) { return false }
+            }
+        }
+        if !changed { break }
+    }
+    true
+}
+
+/// Fixes binaries one of whose values contradicts the rows, starting with those in most rows.
+priv fn Certifier.probe_binaries(mut c: Certifier) needs { std.sys.Clock } fails { Error } {
+    let cands: Vec<(u64, u64)> = []
+    for j in 0..c.w.n {
+        if c.binary(j) && c.w.col_start[j] < c.w.col_start[j + 1] { cands.push((c.w.col_start[j + 1] - c.w.col_start[j], j)) }
+    }
+    cands.sort_by { a, b => if a.0 == b.0 { b.1.cmp(a.1) } else { b.0.cmp(a.0) } }
+    let fixed = false
+    for q in 0..std.num.min(cands.len(), 64) {
+        let y = cands[q].1
+        c.out_of_time()?
+        for up in [true, false] {
+            // Whether the other value is out.
+            let l = c.w.col_lb.clone()
+            let u = c.w.col_ub.clone()
+            if up { u[y] = 0.0 } else { l[y] = 1.0 }
+            if c.box_open(mut l, mut u) { continue }
+            let unit: Vec<(u64, f64)> = [(y, 1.0)]
+            let cut = ViprCut { coefs: [(y, if up { 1.0 } else { -1.0 })], pi: unit, k: 0.0, efficacy: 0.0 }
+            let .Some(r) = c.certify_split(cut, .None) else { continue }
+            let (k, b) = (r.0, r.1.clone())
+            if b.cmp(if up { Rational.frac(1, 1) } else { Rational.zero() }) == .Less { continue }
+            if up {
+                c.lo[y] = k
+                c.w.col_lb[y] = 1.0
+            } else {
+                c.up[y] = c.derived("prb${c.next()}", "L", b.neg(), vipr_unit(y), "lin 1 $k -1", [k])
+                c.w.col_ub[y] = 0.0
+            }
+            c.eng_ok = false
+            fixed = true
+            if c.crossed(y) { return }
+            break
+        }
+    }
+    if fixed { c.propagate_bounds() }
+}
+
+priv fn Certifier.binary(c: Certifier, j: u64) -> bool { c.p.integer[j] && c.w.col_lb[j] == 0.0 && c.w.col_ub[j] == 1.0 }
+
+/// In a row `r x + a y <= b` with a binary `y` and `a < 0`, where `r x` is at most `M` with
+/// `b < M < b - a`, the coefficient can be `b - M`. Returns these rows as `>=` cuts with the row,
+/// its binary and its direction, only those that `x` violates if it is given.
+priv fn Certifier.big_m_rows(c: Certifier, x: [f64]) -> Vec<(ViprCut, u64, u64, f64)> {
+    let cuts: Vec<(ViprCut, u64, u64, f64)> = []
+    for i in 0..c.p.m {
+        for sign in [1.0f64, -1.0] {
+            let b = if sign > 0.0 { c.w.row_ub[i] } else { -c.w.row_lb[i] }
+            if !b.is_finite() { continue }
+            let act = Activity.of(c.rows[i], c.w.col_lb, c.w.col_ub)
+            let tol = 1e-6 * (1.0 + b.abs())
+            for e in 0..c.rows[i].len() {
+                let (y, v) = c.rows[i][e]
+                let a = sign * v
+                if a >= 0.0 || !c.binary(y) { continue }
+                let (rest_min, rest_max) = act.without(e)
+                let most = if sign > 0.0 { rest_max } else { -rest_min }
+                if !(most < b - a - tol && most > b + tol) { continue }
+                let coefs: Vec<(u64, f64)> = []
+                let got = 0.0
+                let norm = 0.0
+                for (j, w) in c.rows[i] {
+                    let t = if j == y { b - most } else { sign * w }
+                    coefs.push((j, -t))
+                    norm += t * t
+                    if !x.is_empty() { got += t * x[j] }
+                }
+                if !x.is_empty() && got <= b + tol { continue }
+                let unit: Vec<(u64, f64)> = [(y, 1.0)]
+                cuts.push((ViprCut { coefs, pi: unit, k: 0.0, efficacy: (got - b) / std.f64.sqrt(norm) }, i, y, sign))
+            }
+        }
+    }
+    cuts
+}
+
+/// Replaces big-M rows by tighter ones, one for each row with a single side.
+priv fn Certifier.tighten_rows(mut c: Certifier) needs { std.sys.Clock } fails { Error } {
+    let done: Vec<bool> = Vec.filled(c.p.m, false)
+    // The rows change only after all proofs, which use them.
+    let found: Vec<(ViprCut, u64, u64, f64, u64, Rational)> = []
+    for (cut, i, y, sign) in c.big_m_rows([]) {
+        if done[i] || (c.w.row_lb[i].is_finite() && c.w.row_ub[i].is_finite()) { continue }
+        c.out_of_time()?
+        let .Some(r) = c.certify_split(cut, .None) else { continue }
+        done[i] = true
+        found.push((cut.clone(), i, y, sign, r.0, r.1.clone()))
+    }
+    if found.is_empty() { return }
+    for (cut, i, y, sign, k, b) in found {
+        // The cut is the row times `-sign`, except for the coefficient of `y`.
+        for e in 0..c.rows[i].len() {
+            if c.rows[i][e].0 == y { c.rows[i][e].1 = -sign * cut.coefs[e].1 }
+        }
+        let f = b.to_f64()
+        let side = f - 1e-9 * (1.0 + f.abs())
+        if sign > 0.0 {
+            c.le[i] = c.derived("ct${c.next()}", "L", b.neg(), vipr_sparse(c.rows[i]), "lin 1 $k -1", [k])
+            c.w.row_ub[i] = -side
+        } else {
+            c.ge[i] = k
+            c.w.row_lb[i] = side
+        }
+    }
+    c.rescale()
+    c.rebuild()
+}
+
+/// Both sides of a split with the cut's left-hand side to be minimized. `.None` if one can't be
+/// solved, or if the cut would not cut off the point `x`.
+priv fn Certifier.split_lps(c: Certifier, cut: ViprCut, x: [f64], basis: [u8]) -> Option<(ViprLp, ViprLp)> needs { std.sys.Clock } {
+    let sides: Vec<ViprLp> = []
+    let least = INF
+    let unit = cut.pi.len() == 1 && cut.pi[0].1 == 1.0
+    for up in [false, true] {
+        let p: Lp = if unit { c.w.clone() } else { c.w.with_row(cut.pi, if up { cut.k + 1.0 } else { -INF }, if up { INF } else { cut.k }) }
+        if unit { if up { p.col_lb[cut.pi[0].0] = cut.k + 1.0 } else { p.col_ub[cut.pi[0].0] = cut.k } }
+        for j in 0..p.n { p.obj[j] = 0.0 }
+        for (j, a) in cut.coefs { p.obj[j] = a }
+        let start = basis.to_vec()
+        // The new row's activity is basic.
+        if !unit && !start.is_empty() { insert_at(mut start, c.w.m, BASIC) }
+        let r = c.float_lp(p, start)
+        if r.status != .Optimal && r.status != .Infeasible { return .None }
+        if r.status == .Optimal { least = std.f64.min(least, r.obj) }
+        sides.push(move r)
+    }
+    if !x.is_empty() {
+        let act = 0.0
+        for (j, a) in cut.coefs { act += a * x[j] }
+        if least <= act + 5e-7 * (1.0 + act.abs()) { return .None }
+    }
+    .Some((sides[0].clone(), sides[1].clone()))
+}
+
+/// The model with one more row at the end.
+priv fn Lp.with_row(p: Lp, coefs: [(u64, f64)], l: f64, u: f64) -> Lp {
+    let q = Lp.new(p.m + 1)
+    for i in 0..p.m { q.set_row(i, p.row_lb[i], p.row_ub[i]) }
+    q.set_row(p.m, l, u)
+    let extra: Vec<f64> = Vec.filled(p.n, 0.0)
+    for (j, a) in coefs { extra[j] += a }
+    for j in 0..p.n {
+        let idx: Vec<u64> = p.row_idx[p.col_start[j]..p.col_start[j + 1]].to_vec()
+        let vals: Vec<f64> = p.vals[p.col_start[j]..p.col_start[j + 1]].to_vec()
+        idx.push(p.m)
+        vals.push(extra[j])
+        let _ = q.add_col(p.obj[j], p.col_lb[j], p.col_ub[j], p.integer[j], idx, vals)
+    }
+    q
+}
+
+/// Proves the cut and returns its line and right-hand side. `.None` when that fails, or when both
+/// sides of the split are empty.
+priv fn Certifier.certify_split(mut c: Certifier, cut: ViprCut, lps0: Option<(ViprLp, ViprLp)>) -> Option<(u64, Rational)> needs { std.sys.Clock } {
+    if !(cut.k.abs() < EX_MAX_INT) || !cut_whole(cut.k) { return .None }
+    for (j, p) in cut.pi {
+        if !c.p.integer[j] || !cut_whole(p) { return .None }
+    }
+    let lps: Option<(ViprLp, ViprLp)> = lps0.clone()
+    if lps.is_none() { lps = c.split_lps(cut, [], []) }
+    let .Some(r) = lps else { return .None }
+    let unit = cut.pi.len() == 1 && cut.pi[0].1 == 1.0
+    let j = cut.pi[0].0
+    let lhs = vipr_sparse(cut.coefs)
+    let mark = c.der.len()
+    let sides: Vec<(u64, u64, Option<Rational>)> = []
+    for up in [false, true] {
+        let a = c.derived("s${c.next()}", if up { "G" } else { "L" }, vipr_read(if up { cut.k + 1.0 } else { cut.k }), vipr_sparse(cut.pi), "asm", [])
+        let lb = c.w.col_lb.clone()
+        let ub = c.w.col_ub.clone()
+        let before = if up { c.lo[j] } else { c.up[j] }
+        if unit {
+            if up {
+                c.lo[j] = a
+                lb[j] = cut.k + 1.0
+            } else {
+                c.up[j] = a
+                ub[j] = cut.k
+            }
+        } else {
+            c.push_row(cut.pi, if up { cut.k + 1.0 } else { -INF }, if up { INF } else { cut.k }, if up { a } else { NONE }, if up { NONE } else { a })
+            c.rebuild()
+        }
+        let side = c.prove_side(cut, if up { r.1 } else { r.0 }, lhs, lb, ub)
+        if unit { if up { c.lo[j] = before } else { c.up[j] = before } } else {
+            c.pop_row()
+            c.rebuild()
+        }
+        let .Some(d) = side else {
+            c.der.truncate(mark)
+            return .None
+        }
+        sides.push((d.0, a, d.1.clone()))
+    }
+    let b: Option<Rational> = .None
+    for s in sides {
+        let .Some(v) = s.2 else { continue }
+        if b is .Some(w) && w.cmp(v) != .Greater { continue }
+        b = .Some(v.clone())
+    }
+    let .Some(rhs) = b else {
+        c.der.truncate(mark)
+        return .None
+    }
+    let refs = [sides[0].0, sides[0].1, sides[1].0, sides[1].1]
+    let k = c.derived("cut${c.next()}", "G", rhs, lhs, "uns ${refs[0]} ${refs[1]} ${refs[2]} ${refs[3]}", refs)
+    .Some((k, rhs.clone()))
+}
+
+/// One side of a split: a line that bounds the cut's left-hand side, with the bound, or a
+/// contradiction.
+priv fn Certifier.prove_side(mut c: Certifier, cut: ViprCut, r: ViprLp, lhs: str, lb: [f64], ub: [f64]) -> Option<(u64, Option<Rational>)> needs { std.sys.Clock } {
+    if r.status == .Infeasible {
+        let .Some(k) = c.infeasible_leaf(lb, ub, r.y) else { return .None }
+        return .Some((k, .None))
+    }
+    let t = c.scaled(cut.coefs)
+    let found = c.derive(t, vipr_mult(r.y, 1.0, 32))
+    let weak = if found is .Some(s) { s.beta.to_f64() < r.obj - 1e-6 * (1.0 + r.obj.abs()) } else { true }
+    if weak {
+        c.stats.exact_lps += 1
+        let .Some(y) = vipr_exact_duals(c.w.m, r.stat, c.columns(), t) else { return .None }
+        found = c.derive(t, y)
+        if found.is_none() { found = c.derive(t, c.repair(t, y)) }
+    }
+    let .Some(s) = found else { return .None }
+    let k = c.combine("c", s, false, lhs, s.beta)
+    .Some((k, .Some(s.beta.clone())))
+}
+
+/// Adds rounds of proven cuts to the working model while they raise the LP bound.
+priv fn Certifier.root_cuts(mut c: Certifier) needs { std.sys.Clock } fails { Error } {
+    let stop = std.sys.Clock.now() + VIPR_CUT_NS
+    let first = -INF
+    let last = -INF
+    let weak: u64 = 0
+    // The rounds in a row that each row did not bind.
+    let age: Vec<u64> = []
+    for _ in 0..VIPR_CUT_ROUNDS {
+        c.out_of_time()?
+        let r = c.float_lp(c.w, [])
+        if r.status != .Optimal { return }
+        if first.is_finite() {
+            // Under 5% of the gap to the target, or 0.1% of the progress without one.
+            let little = if c.target.is_some() { r.obj - last < 5e-2 * std.f64.max(c.target_f - first, 0.0) } else { r.obj - last < 1e-3 * (r.obj - first) }
+            weak = if little { weak + 1 } else { 0 }
+        } else { first = r.obj }
+        if r.obj <= last + 1e-7 * (1.0 + r.obj.abs()) || weak >= 3 || std.sys.Clock.now() > stop { return }
+        if c.target.is_some() && r.obj >= c.target_f { return }
+        last = r.obj
+        while age.len() < c.w.m { age.push(0) }
+        for i in 0..c.w.m { age[i] = if r.stat[i] == BASIC { age[i] + 1 } else { 0 } }
+        let stat = r.stat.clone()
+        // The basis stays optimal without rows that don't bind.
+        let i = c.w.m
+        while i > c.p.m {
+            i -= 1
+            if age[i] < 3 { continue }
+            let _ = remove_at(mut c.rows, i)
+            let _ = remove_at(mut c.rows_i, i)
+            let _ = remove_at(mut c.w.row_lb, i)
+            let _ = remove_at(mut c.w.row_ub, i)
+            let _ = remove_at(mut c.ge, i)
+            let _ = remove_at(mut c.le, i)
+            let _ = remove_at(mut c.eq, i)
+            let _ = remove_at(mut age, i)
+            let _ = remove_at(mut stat, i)
+        }
+        c.rebuild()
+        let cuts = c.gomory_cuts(stat, r.x, 100)
+        for cut in c.rounding_cuts(r.x, 150) { cuts.push(cut.clone()) }
+        let big: Vec<ViprCut> = []
+        for (cut, _, _, _) in c.big_m_rows(r.x) { big.push(cut.clone()) }
+        vipr_best(mut big, 200)
+        for cut in big { cuts.push(cut.clone()) }
+        let found: Vec<(Vec<(u64, f64)>, u64, f64)> = []
+        for cut in cuts {
+            c.out_of_time()?
+            let lps = c.split_lps(cut, r.x, stat)
+            if lps.is_none() { continue }
+            let .Some(d) = c.certify_split(cut, lps) else { continue }
+            let act = 0.0
+            for (j, a) in cut.coefs { act += a * r.x[j] }
+            let rhs = d.1.to_f64()
+            if rhs > act + 1e-6 * (1.0 + act.abs()) { found.push((cut.coefs.clone(), d.0, rhs)) }
+        }
+        if found.is_empty() { return }
+        // The LP gets a bound just below the proven one.
+        for (coefs, k, rhs) in found { c.push_row(coefs, rhs - 1e-9 * (1.0 + rhs.abs()), INF, k, NONE) }
+        c.rebuild()
+    }
+}
+
+/// Keeps the `max` cuts that cut deepest.
+fn vipr_best(mut cuts: Vec<ViprCut>, max: u64) {
+    cuts.sort_by { a, b => cut_descending(a.efficacy, b.efficacy) }
+    if cuts.len() > max { cuts.truncate(max) }
+}

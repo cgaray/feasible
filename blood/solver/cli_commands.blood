@@ -43,13 +43,24 @@ priv fn cli_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
     0
 }
 
-/// `feasible verify CERT.vipr`. The checker is not ported: this is the place to call it, print
-/// `VALID` with the claim or `INVALID` with the reason, and answer 0 or 1.
-priv fn cli_verify(args: [str]) -> u8 needs { std.sys.Stdio } fails { CliError } {
+/// `feasible verify CERT.vipr`: 0 when the certificate holds, else 1.
+priv fn cli_verify(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
     if args.len() != 1 { fail CliError.Args { msg: "usage: feasible verify CERT.vipr" } }
-    std.sys.Stdio.eprintln("`feasible verify` isn't ported to Blood yet; use the Rust build with the `exact` feature")
-    2
+    let text = cli_read_proof(args[0])?
+    let s = Style.of(1)
+    let sum = verify_vipr(text) catch { e => {
+        cli_out("${s.red("✗")} INVALID: ${e.message()}\n")?
+        return 1
+    } }
+    let what = match sum.claim {
+        .Infeasible => "infeasible"
+        .Range { lower, upper } => "objective in [${vipr_text(lower, "-inf")}, ${vipr_text(upper, "+inf")}], best solution ${vipr_text(sum.best_objective, "none")}"
+    }
+    cli_out("${s.green("✓")} VALID: $what (${sum.derivations} derivations)\n")?
+    0
 }
+
+priv fn vipr_text(v: Option<ViprNumber>, none: str) -> str { if v is .Some(x) { x.text() } else { none.clone() } }
 
 priv fn cli_completions(args: [str]) needs { std.sys.Stdio } fails { CliError } {
     if args.len() != 1 { fail CliError.Args { msg: "usage: feasible completions <bash|zsh|fish>" } }

@@ -12,9 +12,8 @@ const MCP_TEXT: u64 = 65536
 /// calls to them are refused.
 pub struct McpScope { pub read_only: bool, pub sets: Vec<str> }
 
-/// The groups of tools that `--toolsets` turns on. The `verify` group of the Rust server goes
-/// here once certificates are ported, with its tool in `mcp_tools` and `mcp_run`.
-pub fn mcp_toolsets() -> Vec<str> { ["solve", "diagnose", "convert"] }
+/// The groups of tools that `--toolsets` turns on.
+pub fn mcp_toolsets() -> Vec<str> { ["solve", "diagnose", "convert", "verify"] }
 
 /// Reads the options that follow `feasible mcp`.
 pub fn McpScope.parse(args: [str]) -> McpScope fails { CliError } {

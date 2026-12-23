@@ -154,6 +154,7 @@ pub fn cli_unsupported(p: Problem, o: Options, seeded: bool) -> Option<Error> {
 pub enum CliAnswer {
     Float { out: Outcome }
     Exact { out: ExactOutcome }
+    Certified { proof: Certified }
     Failed { e: Error }
 }
 
@@ -174,32 +175,33 @@ priv layer CliClock(skip: std.sync.Atomic<u64>): std.sys.Clock needs { std.sys.C
     fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
 }
 
-/// Solves, exactly or not. The one place that calls the solver, for the MCP server too.
-pub fn cli_answer(p: Problem, opts: Options, exact: bool) -> CliAnswer needs { std.sys.Clock } {
+/// Solves, exactly or not, or with a proof of `prove`, the model as its file states it. The one
+/// place that calls the solver, for the MCP server too.
+pub fn cli_answer(p: Problem, opts: Options, exact: bool, prove: Option<DecimalModel>) -> CliAnswer needs { std.sys.Clock } {
     try {
-        if exact { CliAnswer.Exact { out: p.solve_exact(opts)? } } else { CliAnswer.Float { out: p.solve(opts)? } }
+        if prove is .Some(d) { CliAnswer.Certified { proof: d.write_certificate(opts)? } } else if exact { CliAnswer.Exact { out: p.solve_exact(opts)? } } else { CliAnswer.Float { out: p.solve(opts)? } }
     } catch { e => .Failed { e } }
 }
 
-priv fn cli_answer_until(p: Problem, opts: Options, exact: bool, skip: std.sync.Atomic<u64>) -> CliAnswer needs { std.sys.Clock } {
-    provide { CliClock(skip) } { cli_answer(p, opts, exact) }
+priv fn cli_answer_until(p: Problem, opts: Options, exact: bool, prove: Option<DecimalModel>, skip: std.sync.Atomic<u64>) -> CliAnswer needs { std.sys.Clock } {
+    provide { CliClock(skip) } { cli_answer(p, opts, exact, prove) }
 }
 
 /// Solves until done or Ctrl-C, which ends the solve with the best solution so far; a second one
 /// ends the program. Answers with the time taken.
-pub fn cli_answer_stoppable(p: Problem, given: Options, exact: bool) -> (CliAnswer, f64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } {
+pub fn cli_answer_stoppable(p: Problem, given: Options, exact: bool, prove: Option<DecimalModel>) -> (CliAnswer, f64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } {
     let opts = given.clone()
     opts.time_limit_ns = .Some(cli_limit(opts.time_limit_ns))
     let t0 = std.sys.Clock.now()
     let watcher = std.sys.Signals.open([.Int]) catch { _ => {
-        let a = cli_answer(p, opts, exact)
+        let a = cli_answer(p, opts, exact, prove)
         return (a, (std.sys.Clock.now() - t0).to_f64() / 1e9)
     } }
     let skip = std.sync.Atomic.new(0u64)
     let done = std.sync.Atomic.new(false)
     let (answer, secs) = scope {
         let task = fork {
-            let a = cli_answer_until(p, opts, exact, skip)
+            let a = cli_answer_until(p, opts, exact, prove, skip)
             let secs = (std.sys.Clock.now() - t0).to_f64() / 1e9
             done.store(true, .Release)
             (a, secs)
@@ -282,20 +284,24 @@ pub fn cli_solve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         cli_out("${s.bold("feasible")} ${s.dim("$CLI_VERSION · $label")}\n  ${sum.line(s)}\n")?
     }
     let refused = cli_unsupported(run.m.prob, run.a.opts, run.a.seed)
-    // Certificates are not ported: this is the place to solve with one instead of below.
-    if run.a.certificate.is_some() { refused = .Some(Error.Unsupported { msg: "--certificate isn't ported to Blood yet" }) }
     if decimal is .Some(d) && refused.is_none() {
         run.a.opts.exact_decimal = true
         try { d.check_options(run.a.opts)? } catch { e => refused = .Some(e) }
     }
     let answer: CliAnswer = .Failed { e: Error.Unsupported { msg: "" } }
     if refused is .Some(e) { answer = .Failed { e } } else {
-        let (x, secs) = cli_answer_stoppable(run.m.prob, run.a.opts, run.a.exact)
+        let (x, secs) = cli_answer_stoppable(run.m.prob, run.a.opts, run.a.exact, if run.a.certificate.is_some() { decimal } else { .None })
         answer = x
         run.secs = secs
     }
     match move answer {
         .Float { out } => run.report(out)?
+        .Certified { proof } => {
+            let path = run.a.certificate ?? ""
+            cli_write_file(path, proof.text)?
+            std.sys.Stdio.eprintln("certificate: $path (${proof.stats.derivations} derivations, ${proof.stats.nodes} nodes, ${proof.stats.exact_lps} exact LPs); check with `feasible verify $path`")
+            run.report(proof.outcome)?
+        }
         .Exact { out } => {
             run.report_exact(out)?
             0

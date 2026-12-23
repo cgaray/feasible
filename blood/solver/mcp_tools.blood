@@ -52,6 +52,11 @@ pub fn mcp_tools() -> Vec<McpTool> {
             description: "Write a model to a file as CPLEX LP, free MPS or fixed MPS, replacing any file at that path."
             hint: "write_model to save a model to a file", props: JsonObject.of(write_props()), required: ["output_format", "output_path"]
         }
+        McpTool {
+            name: "verify_certificate", set: "verify", writes: false
+            description: "Check a VIPR 1.0 MIP proof certificate in exact rational arithmetic and report whether it is valid and what it proves."
+            hint: "verify_certificate to check a VIPR proof certificate", props: JsonObject.of(verify_props()), required: []
+        }
     ]
 }
 
@@ -66,6 +71,7 @@ pub fn mcp_run(name: str, args: JsonObject) -> Json needs { std.sys.Fs, std.sys.
             let (text, format) = mcp_converted(args)?
             JsonObject.of([("format", json_str(format)), ("model", json_str(text))]).value()
         }
+        "verify_certificate" => mcp_verify(args)?
         "write_model" => {
             let path = args.text_of("output_path") ?? ""
             let (text, _) = mcp_converted(args)?
@@ -74,6 +80,29 @@ pub fn mcp_run(name: str, args: JsonObject) -> Json needs { std.sys.Fs, std.sys.
         }
         _ => fail CliError.Runtime { msg: "Unknown tool: $name" }
     }
+}
+
+priv fn mcp_verify(args: JsonObject) -> Json needs { std.sys.Fs } fails { CliError } {
+    let path = args.text_of("path")
+    let given = args.text_of("vipr")
+    if path.is_some() && given.is_some() { fail CliError.Runtime { msg: "give either 'vipr' or 'path', not both" } }
+    let text = if given is .Some(t) { t } else if path is .Some(p) {
+        let data = cli_read_file(p)?
+        Vec.into_str(move data) catch { _ => fail CliError.Runtime { msg: "$p: stream did not contain valid UTF-8" } }
+    } else { fail CliError.Runtime { msg: "give the certificate as 'vipr' text or a file 'path'" } }
+    let sum = verify_vipr(text) catch { e => return JsonObject.of([("valid", Json.Bool { b: false }), ("error", json_str(e.message()))]).value() }
+    let claim: Vec<(str, Json)> = []
+    match sum.claim {
+        .Infeasible => claim.push(("kind", json_str("infeasible")))
+        .Range { lower, upper } => {
+            claim.push(("kind", json_str("range")))
+            if lower is .Some(v) { claim.push(("lower", json_str(v.text()))) }
+            if upper is .Some(v) { claim.push(("upper", json_str(v.text()))) }
+        }
+    }
+    let out: Vec<(str, Json)> = [("valid", Json.Bool { b: true }), ("derivations", json_u64(sum.derivations)), ("claim", JsonObject.of(claim).value())]
+    if sum.best_objective is .Some(v) { out.push(("best_objective", json_str(v.text()))) }
+    JsonObject.of(out).value()
 }
 
 // ----- schemas -----
@@ -119,6 +148,10 @@ priv fn solve_props() -> Vec<(str, Json)> {
     out.push(("presolve", prop("boolean", "Simplify the model before solving (default true).")))
     out.push(("exact", prop("boolean", "Solve in exact rational arithmetic; values come back as fractions.")))
     out
+}
+
+priv fn verify_props() -> Vec<(str, Json)> {
+    [("vipr", prop("string", "Certificate text. Give this or path.")), ("path", prop("string", "Certificate file. Give this or vipr."))]
 }
 
 priv fn convert_props() -> Vec<(str, Json)> {
@@ -267,7 +300,7 @@ priv fn weighted(names: [str], x: [f64]) -> Vec<(str, Json, f64)> {
 /// Solves, with the time it took.
 priv fn mcp_timed(p: Problem, opts: Options, exact: bool) -> (CliAnswer, f64) needs { std.sys.Clock } {
     let t0 = std.sys.Clock.now()
-    let a = cli_answer(p, opts, exact)
+    let a = cli_answer(p, opts, exact, .None)
     (a, (std.sys.Clock.now() - t0).to_f64() / 1e9)
 }
 
@@ -296,6 +329,7 @@ priv fn mcp_solve(args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock } 
     let (answer, secs) = mcp_timed(m.prob, opts, exact)
     match move answer {
         .Failed { e } => fail CliError.Runtime { msg: e.message() }
+        .Certified { .. } => fail CliError.Runtime { msg: "a proof as the answer to a plain solve" }
         .Exact { out } => mcp_exact(m, out, secs)
         .Float { out } => {
             let status = out.status()
@@ -421,7 +455,7 @@ priv fn mcp_sensitivity(args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Cl
     let outcome = match move answer {
         .Float { out } => out
         .Failed { e } => fail CliError.Runtime { msg: e.message() }
-        .Exact { .. } => fail CliError.Runtime { msg: "an exact answer to a plain solve" }
+        .Exact { .. } | .Certified { .. } => fail CliError.Runtime { msg: "an exact answer to a plain solve" }
     }
     let out = JsonObject.of([("status", json_str(outcome.status())), ("time_sec", json_num(secs))])
     let .Some(sol) = Outcome.point(move outcome) else { return out.value() }
