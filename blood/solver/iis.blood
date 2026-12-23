@@ -127,7 +127,6 @@ priv fn iis_check_options(opts: Options, limit: Option<u64>) -> Options {
 /// The members with nonzero duals in the elastic LP if the LP relaxation is infeasible, `.None`
 /// if it is feasible or the LP was not solved.
 priv fn iis_elastic_support(p: Problem, opts: Options) -> Option<Vec<IisMember>> needs { std.sys.Clock } fails { Error } {
-    let n = p.cols.len()
     let e = Problem.new(false)
     let owner = iis_all_members(p)
     for c in p.cols { e.cols.push(Column { lb: NEG_INF, ub: INF, obj: 0.0, integer: false, coefs: c.coefs.clone() }) }
