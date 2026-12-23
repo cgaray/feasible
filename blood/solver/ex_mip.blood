@@ -1,0 +1,444 @@
+/// Exact mixed-integer programs, as in `src/exact/mip.rs`: branch and bound in which every
+/// decision rests on exact arithmetic or on floating point rounded outwards. No tolerance is
+/// involved, not even for integrality.
+///
+/// A node is dropped by a rigorous dual bound or Farkas proof from its floating-point LP if that
+/// is enough, and else by solving its LP exactly. Floating point also chooses where to branch.
+///
+/// Beyond the crate: bounds are rounded up to the next possible objective value when only integer
+/// columns have a cost, exact node LPs start from the floating-point basis, and a node whose exact
+/// LP fails numerically is split instead of ending the solve.
+namespace feasible
+
+/// Integers up to this size are exact in binary64, and so are their neighbours.
+const EX_MAX_INT: f64 = 9007199254740992.0
+/// Time for the floating-point search that looks for a first solution.
+const EX_SEED_NS: u64 = 5000000000
+
+/// The largest integer that is no more than `a`.
+pub fn Rational.floor(a: Rational) -> std.bigint.BigInt {
+    let (q, r) = big_div_rem(a.num, a.den)
+    if r.is_neg() { q.sub(std.bigint.BigInt.one()) } else { q }
+}
+
+/// The smallest integer that is no less than `a`.
+pub fn Rational.ceil(a: Rational) -> std.bigint.BigInt { a.neg().floor().neg() }
+
+pub fn Rational.is_integer(a: Rational) -> bool { a.den == std.bigint.BigInt.one() }
+
+/// An open subproblem. Bounds of integer columns are integers.
+priv struct ExNode {
+    /// No solution in it is better, minimizing and without the offset.
+    bound: Rational
+    lb: Vec<f64>
+    ub: Vec<f64>
+    /// A basis to start from; empty for none.
+    stat: Vec<u8>
+    /// Later nodes come first among equal bounds, which leads to solutions sooner.
+    order: u64
+}
+
+impl std.Ord for ExNode {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let c = b.bound.cmp(a.bound)
+        if c == .Equal { a.order.cmp(b.order) } else { c }
+    }
+    fn unordered(v: Self) -> bool { false }
+}
+
+priv struct ExSearch {
+    /// The LP relaxation.
+    lp: Lp
+    integer: Vec<bool>
+    opts: Options
+    deadline: u64
+    offset: Rational
+    /// All objective values of solutions are multiples of it, but for the offset; 0 if unknown.
+    step: Rational
+    open: std.BinaryHeap<ExNode>
+    pushed: u64
+    best: Option<ExactSolution>
+    /// The objective of `best`, minimizing and without the offset.
+    best_min: Rational
+    stats: ExactStats
+}
+
+priv fn ExactStats.count(mut s: ExactStats, o: ExactStats) {
+    s.refinement_rounds += o.refinement_rounds
+    s.float_solves += o.float_solves
+    s.simplex_iterations += o.simplex_iterations
+    s.basis_repairs += o.basis_repairs
+    s.exact_pivots += o.exact_pivots
+    s.exact_ns += o.exact_ns
+}
+
+/// The greatest rational of which every cost is a multiple, if only integer columns have one.
+priv fn ex_objective_step(p: Lp) -> Rational {
+    let num = std.bigint.BigInt.zero()
+    let den = std.bigint.BigInt.one()
+    for j in 0..p.n {
+        if p.obj[j] == 0.0 { continue }
+        if !p.integer[j] { return Rational.zero() }
+        let c = Rational.from_f64(p.obj[j])
+        num = big_gcd(num, c.num)
+        // Denominators are powers of two, so the larger is the common one.
+        if c.den.cmp(den) == .Greater { den = c.den.clone() }
+    }
+    Rational.new(num, den)
+}
+
+priv fn ex_whole(v: std.bigint.BigInt) -> f64 fails { Error } {
+    let f = Rational.int(v).to_f64()
+    if !(f.abs() <= EX_MAX_INT) { fail Error.Unsupported { msg: "an exact integer program with integers beyond 2^53" } }
+    f
+}
+
+priv fn ExSearch.out_of_time(s: ExSearch) -> bool needs { std.sys.Clock } { s.deadline != 0 && std.sys.Clock.now() >= s.deadline }
+
+/// The caller's options for an LP, with the time that is left.
+priv fn ExSearch.lp_options(s: ExSearch, stat: [u8]) -> Options needs { std.sys.Clock } {
+    let o = Options { relax_integrality: true }
+    if s.deadline != 0 {
+        let now = std.sys.Clock.now()
+        o.time_limit_ns = .Some(if now < s.deadline { s.deadline - now } else { 1 })
+    }
+    if !stat.is_empty() {
+        let b = Basis { constrs: [], vars: [] }
+        for k in 0..stat.len() {
+            if k < s.lp.m { b.constrs.push(status_name(stat[k])) } else { b.vars.push(status_name(stat[k])) }
+        }
+        o.warm_start = .Some(b)
+    }
+    o
+}
+
+/// Solves the LP relaxation over the box `lb..ub` exactly.
+priv fn ExSearch.solve_box(mut s: ExSearch, lb: [f64], ub: [f64], stat: [u8]) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
+    let q = s.lp.clone()
+    q.col_lb = lb.to_vec()
+    q.col_ub = ub.to_vec()
+    let out = ex_solve_lp(q, s.lp_options(stat))?
+    match out {
+        .Optimal { sol } => s.stats.count(sol.stats)
+        .Infeasible { cert } => s.stats.count(cert.stats)
+        .Unbounded { cert } => s.stats.count(cert.stats)
+        .Stopped { .. } => {}
+    }
+    out
+}
+
+/// An objective in the model's terms, minimizing and without the offset.
+priv fn ExSearch.to_min(s: ExSearch, z: Rational) -> Rational {
+    let v = z.sub(s.offset)
+    if s.lp.maximize { v.neg() } else { v }
+}
+
+/// The least possible objective value that is no less than `b`.
+priv fn ExSearch.lift(s: ExSearch, b: Rational) -> Rational {
+    if s.step.is_zero() { return b.clone() }
+    Rational.int(b.div(s.step).ceil()).mul(s.step)
+}
+
+/// Whether nothing better than the best solution can have the bound `b`.
+priv fn ExSearch.cut_off(s: ExSearch, b: Rational) -> bool { s.best.is_some() && b.cmp(s.best_min) != .Less }
+
+/// The integer column furthest from an integer, with its value rounded down; `.None` when all are
+/// integers, exactly.
+priv fn ExSearch.fractional(s: ExSearch, sol: ExactSolution) -> Option<(u64, std.bigint.BigInt)> {
+    let best: Option<(u64, std.bigint.BigInt)> = .None
+    let most = -1.0
+    for j in 0..s.integer.len() {
+        if !s.integer[j] { continue }
+        let v = sol.value(j)
+        if v.is_integer() { continue }
+        let down = v.floor()
+        let f = v.sub(Rational.int(down)).to_f64()
+        // Only the choice is rounded.
+        let d = std.f64.min(f, 1.0 - f)
+        if d > most {
+            most = d
+            best = .Some((j, down))
+        }
+    }
+    best
+}
+
+/// Opens the two halves of a box at `x_j <= k` and `x_j >= k + 1`.
+priv fn ExSearch.split(mut s: ExSearch, node: ExNode, j: u64, k: f64, bound: Rational, stat: [u8]) fails { Error } {
+    if !(k.abs() < EX_MAX_INT) { fail Error.Unsupported { msg: "an exact integer program with integers beyond 2^53" } }
+    let b = if bound.cmp(node.bound) == .Greater { bound.clone() } else { node.bound.clone() }
+    for up in [false, true] {
+        let c = ExNode { bound: b.clone(), lb: node.lb.clone(), ub: node.ub.clone(), stat: stat.to_vec(), order: s.pushed }
+        if up { c.lb[j] = std.f64.max(c.lb[j], k + 1.0) } else { c.ub[j] = std.f64.min(c.ub[j], k) }
+        if c.lb[j] > c.ub[j] { continue }
+        s.pushed += 1
+        s.open.push(move c)
+    }
+}
+
+/// An integer column that is not fixed and a value to split it at, without the help of an LP.
+priv fn ExSearch.unfixed(s: ExSearch, node: ExNode) -> Option<(u64, f64)> {
+    for j in 0..s.integer.len() {
+        let l = node.lb[j]
+        let u = node.ub[j]
+        if !s.integer[j] || l == u { continue }
+        if l.is_finite() && u.is_finite() { return .Some((j, std.f64.min(std.f64.floor(0.5 * l + 0.5 * u), u - 1.0))) }
+        if l.is_finite() { return .Some((j, l)) }
+        return .Some((j, if u.is_finite() { u - 1.0 } else { 0.0 }))
+    }
+    .None
+}
+
+/// Takes over the exact solution with the integers fixed at the point `x`, rounded, if there is one.
+priv fn ExSearch.try_point(mut s: ExSearch, lb: [f64], ub: [f64], x: [f64]) needs { std.sys.Clock } fails { Error } {
+    let l = lb.to_vec()
+    let u = ub.to_vec()
+    for j in 0..x.len() {
+        if !s.integer[j] { continue }
+        let v = std.f64.round(x[j])
+        if !(v.abs() <= EX_MAX_INT) || v < lb[j] || v > ub[j] { return }
+        l[j] = v
+        u[j] = v
+    }
+    if s.solve_box(l, u, [])? is .Optimal { sol } { s.offer(sol) }
+}
+
+/// Keeps a solution whose integer columns are integers if it is the best.
+priv fn ExSearch.offer(mut s: ExSearch, sol: ExactSolution) {
+    let z = s.to_min(sol.objective)
+    if s.cut_off(z) { return }
+    s.best_min = z
+    s.best = .Some(sol.clone())
+}
+
+/// What floating point says about a box.
+priv enum ExScreen {
+    /// Proven to hold nothing better than the best solution.
+    Done
+    /// Worth splitting without an exact solve.
+    Split { j: u64, k: f64, bound: Rational, stat: Vec<u8> }
+    /// To be solved exactly, from this basis unless it is empty.
+    Exact { stat: Vec<u8> }
+}
+
+/// Solves the LP of a box in floating point. Only outward rounding proves anything here.
+priv fn ExSearch.screen(mut s: ExSearch, mut f: Simplex, node: ExNode) -> ExScreen needs { std.sys.Clock } {
+    let m = s.lp.m
+    for j in 0..s.lp.n {
+        f.lb0[m + j] = node.lb[j] / f.cscale[j]
+        f.ub0[m + j] = node.ub[j] / f.cscale[j]
+    }
+    if node.stat.is_empty() { f.slack_basis() } else { f.set_basis(node.stat) }
+    let before = f.iters
+    let st = f.run(s.lp, 20000 + 50 * f.nt)
+    s.stats.float_solves += 1
+    s.stats.simplex_iterations += f.iters - before
+    if st == .Infeasible {
+        let lb: Vec<f64> = s.lp.row_lb.clone()
+        let ub: Vec<f64> = s.lp.row_ub.clone()
+        lb.append_copy(node.lb)
+        ub.append_copy(node.ub)
+        return if safe_farkas_lp(s.lp, lb, ub, f.ray) { .Done } else { .Exact { stat: [] } }
+    }
+    if st != .Optimal { return .Exact { stat: [] } }
+    let y = f.duals()
+    let (z, _) = safe_dual_bound_lp(s.lp, y, node.lb, node.ub, false)
+    if !z.is_finite() { return .Exact { stat: f.stat.clone() } }
+    let bound = s.lift(Rational.from_f64(z))
+    if s.cut_off(bound) { return .Done }
+    if s.best.is_some() {
+        // Close to the best solution an exact bound may settle the box.
+        let inc = s.best_min.to_f64()
+        if s.best_min.sub(bound).to_f64() <= 1e-4 * (1.0 + inc.abs()) { return .Exact { stat: f.stat.clone() } }
+    }
+    let x = f.solution()
+    let j = NONE
+    let most = 1e-3
+    for i in 0..x.len() {
+        if !s.integer[i] { continue }
+        let d = std.f64.min(x[i] - std.f64.floor(x[i]), std.f64.ceil(x[i]) - x[i])
+        if d > most {
+            most = d
+            j = i
+        }
+    }
+    if j == NONE { return .Exact { stat: f.stat.clone() } }
+    .Split { j, k: std.f64.floor(x[j]), bound, stat: f.stat.clone() }
+}
+
+/// A proof that a branch and bound found nothing has no short form, so it carries no multipliers.
+priv fn ExSearch.infeasible(s: ExSearch) -> ExactOutcome { .Infeasible { cert: InfeasibilityCertificate { farkas: [], stats: s.stats } } }
+
+/// The ray times the least common multiple of its denominators, so that it leads from integers to
+/// integers.
+priv fn ex_whole_ray(ray: [Rational]) -> Vec<Rational> {
+    let k = std.bigint.BigInt.one()
+    for v in ray { k = big_div_rem(k.mul(v.den), big_gcd(k, v.den)).0 }
+    let t = Rational.int(k)
+    Vec.from_fn(ray.len()) { j => ray[j].mul(t) }
+}
+
+/// The linear model as a `Problem`.
+priv fn Lp.as_problem(p: Lp) -> Problem {
+    let q = Problem { maximize: p.maximize, obj_offset: p.offset }
+    for i in 0..p.m { q.rows.push(Row { lb: p.row_lb[i], ub: p.row_ub[i] }) }
+    for j in 0..p.n {
+        let coefs: Vec<(u64, f64)> = []
+        for e in p.col_start[j]..p.col_start[j + 1] { coefs.push((p.row_idx[e], p.vals[e])) }
+        q.cols.push(Column { lb: p.col_lb[j], ub: p.col_ub[j], obj: p.obj[j], integer: p.integer[j], coefs })
+    }
+    q
+}
+
+/// Solves a model with integer columns exactly, with every number as the binary64 it is.
+/// The multipliers of an infeasible outcome are those of its LP relaxation, with the bounds of
+/// integer columns rounded inwards, or missing when only branching proves it. The duals and the basis of an optimum belong to the LP it was found in,
+/// whose bounds are tighter than the model's.
+pub fn ex_solve_mip(p: Lp, opts: Options) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
+    let t0 = std.sys.Clock.now()
+    for i in 0..p.m { validate_bounds(p.row_lb[i], p.row_ub[i])? }
+    for j in 0..p.n { validate_bounds(p.col_lb[j], p.col_ub[j])? }
+    let s = ExSearch {
+        lp: p.clone(), integer: p.integer.clone(), opts: opts.clone(), deadline: 0
+        offset: Rational.from_f64(p.offset), step: ex_objective_step(p)
+        open: std.BinaryHeap.new<ExNode>(), pushed: 0, best: .None, best_min: Rational.zero(), stats: ExactStats {}
+    }
+    if opts.time_limit_ns is .Some(t) { s.deadline = std.num.max(if t > NONE - t0 { NONE } else { t0 + t }, 1) }
+    for j in 0..p.n {
+        s.lp.integer[j] = false
+        if !p.integer[j] { continue }
+        let l = std.f64.ceil(p.col_lb[j])
+        let u = std.f64.floor(p.col_ub[j])
+        if l > u { return s.infeasible() }
+        for v in [l, u] {
+            if v.is_finite() && v.abs() > EX_MAX_INT { fail Error.Unsupported { msg: "an exact integer program with integers beyond 2^53" } }
+        }
+        s.lp.col_lb[j] = l
+        s.lp.col_ub[j] = u
+    }
+    let out = s.run(p)?
+    let ns = std.sys.Clock.now() - t0
+    match out {
+        .Optimal { sol } => {
+            let r = sol.clone()
+            r.stats = s.stats
+            r.stats.solve_ns = ns
+            .Optimal { sol: r }
+        }
+        .Infeasible { cert } => {
+            let r = cert.clone()
+            r.stats = s.stats
+            r.stats.solve_ns = ns
+            .Infeasible { cert: r }
+        }
+        .Unbounded { cert } => {
+            let r = cert.clone()
+            r.stats = s.stats
+            r.stats.solve_ns = ns
+            .Unbounded { cert: r }
+        }
+        .Stopped { limit } => .Stopped { limit }
+    }
+}
+
+/// The search. `p` is the model as given, `s.lp` its relaxation over integral bounds.
+priv fn ExSearch.run(mut s: ExSearch, p: Lp) -> ExactOutcome needs { std.sys.Clock } fails { Error } {
+    let lb = s.lp.col_lb.clone()
+    let ub = s.lp.col_ub.clone()
+    let warm: Vec<u8> = warm_basis(p.m, p.n, s.opts.warm_start)
+    let root: ExactOutcome = s.solve_box(lb, ub, warm)?
+    let bound = Rational.zero()
+    let stat: Vec<u8> = []
+    match root {
+        .Infeasible { .. } | .Stopped { .. } => return root
+        .Unbounded { cert } => {
+            // For rational data the model is then unbounded as soon as it has a solution (Meyer).
+            let feas = p.clone()
+            feas.offset = 0.0
+            for j in 0..feas.n { feas.obj[j] = 0.0 }
+            let o = s.opts.clone()
+            o.warm_start = .None
+            if s.deadline != 0 { o.time_limit_ns = s.lp_options([]).time_limit_ns }
+            return match ex_solve_mip(feas, o)? {
+                .Optimal { sol } => {
+                    s.stats.count(sol.stats)
+                    .Unbounded { cert: UnboundedCertificate { point: sol.values(), ray: ex_whole_ray(cert.ray), stats: s.stats } }
+                }
+                .Infeasible { cert: none } => {
+                    s.stats.count(none.stats)
+                    s.infeasible()
+                }
+                .Stopped { limit } => .Stopped { limit }
+                .Unbounded { .. } => fail Error.Numerical { msg: "exact: a model without an objective reported unbounded" }
+            }
+        }
+        .Optimal { sol } => {
+            if s.fractional(sol).is_none() { return root }
+            bound = s.lift(s.to_min(sol.objective))
+            for b in sol.basis.constrs { stat.push(status_code(b)) }
+            for b in sol.basis.vars { stat.push(status_code(b)) }
+        }
+    }
+
+    // A first solution from floating point, made exact.
+    if !s.out_of_time() {
+        let o = s.opts.clone()
+        o.warm_start = .None
+        o.exact_decimal = false
+        let left = EX_SEED_NS
+        if s.deadline != 0 { left = s.lp_options([]).time_limit_ns ?? left }
+        o.time_limit_ns = .Some(left)
+        s.stats.float_solves += 1
+        // Whatever it says other than a point is no use here, errors included.
+        let out: Outcome = p.as_problem().solve_integer(o) catch { _ => .Infeasible }
+        match out {
+            .Optimal { sol } => s.try_point(lb, ub, sol.x)?
+            .Stopped { best: .Some(sol), .. } => s.try_point(lb, ub, sol.x)?
+            _ => {}
+        }
+    }
+
+    let f = Simplex.new(s.lp, true)
+    f.deadline = s.deadline
+    s.open.push(ExNode { bound, lb, ub, stat, order: 0 })
+    s.pushed = 1
+    let nodes: u64 = 0
+    while s.open.pop() is .Some(node) {
+        // The bounds of the others are no lower.
+        if s.cut_off(node.bound) { break }
+        if s.out_of_time() { return .Stopped { limit: .Time } }
+        if s.opts.node_limit is .Some(k) && nodes >= k { return .Stopped { limit: .Nodes } }
+        nodes += 1
+        let start: Vec<u8> = []
+        match s.screen(mut f, node) {
+            .Done => continue
+            .Split { j, k, bound: b, stat: basis } => {
+                s.split(node, j, k, b, basis)?
+                continue
+            }
+            .Exact { stat: basis } => start = basis.clone()
+        }
+        let solved: Option<ExactOutcome> = try { .Some(s.solve_box(node.lb, node.ub, start)?) } catch {
+            Error.Numerical { .. } => .None
+            _ => ?
+        }
+        let .Some(out) = solved else {
+            // The LPs of the halves are different ones.
+            let .Some(at) = s.unfixed(node) else { fail Error.Numerical { msg: "exact: the LP of a node can't be solved" } }
+            s.split(node, at.0, at.1, node.bound, [])?
+            continue
+        }
+        match out {
+            .Infeasible { .. } => {}
+            .Stopped { limit } => return .Stopped { limit }
+            .Unbounded { .. } => fail Error.Numerical { msg: "exact: part of a bounded LP reported unbounded" }
+            .Optimal { sol } => {
+                let b = s.lift(s.to_min(sol.objective))
+                if s.cut_off(b) { continue }
+                if s.fractional(sol) is .Some(at) { s.split(node, at.0, ex_whole(at.1)?, b, start)? } else { s.offer(sol) }
+            }
+        }
+    }
+    if s.best is .Some(sol) { return .Optimal { sol: sol.clone() } }
+    s.infeasible()
+}
