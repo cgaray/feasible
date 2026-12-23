@@ -1,0 +1,24 @@
+namespace feasible
+
+/// Why a model could not be read, written or solved. Infeasible or unbounded models and hit
+/// limits are results, not errors.
+@derive(Eq)
+pub enum Error {
+    Io { msg: str }
+    /// `line` is 1-based, or 0 when the problem has no line.
+    Parse { line: u64, msg: str }
+    Numerical { msg: str }
+    Unsupported { msg: str }
+    InvalidModel { msg: str }
+}
+
+/// The text the Rust crate prints for the same error.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Io { msg } => "$msg"
+        .Parse { line, msg } => "line $line: $msg"
+        .Numerical { msg } => "numerical failure: $msg"
+        .Unsupported { msg } => "unsupported: $msg"
+        .InvalidModel { msg } => "invalid model: $msg"
+    }
+}

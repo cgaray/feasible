@@ -2,7 +2,7 @@ namespace feasible
 
 /// A linear or mixed-integer model, with the constraint matrix stored by column.
 /// Infinite bounds mean "unbounded". Minimizes unless `maximize` is set.
-pub struct Problem {
+pub struct Lp {
     pub name: str
     pub maximize: bool
     pub offset: f64
@@ -59,8 +59,8 @@ pub struct Limits {
 pub const INF: f64 = std.f64.INFINITY
 pub const NONE: u64 = std.u64.MAX
 
-pub fn Problem.new(m: u64) -> Problem {
-    Problem {
+pub fn Lp.new(m: u64) -> Lp {
+    Lp {
         name: ""
         maximize: false
         offset: 0.0
@@ -81,7 +81,7 @@ pub fn Problem.new(m: u64) -> Problem {
 }
 
 /// Appends a column with the given entries and returns its index.
-pub fn Problem.add_col(mut p: Problem, obj: f64, lb: f64, ub: f64, integer: bool, rows: [u64], vals: [f64]) -> u64 {
+pub fn Lp.add_col(mut p: Lp, obj: f64, lb: f64, ub: f64, integer: bool, rows: [u64], vals: [f64]) -> u64 {
     p.obj.push(obj)
     p.col_lb.push(lb)
     p.col_ub.push(ub)
@@ -97,12 +97,12 @@ pub fn Problem.add_col(mut p: Problem, obj: f64, lb: f64, ub: f64, integer: bool
     p.n - 1
 }
 
-pub fn Problem.set_row(mut p: Problem, i: u64, lb: f64, ub: f64) {
+pub fn Lp.set_row(mut p: Lp, i: u64, lb: f64, ub: f64) {
     p.row_lb[i] = lb
     p.row_ub[i] = ub
 }
 
-pub fn Problem.num_int(p: Problem) -> u64 {
+pub fn Lp.num_int(p: Lp) -> u64 {
     let c: u64 = 0
     for j in 0..p.n {
         if p.integer[j] { c += 1 }
@@ -111,7 +111,7 @@ pub fn Problem.num_int(p: Problem) -> u64 {
 }
 
 /// The objective at `x`, with the constant term.
-pub fn Problem.objective(p: Problem, x: Vec<f64>) -> f64 {
+pub fn Lp.objective(p: Lp, x: Vec<f64>) -> f64 {
     let z = p.offset
     for j in 0..p.n { z += p.obj[j] * x[j] }
     z

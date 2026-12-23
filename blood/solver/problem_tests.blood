@@ -1,0 +1,75 @@
+namespace feasible.problem_tests
+
+test "terms merge with one rounding and rows absorb the constant" {
+    let p = feasible.Problem.new(false)
+    let x = p.add_var(0.0, 1.0, 1.0)?
+    let y = p.add_int_var(-1.0, 5.0, 2.0)?
+    // 1e16 + 1 + 1 - 1e16 is 2 exactly; left-to-right addition gives 0.
+    let e = feasible.Expr.of([(y, 1e16), (x, 3.0), (y, 1.0), (y, 1.0), (x, -3.0), (y, -1e16)])
+    e.add_constant(4.0)
+    let i = p.add_constr(e, 1.0, feasible.INF)?
+    assert p.coef(i, x) == 0.0 && p.coef(i, y) == 2.0 && p.num_nonzeros() == 1
+    assert p.rows[i].lb == -3.0 && p.rows[i].ub == feasible.INF
+    p.set_coef(i, x, 7.0)?
+    p.set_coef(i, y, 0.0)?
+    assert p.coef(i, x) == 7.0 && p.coef(i, y) == 0.0 && p.num_nonzeros() == 1
+}
+
+test "a rejected row leaves the model unchanged" {
+    let p = feasible.Problem.new(false)
+    let x = p.add_var(0.0, 1.0, 1.0)?
+    let bad: Vec<(u64, f64, f64, f64)> = [(x, std.f64.NAN, 0.0, 1.0), (x + 1, 1.0, 0.0, 1.0), (x, 1.0, 2.0, 1.0), (x, 1.0, feasible.INF, feasible.INF)]
+    for (v, a, l, u) in bad {
+        let failed = try { p.add_constr(feasible.Expr.of([(v, a)]), l, u)?; false } catch { feasible.Error.InvalidModel { .. } => true, _ => false }
+        assert failed && p.num_constrs() == 0 && p.num_nonzeros() == 0
+    }
+}
+
+test "the objective and gradient of a quadratic" {
+    let p = feasible.Problem.new(false)
+    let x = p.add_var(0.0, 9.0, 1.0)?
+    let y = p.add_var(0.0, 9.0, 0.0)?
+    p.obj_offset = 10.0
+    // 10 + x + 3x^2 + 2xy, entered in both orders.
+    p.add_quad_term(x, x, 3.0)?
+    p.add_quad_term(y, x, 0.5)?
+    p.add_quad_term(x, y, 1.5)?
+    assert p.quad.len() == 2 && p.eval_objective([2.0, 5.0]) == 44.0
+    assert p.eval_gradient([2.0, 5.0]) == [23.0, 4.0]
+    p.add_quad_term(x, y, -2.0)?
+    assert p.quad.len() == 1
+}
+
+test "ordered sets, indicators and quadratic rows are checked" {
+    let p = feasible.Problem.new(false)
+    let x = p.add_var(-4.0, 9.0, 0.0)?
+    let y = p.add_var(0.0, 9.0, 0.0)?
+    let b = p.add_bin_var(0.0)?
+    p.add_sos(.Sos2, [(y, 2.0), (x, 1.0)])?
+    assert p.sos[0].members[0].0 == x
+    assert try { p.add_sos(.Sos1, [(x, 1.0), (x, 2.0)])?; false } catch { _ => true }
+    assert try { p.add_sos(.Sos1, [(x, 1.0), (y, 1.0)])?; false } catch { _ => true }
+    p.add_indicator(b, true, feasible.Expr.of([(x, 1.0)]), 0.0, 2.0)?
+    assert try { p.add_indicator(y, true, feasible.Expr.new(), 0.0, 2.0)?; false } catch { _ => true }
+    // x^2 + 3xy - y <= 4 at (2, 1) is 9.
+    p.add_quad_constr([(x, x, 1.0), (y, x, 3.0)], feasible.Expr.of([(y, -1.0)]), 4.0)?
+    assert p.qconstrs[0].eval([2.0, 1.0, 0.0]) == 9.0
+    // |(3y, 4y)| <= 2x: 5 - 4 at (2, 1).
+    p.add_soc_constr([(y, 3.0), (y, 4.0)], x, 2.0)?
+    assert p.qconstrs[1].eval([2.0, 1.0, 0.0]) == 1.0 && p.has_extensions()
+    let .Some(q) = p.with_cone_signs_as_bounds() else { assert false; return }
+    assert q.cols[x].lb == 0.0 && q.with_cone_signs_as_bounds().is_none()
+}
+
+test "the packed form solves to the model's own objective" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        let x = p.add_int_var(0.0, 10.0, 5.0)?
+        let y = p.add_int_var(0.0, 10.0, 4.0)?
+        p.obj_offset = 1.0
+        let _ = p.add_constr(feasible.Expr.of([(x, 6.0), (y, 4.0)]), std.f64.NEG_INFINITY, 24.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0), (y, 2.0)]), std.f64.NEG_INFINITY, 6.0)?
+        let r = feasible.solve(p.to_lp(), feasible.Limits {})
+        assert r.status == .Optimal && r.objective == 21.0 && p.eval_objective(r.x) == 21.0
+    }
+}

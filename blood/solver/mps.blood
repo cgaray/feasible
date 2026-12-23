@@ -45,9 +45,9 @@ priv fn sense(s: str, line: u64) -> bool fails { Error } {
 /// objective, a right-hand side on it is the negated constant, a negative `UP` opens a lower
 /// bound nobody set, and an integer column with no upper bound is binary. A section this
 /// solver can't honor (quadratic, conic, SOS, indicator) is an error, never skipped.
-pub fn parse(text: str) -> feasible.Problem fails { Error } {
+pub fn parse(text: str) -> feasible.Lp fails { Error } {
     let b: [u8] = text
-    let p = feasible.Problem.new(0)
+    let p = feasible.Lp.new(0)
     let kinds: Vec<u8> = []
     let rhs: Vec<f64> = []
     let range: Vec<f64> = []

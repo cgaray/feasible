@@ -1,0 +1,230 @@
+/// Exact sums of binary64 model data, as in `src/accum.rs`: two floats while they suffice, then
+/// an integer times a power of two.
+namespace feasible
+
+/// The exact value `m * 2^e`.
+@derive(Eq)
+pub struct Dy {
+    pub m: std.bigint.BigInt
+    pub e: i64
+}
+
+pub fn Dy.zero() -> Dy { Dy { m: std.bigint.BigInt.zero(), e: 0 } }
+
+/// The exact value of a finite number.
+pub fn Dy.from_f64(v: f64) -> Dy requires v - v == 0.0 {
+    if v == 0.0 { return Dy.zero() }
+    let bits = v.to_bits()
+    let exp = (bits >> 52) & 0x7ff
+    let mant = bits & 0x000f_ffff_ffff_ffff
+    let e: i64 = -1074
+    if exp != 0 {
+        mant = mant | (1u64 << 52)
+        e = exp.to_i64() - 1075
+    }
+    while (mant & 1) == 0 {
+        mant = mant >> 1
+        e += 1
+    }
+    let m = std.bigint.BigInt.from_u64(mant)
+    Dy { m: if (bits >> 63) == 1 { m.neg() } else { m }, e }
+}
+
+/// `d += o`.
+pub fn Dy.add_assign(mut d: Dy, o: Dy) {
+    if o.m.is_zero() { return }
+    if d.m.is_zero() {
+        d = o.clone()
+        return
+    }
+    if d.e <= o.e {
+        d.m = d.m.add(o.m.shl((o.e - d.e).to_u64()))
+    } else {
+        d.m = d.m.shl((d.e - o.e).to_u64()).add(o.m)
+        d.e = o.e
+    }
+}
+
+pub fn Dy.mul(d: Dy, o: Dy) -> Dy {
+    if d.m.is_zero() || o.m.is_zero() { return Dy.zero() }
+    Dy { m: d.m.mul(o.m), e: d.e + o.e }
+}
+
+/// `2^k` for `-1074 <= k <= 1023`, exact.
+priv fn two_to(k: i64) -> f64 {
+    if k >= -1022 { std.f64.from_bits((k + 1023).to_u64() << 52) } else { std.f64.from_bits(1u64 << (k + 1074).to_u64()) }
+}
+
+/// `d / den` for `den > 0`, rounded once to the nearest binary64 (ties to even), including
+/// at the subnormal boundary. Overflows to infinity.
+pub fn Dy.round_div(d: Dy, den: std.bigint.BigInt) -> f64 {
+    if d.m.is_zero() { return 0.0 }
+    let num = d.m.abs()
+    // 2^(top - 1) < |d / den| < 2^(top + 1).
+    let top = num.bit_len().to_i64() - den.bit_len().to_i64() + d.e
+    let sign = if d.m.is_neg() { -1.0 } else { 1.0 }
+    if top > 1025 { return sign * std.f64.INFINITY }
+    if top < -1080 { return sign * 0.0 }
+    // One unit in the last place is 2^ulp; retried when the quotient has 54 bits.
+    let ulp = std.num.max(top - 53, -1074)
+    loop {
+        let s = d.e - ulp
+        let n = if s >= 0 { num.shl(s.to_u64()) } else { num.clone() }
+        let q = if s >= 0 { den.clone() } else { den.shl((0 - s).to_u64()) }
+        let (quo, rem) = n.div_rem(q) catch { std.DivByZero => return std.f64.NAN }
+        if quo.bit_len() > 53 {
+            ulp += 1
+            continue
+        }
+        let k = quo.to_u64_wrapping()
+        let twice = rem.shl(1)
+        if twice > q || (twice == q && (k & 1) == 1) { k += 1 }
+        if ulp > 971 { return sign * std.f64.INFINITY }
+        return sign * k.to_f64() * two_to(ulp)
+    }
+}
+
+/// A sum of binary64 numbers and products of them, kept exactly. A non-finite term makes it NaN.
+@derive(Eq)
+pub enum Sum {
+    Pair { a: f64, b: f64 }
+    Wide { v: Dy }
+}
+
+/// The least magnitude at which a product's rounding error is itself a binary64 number: 2^-969.
+const MIN_PRODUCT: f64 = std.f64.from_bits(54u64 << 52)
+
+/// Whether `a * b` is `c` without rounding. Declines where a fused multiply-add can't tell.
+pub fn exact_product(a: f64, b: f64, c: f64) -> bool {
+    c.is_finite() && a * b == c && (a == 0.0 || b == 0.0 || a.abs() == 1.0 || b.abs() == 1.0 || (c.abs() >= MIN_PRODUCT && std.f64.fma(a, b, -c) == 0.0))
+}
+
+/// `x - f * a`, unless either operation rounds.
+pub fn exact_sub_product(x: f64, f: f64, a: f64) -> Option<f64> {
+    let p = f * a
+    let (y, err) = two_sum(x, -p)
+    if exact_product(f, a, p) && y.is_finite() && err == 0.0 { .Some(y) } else { .None }
+}
+
+/// Knuth's TwoSum: when the sum is finite, `s + e` is `a + b` exactly.
+pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    let z = s - a
+    (s, (a - (s - z)) + (b - z))
+}
+
+pub fn Sum.of(x: f64) -> Sum { Sum.Pair { a: x, b: 0.0 } }
+
+pub fn Sum.zero() -> Sum { Sum.of(0.0) }
+
+pub fn Sum.add(mut s: Sum, x: f64) {
+    if x == 0.0 { return }
+    if !x.is_finite() {
+        s = Sum.of(std.f64.NAN)
+        return
+    }
+    if s is .Pair { a, b } {
+        if !a.is_finite() { return }
+        let (hi, e) = two_sum(a, x)
+        let (lo, lost) = two_sum(b, e)
+        if lost == 0.0 && hi.is_finite() && lo.is_finite() {
+            s = Sum.Pair { a: hi, b: lo }
+            return
+        }
+    }
+    s.extend_exact(Dy.from_f64(x))
+}
+
+priv fn Sum.extend_exact(mut s: Sum, x: Dy) {
+    let v = match s {
+        .Pair { a, b } => {
+            if !a.is_finite() { return }
+            let d = Dy.from_f64(a)
+            d.add_assign(Dy.from_f64(b))
+            d
+        }
+        .Wide { v } => v.clone()
+    }
+    v.add_assign(x)
+    s = Sum.Wide { v }
+}
+
+pub fn Sum.merge(mut s: Sum, o: Sum) {
+    match o {
+        .Pair { a, b } => {
+            s.add(a)
+            s.add(b)
+        }
+        .Wide { v } => s.extend_exact(v)
+    }
+}
+
+pub fn Sum.scale(mut s: Sum, k: f64) {
+    if !k.is_finite() {
+        s = Sum.of(std.f64.NAN)
+        return
+    }
+    s = match s {
+        .Pair { a, b } => {
+            if k == -1.0 { Sum.Pair { a: -a, b: -b } } else {
+                let t = Sum.zero()
+                t.product(a, k)
+                t.product(b, k)
+                t
+            }
+        }
+        .Wide { v } => Sum.Wide { v: v.mul(Dy.from_f64(k)) }
+    }
+}
+
+/// `s += a * b`.
+pub fn Sum.product(mut s: Sum, a: f64, b: f64) {
+    if !a.is_finite() || !b.is_finite() {
+        s.add(std.f64.NAN)
+        return
+    }
+    if a == 0.0 || b == 0.0 { return }
+    let p = a * b
+    if a.abs() == 1.0 || b.abs() == 1.0 {
+        s.add(p)
+        return
+    }
+    if p.is_finite() && p.abs() >= MIN_PRODUCT {
+        s.add(p)
+        s.add(std.f64.fma(a, b, -p))
+    } else {
+        s.extend_exact(Dy.from_f64(a).mul(Dy.from_f64(b)))
+    }
+}
+
+/// `s += q * x_i * x_j`, halved on the diagonal.
+pub fn Sum.quadratic(mut s: Sum, i: u64, j: u64, q: f64, x: [f64]) {
+    let t = Sum.zero()
+    t.product(q, x[i])
+    t.scale(x[j])
+    if i == j { t.scale(0.5) }
+    s.merge(t)
+}
+
+/// The sum, rounded once.
+pub fn Sum.value(s: Sum) -> f64 {
+    match s {
+        .Pair { a, b } => a + b
+        .Wide { v } => v.round_div(std.bigint.BigInt.one())
+    }
+}
+
+/// `bound - s`, rounded once.
+pub fn Sum.difference(s: Sum, bound: f64) -> f64 {
+    if bound == 0.0 { return -s.value() }
+    let t = s.clone()
+    t.add(-bound)
+    -t.value()
+}
+
+/// A bound moved by a constant: infinite bounds stay, and overflow gives NaN.
+pub fn Sum.shift(s: Sum, bound: f64) -> f64 {
+    if bound.is_infinite() { return bound }
+    let d = s.difference(bound)
+    if d.is_finite() { d } else { std.f64.NAN }
+}

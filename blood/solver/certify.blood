@@ -4,7 +4,7 @@ namespace feasible
 /// then columns). Every solution satisfies `sum_k g_k x_k = 0` with `g = y^T [I -A]`, so the
 /// model is infeasible when that sum can't reach zero. This is the check of
 /// `farkas_proves_infeasible` in `src/lp/engine/mod.rs`, with the same margins.
-pub fn farkas_proves_infeasible(p: Problem, lb: [f64], ub: [f64], y: [f64], tol_bnd: f64, tol_ray: f64) -> bool {
+pub fn farkas_proves_infeasible(p: Lp, lb: [f64], ub: [f64], y: [f64], tol_bnd: f64, tol_ray: f64) -> bool {
     let ymax = 0.0
     for i in 0..p.m { ymax = std.f64.max(ymax, y[i].abs()) }
     if ymax == 0.0 || !ymax.is_finite() { return false }
@@ -67,7 +67,7 @@ pub fn farkas_proves_infeasible(p: Problem, lb: [f64], ub: [f64], y: [f64], tol_
 
 /// The largest violation of a row, a bound or integrality at `x`, each relative to
 /// `1 + |bound|`, with every column held to `lb..ub`.
-pub fn violation(p: Problem, x: [f64], check_int: bool) -> f64 {
+pub fn violation(p: Lp, x: [f64], check_int: bool) -> f64 {
     let act: Vec<f64> = Vec.filled(p.m, 0.0)
     let mag: Vec<f64> = Vec.filled(p.m, 0.0)
     let worst = 0.0
@@ -98,7 +98,7 @@ priv fn outside(v: f64, l: f64, u: f64) -> f64 {
 /// A lower bound on the minimum of `sign * obj` (without the offset) from row multipliers `y`,
 /// by weak duality. A reduced cost no larger than `tol` in the direction of a missing bound
 /// counts as zero; any other makes the bound minus infinity.
-pub fn dual_bound(p: Problem, lb: [f64], ub: [f64], y: [f64], tol: f64) -> f64 {
+pub fn dual_bound(p: Lp, lb: [f64], ub: [f64], y: [f64], tol: f64) -> f64 {
     let sign = if p.maximize { -1.0 } else { 1.0 }
     let z = 0.0
     for k in 0..p.m + p.n {

@@ -1,12 +1,12 @@
 namespace feasible.tests
 
-priv fn answer(p: feasible.Problem) -> feasible.Solution needs { std.sys.Clock } { feasible.solve(p, feasible.Limits {}) }
+priv fn answer(p: feasible.Lp) -> feasible.Solution needs { std.sys.Clock } { feasible.solve(p, feasible.Limits {}) }
 
 priv fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-7 * (1.0 + b.abs()) }
 
 /// The model of the crate's documentation: maximize 10x + 6y + 4z under three limits.
-priv fn docs_model(integer: bool) -> feasible.Problem {
-    let p = feasible.Problem.new(3)
+priv fn docs_model(integer: bool) -> feasible.Lp {
+    let p = feasible.Lp.new(3)
     p.maximize = true
     p.set_row(0, std.f64.NEG_INFINITY, 100.0)
     p.set_row(1, std.f64.NEG_INFINITY, 600.0)
@@ -37,25 +37,25 @@ test "the same model over the integers" {
 test "infeasible and unbounded models" {
     provide { std.sys.Clock.Fixed } {
         // x + y >= 5 with x, y in 0..2.
-        let p = feasible.Problem.new(1)
+        let p = feasible.Lp.new(1)
         p.set_row(0, 5.0, feasible.INF)
         let _ = p.add_col(1.0, 0.0, 2.0, false, [0], [1.0])
         let _ = p.add_col(1.0, 0.0, 2.0, false, [0], [1.0])
         assert answer(p).status == .Infeasible
         // Minimize -x - y with x - y = 0.
-        let q = feasible.Problem.new(1)
+        let q = feasible.Lp.new(1)
         q.set_row(0, 0.0, 0.0)
         let _ = q.add_col(-1.0, 0.0, feasible.INF, false, [0], [1.0])
         let _ = q.add_col(-1.0, 0.0, feasible.INF, false, [0], [-1.0])
         assert answer(q).status == .Unbounded
         // 2x = 1 has a solution, but no integer one.
-        let i = feasible.Problem.new(1)
+        let i = feasible.Lp.new(1)
         i.set_row(0, 1.0, 1.0)
         let _ = i.add_col(0.0, -5.0, 5.0, true, [0], [2.0])
         assert answer(i).status == .Infeasible
         // Integer columns with an unbounded relaxation: 2x - 2y = 0 holds integer points, 2x - 2y = 1 none.
         for rhs in 0..2u64 {
-            let u = feasible.Problem.new(1)
+            let u = feasible.Lp.new(1)
             u.set_row(0, rhs.to_f64(), rhs.to_f64())
             let _ = u.add_col(-1.0, -50.0, feasible.INF, true, [0], [2.0])
             let _ = u.add_col(0.0, -50.0, feasible.INF, true, [0], [-2.0])
@@ -67,7 +67,7 @@ test "infeasible and unbounded models" {
 
 test "a certificate must exclude every point" {
     // x in 0..2 with x >= 5: the multiplier 1 proves it; with x >= 1 it proves nothing.
-    let p = feasible.Problem.new(1)
+    let p = feasible.Lp.new(1)
     let _ = p.add_col(0.0, 0.0, 2.0, false, [0], [1.0])
     assert feasible.farkas_proves_infeasible(p, [5.0, 0.0], [feasible.INF, 2.0], [1.0], 1e-7, 0.0)
     assert !feasible.farkas_proves_infeasible(p, [1.0, 0.0], [feasible.INF, 2.0], [1.0], 1e-7, 0.0)
@@ -75,7 +75,7 @@ test "a certificate must exclude every point" {
 }
 
 /// The best objective over every integer point of the box, or infinity.
-priv fn enumerate(p: feasible.Problem) -> f64 {
+priv fn enumerate(p: feasible.Lp) -> f64 {
     let x: Vec<f64> = p.col_lb.clone()
     let sign = if p.maximize { -1.0 } else { 1.0 }
     let best = feasible.INF
@@ -98,7 +98,7 @@ test "random integer programs match enumeration" (seed: u64) {
         for round in 0..60u64 {
             z = (z * 48271) % 2147483647
             let m = 1 + z % 4
-            let p = feasible.Problem.new(m)
+            let p = feasible.Lp.new(m)
             p.maximize = z % 3 == 0
             for i in 0..m {
                 z = (z * 48271) % 2147483647

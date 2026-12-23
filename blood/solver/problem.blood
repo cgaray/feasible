@@ -1,0 +1,439 @@
+/// The model every part of the solver works on, as in `src/problem.rs`. Columns hold their own
+/// entries, sorted by row. `Lp` is the packed form the simplex method reads.
+namespace feasible
+
+/// `sum coef * x[var] + constant`. Repeated variables add up when the expression is used.
+pub struct Expr {
+    pub terms: Vec<(u64, f64)>
+    pub constant: Sum
+}
+
+@derive(Copy, Eq)
+pub enum SosKind { Sos1, Sos2 }
+
+/// The row `lb <= terms <= ub`, required only while `x[bin]` equals `active_val`.
+pub struct Indicator {
+    pub bin: u64
+    pub active_val: bool
+    pub terms: Vec<(u64, f64)>
+    pub lb: f64
+    pub ub: f64
+}
+
+/// A special ordered set, its members sorted by weight.
+pub struct Sos {
+    pub kind: SosKind
+    pub members: Vec<(u64, f64)>
+}
+
+/// `1/2 x'Qx + lin <= ub`, or with `soc_rhs = (t, beta)` the cone `sqrt(1/2 x'Qx) <= beta x_t`.
+/// `q` holds the upper triangle of `Q`.
+pub struct QuadConstr {
+    pub q: Vec<(u64, u64, f64)>
+    pub lin: Vec<(u64, f64)>
+    pub ub: f64
+    pub soc_rhs: Option<(u64, f64)>
+}
+
+pub struct Column {
+    pub lb: f64
+    pub ub: f64
+    pub obj: f64
+    pub integer: bool
+    /// `(row, value)`, sorted by row, without zeros.
+    pub coefs: Vec<(u64, f64)>
+}
+
+@derive(Copy)
+pub struct Row { pub lb: f64, pub ub: f64 }
+
+/// One entry `i <= j` of the objective's Hessian, kept as an exact sum.
+pub struct Hessian { pub i: u64, pub j: u64, pub sum: Sum }
+
+/// Minimize or maximize `offset + c'x + 1/2 x'Qx` over rows, bounds, integrality, indicators,
+/// ordered sets and quadratic constraints.
+pub struct Problem {
+    pub maximize: bool = false
+    pub obj_offset: f64 = 0.0
+    pub cols: Vec<Column> = []
+    pub rows: Vec<Row> = []
+    /// Sorted by `(i, j)`.
+    pub quad: Vec<Hessian> = []
+    pub indicators: Vec<Indicator> = []
+    pub sos: Vec<Sos> = []
+    pub qconstrs: Vec<QuadConstr> = []
+}
+
+priv fn invalid(move msg: str) -> Error { Error.InvalidModel { msg } }
+
+pub fn Expr.new() -> Expr { Expr { terms: [], constant: Sum.zero() } }
+
+pub fn Expr.of(terms: [(u64, f64)]) -> Expr { Expr { terms: terms.to_vec(), constant: Sum.zero() } }
+
+pub fn Expr.add_term(mut e: Expr, var: u64, coef: f64) { e.terms.push((var, coef)) }
+
+pub fn Expr.add_constant(mut e: Expr, c: f64) { e.constant.add(c) }
+
+/// The terms sorted by variable, repeated ones merged with a single rounding, zeros dropped.
+pub fn merge_terms(terms: [(u64, f64)]) -> Vec<(u64, f64)> {
+    let t = terms.to_vec()
+    t.sort_by_key { x => x.0 }
+    let out: Vec<(u64, f64)> = []
+    let k: u64 = 0
+    while k < t.len() {
+        let v = t[k].0
+        let sum = Sum.zero()
+        // A lone term keeps its value, NaN and infinities included, for the caller to reject.
+        let single = k + 1 == t.len() || t[k + 1].0 != v
+        let first = t[k].1
+        while k < t.len() && t[k].0 == v {
+            sum.add(t[k].1)
+            k += 1
+        }
+        let a = if single { first } else { sum.value() }
+        if a != 0.0 { out.push((v, a)) }
+    }
+    out
+}
+
+/// Checks a variable or row interval: no NaN, infinite ends pointing outwards, `l <= u`.
+pub fn validate_bounds(l: f64, u: f64) fails { Error } {
+    if l.is_nan() || u.is_nan() { fail invalid("bounds must not be NaN") }
+    if l == std.f64.INFINITY || u == std.f64.NEG_INFINITY { fail invalid("invalid infinite bound") }
+    if l > u { fail invalid("lower bound $l exceeds upper bound $u") }
+}
+
+priv fn check_finite(v: f64, msg: str) fails { Error } {
+    if !v.is_finite() { fail invalid(msg.clone()) }
+}
+
+/// The position of `key` in entries sorted by index, or where it would go.
+pub fn find_entry(xs: [(u64, f64)], key: u64) -> (u64, bool) {
+    let p = xs.partition_point { x => x.0 < key }
+    (p, p < xs.len() && xs[p].0 == key)
+}
+
+/// Inserts at `i <= len`; `Vec.insert` with the range stated up front.
+pub fn insert_at<T>(mut v: Vec<T>, i: u64, move x: T) requires i <= v.len() {
+    v.insert(i, move x) catch { std.NotFound => {} }
+}
+
+pub fn remove_at<T>(mut v: Vec<T>, i: u64) requires i < v.len() {
+    let _ = v.remove(i) catch { std.NotFound => return }
+}
+
+pub fn Problem.new(maximize: bool) -> Problem { Problem { maximize } }
+
+pub fn Problem.num_vars(p: Problem) -> u64 { p.cols.len() }
+
+pub fn Problem.num_constrs(p: Problem) -> u64 { p.rows.len() }
+
+pub fn Problem.num_nonzeros(p: Problem) -> u64 {
+    let c: u64 = 0
+    for col in p.cols { c += col.coefs.len() }
+    c
+}
+
+pub fn Problem.has_integers(p: Problem) -> bool { p.cols.view_of().any { c => c.integer } }
+
+pub fn Problem.has_quadratic(p: Problem) -> bool { !p.quad.is_empty() }
+
+/// Whether the model has more than rows, bounds, integers and a quadratic objective.
+pub fn Problem.has_extensions(p: Problem) -> bool { !p.indicators.is_empty() || !p.sos.is_empty() || !p.qconstrs.is_empty() }
+
+/// Appends a variable and returns its index.
+pub fn Problem.add_var(mut p: Problem, lb: f64, ub: f64, obj: f64) -> u64 fails { Error } {
+    validate_bounds(lb, ub)?
+    check_finite(obj, "objective coefficient must be finite")?
+    p.cols.push(Column { lb, ub, obj, integer: false, coefs: [] })
+    p.cols.len() - 1
+}
+
+pub fn Problem.add_int_var(mut p: Problem, lb: f64, ub: f64, obj: f64) -> u64 fails { Error } {
+    let j = p.add_var(lb, ub, obj)?
+    p.cols[j].integer = true
+    j
+}
+
+pub fn Problem.add_bin_var(mut p: Problem, obj: f64) -> u64 fails { Error } { p.add_int_var(0.0, 1.0, obj)? }
+
+pub fn Problem.set_bounds(mut p: Problem, j: u64, lb: f64, ub: f64) fails { Error } {
+    validate_bounds(lb, ub)?
+    p.cols[j].lb = lb
+    p.cols[j].ub = ub
+}
+
+pub fn Problem.set_constr_bounds(mut p: Problem, i: u64, lb: f64, ub: f64) fails { Error } {
+    validate_bounds(lb, ub)?
+    p.rows[i] = Row { lb, ub }
+}
+
+/// Merges an expression and checks its variables and values.
+priv fn Problem.check_terms(p: Problem, e: Expr) -> Vec<(u64, f64)> fails { Error } {
+    let terms = merge_terms(e.terms)
+    check_finite(e.constant.value(), "constant must be finite")?
+    for (j, a) in terms {
+        if j >= p.cols.len() { fail invalid("variable does not belong to this model") }
+        check_finite(a, "coefficient must be finite")?
+    }
+    terms
+}
+
+/// Appends the row `lb <= e <= ub` and returns its index. The model is unchanged on failure.
+pub fn Problem.add_constr(mut p: Problem, e: Expr, lb: f64, ub: f64) -> u64 fails { Error } {
+    let terms = p.check_terms(e)?
+    validate_bounds(lb, ub)?
+    let l = e.constant.shift(lb)
+    let u = e.constant.shift(ub)
+    validate_bounds(l, u)?
+    let i = p.rows.len()
+    p.rows.push(Row { lb: l, ub: u })
+    for (j, a) in terms { p.cols[j].coefs.push((i, a)) }
+    i
+}
+
+pub fn Problem.coef(p: Problem, i: u64, j: u64) -> f64 {
+    let (k, found) = find_entry(p.cols[j].coefs, i)
+    if found { p.cols[j].coefs[k].1 } else { 0.0 }
+}
+
+pub fn Problem.set_coef(mut p: Problem, i: u64, j: u64, value: f64) fails { Error } {
+    check_finite(value, "coefficient must be finite")?
+    if i >= p.rows.len() { fail invalid("constraint does not belong to this model") }
+    if j >= p.cols.len() { fail invalid("variable does not belong to this model") }
+    let (k, found) = find_entry(p.cols[j].coefs, i)
+    if found {
+        if value == 0.0 { remove_at(mut p.cols[j].coefs, k) } else { p.cols[j].coefs[k] = (i, value) }
+    } else {
+        if value != 0.0 { insert_at(mut p.cols[j].coefs, k, (i, value)) }
+    }
+}
+
+/// Replaces the whole objective, its quadratic part included.
+pub fn Problem.set_objective(mut p: Problem, e: Expr) fails { Error } {
+    let terms = p.check_terms(e)?
+    for c in mut p.cols { c.obj = 0.0 }
+    for (j, a) in terms { p.cols[j].obj = a }
+    p.quad.clear()
+    p.obj_offset = e.constant.value()
+}
+
+/// Adds `q` to the Hessian entries `(u, v)` and `(v, u)`.
+pub fn Problem.add_hessian_entry(mut p: Problem, u: u64, v: u64, q: f64) fails { Error } {
+    if u >= p.cols.len() || v >= p.cols.len() { fail invalid("variable does not belong to this model") }
+    check_finite(q, "quadratic objective coefficient must be finite")?
+    if q == 0.0 { return }
+    let i = std.num.min(u, v)
+    let j = std.num.max(u, v)
+    let k = p.quad.view_of().partition_point { h => h.i < i || (h.i == i && h.j < j) }
+    if k < p.quad.len() && p.quad[k].i == i && p.quad[k].j == j {
+        let total = p.quad[k].sum.clone()
+        total.add(q)
+        let s = total.value()
+        check_finite(s, "quadratic objective coefficient must be finite")?
+        if s == 0.0 { remove_at(mut p.quad, k) } else { p.quad[k].sum = total }
+    } else {
+        insert_at(mut p.quad, k, Hessian { i, j, sum: Sum.of(q) })
+    }
+}
+
+/// Adds `coef * x_u * x_v` to the objective.
+pub fn Problem.add_quad_term(mut p: Problem, u: u64, v: u64, coef: f64) fails { Error } {
+    p.add_hessian_entry(u, v, if u == v { 2.0 * coef } else { coef })?
+}
+
+pub fn Problem.add_indicator(mut p: Problem, bin: u64, active_val: bool, e: Expr, lb: f64, ub: f64) fails { Error } {
+    if bin >= p.cols.len() { fail invalid("indicator binary variable does not belong to this model") }
+    if !p.cols[bin].integer || p.cols[bin].lb < 0.0 || p.cols[bin].ub > 1.0 {
+        fail invalid("indicator control variable must be binary (integer in [0, 1])")
+    }
+    check_finite(e.constant.value(), "indicator constant must be finite")?
+    let terms = merge_terms(e.terms)
+    for (j, a) in terms {
+        if j >= p.cols.len() { fail invalid("variable in indicator constraint does not belong to this model") }
+        check_finite(a, "indicator coefficient must be finite")?
+    }
+    let l = e.constant.shift(lb)
+    let u = e.constant.shift(ub)
+    if l.is_nan() || u.is_nan() || l == std.f64.INFINITY || u == std.f64.NEG_INFINITY || l > u {
+        fail invalid("inconsistent indicator constraint bounds")
+    }
+    p.indicators.push(Indicator { bin, active_val, terms, lb: l, ub: u })
+}
+
+pub fn Problem.add_sos(mut p: Problem, kind: SosKind, members: [(u64, f64)]) fails { Error } {
+    if members.is_empty() { fail invalid("SOS set must not be empty") }
+    let vars: Vec<u64> = []
+    for (j, w) in members {
+        if j >= p.cols.len() { fail invalid("SOS member variable does not belong to this model") }
+        check_finite(w, "SOS weight must be finite")?
+        vars.push(j)
+    }
+    vars.sort()
+    for k in 1..vars.len() {
+        if vars[k] == vars[k - 1] { fail invalid("duplicate variable in SOS set") }
+    }
+    let sorted = members.to_vec()
+    sorted.sort_by { a, b => if a.1 < b.1 { Ordering.Less } else { if a.1 > b.1 { Ordering.Greater } else { Ordering.Equal } } }
+    for k in 1..sorted.len() {
+        if sorted[k].1 == sorted[k - 1].1 { fail invalid("SOS weights must be distinct") }
+    }
+    p.sos.push(Sos { kind, members: sorted })
+}
+
+/// Turns grouped `x_i x_j` coefficients into the upper triangle of a Hessian.
+priv fn quadratic_entries(move grouped: std.BTreeMap<(u64, u64), Sum>) -> Vec<(u64, u64, f64)> fails { Error } {
+    let q: Vec<(u64, u64, f64)> = []
+    while grouped.pop_first() is .Some(entry) {
+        let i = entry.0.0
+        let j = entry.0.1
+        let sum = entry.1.clone()
+        if i == j { sum.scale(2.0) }
+        let v = sum.value()
+        check_finite(v, "quadratic constraint coefficient overflow")?
+        if v != 0.0 { q.push((i, j, v)) }
+    }
+    q
+}
+
+/// Adds `sum coef * x_u * x_v + lin <= ub`.
+pub fn Problem.add_quad_constr(mut p: Problem, terms: [(u64, u64, f64)], lin: Expr, ub: f64) fails { Error } {
+    check_finite(ub, "quadratic constraint right-hand side must be finite")?
+    check_finite(lin.constant.value(), "quadratic constraint constant must be finite")?
+    let l = merge_terms(lin.terms)
+    for (j, a) in l {
+        if j >= p.cols.len() { fail invalid("variable in quadratic constraint does not belong to this model") }
+        check_finite(a, "quadratic constraint linear coefficient must be finite")?
+    }
+    let rhs = lin.constant.shift(ub)
+    check_finite(rhs, "quadratic constraint right-hand side must be finite")?
+    let grouped = std.BTreeMap.new<(u64, u64), Sum>()
+    for (u, v, coef) in terms {
+        if u >= p.cols.len() || v >= p.cols.len() { fail invalid("variable in quadratic constraint does not belong to this model") }
+        check_finite(coef, "quadratic constraint coefficient must be finite")?
+        if coef == 0.0 { continue }
+        let key = (std.num.min(u, v), std.num.max(u, v))
+        let s = grouped.get_cloned(key) ?? Sum.zero()
+        s.add(coef)
+        grouped.insert(key, s)
+    }
+    let q = quadratic_entries(move grouped)?
+    p.qconstrs.push(QuadConstr { q, lin: l, ub: rhs, soc_rhs: .None })
+}
+
+/// Adds the cone `sqrt(sum (alpha x_v)^2) <= rhs_scale * x_rhs`.
+pub fn Problem.add_soc_constr(mut p: Problem, terms: [(u64, f64)], rhs: u64, rhs_scale: f64) fails { Error } {
+    if rhs >= p.cols.len() { fail invalid("SOC right-hand variable does not belong to this model") }
+    if !rhs_scale.is_finite() || rhs_scale <= 0.0 { fail invalid("SOC right-hand scale must be finite and positive") }
+    let grouped = std.BTreeMap.new<(u64, u64), Sum>()
+    for (v, alpha) in terms {
+        if v >= p.cols.len() { fail invalid("SOC variable does not belong to this model") }
+        check_finite(alpha, "SOC coefficient must be finite")?
+        if alpha == 0.0 { continue }
+        let s = grouped.get_cloned((v, v)) ?? Sum.zero()
+        s.product(alpha, alpha)
+        grouped.insert((v, v), s)
+    }
+    let q = quadratic_entries(move grouped)?
+    p.qconstrs.push(QuadConstr { q, lin: [], ub: 0.0, soc_rhs: .Some((rhs, rhs_scale)) })
+}
+
+/// The left side of the constraint at `x`; for a cone, the left side minus the right.
+pub fn QuadConstr.eval(c: QuadConstr, x: [f64]) -> f64 {
+    let s = Sum.zero()
+    for (i, j, q) in c.q { s.quadratic(i, j, q, x) }
+    if c.soc_rhs is .Some(r) { return s.value().sqrt() - r.1 * x[r.0] }
+    for (j, a) in c.lin { s.product(a, x[j]) }
+    s.value()
+}
+
+/// The model with each cone's sign condition `x_t >= 0` written as a bound (or as a row when
+/// the upper bound is negative), or `.None` if every cone head already has it.
+pub fn Problem.with_cone_signs_as_bounds(p: Problem) -> Option<Problem> {
+    let heads: Vec<u64> = []
+    for c in p.qconstrs {
+        if c.soc_rhs is .Some(r) {
+            if p.cols[r.0].lb < 0.0 { heads.push(r.0) }
+        }
+    }
+    if heads.is_empty() { return .None }
+    heads.sort()
+    heads.dedup()
+    let out = p.clone()
+    for t in heads {
+        if out.cols[t].ub >= 0.0 { out.cols[t].lb = 0.0 } else {
+            out.cols[t].coefs.push((out.rows.len(), 1.0))
+            out.rows.push(Row { lb: 0.0, ub: std.f64.INFINITY })
+        }
+    }
+    .Some(out)
+}
+
+/// The objective at `x`, rounded once.
+pub fn Problem.eval_objective(p: Problem, x: [f64]) -> f64 requires x.len() == p.cols.len() {
+    let z = Sum.of(p.obj_offset)
+    for j in 0..x.len() { z.product(p.cols[j].obj, x[j]) }
+    for h in p.quad { z.quadratic(h.i, h.j, h.sum.value(), x) }
+    z.value()
+}
+
+pub fn Problem.eval_gradient(p: Problem, x: [f64]) -> Vec<f64> requires x.len() == p.cols.len() {
+    let g: Vec<Sum> = []
+    for c in p.cols { g.push(Sum.of(c.obj)) }
+    for h in p.quad {
+        let q = h.sum.value()
+        g[h.i].product(q, x[h.j])
+        if h.i != h.j { g[h.j].product(q, x[h.i]) }
+    }
+    sum_values(g)
+}
+
+pub fn sum_values(s: [Sum]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(s.len())
+    for v in s { out.push(v.value()) }
+    out
+}
+
+pub fn Problem.eval_activities(p: Problem, x: [f64]) -> Vec<f64> { sum_values(p.activity_sums(x)) }
+
+/// The exact value of every row at `x`.
+pub fn Problem.activity_sums(p: Problem, x: [f64]) -> Vec<Sum> requires x.len() == p.cols.len() {
+    let r: Vec<Sum> = Vec.with_capacity(p.rows.len())
+    for i in 0..p.rows.len() { r.push(Sum.zero()) }
+    for j in 0..x.len() {
+        if x[j] == 0.0 { continue }
+        for (i, a) in p.cols[j].coefs { r[i].product(a, x[j]) }
+    }
+    r
+}
+
+/// How far the row's activity must move to meet its bounds; 0 when it does.
+pub fn Row.correction(r: Row, sum: Sum) -> f64 {
+    let a = sum.value()
+    if !a.is_finite() { return std.f64.INFINITY }
+    if r.lb == r.ub { return sum.difference(r.lb) }
+    if a <= r.lb { return std.f64.max(sum.difference(r.lb), 0.0) }
+    if a >= r.ub { return std.f64.min(sum.difference(r.ub), 0.0) }
+    0.0
+}
+
+/// The linear part in the packed form of the simplex method. Names are left empty.
+pub fn Problem.to_lp(p: Problem) -> Lp {
+    let q = Lp.new(p.rows.len())
+    q.maximize = p.maximize
+    q.offset = p.obj_offset
+    for i in 0..p.rows.len() { q.set_row(i, p.rows[i].lb, p.rows[i].ub) }
+    for c in p.cols {
+        q.obj.push(c.obj)
+        q.col_lb.push(c.lb)
+        q.col_ub.push(c.ub)
+        q.integer.push(c.integer)
+        for (i, a) in c.coefs {
+            q.row_idx.push(i)
+            q.vals.push(a)
+        }
+        q.col_start.push(q.row_idx.len())
+        q.n += 1
+    }
+    q
+}

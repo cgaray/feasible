@@ -31,7 +31,7 @@ priv struct Search {
 }
 
 /// Solves `p`: an LP by simplex, a model with integer columns by branch and bound.
-pub fn solve(p: Problem, limits: Limits) -> Solution needs { std.sys.Clock } {
+pub fn solve(p: Lp, limits: Limits) -> Solution needs { std.sys.Clock } {
     let deadline = if limits.time_ns == 0 { 0u64 } else { std.sys.Clock.now() + limits.time_ns }
     for i in 0..p.m {
         if p.row_lb[i] > p.row_ub[i] { return Solution.none(.Infeasible, 0) }
@@ -49,7 +49,7 @@ pub fn Solution.none(status: Status, iterations: u64) -> Solution {
 
 /// Solves the LP and checks the answer against the unscaled model. If a check fails with
 /// scaling, solves again without it.
-priv fn solve_lp(p: Problem, deadline: u64) -> Solution needs { std.sys.Clock } {
+priv fn solve_lp(p: Lp, deadline: u64) -> Solution needs { std.sys.Clock } {
     let sign = if p.maximize { -1.0 } else { 1.0 }
     let iters: u64 = 0
     for attempt in 0..2u64 {
@@ -93,7 +93,7 @@ priv fn snap(v: f64, l: f64, u: f64) -> f64 {
 
 /// The spacing of objective values when every column with a cost is integer: the costs'
 /// greatest common divisor, for integral costs.
-priv fn objective_grid(p: Problem) -> f64 {
+priv fn objective_grid(p: Lp) -> f64 {
     let g: u64 = 0
     for j in 0..p.n {
         let c = p.obj[j].abs()
@@ -119,7 +119,7 @@ priv fn Search.target(t: Search) -> f64 {
 }
 
 /// Tightens integer bounds from row activities. False proves the box holds no solution.
-priv fn propagate(p: Problem, s: Simplex, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
+priv fn propagate(p: Lp, s: Simplex, mut lb: Vec<f64>, mut ub: Vec<f64>) -> bool {
     for pass in 0..10u64 {
         let changed = false
         for i in 0..p.m {
@@ -195,7 +195,7 @@ priv fn Simplex.set_int_bounds(mut s: Simplex, ints: Vec<u64>, lb: Vec<f64>, ub:
 
 /// Fixes the integer columns at their rounded values, solves for the rest, and keeps the
 /// point if it meets the unscaled model. Returns its objective, or infinity.
-priv fn try_round(p: Problem, mut s: Simplex, mut t: Search, sign: f64) -> f64 needs { std.sys.Clock } {
+priv fn try_round(p: Lp, mut s: Simplex, mut t: Search, sign: f64) -> f64 needs { std.sys.Clock } {
     let v: Vec<f64> = Vec.from_fn(t.ints.len()) { i =>
         let k = s.m + t.ints[i]
         std.f64.clamp(std.f64.round(s.x[k]), s.lb0[k], s.ub0[k])
@@ -255,7 +255,7 @@ priv fn Search.pop(mut t: Search) -> Option<Node> {
 
 /// The objective after bounding integer column `i` on one side of its value, from a few dual
 /// simplex iterations. Infinity means the side is proven empty or no better than the best.
-priv fn probe(p: Problem, mut s: Simplex, k: u64, l: f64, u: f64, stat: Vec<u8>, base: f64) -> f64 needs { std.sys.Clock } {
+priv fn probe(p: Lp, mut s: Simplex, k: u64, l: f64, u: f64, stat: Vec<u8>, base: f64) -> f64 needs { std.sys.Clock } {
     let l0 = s.lb0[k]
     let u0 = s.ub0[k]
     s.lb0[k] = l
@@ -270,7 +270,7 @@ priv fn probe(p: Problem, mut s: Simplex, k: u64, l: f64, u: f64, stat: Vec<u8>,
     z
 }
 
-priv fn solve_mip(p: Problem, limits: Limits, deadline: u64) -> Solution needs { std.sys.Clock } {
+priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Solution needs { std.sys.Clock } {
     let sign = if p.maximize { -1.0 } else { 1.0 }
     let s = Simplex.new(p, true)
     s.deadline = deadline
@@ -419,7 +419,7 @@ priv fn solve_mip(p: Problem, limits: Limits, deadline: u64) -> Solution needs {
 }
 
 /// Propagates a child's bounds. False means it can be dropped.
-priv fn Search.shrink(t: Search, p: Problem, s: Simplex, mut lb: Vec<f64>, mut ub: Vec<f64>, mut node: Node) -> bool {
+priv fn Search.shrink(t: Search, p: Lp, s: Simplex, mut lb: Vec<f64>, mut ub: Vec<f64>, mut node: Node) -> bool {
     if node.bound >= t.target() { return false }
     for i in 0..t.ints.len() {
         lb[t.ints[i]] = node.lb[i]
@@ -443,7 +443,7 @@ priv struct Pick {
 
 /// Chooses the integer column to branch on: the best product of expected gains, where the
 /// few most promising columns without a history are probed first. Leaves `cur`'s basis.
-priv fn pick_branch(p: Problem, mut s: Simplex, mut t: Search, cur: Node, x: Vec<f64>, tol: f64) -> Pick needs { std.sys.Clock } {
+priv fn pick_branch(p: Lp, mut s: Simplex, mut t: Search, cur: Node, x: Vec<f64>, tol: f64) -> Pick needs { std.sys.Clock } {
     let ni = t.ints.len()
     let avg: [f64; 2] = [1.0, 1.0]
     for side in 0..2u64 {
