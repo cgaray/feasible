@@ -415,6 +415,10 @@ priv fn mpre_side_slack(v: f64) -> f64 { std.f64.min(1e-9 * std.f64.max(v.abs(),
 
 /// Divides integral rows of integer columns by the greatest common divisor of their coefficients,
 /// and rounds their sides. Returns the numbers of rows scaled and of sides rounded.
+///
+/// A side that is an integer but for rounding becomes that integer, also when this loosens it. The
+/// Rust version then keeps the old side if the divisor is 1, so that the two sides of an equation
+/// `= -2.999999999999999`, left by a substitution, cross and a feasible model is called infeasible.
 fn MipWork.tighten_gcd_rows(mut w: MipWork) -> (u64, u64) fails { MipInfeasible } {
     let scaled: u64 = 0
     let rounded: u64 = 0
@@ -443,17 +447,17 @@ fn MipWork.tighten_gcd_rows(mut w: MipWork) -> (u64, u64) fails { MipInfeasible 
             let v = rl / d
             if v.abs() < 1e12 && !mpre_is_whole(v) {
                 v = std.f64.ceil(v - mpre_side_slack(v))
-                if g == 1 && v > rl { rounded += 1 }
+                if g == 1 { rounded += 1 }
             }
-            if g > 1 || v > rl { w.a.rl[i] = v }
+            w.a.rl[i] = v
         }
         if ru.is_finite() {
             let v = ru / d
             if v.abs() < 1e12 && !mpre_is_whole(v) {
                 v = std.f64.floor(v + mpre_side_slack(v))
-                if g == 1 && v < ru { rounded += 1 }
+                if g == 1 { rounded += 1 }
             }
-            if g > 1 || v < ru { w.a.ru[i] = v }
+            w.a.ru[i] = v
         }
         if w.a.rl[i] > w.a.ru[i] { fail MipInfeasible {} }
     }
