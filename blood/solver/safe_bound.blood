@@ -1,0 +1,194 @@
+/// A proven dual bound with outward rounding: `safe_dual_bound` of `src/lp/certify.rs`. This is
+/// the part presolve needs of the full port of that file, and should give way to it.
+///
+/// Any row multipliers `y` bound the optimum of `min c'x, lr <= A x <= ur, l <= x <= u`:
+/// `z* >= sum_i (y_i > 0 ? y_i lr_i : y_i ur_i) + sum_j min over l_j..u_j of (c - A'y)_j x_j`.
+/// Every operation is widened by one unit in the last place, so the result holds for the model
+/// as given whatever solver made `y` (Neumaier & Shcherbina 2004).
+namespace feasible
+
+const NEG_INF: f64 = std.f64.NEG_INFINITY
+
+/// The next larger binary64 number; infinity and NaN stay.
+pub fn next_up(v: f64) -> f64 {
+    if v.is_nan() || v == INF { return v }
+    if v == 0.0 { return std.f64.from_bits(1) }
+    let b = v.to_bits()
+    std.f64.from_bits(if v > 0.0 { b + 1 } else { b - 1 })
+}
+
+pub fn next_down(v: f64) -> f64 { -next_up(-v) }
+
+/// A closed interval that holds the exact result of each operation on it.
+@derive(Copy)
+pub struct Iv { pub lo: f64, pub hi: f64 }
+
+pub fn Iv.point(v: f64) -> Iv { Iv { lo: v, hi: v } }
+
+pub fn Iv.midpoint(a: Iv) -> f64 { 0.5 * (a.lo + a.hi) }
+
+pub fn Iv.add(a: Iv, b: Iv) -> Iv { Iv { lo: next_down(a.lo + b.lo), hi: next_up(a.hi + b.hi) } }
+
+pub fn Iv.sub(a: Iv, b: Iv) -> Iv { Iv { lo: next_down(a.lo - b.hi), hi: next_up(a.hi - b.lo) } }
+
+pub fn Iv.neg(a: Iv) -> Iv { Iv { lo: -a.hi, hi: -a.lo } }
+
+/// The product with a finite number.
+pub fn Iv.mul_point(a: Iv, b: f64) -> Iv {
+    if b == 0.0 || (a.lo == 0.0 && a.hi == 0.0) { return Iv.point(0.0) }
+    let p = a.lo * b
+    let q = a.hi * b
+    if p <= q { Iv { lo: next_down(p), hi: next_up(q) } } else { Iv { lo: next_down(q), hi: next_up(p) } }
+}
+
+/// Encloses `d * x` for `d` in `a` and `x` in `l..u`.
+pub fn Iv.mul_range(a: Iv, l: f64, u: f64) -> Iv {
+    let lo = INF
+    let hi = NEG_INF
+    for corner in 0..4u64 {
+        let d = if corner < 2 { a.lo } else { a.hi }
+        let x = if corner % 2 == 0 { l } else { u }
+        let p = if d == 0.0 || x == 0.0 { 0.0 } else { d * x }
+        if p.is_nan() { return Iv { lo: NEG_INF, hi: INF } }
+        lo = std.f64.min(lo, p)
+        hi = std.f64.max(hi, p)
+    }
+    // A finite product can overflow; the neighbour of infinity still bounds it on the other side.
+    Iv { lo: next_down(lo), hi: next_up(hi) }
+}
+
+/// A lower bound of `d * x` over `d` and `x` in `l..u`.
+pub fn min_product(d: Iv, l: f64, u: f64) -> f64 { d.mul_range(l, u).lo }
+
+/// `v` when a multiplier of that sign meets a finite side of `lb..ub`, else 0. Any multiplier
+/// gives a valid bound; 0 only gives a weaker one.
+priv fn usable_multiplier(v: f64, lb: f64, ub: f64) -> f64 {
+    if !v.is_finite() || (v > 0.0 && !lb.is_finite()) || (v < 0.0 && !ub.is_finite()) { 0.0 } else { v }
+}
+
+/// `t + v * side`, for the side the sign of `v` selects.
+priv fn add_row_term(t: Iv, v: f64, lb: f64, ub: f64) -> Iv {
+    if v == 0.0 { return t }
+    t.add(Iv.point(v).mul_point(if v > 0.0 { lb } else { ub }))
+}
+
+/// `d - sum a_i y_i` over a column's entries.
+priv fn sub_column(d: Iv, coefs: [(u64, f64)], y: [f64]) -> Iv {
+    let r = d
+    for (i, a) in coefs {
+        if y[i] != 0.0 { r = r.sub(Iv.point(y[i]).mul_point(a)) }
+    }
+    r
+}
+
+/// A proven bound on the optimum of the model's LP relaxation from row duals `y` in the model's
+/// sense: from below when minimizing, from above when maximizing. Infinite when `y` proves
+/// nothing.
+pub fn safe_dual_bound(p: Problem, y: [f64]) -> f64 requires y.len() == p.rows.len() {
+    let s = if p.maximize { -1.0 } else { 1.0 }
+    let w: Vec<f64> = Vec.with_capacity(y.len())
+    for i in 0..y.len() { w.push(usable_multiplier(s * y[i], p.rows[i].lb, p.rows[i].ub)) }
+    let total = Iv.point(s * p.obj_offset)
+    for i in 0..w.len() { total = add_row_term(total, w[i], p.rows[i].lb, p.rows[i].ub) }
+    let boxed: Option<(Vec<f64>, Vec<f64>)> = .None
+    for j in 0..p.cols.len() {
+        let c = p.cols[j]
+        let d = sub_column(Iv.point(s * c.obj), c.coefs, w)
+        let t = min_product(d, c.lb, c.ub)
+        if t == NEG_INF {
+            // An infinite bound meets a reduced cost of the wrong sign, often just rounding on
+            // a basic column: use the box the rows imply instead.
+            if boxed.is_none() {
+                let lp = p.to_lp()
+                boxed = .Some(rigorous_box(lp, lp.col_lb, lp.col_ub, 30))
+            }
+            if boxed is .Some(b) { t = min_product(d, b.0[j], b.1[j]) }
+            if t == NEG_INF { return s * NEG_INF }
+        }
+        total = total.add(Iv.point(t))
+    }
+    s * total.lo
+}
+
+/// The matrix by rows.
+pub struct RowCopy {
+    pub start: Vec<u64>
+    pub col: Vec<u64>
+    pub val: Vec<f64>
+}
+
+pub fn Lp.by_rows(p: Lp) -> RowCopy {
+    let start: Vec<u64> = Vec.filled(p.m + 1, 0)
+    for i in p.row_idx { start[i + 1] += 1 }
+    for i in 0..p.m { start[i + 1] += start[i] }
+    let next = start.clone()
+    let col: Vec<u64> = Vec.filled(p.vals.len(), 0)
+    let val: Vec<f64> = Vec.filled(p.vals.len(), 0.0)
+    for j in 0..p.n {
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            let i = p.row_idx[e]
+            col[next[i]] = j
+            val[next[i]] = p.vals[e]
+            next[i] += 1
+        }
+    }
+    RowCopy { start, col, val }
+}
+
+/// Column bounds tightened from the row activities, rounded outwards, so the box holds every
+/// feasible point.
+priv fn rigorous_box(p: Lp, col_lb: [f64], col_ub: [f64], passes: u64) -> (Vec<f64>, Vec<f64>) {
+    let r = p.by_rows()
+    let lb = col_lb.to_vec()
+    let ub = col_ub.to_vec()
+    for pass in 0..passes {
+        let changed = false
+        for i in 0..p.m {
+            let rl = p.row_lb[i]
+            let ru = p.row_ub[i]
+            if !rl.is_finite() && !ru.is_finite() { continue }
+            // Activity bounds, with the infinite terms counted apart.
+            let lo = Iv.point(0.0)
+            let hi = Iv.point(0.0)
+            let lo_inf: u64 = 0
+            let hi_inf: u64 = 0
+            for e in r.start[i]..r.start[i + 1] {
+                let t = Iv.point(r.val[e]).mul_range(lb[r.col[e]], ub[r.col[e]])
+                if t.lo.is_finite() { lo = lo.add(Iv.point(t.lo)) } else { lo_inf += 1 }
+                if t.hi.is_finite() { hi = hi.add(Iv.point(t.hi)) } else { hi_inf += 1 }
+            }
+            for e in r.start[i]..r.start[i + 1] {
+                let j = r.col[e]
+                let a = r.val[e]
+                if a == 0.0 { continue }
+                let t = Iv.point(a).mul_range(lb[j], ub[j])
+                // dn <= a x_j <= up, from the side less the activity of the other columns.
+                let up = INF
+                if ru.is_finite() {
+                    if lo_inf == 0 { up = next_up(ru - lo.sub(Iv.point(t.lo)).lo) } else {
+                        if lo_inf == 1 && !t.lo.is_finite() { up = next_up(ru - lo.lo) }
+                    }
+                }
+                let dn = NEG_INF
+                if rl.is_finite() {
+                    if hi_inf == 0 { dn = next_down(rl - hi.sub(Iv.point(t.hi)).hi) } else {
+                        if hi_inf == 1 && !t.hi.is_finite() { dn = next_down(rl - hi.hi) }
+                    }
+                }
+                let xl = next_down((if a > 0.0 { dn } else { up }) / a)
+                let xu = next_up((if a > 0.0 { up } else { dn }) / a)
+                // Only worthwhile steps, or the bounds creep forever.
+                if xl.is_finite() && xl > lb[j] + 1e-9 * (1.0 + xl.abs()) {
+                    lb[j] = xl
+                    changed = true
+                }
+                if xu.is_finite() && xu < ub[j] - 1e-9 * (1.0 + xu.abs()) {
+                    ub[j] = xu
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+    (lb, ub)
+}

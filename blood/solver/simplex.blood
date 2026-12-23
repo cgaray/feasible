@@ -66,6 +66,8 @@ pub struct Simplex {
     pub ray: Vec<f64>
     ray_q: u64
     ray_dir: f64
+    /// How far below zero a reduced cost may be at an optimum, by variable.
+    pub dtol: Vec<f64>
     shifted: bool
     pub iters: u64
     pub deadline: u64
@@ -121,14 +123,15 @@ pub fn Simplex.new(p: Lp, scale: bool) -> Simplex {
         lu: Lu.new(m)
         dse: Vec.filled(m, 1.0), dse_ok: true, devex: Vec.filled(nt, 1.0)
         wr: Vec.filled(m, 0.0), wp: Vec.filled(m, 0.0), alpha: Vec.filled(m, 0.0), tau: Vec.filled(m, 0.0)
-        rho: Vec.filled(m, 0.0), arow: Vec.filled(nt, 0.0), ray: Vec.filled(m, 0.0), ray_q: 0, ray_dir: 1.0
+        rho: Vec.filled(m, 0.0), arow: Vec.filled(nt, 0.0), ray: Vec.filled(m, 0.0), ray_q: 0, ray_dir: 1.0, dtol: Vec.filled(nt, TOL_DJ)
         shifted: false, iters: 0, deadline: 0, cutoff: INF, seed: 2685821657736338717
     }
     z.slack_basis()
     z
 }
 
-/// Geometric-mean scaling, then equilibration, rounded to powers of two.
+/// Geometric-mean scaling, then equilibration, rounded to powers of two. Entries too small to
+/// pivot on, such as presolve leaves where values cancel, do not count towards the means.
 priv fn scale_factors(p: Lp, mut r: Vec<f64>, mut s: Vec<f64>) {
     let lo = INF
     let hi = 0.0
@@ -159,12 +162,12 @@ priv fn scale_factors(p: Lp, mut r: Vec<f64>, mut s: Vec<f64>) {
             for e in p.col_start[j]..p.col_start[j + 1] {
                 let i = p.row_idx[e]
                 let a = (p.vals[e] * s[j]).abs()
-                rmin[i] = std.f64.min(rmin[i], a)
+                if p.vals[e].abs() > 1e-11 { rmin[i] = std.f64.min(rmin[i], a) }
                 rmax[i] = std.f64.max(rmax[i], a)
             }
         }
         for i in 0..p.m {
-            if rmax[i] > 0.0 { r[i] = if last { 1.0 / rmax[i] } else { 1.0 / (rmin[i].sqrt() * rmax[i].sqrt()) } }
+            if rmax[i] > 0.0 { r[i] = if last { 1.0 / rmax[i] } else { 1.0 / (std.f64.min(rmin[i], rmax[i]).sqrt() * rmax[i].sqrt()) } }
         }
         if last { break }
         for j in 0..p.n {
@@ -173,10 +176,10 @@ priv fn scale_factors(p: Lp, mut r: Vec<f64>, mut s: Vec<f64>) {
             let b = 0.0
             for e in p.col_start[j]..p.col_start[j + 1] {
                 let v = (p.vals[e] * r[p.row_idx[e]]).abs()
-                a = std.f64.min(a, v)
+                if p.vals[e].abs() > 1e-11 { a = std.f64.min(a, v) }
                 b = std.f64.max(b, v)
             }
-            if b > 0.0 { s[j] = 1.0 / (a.sqrt() * b.sqrt()) }
+            if b > 0.0 { s[j] = 1.0 / (std.f64.min(a, b).sqrt() * b.sqrt()) }
         }
     }
     for i in 0..p.m { r[i] = pow2(r[i]) }
@@ -629,7 +632,8 @@ priv fn Simplex.primal_loop(mut s: Simplex, max: u64) -> End needs { std.sys.Clo
             let t = s.stat[k]
             if t == BASIC || s.lb[k] == s.ub[k] { continue }
             let d = s.d[k]
-            if (d < 0.0 - TOL_DJ && t != UPPER) || (d > TOL_DJ && t != LOWER) {
+            let tol = if phase1 { TOL_DJ } else { s.dtol[k] }
+            if (d < 0.0 - tol && t != UPPER) || (d > tol && t != LOWER) {
                 if d * d > top * s.devex[k] {
                     top = d * d / s.devex[k]
                     q = k
@@ -871,7 +875,7 @@ pub fn Simplex.run(mut s: Simplex, p: Lp, max: u64) -> LpStatus needs { std.sys.
         }
         let dbad: u64 = 0
         for k in 0..s.nt {
-            if s.dual_bad(k, TOL_DJ) { dbad += 1 }
+            if s.dual_bad(k, s.dtol[k]) { dbad += 1 }
         }
         if !pbad && dbad == 0 { return .Optimal }
         let r: End = .Trouble

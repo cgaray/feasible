@@ -58,6 +58,7 @@ priv fn Problem.solve_linear(p: Problem, opts: Options) -> Outcome needs { std.s
                         duals: back.duals.clone()
                         reduced_costs: back.reduced_costs.clone()
                         basis: back.basis.clone()
+                        certified: certified_bound(p, back.duals)
                         stats: Stats { iterations: r.iterations }
                     }
                     return p.finish(opts, move sol, start, deadline)
@@ -75,7 +76,8 @@ priv fn Problem.solve_linear(p: Problem, opts: Options) -> Outcome needs { std.s
     }
 }
 
-/// Solves an LP from `warm` if it is given, and from the rows' basis if not or if that fails.
+/// Solves an LP from `warm` if it is given, and from the rows' basis if not or if that fails:
+/// scaled, and then in the model's own units if the answer does not hold there.
 priv fn solve_reduced(p: Lp, warm: Option<Basis>, deadline: u64) -> Answer needs { std.sys.Clock } {
     let used: u64 = 0
     if warm is .Some(b) {
@@ -83,40 +85,102 @@ priv fn solve_reduced(p: Lp, warm: Option<Basis>, deadline: u64) -> Answer needs
         if r.status != .Unproven { return r }
         used = r.iterations
     }
-    let r = solve_core(p, Limits { time_ns: time_left(deadline) })
-    r.iterations += used
-    r
+    for attempt in 0..2u64 {
+        let r = simplex_from(p, .None, attempt == 0, deadline)
+        used += r.iterations
+        if r.status != .Unproven || attempt == 1 {
+            r.iterations = used
+            return r
+        }
+    }
+    Answer.none(.Unproven, used)
 }
 
 /// Solves an LP by simplex from a basis, and checks the answer against the unscaled model like
 /// `solve_lp`. The basis may have any number of basic variables; it is repaired.
 pub fn solve_from_basis(p: Lp, start: Basis, scale: bool, deadline: u64) -> Answer needs { std.sys.Clock } {
+    let b = start.clone()
+    b.repair()
+    let stat: Vec<u8> = Vec.with_capacity(p.m + p.n)
+    for s in b.constrs { stat.push(simplex_status(s)) }
+    for s in b.vars { stat.push(simplex_status(s)) }
+    simplex_from(p, .Some(stat), scale, deadline)
+}
+
+/// Runs the simplex to the usual tolerance and then on to a hundredth of it, measured in the
+/// model's own units as `Engine::polish` does. What the first run proved is kept if the second
+/// does not get there.
+priv fn simplex_from(p: Lp, stat: Option<Vec<u8>>, scale: bool, deadline: u64) -> Answer needs { std.sys.Clock } {
     for i in 0..p.m {
         if p.row_lb[i] > p.row_ub[i] { return Answer.none(.Infeasible, 0) }
     }
     for j in 0..p.n {
         if p.col_lb[j] > p.col_ub[j] { return Answer.none(.Infeasible, 0) }
     }
-    let b = start.clone()
-    b.repair()
-    let stat: Vec<u8> = Vec.with_capacity(p.m + p.n)
-    for s in b.constrs { stat.push(simplex_status(s)) }
-    for s in b.vars { stat.push(simplex_status(s)) }
     let s = Simplex.new(p, scale)
     s.deadline = deadline
-    s.set_basis(stat)
-    let st = s.run(p, NONE / 4)
-    match st {
+    if stat is .Some(b) { s.set_basis(b) }
+    match s.run(p, NONE / 4) {
         .Infeasible => return Answer.none(.Infeasible, s.iters)
         .Unbounded => return Answer.none(.Unbounded, s.iters)
         .Limit => return Answer.none(.TimeLimit, s.iters)
         .Cutoff | .Failed => return Answer.none(.Unproven, s.iters)
         .Optimal => {}
     }
+    let first = s.checked_answer(p)
+    // The dual of row i is `d * r_i` and the reduced cost of column j is `d / s_j`.
+    for i in 0..p.m { s.dtol[i] = 1e-9 * std.f64.min(1.0 / s.rscale[i], 1.0) }
+    for j in 0..p.n { s.dtol[p.m + j] = 1e-9 * std.f64.min(s.cscale[j], 1.0) }
+    match s.run(p, 50000) {
+        .Infeasible => return Answer.none(.Infeasible, s.iters)
+        .Unbounded => return Answer.none(.Unbounded, s.iters)
+        .Optimal => {
+            let last = s.checked_answer(p)
+            if last.status == .Optimal { return last }
+        }
+        .Limit | .Cutoff | .Failed => {}
+    }
+    first.iterations = s.iters
+    first
+}
+
+/// The row multipliers of the current basis in the unscaled model, with the reduced costs of the
+/// basic columns brought down to rounding. `Residuals` asks for that: a reduced cost of the wrong
+/// sign on a column without a bound there counts unless it is within the rounding of its terms.
+/// Scale factors are powers of two, so the residual here is the one of the unscaled model.
+priv fn Simplex.refined_duals(mut s: Simplex) -> Vec<f64> {
+    let y: Vec<f64> = Vec.filled(s.m, 0.0)
+    for round in 0..4u64 {
+        let big = 0.0
+        for q in 0..s.m {
+            let k = s.head[q]
+            // A row's own column is minus a unit vector; its multiplier is set to zero below.
+            let r = Sum.of(s.c0[k])
+            if k < s.m { r.add(y[k]) } else {
+                for e in s.cs[k - s.m]..s.cs[k - s.m + 1] { r.product(0.0 - s.vs[e], y[s.ri[e]]) }
+            }
+            s.wp[q] = r.value()
+            big = std.f64.max(big, s.wp[q].abs())
+        }
+        if big == 0.0 || !big.is_finite() { break }
+        // The factors drop values below 1e-14, so what is solved for has to be near one.
+        for q in 0..s.m { s.wp[q] /= big }
+        s.lu.btran(mut s.wp, mut s.tau)
+        for i in 0..s.m { y[i] += s.tau[i] * big }
+        for q in 0..s.m {
+            if round > 0 && s.head[q] < s.m { y[s.head[q]] = 0.0 }
+        }
+    }
+    Vec.from_fn(s.m) { i => if s.stat[i] == BASIC { 0.0 } else { y[i] * s.rscale[i] } }
+}
+
+/// The optimum the simplex stopped at, or `Unproven` when the point or its duals do not hold in
+/// the unscaled model.
+priv fn Simplex.checked_answer(mut s: Simplex, p: Lp) -> Answer {
     let sign = if p.maximize { -1.0 } else { 1.0 }
     let x = s.solution()
     for j in 0..p.n { x[j] = snap(x[j], p.col_lb[j], p.col_ub[j]) }
-    let y = s.duals()
+    let y = s.refined_duals()
     let z = p.objective(x)
     let lb: Vec<f64> = p.row_lb.clone()
     let ub: Vec<f64> = p.row_ub.clone()
@@ -140,6 +204,12 @@ priv fn simplex_status(s: BasisStatus) -> u8 {
     }
 }
 
+priv fn certified_bound(p: Problem, duals: Option<Vec<f64>>) -> Option<f64> {
+    let .Some(y) = duals else { return .None }
+    let b = safe_dual_bound(p, y)
+    if b.is_finite() { .Some(b) } else { .None }
+}
+
 /// The core's optimum with its activities, reduced costs and basis in the model's terms.
 priv fn lp_solution(p: Problem, r: Answer) -> Solution {
     let b = Basis { constrs: [], vars: [] }
@@ -152,6 +222,7 @@ priv fn lp_solution(p: Problem, r: Answer) -> Solution {
         duals: .Some(r.y.clone())
         reduced_costs: .Some(p.reduced_costs(r.y))
         basis: .Some(b)
+        certified: certified_bound(p, .Some(r.y.clone()))
         stats: Stats { iterations: r.iterations, best_bound: r.objective }
     }
 }
