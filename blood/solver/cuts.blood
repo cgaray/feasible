@@ -1,0 +1,321 @@
+/// Cutting planes for the search in `mip.blood`: the shared types, one round of separation and
+/// the choice among its cuts, as in `src/mip/cuts/mod.rs`. The families are in `cut_*.blood`.
+///
+/// The Rust cuts also carry the split they follow from, for exact certificates; no Blood code
+/// reads it, so it is left out.
+namespace feasible
+
+/// `sum a * x[j] >= rhs` over model columns. Holds for every point of the model whose integer
+/// columns are integral, within the bounds it was derived from.
+pub struct Cut {
+    pub coefs: Vec<(u64, f64)>
+    pub rhs: f64
+    /// Violation at the separated point, divided by the norm of the coefficients.
+    pub efficacy: f64
+}
+
+/// The rows to separate from, by row and by column. The model's own come first, cuts after.
+pub struct CutRows {
+    pub n: u64
+    pub integer: Vec<bool>
+    pub rows: Vec<Vec<(u64, f64)>>
+    pub cols: Vec<Vec<(u64, f64)>>
+    pub lb: Vec<f64>
+    pub ub: Vec<f64>
+}
+
+pub fn CutRows.from_lp(p: Lp) -> CutRows {
+    let w = CutRows { n: p.n, integer: p.integer.clone(), rows: [], cols: [], lb: p.row_lb.clone(), ub: p.row_ub.clone() }
+    for i in 0..p.m { w.rows.push([]) }
+    for j in 0..p.n {
+        w.cols.push([])
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            w.rows[p.row_idx[e]].push((j, p.vals[e]))
+            w.cols[j].push((p.row_idx[e], p.vals[e]))
+        }
+    }
+    w
+}
+
+pub fn CutRows.push_cut(mut w: CutRows, c: Cut) {
+    let i = w.rows.len()
+    for (j, a) in c.coefs { w.cols[j].push((i, a)) }
+    w.rows.push(c.coefs.clone())
+    w.lb.push(c.rhs)
+    w.ub.push(INF)
+}
+
+/// Leaves only the first `m` rows, of which the model's own must be part.
+fn CutRows.truncate_rows(mut w: CutRows, m: u64) {
+    for i in m..w.rows.len() {
+        for (j, _) in w.rows[i] {
+            while w.cols[j].len() > 0 && w.cols[j][w.cols[j].len() - 1].0 >= m { w.cols[j].truncate(w.cols[j].len() - 1) }
+        }
+    }
+    w.rows.truncate(m)
+    w.lb.truncate(m)
+    w.ub.truncate(m)
+}
+
+pub fn CutRows.num_nonzeros(w: CutRows) -> u64 {
+    let k: u64 = 0
+    for r in w.rows { k += r.len() }
+    k
+}
+
+/// Side `k` of row `i` as `sign * row <= rhs`: the upper side for 0, the lower for 1.
+fn CutRows.side(w: CutRows, i: u64, k: u64) -> (f64, f64) { if k == 0 { (1.0, w.ub[i]) } else { (-1.0, -w.lb[i]) } }
+
+/// Whether column `j` is integer with bounds 0 and 1.
+fn CutRows.binary(w: CutRows, j: u64, lb: [f64], ub: [f64]) -> bool { w.integer[j] && lb[j] == 0.0 && ub[j] == 1.0 }
+
+/// Finite and integral.
+fn cut_whole(v: f64) -> bool { v.is_finite() && v == std.f64.floor(v) }
+
+/// The parity of an integral value.
+fn cut_odd(v: f64) -> bool {
+    let h = 0.5 * std.f64.round(v)
+    h != std.f64.floor(h)
+}
+
+fn cut_descending(a: f64, b: f64) -> Ordering { if a > b { .Less } else { if a < b { .Greater } else { .Equal } } }
+
+fn cut_ascending(a: f64, b: f64) -> Ordering { cut_descending(b, a) }
+
+fn cut_norm(c: [(u64, f64)]) -> f64 {
+    let s = 0.0
+    for (_, a) in c { s += a * a }
+    s.sqrt()
+}
+
+fn cut_dot(c: [(u64, f64)], x: [f64]) -> f64 {
+    let s = 0.0
+    for (j, a) in c { s += a * x[j] }
+    s
+}
+
+/// The entries sorted by column, repeated columns added up.
+fn cut_merge(move t: Vec<(u64, f64)>) -> Vec<(u64, f64)> {
+    t.sort_by_key { e => e.0 }
+    let out: Vec<(u64, f64)> = Vec.with_capacity(t.len())
+    for (j, a) in t {
+        let k = out.len()
+        if k > 0 && out[k - 1].0 == j { out[k - 1] = (j, out[k - 1].1 + a) } else { out.push((j, a)) }
+    }
+    out
+}
+
+/// The same inequality with every coefficient's sign changed.
+fn cut_negated(c: [(u64, f64)]) -> Vec<(u64, f64)> {
+    let out: Vec<(u64, f64)> = Vec.with_capacity(c.len())
+    for (j, a) in c { out.push((j, -a)) }
+    out
+}
+
+/// Keeps the `max` most violated cuts, best first.
+fn cut_best(mut cuts: Vec<Cut>, max: u64) {
+    cuts.sort_by { a, b => cut_descending(a.efficacy, b.efficacy) }
+    if cuts.len() > max { cuts.truncate(max) }
+}
+
+/// The bound `x <= d + e * y` or `x >= d + e * y` of a continuous column on an integer column.
+@derive(Copy)
+pub struct VBound { pub y: u64, pub d: f64, pub e: f64 }
+
+pub fn VBound.at(v: VBound, x: [f64]) -> f64 { v.d + v.e * x[v.y] }
+
+/// Variable lower and upper bounds, by column.
+pub struct VBounds { pub lo: Vec<Option<VBound>>, pub up: Vec<Option<VBound>> }
+
+pub fn VBounds.none(n: u64) -> VBounds {
+    let none: Option<VBound> = .None
+    VBounds { lo: Vec.filled(n, none), up: Vec.filled(n, none) }
+}
+
+fn VBounds.offer_lower(mut v: VBounds, j: u64, b: VBound, x: [f64]) {
+    if v.lo[j] is .Some(o) && !(b.at(x) > o.at(x)) { return }
+    v.lo[j] = .Some(b)
+}
+
+fn VBounds.offer_upper(mut v: VBounds, j: u64, b: VBound, x: [f64]) {
+    if v.up[j] is .Some(o) && !(b.at(x) < o.at(x)) { return }
+    v.up[j] = .Some(b)
+}
+
+/// The variable bounds that two-term rows among the first `nrows` give, with one continuous and
+/// one bounded integer column. Of several, the one tightest at `x` is kept.
+fn CutRows.variable_bounds(w: CutRows, nrows: u64, x: [f64], lb: [f64], ub: [f64]) -> VBounds {
+    let v = VBounds.none(w.n)
+    for i in 0..nrows {
+        if w.rows[i].len() != 2 { continue }
+        let first = w.rows[i][0]
+        let second = w.rows[i][1]
+        if w.integer[first.0] == w.integer[second.0] { continue }
+        let (xj, a) = if w.integer[first.0] { second } else { first }
+        let (y, c) = if w.integer[first.0] { first } else { second }
+        if !lb[y].is_finite() || !ub[y].is_finite() || a.abs() < 1e-9 || (c / a).abs() > 1e7 { continue }
+        for k in 0..2u64 {
+            let rhs = if k == 0 { w.ub[i] } else { w.lb[i] }
+            if !rhs.is_finite() { continue }
+            // Dividing by a negative coefficient turns the row around.
+            let b = VBound { y, d: rhs / a, e: -c / a }
+            if (a > 0.0) == (k == 0) { v.offer_upper(xj, b, x) } else { v.offer_lower(xj, b, x) }
+        }
+    }
+    v
+}
+
+/// The structures separation builds once at the root and reuses.
+pub struct SepData {
+    pub cliques: CliqueTable
+    implications: Vec<CutImplication>
+    flow: Option<FlowNetwork>
+    multi: Option<MultiNetwork>
+}
+
+/// Finds nothing, for a search without cuts.
+fn SepData.empty() -> SepData {
+    SepData { cliques: CliqueTable { cliques: [], of: [], size: 0 }, implications: [], flow: .None, multi: .None }
+}
+
+/// `w` holds the model's own rows. Probing stops at `deadline` (0: never).
+pub fn SepData.new(w: CutRows, lb: [f64], ub: [f64], deadline: u64) -> SepData needs { std.sys.Clock } {
+    let found = cut_probe(w, lb, ub, deadline)
+    let cliques = CliqueTable.from_rows(w, lb, ub, found.conflicts)
+    SepData { cliques, implications: found.implications.clone(), flow: FlowNetwork.detect(w, lb, ub), multi: MultiNetwork.detect(w, lb) }
+}
+
+/// Implied bound cuts. Probing found that `z = v` gives `x <= b` or `x >= b` for a binary `z`;
+/// with global bounds `L..U` of `x` that is
+/// `x <= b + (U - b) z` or `x <= U - (U - b) z`, and `x >= b - (b - L) z` or `x >= L + (b - L) z`,
+/// for `v = 0` and `v = 1`.
+fn implied_bound_cuts(imps: [CutImplication], x: [f64], lb: [f64], ub: [f64], max: u64) -> Vec<Cut> {
+    let cuts: Vec<Cut> = []
+    for im in imps {
+        let z = im.bin
+        let k = im.col
+        let b = im.bound
+        let ax: f64 = 0.0
+        let az: f64 = 0.0
+        let rhs = 0.0
+        if im.upper {
+            if !ub[k].is_finite() || !(b < ub[k]) { continue }
+            ax = -1.0
+            az = if im.val { -(ub[k] - b) } else { ub[k] - b }
+            rhs = if im.val { -ub[k] } else { -b }
+        } else {
+            if !lb[k].is_finite() || !(b > lb[k]) { continue }
+            ax = 1.0
+            az = if im.val { -(b - lb[k]) } else { b - lb[k] }
+            rhs = if im.val { lb[k] } else { b }
+        }
+        let viol = rhs - (ax * x[k] + az * x[z])
+        let norm = (ax * ax + az * az).sqrt()
+        if viol > 1e-6 * (1.0 + rhs.abs()) && viol / norm > 1e-4 {
+            let coefs: Vec<(u64, f64)> = if k < z { [(k, ax), (z, az)] } else { [(z, az), (k, ax)] }
+            cuts.push(Cut { coefs, rhs, efficacy: viol / norm })
+        }
+    }
+    cut_best(mut cuts, max)
+    cuts
+}
+
+/// The families that need only rows and bounds. With global bounds their cuts hold in the whole
+/// tree. The first `m0` rows of `w` are the model's own.
+pub fn SepData.separate(s: SepData, round: u64, w: CutRows, m0: u64, x: [f64], lb: [f64], ub: [f64]) -> Vec<Cut> {
+    let cap: u64 = 100
+    let new = mir_cuts(w, x, lb, ub, cap)
+    new.append_move(move knapsack_cover_cuts(w, m0, x, lb, ub, cap))
+    new.append_move(move mixed_cover_cuts(w, m0, x, lb, ub, cap))
+    new.append_move(move flow_cover_cuts(w, m0, s.implications, x, lb, ub, 20))
+    new.append_move(move s.cliques.clique_cuts(x, cap))
+    new.append_move(move s.cliques.odd_hole_cuts(x, cap))
+    new.append_move(move implied_bound_cuts(s.implications, x, lb, ub, cap))
+    if s.flow is .Some(net) { new.append_move(move net.dicut_cuts(x, round, cap)) }
+    if s.multi is .Some(net) { new.append_move(move net.cutset_mir_cuts(w.integer, x, lb, ub, cap)) }
+    new.append_move(move zerohalf_cuts(w, m0, x, lb, ub, cap))
+    new
+}
+
+/// What the choice among cuts needs to know of the model.
+pub struct CutChoice {
+    pub n: u64
+    pub nnz: u64
+    /// At most this many cuts.
+    pub max: u64
+    /// Cuts with a cosine above this to a better one are dropped.
+    pub max_cos: f64
+}
+
+/// The cuts worth adding, best first. Drops dense and negligible ones, scores the rest by
+/// efficacy, parallelism to the objective, integer support and direction to the best point
+/// (`dir`, empty without one), and limits the entries added.
+pub fn select_cuts(move cuts: Vec<Cut>, k: CutChoice, obj: [f64], integer: [bool], dir: [f64]) -> Vec<Cut> {
+    let dense_limit = std.num.max(k.n / 10, 500)
+    let obj_norm = cut_length(obj)
+    let dir_norm = cut_length(dir)
+    // Only negligible coefficients: rounding noise that row scaling would turn into a real
+    // constraint. A wide range of coefficients: a basis hard to factorize.
+    cuts.retain { c => c.sound(dense_limit) }
+    let scored: Vec<(f64, u64)> = Vec.with_capacity(cuts.len())
+    for i in 0..cuts.len() {
+        // Rounding in the derivation must not cut off a feasible point.
+        cuts[i].rhs -= 1e-9 * std.f64.max(cuts[i].rhs.abs(), 1.0)
+        let ints: u64 = 0
+        for (j, _) in cuts[i].coefs {
+            if integer[j] { ints += 1 }
+        }
+        let len = cuts[i].coefs.len().to_f64()
+        let norm = std.f64.max(cut_norm(cuts[i].coefs), 1e-12)
+        let along = if obj_norm > 0.0 { (cut_dot(cuts[i].coefs, obj) / (norm * obj_norm)).abs() } else { 0.0 }
+        let towards = if dir_norm > 0.0 { std.f64.max(cut_dot(cuts[i].coefs, dir) / (norm * dir_norm), 0.0) } else { 0.0 }
+        let sparsity = 1.0 - 0.1 * len / dense_limit.to_f64()
+        scored.push((cuts[i].efficacy * (1.0 + 0.1 * along + 0.1 * ints.to_f64() / len + 0.5 * towards) * sparsity, i))
+    }
+    scored.sort_by { a, b => cut_descending(a.0, b.0) }
+    let left = std.num.max(3 * k.nnz, 1000)
+    let kept: Vec<Cut> = []
+    let norms: Vec<f64> = []
+    let dense: Vec<f64> = Vec.filled(k.n, 0.0)
+    for (_, i) in scored {
+        if kept.len() >= k.max || left == 0 { break }
+        let c = cuts[i].clone()
+        if c.coefs.len() > left { continue }
+        let norm = cut_norm(c.coefs)
+        for (j, a) in c.coefs { dense[j] = a }
+        let parallel = false
+        for q in 0..kept.len() {
+            if cut_dot(kept[q].coefs, dense) / (norm * norms[q]) > k.max_cos {
+                parallel = true
+                break
+            }
+        }
+        for (j, _) in c.coefs { dense[j] = 0.0 }
+        if parallel { continue }
+        left -= c.coefs.len()
+        norms.push(norm)
+        kept.push(move c)
+    }
+    kept
+}
+
+fn cut_length(v: [f64]) -> f64 {
+    let s = 0.0
+    for a in v { s += a * a }
+    s.sqrt()
+}
+
+/// Whether the cut's length and coefficients are fit for an LP row.
+fn Cut.sound(c: Cut, dense_limit: u64) -> bool {
+    if c.coefs.is_empty() || c.coefs.len() > dense_limit || !c.rhs.is_finite() { return false }
+    let lo = INF
+    let hi = 0.0
+    for (_, a) in c.coefs {
+        if a.is_nan() { return false }
+        if a != 0.0 {
+            lo = std.f64.min(lo, a.abs())
+            hi = std.f64.max(hi, a.abs())
+        }
+    }
+    hi >= 1e-6 && hi / lo <= 1e7
+}

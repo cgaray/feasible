@@ -19,7 +19,7 @@ pub fn Problem.solve(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock
     if !p.has_integers() || opts.relax_integrality { return p.solve_presolved(opts)? }
     if opts.objective_cutoff.is_some() { fail Error.Unsupported { msg: "an objective cutoff" } }
     let t0 = std.sys.Clock.now()
-    let r = solve_core(p.to_lp(), Limits { time_ns: opts.time_limit_ns ?? 0, nodes: opts.node_limit ?? 0, gap: opts.mip_gap })
+    let r = solve_core(p.to_lp(), Limits { time_ns: opts.time_limit_ns ?? 0, nodes: opts.node_limit ?? 0, gap: opts.mip_gap, cuts: opts.cuts, pool_limit: opts.pool_limit })
     let sol: Option<Solution> = .None
     if r.has_point {
         sol = .Some(Solution {
@@ -27,6 +27,7 @@ pub fn Problem.solve(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock
             x: r.x.clone()
             activities: p.eval_activities(r.x)
             stats: Stats { iterations: r.iterations, nodes: r.nodes, solve_ns: std.sys.Clock.now() - t0, best_bound: r.bound }
+            pool: Vec.from_fn(r.pool.len()) { k => (p.eval_objective(r.pool[k].1), r.pool[k].1.clone()) }
         })
     }
     let out: Outcome = match r.status {

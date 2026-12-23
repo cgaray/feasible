@@ -1,0 +1,546 @@
+/// Knapsack cover, mixed-integer cover and lifted flow cover cuts, as in `src/mip/cuts/cover.rs`.
+namespace feasible
+
+/// A literal with its weight: the binary column `j`, or `1 - x[j]` when complemented.
+@derive(Copy)
+struct KnapItem { j: u64, w: f64, comp: bool }
+
+fn KnapItem.value(it: KnapItem, x: [f64]) -> f64 { if it.comp { 1.0 - x[it.j] } else { x[it.j] } }
+
+/// `sum w * z <= b` over binary literals, with positive weights.
+struct Knapsack { items: Vec<KnapItem>, b: f64 }
+
+/// Relaxes `sign * row <= rhs` to a knapsack over the binary columns; every other column takes
+/// the bound that makes its term least. None when that bound is infinite.
+fn CutRows.knapsack(w: CutRows, i: u64, side: u64, lb: [f64], ub: [f64]) -> Option<Knapsack> {
+    let (sign, rhs) = w.side(i, side)
+    if !rhs.is_finite() { return .None }
+    let k = Knapsack { items: [], b: rhs }
+    for (j, a0) in w.rows[i] {
+        let a = sign * a0
+        if a == 0.0 { continue }
+        if lb[j] == ub[j] {
+            k.b -= a * lb[j]
+            continue
+        }
+        if w.binary(j, lb, ub) {
+            // a x = a - a (1 - x)
+            if a < 0.0 { k.b -= a }
+            k.items.push(KnapItem { j, w: a.abs(), comp: a < 0.0 })
+            continue
+        }
+        let least = if a > 0.0 { a * lb[j] } else { a * ub[j] }
+        if !least.is_finite() { return .None }
+        k.b -= least
+    }
+    if k.b.is_finite() { .Some(move k) } else { .None }
+}
+
+/// Least weight of an item set by total integer value, for exact lifting.
+priv struct ValueDp { w: Vec<f64> }
+
+priv fn ValueDp.add(mut dp: ValueDp, value: u64, weight: f64) {
+    for _ in 0..value { dp.w.push(INF) }
+    let len = dp.w.len()
+    for q in 1..len {
+        // From the top down, so that each value still reads the weights without this item.
+        let v = len - q
+        let s = dp.w[if v > value { v - value } else { 0 }] + weight
+        if s < dp.w[v] { dp.w[v] = s }
+    }
+}
+
+/// The largest value with weight at most `cap`. The weights do not decrease with the value.
+priv fn ValueDp.max_value(dp: ValueDp, cap: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = dp.w.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if dp.w[mid] <= cap { lo = mid + 1 } else { hi = mid }
+    }
+    if lo > 0 { lo - 1 } else { 0 }
+}
+
+/// Largest total value while lifting.
+const LIFT_VALUE_LIMIT: u64 = 4000
+
+/// Lifting state: `sum pi z <= d` holds over the items lifted, for capacity `cap`.
+priv struct Lifting { dp: ValueDp, cap: f64, d: u64, eps: f64, items: Vec<(KnapItem, u64)> }
+
+/// Adds an item that was fixed at zero.
+priv fn Lifting.up(mut l: Lifting, it: KnapItem) {
+    if l.dp.w.len() > LIFT_VALUE_LIMIT { return }
+    // An item that cannot be one may take any coefficient.
+    let kept: u64 = if it.w > l.cap + l.eps { 0 } else { l.dp.max_value(l.cap - it.w + l.eps) }
+    if kept < l.d {
+        l.dp.add(l.d - kept, it.w)
+        l.items.push((it, l.d - kept))
+    }
+}
+
+/// Lifted cover cuts (Balas 1975; Gu, Nemhauser and Savelsbergh 1998). A cover is chosen among
+/// the fractional items with the items at one fixed, then lifted exactly: up for the other
+/// fractional items, down for the items at one, and up for the items at zero.
+pub fn knapsack_cover_cuts(w: CutRows, nrows: u64, x: [f64], lb: [f64], ub: [f64], max: u64) -> Vec<Cut> {
+    let cuts: Vec<Cut> = []
+    for i in 0..nrows {
+        if w.rows[i].len() < 2 { continue }
+        for side in 0..2u64 {
+            if w.knapsack(i, side, lb, ub) is .Some(k) && lifted_cover(k, x) is .Some(c) { cuts.push(c.clone()) }
+        }
+    }
+    cut_best(mut cuts, max)
+    cuts
+}
+
+/// Items by decreasing value at `x`, then decreasing weight.
+priv fn cov_sort(mut items: Vec<KnapItem>, x: [f64]) {
+    items.sort_by { a, b =>
+        let za = a.value(x)
+        let zb = b.value(x)
+        if za == zb { cut_descending(a.w, b.w) } else { cut_descending(za, zb) }
+    }
+}
+
+priv fn lifted_cover(k: Knapsack, x: [f64]) -> Option<Cut> {
+    let b = k.b
+    let eps = 1e-9 * (1.0 + b.abs())
+    if k.items.len() < 2 || b < 0.0 { return .None }
+    let ones: Vec<KnapItem> = []
+    let rest: Vec<KnapItem> = []
+    let total = 0.0
+    let cap = b
+    let fractional = false
+    for it in k.items {
+        let z = it.value(x)
+        if z >= 1e-6 && z <= 1.0 - 1e-6 { fractional = true }
+        total += it.w
+        if z >= 1.0 - 1e-9 {
+            ones.push(it)
+            cap -= it.w
+        } else {
+            rest.push(it)
+        }
+    }
+    if !fractional || total <= b + eps || cap < 0.0 { return .None }
+    cov_sort(mut rest, x)
+    let sum = 0.0
+    let len: u64 = 0
+    while len < rest.len() && sum <= cap + eps {
+        sum += rest[len].w
+        len += 1
+    }
+    if sum <= cap + eps { return .None }
+    // Make the cover minimal, dropping the items with the smallest values first.
+    let inside: Vec<bool> = Vec.from_fn(rest.len()) { t => t < len }
+    for q in 0..len {
+        let t = len - 1 - q
+        if sum - rest[t].w > cap + eps {
+            sum -= rest[t].w
+            inside[t] = false
+        }
+    }
+    // Lifting adds nothing negative at `x`, so the cover itself has to be violated.
+    let slack = 0.0
+    let l = Lifting { dp: ValueDp { w: [0.0] }, cap, d: 0, eps, items: [] }
+    for t in 0..rest.len() {
+        if inside[t] {
+            slack += 1.0 - rest[t].value(x)
+            l.dp.add(1, rest[t].w)
+            l.items.push((rest[t], 1))
+        }
+    }
+    if slack >= 1.0 - 1e-6 { return .None }
+    l.d = l.dp.max_value(cap + eps)
+    if l.d >= l.items.len() { return .None }
+    let later: Vec<KnapItem> = []
+    for t in 0..rest.len() {
+        if inside[t] { continue }
+        if rest[t].value(x) > 1e-9 && rest[t].w <= cap + eps { l.up(rest[t]) } else { later.push(rest[t]) }
+    }
+    for it in ones {
+        let most = l.dp.max_value(l.cap + it.w + eps)
+        l.cap += it.w
+        if most > l.d {
+            let alpha = most - l.d
+            l.d = most
+            if l.dp.w.len() + alpha > 4 * LIFT_VALUE_LIMIT { return .None }
+            l.dp.add(alpha, it.w)
+            l.items.push((it, alpha))
+        }
+    }
+    for it in later { l.up(it) }
+    let rhs = -l.d.to_f64()
+    let coefs: Vec<(u64, f64)> = Vec.with_capacity(l.items.len())
+    for (it, p) in l.items {
+        if it.comp { rhs += p.to_f64() }
+        coefs.push((it.j, if it.comp { p.to_f64() } else { -p.to_f64() }))
+    }
+    let efficacy = (rhs - cut_dot(coefs, x)) / cut_norm(coefs)
+    if efficacy > 1e-4 { .Some(Cut { coefs, rhs, efficacy }) } else { .None }
+}
+
+/// Mixed cover cuts for rows `sum w z - s <= b` with binary literals `z` and `s >= 0` the sum of
+/// the columns with negative coefficients (Marchand and Wolsey 1999). For a cover `C` of excess
+/// `lambda = w(C) - b > 0`, `sum over C of min(w, lambda) (1 - z) + s >= lambda`: an item left
+/// out with `w >= lambda` gives `lambda` alone, and otherwise `s >= lambda - w(left out)`.
+pub fn mixed_cover_cuts(w: CutRows, nrows: u64, x: [f64], lb: [f64], ub: [f64], max: u64) -> Vec<Cut> {
+    let cuts: Vec<Cut> = []
+    for i in 0..nrows {
+        for side in 0..2u64 {
+            if w.mixed_cover(i, side, x, lb, ub) is .Some(c) { cuts.push(c.clone()) }
+        }
+    }
+    cut_best(mut cuts, max)
+    cuts
+}
+
+priv fn CutRows.mixed_cover(w: CutRows, i: u64, side: u64, x: [f64], lb: [f64], ub: [f64]) -> Option<Cut> {
+    let (sign, rhs) = w.side(i, side)
+    if !rhs.is_finite() { return .None }
+    let b = rhs
+    let items: Vec<KnapItem> = []
+    let conts: Vec<(u64, f64)> = []
+    for (j, a0) in w.rows[i] {
+        let a = sign * a0
+        if a == 0.0 { continue }
+        if lb[j] == ub[j] {
+            b -= a * lb[j]
+            continue
+        }
+        if w.binary(j, lb, ub) {
+            if a < 0.0 { b -= a }
+            items.push(KnapItem { j, w: a.abs(), comp: a < 0.0 })
+            continue
+        }
+        if a < 0.0 && lb[j].is_finite() {
+            // General integer columns too; their integrality is not needed.
+            b -= a * lb[j]
+            conts.push((j, -a))
+            continue
+        }
+        let least = if a > 0.0 { a * lb[j] } else { a * ub[j] }
+        if !least.is_finite() { return .None }
+        b -= least
+    }
+    if conts.is_empty() || items.len() < 2 || !b.is_finite() { return .None }
+    let s = 0.0
+    let s2 = 0.0
+    for (j, sg) in conts {
+        s += sg * (x[j] - lb[j])
+        s2 += sg * sg
+    }
+    cov_sort(mut items, x)
+    // The most violated cover among the prefixes.
+    let len: u64 = 0
+    let lambda = 0.0
+    let best = std.f64.NEG_INFINITY
+    let sum = 0.0
+    for k in 0..items.len() {
+        sum += items[k].w
+        let excess = sum - b
+        if excess <= 1e-9 * (1.0 + b.abs()) { continue }
+        let lhs = s
+        let norm2 = s2
+        for t in 0..k + 1 {
+            let c = std.f64.min(items[t].w, excess)
+            lhs += c * (1.0 - items[t].value(x))
+            norm2 += c * c
+        }
+        let eff = (excess - lhs) / norm2.sqrt()
+        if len == 0 || eff > best {
+            len = k + 1
+            lambda = excess
+            best = eff
+        }
+        if items[k].value(x) < 1e-9 { break }
+    }
+    if len == 0 || best <= 1e-4 { return .None }
+    let r = lambda
+    let coefs: Vec<(u64, f64)> = Vec.with_capacity(items.len() + conts.len())
+    // The cover's weights above lambda, and the sums `mu` of the largest of them.
+    let big: Vec<f64> = []
+    for t in 0..len {
+        let c = std.f64.min(items[t].w, lambda)
+        if items[t].w > lambda { big.push(items[t].w) }
+        if items[t].comp { coefs.push((items[t].j, c)) } else {
+            coefs.push((items[t].j, -c))
+            r -= c
+        }
+    }
+    for (j, sg) in conts {
+        coefs.push((j, sg))
+        r += sg * lb[j]
+    }
+    big.sort_by { a, b => cut_descending(a, b) }
+    let mu: Vec<f64> = [0.0]
+    for v in big { mu.push(mu[mu.len() - 1] + v) }
+    // An item of weight `a` outside the cover takes that much capacity, so the cover side must
+    // rise by the least cost of making room: leaving out the `h` largest items costs `lambda`
+    // each and frees `mu[h]`.
+    for t in len..items.len() {
+        let a = items[t].w
+        let g = INF
+        for h in 0..mu.len() {
+            let v = if a <= mu[h] - lambda { (h.to_f64() - 1.0) * lambda } else { h.to_f64() * lambda + a - mu[h] }
+            g = std.f64.min(g, v)
+        }
+        if g <= 1e-12 { continue }
+        if items[t].comp {
+            coefs.push((items[t].j, g))
+            r += g
+        } else {
+            coefs.push((items[t].j, -g))
+        }
+    }
+    let efficacy = (r - cut_dot(coefs, x)) / cut_norm(coefs)
+    if efficacy > 1e-4 { .Some(Cut { coefs, rhs: r, efficacy }) } else { .None }
+}
+
+/// A flow `w = scale * x[col] + shift` with `0 <= w <= u z`, where `z` is the binary column `y`,
+/// its complement, or 1 when not `linked`. `w` and `z` hold the values at the separated point.
+@derive(Copy)
+priv struct FlowItem { col: u64, scale: f64, shift: f64, w: f64, u: f64, linked: bool, y: u64, comp: bool, z: f64 }
+
+priv fn FlowItem.fractional(it: FlowItem) -> bool { it.linked && it.z > 1e-4 && it.z < 1.0 - 1e-4 }
+
+/// Lifted flow cover cuts (Padberg, Van Roy and Wolsey 1985; Gu, Nemhauser and Savelsbergh 1999)
+/// for rows `sum over N+ of w - sum over N- of w <= d` with `0 <= w <= u z`. The variable bounds
+/// come from two-term rows and from probing.
+pub fn flow_cover_cuts(w: CutRows, nrows: u64, imps: [CutImplication], x: [f64], lb: [f64], ub: [f64], max: u64) -> Vec<Cut> {
+    let vb = w.variable_bounds(nrows, x, lb, ub)
+    for im in imps {
+        let y = im.bin
+        let k = im.col
+        let b = im.bound
+        if w.integer[k] || !w.binary(y, lb, ub) { continue }
+        if im.upper && ub[k].is_finite() && b < ub[k] {
+            vb.offer_upper(k, if im.val { VBound { y, d: ub[k], e: -(ub[k] - b) } } else { VBound { y, d: b, e: ub[k] - b } }, x)
+        }
+        if !im.upper && lb[k].is_finite() && b > lb[k] {
+            vb.offer_lower(k, if im.val { VBound { y, d: lb[k], e: b - lb[k] } } else { VBound { y, d: b, e: -(b - lb[k]) } }, x)
+        }
+    }
+    let cuts: Vec<Cut> = []
+    for i in 0..nrows {
+        if w.rows[i].len() < 2 || w.rows[i].len() > 200 { continue }
+        for side in 0..2u64 {
+            if w.flow_row(i, side, vb, x, lb, ub) is .Some(r) && r.best_cover(x, lb, ub) is .Some(c) { cuts.push(c.clone()) }
+        }
+    }
+    cut_best(mut cuts, max)
+    cuts
+}
+
+priv struct FlowRow { plus: Vec<FlowItem>, minus: Vec<FlowItem>, d: f64 }
+
+/// The capacity `x - lb <= u z` that `x <= d + e y` gives, and whether `z` is `1 - y`. None
+/// unless the bound closes the column at one of the two values.
+priv fn flow_capacity(v: VBound, lb: f64, ub: f64) -> Option<(f64, bool)> {
+    let tol = 1e-9 * (1.0 + lb.abs())
+    if v.e > 1e-9 && v.d <= lb + tol { return .Some((std.f64.min(v.d + v.e - lb, ub - lb), false)) }
+    if v.e < -1e-9 && v.d + v.e <= lb + tol { return .Some((std.f64.min(v.d - lb, ub - lb), true)) }
+    .None
+}
+
+priv fn CutRows.flow_row(w: CutRows, i: u64, side: u64, vb: VBounds, x: [f64], lb: [f64], ub: [f64]) -> Option<FlowRow> {
+    let (sign, rhs) = w.side(i, side)
+    if !rhs.is_finite() { return .None }
+    let r = FlowRow { plus: [], minus: [], d: rhs }
+    let links = false
+    for (j, a0) in w.rows[i] {
+        let a = sign * a0
+        let c = a.abs()
+        if a == 0.0 { continue }
+        if lb[j] == ub[j] {
+            r.d -= a * lb[j]
+            continue
+        }
+        if w.binary(j, lb, ub) {
+            if c > 1e9 { return .None }
+            let it = FlowItem { col: j, scale: c, shift: 0.0, w: c * x[j], u: c, linked: true, y: j, comp: false, z: x[j] }
+            if a > 0.0 { r.plus.push(it) } else { r.minus.push(it) }
+            continue
+        }
+        // Distance above the lower bound, limited by a variable upper bound.
+        if lb[j].is_finite() && vb.up[j] is .Some(v) && w.binary(v.y, lb, ub) && flow_capacity(v, lb[j], ub[j]) is .Some(cap) && cap.0 > 1e-7 && cap.0 * c < 1e9 {
+            let z = if cap.1 { 1.0 - x[v.y] } else { x[v.y] }
+            r.d -= a * lb[j]
+            let it = FlowItem { col: j, scale: c, shift: -c * lb[j], w: c * std.f64.max(x[j] - lb[j], 0.0), u: c * cap.0, linked: true, y: v.y, comp: cap.1, z }
+            if a > 0.0 { r.plus.push(it) } else { r.minus.push(it) }
+            links = true
+            continue
+        }
+        // Distance below the upper bound, limited by a variable lower bound: the same with `-x`.
+        if ub[j].is_finite() && vb.lo[j] is .Some(v) && w.binary(v.y, lb, ub) && flow_capacity(VBound { y: v.y, d: -v.d, e: -v.e }, -ub[j], -lb[j]) is .Some(cap) && cap.0 > 1e-7 && cap.0 * c < 1e9 {
+            let z = if cap.1 { 1.0 - x[v.y] } else { x[v.y] }
+            r.d -= a * ub[j]
+            let it = FlowItem { col: j, scale: -c, shift: c * ub[j], w: c * std.f64.max(ub[j] - x[j], 0.0), u: c * cap.0, linked: true, y: v.y, comp: cap.1, z }
+            if a < 0.0 { r.plus.push(it) } else { r.minus.push(it) }
+            links = true
+            continue
+        }
+        // Without a link: relaxed when it adds to the flow, an outflow without a binary otherwise.
+        if a > 0.0 {
+            if !lb[j].is_finite() { return .None }
+            r.d -= a * lb[j]
+            continue
+        }
+        if lb[j].is_finite() {
+            r.d -= a * lb[j]
+            let u = if ub[j].is_finite() { c * (ub[j] - lb[j]) } else { INF }
+            r.minus.push(FlowItem { col: j, scale: c, shift: a * lb[j], w: c * std.f64.max(x[j] - lb[j], 0.0), u, linked: false, y: 0, comp: false, z: 1.0 })
+            continue
+        }
+        if !ub[j].is_finite() { return .None }
+        r.d -= a * ub[j]
+    }
+    if links && !r.plus.is_empty() && r.d.is_finite() { .Some(move r) } else { .None }
+}
+
+/// The lifting function `max over h >= 1 of min(M[h] - h lambda, v - (h - 1) lambda)`, at least
+/// 0, with `M[h]` the sum of the `h` largest capacities above `lambda`.
+priv fn flow_phi(sums: Vec<f64>, lambda: f64, v: f64) -> f64 {
+    let best = 0.0
+    for h in 1..sums.len() {
+        best = std.f64.max(best, std.f64.min(sums[h] - h.to_f64() * lambda, v - (h - 1).to_f64() * lambda))
+    }
+    best
+}
+
+priv fn FlowRow.best_cover(r: FlowRow, x: [f64], lb: [f64], ub: [f64]) -> Option<Cut> {
+    // By decreasing binary, then share of the capacity used, then capacity.
+    let order: Vec<u64> = Vec.from_fn(r.plus.len()) { k => k }
+    order.sort_by { a, b =>
+        let p = r.plus[a]
+        let q = r.plus[b]
+        if p.z != q.z { cut_descending(p.z, q.z) } else {
+            if p.w / p.u != q.w / q.u { cut_descending(p.w / p.u, q.w / q.u) } else { cut_descending(p.u, q.u) }
+        }
+    }
+    let best: Option<Cut> = .None
+    let best_eff = 0.0
+    // The outflows in the cover: none, or those with most of their capacity in use.
+    for pass in 0..2u64 {
+        let in_minus: Vec<bool> = Vec.from_fn(r.minus.len()) { k =>
+            pass == 1 && r.minus[k].linked && r.minus[k].z > 0.5 && r.minus[k].w > 0.5 * r.minus[k].u
+        }
+        if pass == 1 && !in_minus.contains(true) { break }
+        let target = r.d
+        let frac = false
+        for k in 0..r.minus.len() {
+            if in_minus[k] {
+                target += r.minus[k].u
+                if r.minus[k].fractional() { frac = true }
+            }
+        }
+        let in_plus: Vec<bool> = Vec.filled(r.plus.len(), false)
+        let big: Vec<f64> = []
+        let sum = 0.0
+        for at in 0..order.len() {
+            let it = r.plus[order[at]]
+            in_plus[order[at]] = true
+            sum += it.u
+            if it.fractional() { frac = true }
+            let lambda = sum - target
+            // Without a fractional binary in the cover the row and the bounds imply the cut.
+            if lambda <= 1e-7 * (1.0 + target.abs()) || !frac { continue }
+            big.clear()
+            for q in 0..at + 1 {
+                if r.plus[order[q]].u > lambda + 1e-9 { big.push(r.plus[order[q]].u) }
+            }
+            if big.is_empty() { continue }
+            big.sort_by { a, b => cut_descending(a, b) }
+            let sums: Vec<f64> = [0.0]
+            for u in big { sums.push(sums[sums.len() - 1] + u) }
+            for form in 0..2u64 {
+                if r.cover_cut(in_plus, in_minus, target, lambda, sums, form == 0, x, lb, ub) is .Some(c) && c.efficacy > best_eff {
+                    best_eff = c.efficacy
+                    best = .Some(c.clone())
+                }
+            }
+            if it.linked && it.z < 1e-9 { break }
+        }
+    }
+    best
+}
+
+/// An inequality `sum >= rhs` under construction.
+priv struct FlowSum { t: Vec<(u64, f64)>, rhs: f64 }
+
+/// Adds `s * w` to the left side.
+priv fn FlowSum.add_flow(mut f: FlowSum, it: FlowItem, s: f64) {
+    f.t.push((it.col, s * it.scale))
+    f.rhs -= s * it.shift
+}
+
+/// Adds `c * z` to the left side.
+priv fn FlowSum.add_z(mut f: FlowSum, it: FlowItem, c: f64) {
+    f.t.push((it.y, if it.comp { -c } else { c }))
+    if it.comp { f.rhs -= c }
+}
+
+/// The flow cover inequality for the cover given by `in_plus` and `in_minus`:
+/// `sum over C+ of w + (u - lambda)+ (1 - z) <= target + the outflows outside C-`, with `target`
+/// the sum of `d` and the capacities in `C-`. The lifted form adds `w - phi(u) z` for inflows
+/// outside the cover and `(u - phi(u)) (1 - z)` for the outflows in it; the other form takes
+/// `lambda z` in place of an outflow outside the cover where that is less.
+priv fn FlowRow.cover_cut(r: FlowRow, in_plus: Vec<bool>, in_minus: Vec<bool>, target: f64, lambda: f64, sums: Vec<f64>, lifted: bool, x: [f64], lb: [f64], ub: [f64]) -> Option<Cut> {
+    let f = FlowSum { t: [], rhs: -target }
+    for k in 0..r.plus.len() {
+        let it = r.plus[k]
+        if in_plus[k] {
+            f.add_flow(it, -1.0)
+            let c = std.f64.max(it.u - lambda, 0.0)
+            if c > 1e-12 && it.linked {
+                f.add_z(it, c)
+                f.rhs += c
+            }
+            continue
+        }
+        if !lifted || !it.linked { continue }
+        let p = flow_phi(sums, lambda, it.u)
+        if it.w - p * it.z > 1e-7 {
+            f.add_flow(it, -1.0)
+            if p > 1e-12 { f.add_z(it, p) }
+        }
+    }
+    let replaced = false
+    for k in 0..r.minus.len() {
+        let it = r.minus[k]
+        if in_minus[k] {
+            if !lifted { continue }
+            let c = std.f64.max(it.u - flow_phi(sums, lambda, it.u), 0.0)
+            if c > 1e-12 {
+                f.add_z(it, c)
+                f.rhs += c
+            }
+            continue
+        }
+        if !lifted && it.linked { replaced = true }
+        if !lifted && it.linked && lambda * it.z < it.w - 1e-7 { f.add_z(it, lambda) } else { f.add_flow(it, 1.0) }
+    }
+    // Without a linked outflow left the second form is only a weaker first one.
+    if !lifted && !replaced { return .None }
+    let merged = cut_merge(f.t.clone())
+    let hi = 0.0
+    for (_, c) in merged { hi = std.f64.max(hi, c.abs()) }
+    if !(hi > 1e-12) || !hi.is_finite() || !f.rhs.is_finite() { return .None }
+    let coefs: Vec<(u64, f64)> = Vec.with_capacity(merged.len())
+    let rhs = f.rhs
+    for (j, c) in merged {
+        if c.abs() > 1e-12 * hi {
+            coefs.push((j, c))
+            continue
+        }
+        if c == 0.0 { continue }
+        // Rounding left from a cancellation. Rust drops it; here the largest value of the term
+        // goes to the right-hand side, so that dropping it cannot cut anything off.
+        let most = if c > 0.0 { c * ub[j] } else { c * lb[j] }
+        if !most.is_finite() { return .None }
+        rhs -= most
+    }
+    let viol = rhs - cut_dot(coefs, x)
+    let efficacy = viol / cut_norm(coefs)
+    if viol > 1e-5 * (1.0 + rhs.abs()) && efficacy > 1e-2 { .Some(Cut { coefs, rhs, efficacy }) } else { .None }
+}

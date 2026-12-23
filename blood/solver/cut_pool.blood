@@ -1,0 +1,191 @@
+/// The cuts the search keeps: the pool of globally valid ones and those of single subtrees, as in
+/// `src/mip/pool.rs`.
+namespace feasible
+
+/// Cuts in the pool at most.
+const MAX_POOL_CUTS: u64 = 5000
+/// Pool scans without a violation after which a cut may leave the pool.
+const POOL_AGE_LIMIT: u64 = 200
+
+/// `p` with the cuts as further rows. Their names stay empty.
+pub fn Lp.with_cuts(p: Lp, cuts: [Cut]) -> Lp {
+    let q = Lp {
+        name: "", maximize: p.maximize, offset: p.offset, m: p.m + cuts.len, n: p.n
+        obj: p.obj.clone(), col_lb: p.col_lb.clone(), col_ub: p.col_ub.clone(), integer: p.integer.clone()
+        row_lb: p.row_lb.clone(), row_ub: p.row_ub.clone(), col_start: [0], row_idx: [], vals: [], col_names: [], row_names: []
+    }
+    let count: Vec<u64> = Vec.filled(p.n, 0)
+    let extra: u64 = 0
+    for c in cuts {
+        for (j, _) in c.coefs { count[j] += 1 }
+        extra += c.coefs.len()
+        q.row_lb.push(c.rhs)
+        q.row_ub.push(INF)
+    }
+    q.row_idx = Vec.filled(p.vals.len() + extra, 0)
+    q.vals = Vec.filled(p.vals.len() + extra, 0.0)
+    let next: Vec<u64> = Vec.with_capacity(p.n)
+    let at: u64 = 0
+    for j in 0..p.n {
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            q.row_idx[at] = p.row_idx[e]
+            q.vals[at] = p.vals[e]
+            at += 1
+        }
+        next.push(at)
+        at += count[j]
+        q.col_start.push(at)
+    }
+    for k in 0..cuts.len {
+        for (j, a) in cuts[k].coefs {
+            q.row_idx[next[j]] = p.m + k
+            q.vals[next[j]] = a
+            next[j] += 1
+        }
+    }
+    q
+}
+
+/// The cut scaled by a power of two, which is exact, to a largest coefficient of about one on
+/// columns scaled by `scale`. None when the coefficients are too far apart.
+fn Cut.normalized(c: Cut, scale: [f64]) -> Option<Cut> {
+    if !c.rhs.is_finite() { return .None }
+    let hi = 0.0
+    let lo = INF
+    for (j, a) in c.coefs {
+        let v = (a * scale[j]).abs()
+        if v == 0.0 { continue }
+        hi = std.f64.max(hi, v)
+        lo = std.f64.min(lo, v)
+    }
+    if hi == 0.0 || !hi.is_finite() || !(hi / lo <= 1e7) { return .None }
+    let f = std.f64.exp2(std.f64.round(std.f64.log2(hi)))
+    let coefs: Vec<(u64, f64)> = Vec.with_capacity(c.coefs.len())
+    for (j, a) in c.coefs {
+        if a != 0.0 { coefs.push((j, a / f)) }
+    }
+    coefs.sort_by_key { e => e.0 }
+    .Some(Cut { coefs, rhs: c.rhs / f, efficacy: c.efficacy })
+}
+
+priv fn Cut.digest(c: Cut) -> u64 {
+    let h = c.rhs.to_bits()
+    for (j, a) in c.coefs {
+        for v in [j, a.to_bits()] {
+            h = (h ^ v) ^ ((h ^ v) >> 29)
+            h = h.wrapping_mul(13787848793156543929)
+            h = h ^ (h >> 32)
+        }
+    }
+    h
+}
+
+/// A stored cut. A local one holds only below the node it was separated at and is never offered
+/// to other nodes.
+struct StoredCut {
+    cut: Cut
+    /// Norm on the scaled columns.
+    norm: f64
+    digest: u64
+    local: bool
+    pooled: bool
+    /// Pool scans since the cut was last violated.
+    age: u64
+}
+
+/// Every cut in use, by a number that stays the same: nodes keep lists of numbers.
+struct CutStore {
+    cuts: Vec<StoredCut>
+    free: Vec<u64>
+    seen: Set<u64>
+    pooled: u64
+    /// Stored cuts above which the unused ones are cleared.
+    sweep_at: u64
+    scale: Vec<f64>
+}
+
+fn CutStore.new(scale: Vec<f64>) -> CutStore {
+    CutStore { cuts: [], free: [], seen: Set.new(), pooled: 0, sweep_at: 2 * MAX_POOL_CUTS, scale: scale.clone() }
+}
+
+/// Violation at `x`, in the model's units, relative to the norm.
+fn CutStore.efficacy(s: CutStore, id: u64, x: [f64]) -> f64 {
+    (s.cuts[id].cut.rhs - cut_dot(s.cuts[id].cut.coefs, x)) / s.cuts[id].norm
+}
+
+priv fn CutStore.put(mut s: CutStore, move c: StoredCut) -> u64 {
+    if s.free.try_pop() is .Some(id) {
+        s.cuts[id] = c
+        return id
+    }
+    s.cuts.push(move c)
+    s.cuts.len() - 1
+}
+
+/// Stores a cut. None for one the pool has already or that is unfit for an LP.
+fn CutStore.add(mut s: CutStore, c: Cut, local: bool) -> Option<u64> {
+    if c.normalized(s.scale) is .Some(n) {
+        let digest = n.digest()
+        if !local {
+            if s.seen.contains(digest) { return .None }
+            if s.pooled >= MAX_POOL_CUTS { s.purge() }
+            s.seen.insert(digest)
+            s.pooled += 1
+        }
+        let norm2 = 0.0
+        for (j, a) in n.coefs { norm2 += (a * s.scale[j]) * (a * s.scale[j]) }
+        return .Some(s.put(StoredCut { cut: n.clone(), norm: norm2.sqrt(), digest, local, pooled: !local, age: 0 }))
+    }
+    .None
+}
+
+/// Takes old cuts out of the pool: those over the age limit, and the older half when that leaves
+/// it more than half full. LPs and nodes that use them keep them until `sweep`.
+priv fn CutStore.purge(mut s: CutStore) {
+    let ages: Vec<u64> = []
+    for c in s.cuts {
+        if c.pooled { ages.push(c.age) }
+    }
+    ages.sort()
+    let limit = POOL_AGE_LIMIT
+    if ages.len() > MAX_POOL_CUTS / 2 { limit = std.num.min(limit, std.num.max(ages[MAX_POOL_CUTS / 2], 1)) }
+    for id in 0..s.cuts.len() {
+        if s.cuts[id].pooled && s.cuts[id].age >= limit {
+            s.cuts[id].pooled = false
+            s.seen.remove(s.cuts[id].digest)
+            s.pooled -= 1
+        }
+    }
+}
+
+/// Pool cuts violated at `x` by more than `min` that are not in `active`, with their violation.
+fn CutStore.violated(mut s: CutStore, x: [f64], active: Vec<u64>, min: f64) -> Vec<(f64, u64)> {
+    let skip: Vec<bool> = Vec.filled(s.cuts.len(), false)
+    for id in active { skip[id] = true }
+    let out: Vec<(f64, u64)> = []
+    for id in 0..s.cuts.len() {
+        if !s.cuts[id].pooled || skip[id] { continue }
+        let e = s.efficacy(id, x)
+        if e > min {
+            s.cuts[id].age = 0
+            out.push((e, id))
+        } else {
+            s.cuts[id].age += 1
+        }
+    }
+    out
+}
+
+/// Clears the cuts that are neither in the pool nor marked in `used`, for their numbers to be
+/// given out again.
+fn CutStore.sweep(mut s: CutStore, used: Vec<bool>) {
+    s.free.clear()
+    for id in 0..s.cuts.len() {
+        if s.cuts[id].pooled || used[id] { continue }
+        s.cuts[id].cut = Cut { coefs: [], rhs: 0.0, efficacy: 0.0 }
+        s.free.push(id)
+    }
+    s.sweep_at = std.num.max(2 * MAX_POOL_CUTS, 2 * (s.cuts.len() - s.free.len()))
+}
+
+fn CutStore.stored(s: CutStore) -> u64 { s.cuts.len() - s.free.len() }

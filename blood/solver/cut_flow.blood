@@ -1,0 +1,554 @@
+/// Cut-set cuts for fixed-charge and multi-commodity network rows, as in `src/mip/cuts/flow.rs`.
+namespace feasible
+
+/// A flow column from node `tail` to node `head` (NONE outside the network), with
+/// `x <= cap * x[y]` for a binary `y`, or `x <= cap` when `y` is NONE.
+@derive(Copy)
+priv struct FlowArc { tail: u64, head: u64, y: u64, cap: f64 }
+
+/// Node rows `lo <= inflow - outflow <= hi` over non-negative continuous columns that appear with
+/// `+1` in at most one node row and `-1` in at most one.
+pub struct FlowNetwork {
+    lo: Vec<f64>
+    hi: Vec<f64>
+    arcs: Vec<FlowArc>
+}
+
+/// Whether row `i` has only continuous columns with lower bound 0 and coefficients of 1 or -1.
+priv fn CutRows.balance_row(w: CutRows, i: u64, lb: [f64]) -> bool {
+    if w.rows[i].len() < 2 || (!w.lb[i].is_finite() && !w.ub[i].is_finite()) { return false }
+    for (j, a) in w.rows[i] {
+        if w.integer[j] || lb[j] != 0.0 || a.abs() != 1.0 { return false }
+    }
+    true
+}
+
+pub fn FlowNetwork.detect(w: CutRows, lb: [f64], ub: [f64]) -> Option<FlowNetwork> {
+    let m = w.rows.len()
+    let node: Vec<bool> = Vec.from_fn(m) { i => w.balance_row(i, lb) }
+    let head: Vec<u64> = Vec.filled(w.n, NONE)
+    let tail: Vec<u64> = Vec.filled(w.n, NONE)
+    // A column with two entries of the same sign is no arc, and none of its rows is a node.
+    let bad: Vec<bool> = Vec.filled(w.n, false)
+    for i in 0..m {
+        if !node[i] { continue }
+        for (j, a) in w.rows[i] {
+            if (if a > 0.0 { head[j] } else { tail[j] }) != NONE { bad[j] = true }
+            if a > 0.0 { head[j] = i } else { tail[j] = i }
+        }
+    }
+    let net = FlowNetwork { lo: [], hi: [], arcs: [] }
+    let at: Vec<u64> = Vec.filled(m, NONE)
+    for i in 0..m {
+        if !node[i] { continue }
+        let ok = true
+        for (j, _) in w.rows[i] {
+            if bad[j] { ok = false }
+        }
+        if ok {
+            at[i] = net.lo.len()
+            net.lo.push(w.lb[i])
+            net.hi.push(w.ub[i])
+        }
+    }
+    if net.lo.len() < 2 { return .None }
+    // Limits x <= u y from two-term rows.
+    let limit: Vec<f64> = Vec.filled(w.n, INF)
+    let switch: Vec<u64> = Vec.filled(w.n, NONE)
+    for i in 0..m {
+        if w.rows[i].len() != 2 { continue }
+        let p = w.rows[i][0]
+        let q = w.rows[i][1]
+        if w.integer[p.0] == w.integer[q.0] { continue }
+        let (x, a) = if w.integer[p.0] { q } else { p }
+        let (y, c) = if w.integer[p.0] { p } else { q }
+        if !w.binary(y, lb, ub) || a == 0.0 { continue }
+        let u = -c / a
+        if ((w.ub[i] == 0.0 && a > 0.0) || (w.lb[i] == 0.0 && a < 0.0)) && u > 0.0 && u < limit[x] {
+            limit[x] = u
+            switch[x] = y
+        }
+    }
+    let switched = false
+    for j in 0..w.n {
+        let h = if head[j] != NONE { at[head[j]] } else { NONE }
+        let t = if tail[j] != NONE { at[tail[j]] } else { NONE }
+        if h == NONE && t == NONE { continue }
+        if switch[j] != NONE { switched = true }
+        net.arcs.push(FlowArc { tail: t, head: h, y: switch[j], cap: std.f64.min(limit[j], ub[j]) })
+    }
+    if switched { .Some(move net) } else { .None }
+}
+
+/// Maximum flow by Dinic's method on a small graph. Edge `e ^ 1` is the reverse of edge `e`.
+struct MaxFlow {
+    adj: Vec<Vec<u64>>
+    to: Vec<u64>
+    cap: Vec<f64>
+    /// Distance from the source in the last search, NONE when not reached.
+    level: Vec<u64>
+}
+
+fn MaxFlow.new(nv: u64) -> MaxFlow { MaxFlow { adj: Vec.from_fn(nv) { _ => [] }, to: [], cap: [], level: Vec.filled(nv, NONE) } }
+
+fn MaxFlow.edge(mut g: MaxFlow, u: u64, v: u64, c: f64) {
+    g.adj[u].push(g.to.len())
+    g.to.push(v)
+    g.cap.push(c)
+    g.adj[v].push(g.to.len())
+    g.to.push(u)
+    g.cap.push(0.0)
+}
+
+priv fn MaxFlow.search(mut g: MaxFlow, s: u64) {
+    for v in 0..g.level.len() { g.level[v] = NONE }
+    g.level[s] = 0
+    let queue: Vec<u64> = [s]
+    let at: u64 = 0
+    while at < queue.len() {
+        let u = queue[at]
+        at += 1
+        for e in g.adj[u] {
+            let v = g.to[e]
+            if g.cap[e] > 1e-12 && g.level[v] == NONE {
+                g.level[v] = g.level[u] + 1
+                queue.push(v)
+            }
+        }
+    }
+}
+
+/// The flow from `s` to `t`, up to about `limit`. Afterwards `level` marks the vertices the
+/// source still reaches, the source side of a minimum cut.
+fn MaxFlow.run(mut g: MaxFlow, s: u64, t: u64, limit: f64) -> f64 {
+    let flow = 0.0
+    while true {
+        g.search(s)
+        if g.level[t] == NONE || flow >= limit { break }
+        let next: Vec<u64> = Vec.filled(g.adj.len(), 0)
+        // Paths by depth-first search along the levels, each from the source again.
+        let path: Vec<u64> = []
+        while flow < limit {
+            let u = if path.is_empty() { s } else { g.to[path[path.len() - 1]] }
+            if u == t {
+                let f = INF
+                for e in path { f = std.f64.min(f, g.cap[e]) }
+                for e in path {
+                    g.cap[e] -= f
+                    g.cap[e ^ 1] += f
+                }
+                flow += f
+                path.clear()
+                continue
+            }
+            let step = NONE
+            while next[u] < g.adj[u].len() {
+                let e = g.adj[u][next[u]]
+                if g.cap[e] > 1e-12 && g.level[g.to[e]] == g.level[u] + 1 {
+                    step = e
+                    break
+                }
+                next[u] += 1
+            }
+            if step != NONE {
+                path.push(step)
+                continue
+            }
+            if path.is_empty() { break }
+            // A dead end: its parent goes on to the next edge.
+            let parent = g.to[path[path.len() - 1] ^ 1]
+            next[parent] += 1
+            path.truncate(path.len() - 1)
+        }
+    }
+    flow
+}
+
+/// The vertices below `n` that can still reach `t`.
+priv fn MaxFlow.sink_side(g: MaxFlow, t: u64, n: u64) -> Vec<u64> {
+    let near: Vec<bool> = Vec.filled(g.adj.len(), false)
+    near[t] = true
+    let stack: Vec<u64> = [t]
+    while stack.try_pop() is .Some(v) {
+        for e in g.adj[v] {
+            let u = g.to[e]
+            if !near[u] && g.cap[e ^ 1] > 1e-12 {
+                near[u] = true
+                stack.push(u)
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for v in 0..n {
+        if near[v] { out.push(v) }
+    }
+    out
+}
+
+/// Dicut inequalities for fixed-charge flows. For nodes `S` with net demand `D > 0` the arcs into
+/// `S` carry at least `D`, so `sum min(cap, D) y >= D - sum min(cap, D)` over the arcs with and
+/// without a binary. The sets come from minimum cuts between the supplies and a demand node; the
+/// network reversed, with the rows' upper sides, gives cuts on the outflow of supplies.
+pub fn FlowNetwork.dicut_cuts(net: FlowNetwork, x: [f64], round: u64, max: u64) -> Vec<Cut> {
+    let cuts: Vec<Cut> = []
+    for back in [false, true] { net.dicuts(x, round, back, max, mut cuts) }
+    cut_best(mut cuts, max)
+    cuts
+}
+
+priv fn FlowNetwork.dicuts(net: FlowNetwork, x: [f64], round: u64, back: bool, max: u64, mut cuts: Vec<Cut>) {
+    let nn = net.lo.len()
+    let need: Vec<f64> = Vec.from_fn(nn) { r => if back { -net.hi[r] } else { net.lo[r] } }
+    let targets: Vec<u64> = []
+    for r in 0..nn {
+        if need[r] > 1e-9 && need[r].is_finite() { targets.push(r) }
+    }
+    if targets.is_empty() { return }
+    // The rounds take turns through the demand nodes.
+    let batch = std.num.min(targets.len(), 128)
+    let seen: Set<Vec<u64>> = Set.new()
+    for q in 0..batch {
+        let t = targets[(round * batch + q) % targets.len()]
+        let dt = need[t]
+        let cap: Vec<f64> = Vec.with_capacity(net.arcs.len())
+        for a in net.arcs {
+            let c = std.f64.min(a.cap, dt)
+            cap.push(if a.y == NONE { c } else { c * std.f64.clamp(x[a.y], 0.0, 1.0) })
+        }
+        // Nested cuts: the arcs of a cut found get their full capacity.
+        for _ in 0..3u64 {
+            let g = MaxFlow.new(nn + 2)
+            let src = nn + 1
+            g.edge(src, nn, INF)
+            for r in 0..nn {
+                if need[r] < 0.0 { g.edge(src, r, INF) }
+            }
+            for k in 0..net.arcs.len() {
+                let from = if back { net.arcs[k].head } else { net.arcs[k].tail }
+                let to = if back { net.arcs[k].tail } else { net.arcs[k].head }
+                if to != NONE { g.edge(if from == NONE { nn } else { from }, to, cap[k]) }
+            }
+            if g.run(src, t, dt) >= dt * (1.0 - 1e-6) { break }
+            let far: Vec<u64> = []
+            for r in 0..nn {
+                if g.level[r] == NONE { far.push(r) }
+            }
+            let near = g.sink_side(t, nn)
+            let used: Vec<u64> = []
+            for k in 0..2u64 {
+                let set = if k == 0 { far.clone() } else { near.clone() }
+                if set.is_empty() || seen.contains(set) { continue }
+                seen.insert(set.clone())
+                if net.dicut_for_set(need, set, back, x, mut used) is .Some(c) { cuts.push(c.clone()) }
+            }
+            if used.is_empty() { break }
+            for k in used { cap[k] = std.f64.min(net.arcs[k].cap, dt) }
+            if cuts.len() >= 4 * max { return }
+        }
+    }
+}
+
+/// The inequality of node set `set`, if violated. Adds the arcs with a binary into it to `used`.
+priv fn FlowNetwork.dicut_for_set(net: FlowNetwork, need: [f64], set: [u64], back: bool, x: [f64], mut used: Vec<u64>) -> Option<Cut> {
+    let inside: Vec<bool> = Vec.filled(net.lo.len(), false)
+    let d = 0.0
+    for r in set {
+        inside[r] = true
+        d += need[r]
+    }
+    if !(d > 1e-9) || !d.is_finite() { return .None }
+    let rhs = d
+    let terms: Vec<(u64, f64)> = []
+    for k in 0..net.arcs.len() {
+        let a = net.arcs[k]
+        let from = if back { a.head } else { a.tail }
+        let to = if back { a.tail } else { a.head }
+        if to == NONE || !inside[to] || (from != NONE && inside[from]) { continue }
+        if a.y != NONE {
+            terms.push((a.y, std.f64.min(a.cap, d)))
+            used.push(k)
+            continue
+        }
+        if !a.cap.is_finite() { return .None }
+        rhs -= std.f64.min(a.cap, d)
+    }
+    if rhs <= 1e-9 || terms.is_empty() { return .None }
+    let coefs = cut_merge(move terms)
+    // Scaled to a right-hand side of one.
+    for k in 0..coefs.len() { coefs[k] = (coefs[k].0, coefs[k].1 / rhs) }
+    let efficacy = (1.0 - cut_dot(coefs, x)) / cut_norm(coefs)
+    if efficacy > 1e-4 { .Some(Cut { coefs, rhs: 1.0, efficacy }) } else { .None }
+}
+
+/// A commodity's balance row: its commodity, its place in the physical network, and its sides.
+@derive(Copy)
+priv struct ComRow { com: u64, node: u64, lo: f64, hi: f64 }
+
+/// Flow column `j` between balance rows (NONE outside), with its capacity row (NONE without).
+@derive(Copy)
+priv struct ComFlow { j: u64, tail: u64, head: u64, cap: u64 }
+
+/// `sum of flows <= b + sum c * x[y]` with integer columns `y` and `c > 0`.
+priv struct ComCap { b: f64, ys: Vec<(u64, f64)> }
+
+/// Several commodities sharing arcs whose capacity is bought in integer steps.
+pub struct MultiNetwork {
+    rows: Vec<ComRow>
+    ncom: u64
+    nphys: u64
+    flows: Vec<ComFlow>
+    caps: Vec<ComCap>
+}
+
+priv fn com_find(mut p: Vec<u64>, a: u64) -> u64 {
+    let r = a
+    while p[r] != r {
+        p[r] = p[p[r]]
+        r = p[r]
+    }
+    r
+}
+
+priv fn com_join(mut p: Vec<u64>, a: u64, b: u64) {
+    if a == NONE || b == NONE { return }
+    let x = com_find(mut p, a)
+    p[x] = com_find(mut p, b)
+}
+
+pub fn MultiNetwork.detect(w: CutRows, lb: [f64]) -> Option<MultiNetwork> {
+    let m = w.rows.len()
+    let cand: Vec<bool> = Vec.from_fn(m) { i => w.balance_row(i, lb) }
+    let pos: Vec<u64> = Vec.filled(w.n, 0)
+    let neg: Vec<u64> = Vec.filled(w.n, 0)
+    let order: Vec<u64> = []
+    for i in 0..m {
+        if !cand[i] { continue }
+        order.push(i)
+        for (j, a) in w.rows[i] {
+            if a > 0.0 { pos[j] += 1 } else { neg[j] += 1 }
+        }
+    }
+    // Of rows where a column has the same sign twice the longest go first: sums of the others.
+    order.sort_by { a, b => w.rows[b].len().cmp(w.rows[a].len()) }
+    for i in order {
+        let clash = false
+        for (j, a) in w.rows[i] {
+            if (if a > 0.0 { pos[j] } else { neg[j] }) > 1 { clash = true }
+        }
+        if !clash { continue }
+        cand[i] = false
+        for (j, a) in w.rows[i] {
+            if a > 0.0 { pos[j] -= 1 } else { neg[j] -= 1 }
+        }
+    }
+    let crow: Vec<u64> = []
+    let head: Vec<u64> = Vec.filled(w.n, NONE)
+    let tail: Vec<u64> = Vec.filled(w.n, NONE)
+    for i in 0..m {
+        if !cand[i] { continue }
+        for (j, a) in w.rows[i] {
+            if a > 0.0 { head[j] = crow.len() } else { tail[j] = crow.len() }
+        }
+        crow.push(i)
+    }
+    let nr = crow.len()
+    if nr < 2 { return .None }
+    let net = MultiNetwork { rows: [], ncom: 0, nphys: 0, flows: [], caps: [] }
+    let cap_of: Vec<u64> = Vec.filled(w.n, NONE)
+    // Rows that are ends of flows on the same arc are the same physical node.
+    let phys: Vec<u64> = Vec.from_fn(nr) { r => r }
+    for i in 0..m {
+        if cand[i] { continue }
+        for side in 0..2u64 {
+            let (sign, rhs) = w.side(i, side)
+            if !rhs.is_finite() { continue }
+            let fl: Vec<u64> = []
+            let ys: Vec<(u64, f64)> = []
+            let ok = true
+            for (j, a0) in w.rows[i] {
+                let a = sign * a0
+                if w.integer[j] {
+                    if a < 0.0 && lb[j] >= 0.0 { ys.push((j, -a)) } else { ok = false }
+                    continue
+                }
+                if a == 1.0 && (head[j] != NONE || tail[j] != NONE) {
+                    fl.push(j)
+                    if cap_of[j] != NONE { ok = false }
+                    continue
+                }
+                if !(a >= 0.0 && lb[j] >= 0.0) { ok = false }
+            }
+            if !ok || fl.is_empty() || ys.is_empty() { continue }
+            for j in fl {
+                com_join(mut phys, tail[fl[0]], tail[j])
+                com_join(mut phys, head[fl[0]], head[j])
+                cap_of[j] = net.caps.len()
+            }
+            net.caps.push(ComCap { b: rhs, ys })
+        }
+    }
+    if net.caps.is_empty() { return .None }
+    // A commodity is a component of the balance rows linked by flows.
+    let com: Vec<u64> = Vec.from_fn(nr) { r => r }
+    for j in 0..w.n {
+        com_join(mut com, tail[j], head[j])
+        if tail[j] != NONE || head[j] != NONE { net.flows.push(ComFlow { j, tail: tail[j], head: head[j], cap: cap_of[j] }) }
+    }
+    let com_id: Vec<u64> = Vec.filled(nr, NONE)
+    let phys_id: Vec<u64> = Vec.filled(nr, NONE)
+    for r in 0..nr {
+        let c = com_find(mut com, r)
+        if com_id[c] == NONE {
+            com_id[c] = net.ncom
+            net.ncom += 1
+        }
+        let p = com_find(mut phys, r)
+        if phys_id[p] == NONE {
+            phys_id[p] = net.nphys
+            net.nphys += 1
+        }
+        net.rows.push(ComRow { com: com_id[c], node: phys_id[p], lo: w.lb[crow[r]], hi: w.ub[crow[r]] })
+    }
+    if net.nphys >= 2 { .Some(move net) } else { .None }
+}
+
+/// Node sets to try: all of them for a small network, and otherwise the minimum cuts of a
+/// Gomory-Hu tree (Gusfield 1990) on the capacities at `x` and the connected sets of up to three
+/// nodes, each with its complement.
+priv fn MultiNetwork.node_sets(net: MultiNetwork, x: [f64]) -> Vec<Vec<bool>> {
+    let np = net.nphys
+    let sets: Vec<Vec<bool>> = []
+    if np <= 10 {
+        for mask in 1..(1u64 << np) - 1 { sets.push(Vec.from_fn(np) { p => (mask >> p) & 1 == 1 }) }
+        return sets
+    }
+    // Capacity between each pair of nodes, one entry per arc.
+    let edges: Vec<(u64, u64, f64)> = []
+    let adj: Vec<Vec<u64>> = Vec.from_fn(np) { _ => [] }
+    let seen: Vec<bool> = Vec.filled(net.caps.len(), false)
+    for f in net.flows {
+        if f.cap == NONE || f.tail == NONE || f.head == NONE { continue }
+        let u = net.rows[f.tail].node
+        let v = net.rows[f.head].node
+        if u == v { continue }
+        if !adj[u].contains(v) {
+            adj[u].push(v)
+            adj[v].push(u)
+        }
+        if seen[f.cap] { continue }
+        seen[f.cap] = true
+        edges.push((u, v, std.f64.max(net.caps[f.cap].b + cut_dot(net.caps[f.cap].ys, x), 0.0) + 1e-6))
+    }
+    if np <= 120 && !edges.is_empty() {
+        let parent: Vec<u64> = Vec.filled(np, 0)
+        let known: Set<Vec<bool>> = Set.new()
+        for s in 1..np {
+            let g = MaxFlow.new(np)
+            for (u, v, c) in edges {
+                g.edge(u, v, c)
+                g.edge(v, u, c)
+            }
+            g.run(s, parent[s], INF)
+            let mask: Vec<bool> = Vec.from_fn(np) { v => g.level[v] != NONE }
+            for v in s + 1..np {
+                if parent[v] == parent[s] && mask[v] { parent[v] = s }
+            }
+            if !mask.contains(false) || known.contains(mask) { continue }
+            let rest: Vec<bool> = Vec.from_fn(np) { v => !mask[v] }
+            known.insert(mask.clone())
+            known.insert(rest.clone())
+            sets.push(move mask)
+            sets.push(move rest)
+        }
+    }
+    let small: Vec<Vec<u64>> = Vec.from_fn(np) { p => [p] }
+    let known: Set<Vec<u64>> = Set.new()
+    let at: u64 = 0
+    while at < small.len() && known.len() < 600 {
+        let set = small[at].clone()
+        at += 1
+        if known.contains(set) { continue }
+        known.insert(set.clone())
+        let mask: Vec<bool> = Vec.from_fn(np) { q => set.contains(q) }
+        sets.push(Vec.from_fn(np) { q => !mask[q] })
+        if set.len() < 3 {
+            for p in set {
+                for q in adj[p] {
+                    if mask[q] { continue }
+                    let more = set.clone()
+                    more.push(q)
+                    more.sort()
+                    small.push(move more)
+                }
+            }
+        }
+        sets.push(move mask)
+    }
+    sets
+}
+
+/// Cut-set MIR inequalities for network design with capacity steps (Magnanti, Mirchandani and
+/// Vachani 1995; Bienstock and Günlük 1996; Raack et al. 2011). Over nodes `S`, the arcs into `S`
+/// carry every commodity's demand, so with the capacity rows `sum c y >= demand - sum b - fixed
+/// inflow`, which c-MIR then strengthens. Also the links `x <= ub * y` that a capacity row with
+/// one binary implies.
+pub fn MultiNetwork.cutset_mir_cuts(net: MultiNetwork, integer: Vec<bool>, x: [f64], lb: [f64], ub: [f64], max: u64) -> Vec<Cut> {
+    let n = x.len
+    let cuts: Vec<Cut> = []
+    for f in net.flows {
+        if f.cap == NONE || net.caps[f.cap].ys.len() != 1 || net.caps[f.cap].b.abs() > 1e-9 { continue }
+        let j = f.j
+        let (y, c) = net.caps[f.cap].ys[0]
+        if !ub[j].is_finite() || ub[j] <= 1e-9 || lb[y] != 0.0 || ub[y] != 1.0 || ub[j] >= c - 1e-6 { continue }
+        // The row gives x <= b when the binary is 0, and b may be a little above zero.
+        if net.caps[f.cap].b > 0.0 { continue }
+        let viol = x[j] - ub[j] * x[y]
+        let norm = (1.0 + ub[j] * ub[j]).sqrt()
+        if viol > 1e-6 && viol / norm > 1e-4 {
+            let coefs: Vec<(u64, f64)> = if j < y { [(j, -1.0), (y, ub[j])] } else { [(y, ub[j]), (j, -1.0)] }
+            cuts.push(Cut { coefs, rhs: 0.0, efficacy: viol / norm })
+        }
+    }
+    let pt = MirPoint { x: x.to_vec(), lb: lb.to_vec(), ub: ub.to_vec(), integer: integer.clone(), vb: VBounds.none(n) }
+    let ints = CutSum.new(n)
+    let agg = CutSum.new(n)
+    let used: Vec<bool> = Vec.filled(net.caps.len(), false)
+    for set in net.node_sets(x) {
+        for back in [false, true] {
+            let need: Vec<f64> = Vec.filled(net.ncom, 0.0)
+            for r in net.rows {
+                if set[r.node] { need[r.com] += if back { -r.hi } else { r.lo } }
+            }
+            let d = 0.0
+            for v in need {
+                if v > 1e-9 { d += v }
+            }
+            if !(d > 1e-9) || !d.is_finite() { continue }
+            for a in 0..used.len() { used[a] = false }
+            for f in net.flows {
+                let from = if back { f.head } else { f.tail }
+                let to = if back { f.tail } else { f.head }
+                if to == NONE || !set[net.rows[to].node] || (from != NONE && set[net.rows[from].node]) { continue }
+                if !(need[net.rows[to].com] > 1e-9) { continue }
+                if f.cap != NONE { used[f.cap] = true } else { d -= ub[f.j] }
+            }
+            if !d.is_finite() { continue }
+            for a in 0..used.len() {
+                if !used[a] { continue }
+                d -= net.caps[a].b
+                for (y, c) in net.caps[a].ys { agg.add(y, -c) }
+            }
+            // Rounding gains only where the slack is below the largest step.
+            let slack = -d
+            let step = 0.0
+            for y in agg.list {
+                slack -= agg.a[y] * x[y]
+                step = std.f64.max(step, -agg.a[y])
+            }
+            if d > 1e-9 && !agg.list.is_empty() && slack < step { pt.mir_from(agg, -d, mut ints, mut cuts) }
+            agg.clear()
+        }
+    }
+    cut_best(mut cuts, max)
+    cuts
+}

@@ -1,0 +1,296 @@
+/// Probing for the cuts: what follows from each value of a binary column, as `probing_info` in
+/// `src/presolve/mip.rs`, and the columns that integrality of the others makes integral.
+namespace feasible
+
+/// Work limits, in entries visited: probing, and the propagation before it.
+const CUT_PROBE_WORK: u64 = 15000000
+const CUT_TIGHTEN_WORK: u64 = 50000000
+/// Probing takes at most this long, and a tenth of the time left.
+const CUT_PROBE_NS: u64 = 5000000000
+
+/// Binary `bin = val` implies `col <= bound` (`upper`) or `col >= bound`.
+@derive(Copy)
+pub struct CutImplication {
+    pub bin: u64
+    pub val: bool
+    pub col: u64
+    pub upper: bool
+    pub bound: f64
+}
+
+/// Pairs of literals that exclude each other, sorted, where `2j` is `x_j = 1` and `2j + 1` is
+/// `x_j = 0`; and implied bounds of the other columns.
+pub struct CutProbed {
+    pub conflicts: Vec<(u64, u64)>
+    pub implications: Vec<CutImplication>
+}
+
+/// Column bounds with the queue of rows to visit and the columns changed.
+priv struct ProbeBox {
+    lb: Vec<f64>
+    ub: Vec<f64>
+    changed: Vec<u64>
+}
+
+priv struct ProbeWork {
+    queue: Vec<u64>
+    queued: Vec<bool>
+    work: u64
+}
+
+priv fn ProbeWork.visit(mut q: ProbeWork, w: CutRows, j: u64) {
+    for (r, _) in w.cols[j] {
+        if !q.queued[r] {
+            q.queued[r] = true
+            q.queue.push(r)
+        }
+    }
+}
+
+/// Activity bounds of a row: finite parts, numbers of infinite terms, and the sum of the
+/// magnitudes, which the rounding error is relative to.
+@derive(Copy)
+priv struct ProbeAct { min: f64, max: f64, min_inf: u64, max_inf: u64, mag: f64 }
+
+priv fn probe_activity(row: [(u64, f64)], lb: [f64], ub: [f64]) -> ProbeAct {
+    let a = ProbeAct { min: 0.0, max: 0.0, min_inf: 0, max_inf: 0, mag: 0.0 }
+    for (j, c) in row {
+        let lo = if c > 0.0 { c * lb[j] } else { c * ub[j] }
+        let hi = if c > 0.0 { c * ub[j] } else { c * lb[j] }
+        if lo.is_finite() {
+            a.min += lo
+            a.mag += lo.abs()
+        } else {
+            a.min_inf += 1
+        }
+        if hi.is_finite() {
+            a.max += hi
+            a.mag += hi.abs()
+        } else {
+            a.max_inf += 1
+        }
+    }
+    a
+}
+
+/// Tightens `b` from the queued rows and the rows of every column that changes. False when a row
+/// or a column has no value left. Stops early, with fewer bounds, once `limit` is reached.
+priv fn ProbeWork.propagate(mut q: ProbeWork, w: CutRows, mut b: ProbeBox, limit: u64) -> bool {
+    let at: u64 = 0
+    let ok = true
+    while at < q.queue.len() {
+        let i = q.queue[at]
+        at += 1
+        q.queued[i] = false
+        if !ok || q.work > limit { continue }
+        let len = w.rows[i].len()
+        q.work += 2 * len
+        let act = probe_activity(w.rows[i], b.lb, b.ub)
+        let rl = w.lb[i]
+        let ru = w.ub[i]
+        let err = 1e-12 * act.mag
+        let tol = 1e-6 * (1.0 + std.f64.min(std.f64.min(rl.abs(), ru.abs()), 1e6)) + err
+        if (act.min_inf == 0 && act.min > ru + tol) || (act.max_inf == 0 && act.max < rl - tol) {
+            ok = false
+            continue
+        }
+        let use_u = ru.is_finite() && act.min_inf <= 1
+        let use_l = rl.is_finite() && act.max_inf <= 1
+        if !use_u && !use_l { continue }
+        for e in 0..len {
+            let (j, a) = w.rows[i][e]
+            if a.abs() < 1e-6 || err / a.abs() > 1e-3 { continue }
+            let lo = if a > 0.0 { a * b.lb[j] } else { a * b.ub[j] }
+            let hi = if a > 0.0 { a * b.ub[j] } else { a * b.lb[j] }
+            let nl = std.f64.NEG_INFINITY
+            let nu = INF
+            // The least activity of the other columns bounds this one from the upper side. The
+            // sums are those before this row changed any bound, which is weaker but valid as
+            // long as this column's own term is the one they hold: `lo` and `hi` are read once.
+            if use_u && (act.min_inf == 0) == lo.is_finite() {
+                let v = (ru + err - (if lo.is_finite() { act.min - lo } else { act.min })) / a
+                if a > 0.0 { nu = v } else { nl = v }
+            }
+            if use_l && (act.max_inf == 0) == hi.is_finite() {
+                let v = (rl - err - (if hi.is_finite() { act.max - hi } else { act.max })) / a
+                if a > 0.0 { nl = std.f64.max(nl, v) } else { nu = std.f64.min(nu, v) }
+            }
+            if w.integer[j] {
+                nl = std.f64.ceil(nl - 1e-6)
+                nu = std.f64.floor(nu + 1e-6)
+            }
+            let tightened = false
+            if nl.is_finite() && nl.abs() < 1e9 && (!b.lb[j].is_finite() || nl > b.lb[j] + 1e-6 * (1.0 + b.lb[j].abs())) {
+                b.lb[j] = nl
+                tightened = true
+            }
+            if nu.is_finite() && nu.abs() < 1e9 && (!b.ub[j].is_finite() || nu < b.ub[j] - 1e-6 * (1.0 + b.ub[j].abs())) {
+                b.ub[j] = nu
+                tightened = true
+            }
+            if !tightened { continue }
+            // Recorded before the check below: the caller resets every recorded column.
+            b.changed.push(j)
+            if b.lb[j] > b.ub[j] {
+                if w.integer[j] || b.lb[j] > b.ub[j] + 1e-6 * (1.0 + b.ub[j].abs()) {
+                    ok = false
+                    break
+                }
+                let mid = 0.5 * (b.lb[j] + b.ub[j])
+                b.lb[j] = mid
+                b.ub[j] = mid
+            }
+            q.visit(w, j)
+        }
+    }
+    q.queue.clear()
+    ok
+}
+
+/// Probes the binary columns of the model `w` within the bounds `lb..ub`. Finds nothing when
+/// the model turns out infeasible, which is left to the search to prove.
+pub fn cut_probe(w: CutRows, lb: [f64], ub: [f64], deadline: u64) -> CutProbed needs { std.sys.Clock } {
+    let out = CutProbed { conflicts: [], implications: [] }
+    let now = std.sys.Clock.now()
+    let budget = CUT_PROBE_NS
+    if deadline != 0 { budget = std.num.min(budget, (if deadline > now { deadline - now } else { 0 }) / 10) }
+    let stop = now + budget
+    let g = ProbeBox { lb: lb.to_vec(), ub: ub.to_vec(), changed: [] }
+    let m = w.rows.len()
+    let q = ProbeWork { queue: Vec.from_fn(m) { i => i }, queued: Vec.filled(m, true), work: 0 }
+    if !q.propagate(w, mut g, CUT_TIGHTEN_WORK) { return CutProbed { conflicts: [], implications: [] } }
+    g.changed.clear()
+    q.work = 0
+    let cands: Vec<u64> = []
+    for j in 0..w.n {
+        if w.binary(j, g.lb, g.ub) { cands.push(j) }
+    }
+    // The most connected first.
+    cands.sort_by { a, b => w.cols[b].len().cmp(w.cols[a].len()) }
+    let side: Vec<ProbeBox> = [g.clone(), g.clone()]
+    for step in 0..cands.len() {
+        if q.work > CUT_PROBE_WORK || (step % 16 == 0 && budget < CUT_PROBE_NS && std.sys.Clock.now() >= stop) || (step % 16 == 0 && std.sys.Clock.now() > stop) { break }
+        let j = cands[step]
+        if !w.binary(j, g.lb, g.ub) { continue }
+        let ok: [bool; 2] = [true, true]
+        for v in 0..2u64 {
+            side[v].lb[j] = v.to_f64()
+            side[v].ub[j] = v.to_f64()
+            side[v].changed.push(j)
+            q.visit(w, j)
+            ok[v] = q.propagate(w, mut side[v], CUT_PROBE_WORK)
+        }
+        if !ok[0] && !ok[1] { return CutProbed { conflicts: [], implications: [] } }
+        let moved: Vec<u64> = []
+        if !ok[0] || !ok[1] {
+            // One value is impossible: what the other implies holds always.
+            let v: u64 = if ok[1] { 1 } else { 0 }
+            for k in side[v].changed {
+                g.lb[k] = std.f64.max(g.lb[k], side[v].lb[k])
+                g.ub[k] = std.f64.min(g.ub[k], side[v].ub[k])
+                moved.push(k)
+            }
+        } else {
+            for v in 0..2u64 {
+                for k in side[v].changed {
+                    if k == j { continue }
+                    let l = side[v].lb[k]
+                    let u = side[v].ub[k]
+                    if w.binary(k, g.lb, g.ub) {
+                        // `x_j = v` gives `x_k = l`, so it excludes `x_k = 1 - l`.
+                        if l == u { out.conflicts.push((2 * j + 1 - v, 2 * k + l.to_u64())) }
+                        continue
+                    }
+                    if u.is_finite() && (!g.ub[k].is_finite() || u < g.ub[k] - 1e-6 * (1.0 + g.ub[k].abs())) {
+                        out.implications.push(CutImplication { bin: j, val: v == 1, col: k, upper: true, bound: u })
+                    }
+                    if l.is_finite() && (!g.lb[k].is_finite() || l > g.lb[k] + 1e-6 * (1.0 + g.lb[k].abs())) {
+                        out.implications.push(CutImplication { bin: j, val: v == 1, col: k, upper: false, bound: l })
+                    }
+                }
+            }
+            // Bounds that both values imply.
+            for k in side[0].changed {
+                if k == j { continue }
+                let l = std.f64.min(side[0].lb[k], side[1].lb[k])
+                let u = std.f64.max(side[0].ub[k], side[1].ub[k])
+                if l.is_finite() && (!g.lb[k].is_finite() || l > g.lb[k] + 1e-6 * (1.0 + g.lb[k].abs())) {
+                    g.lb[k] = l
+                    moved.push(k)
+                }
+                if u.is_finite() && (!g.ub[k].is_finite() || u < g.ub[k] - 1e-6 * (1.0 + g.ub[k].abs())) {
+                    g.ub[k] = u
+                    moved.push(k)
+                }
+            }
+        }
+        if !moved.is_empty() {
+            for k in moved { q.visit(w, k) }
+            if !q.propagate(w, mut g, CUT_PROBE_WORK) { return CutProbed { conflicts: [], implications: [] } }
+        }
+        // Both sides start the next probe from the global bounds.
+        moved.append_copy(g.changed)
+        moved.append_copy(side[0].changed)
+        moved.append_copy(side[1].changed)
+        for v in 0..2u64 {
+            for k in moved {
+                side[v].lb[k] = g.lb[k]
+                side[v].ub[k] = g.ub[k]
+            }
+            side[v].changed.clear()
+        }
+        g.changed.clear()
+    }
+    out.conflicts.sort()
+    out.conflicts.dedup()
+    out
+}
+
+/// Whether `v`, times a value of magnitude up to `scale`, is integral but for rounding.
+priv fn cut_near_whole(v: f64, scale: f64) -> bool {
+    if !v.is_finite() { return true }
+    if v.abs() > 1e9 { return false }
+    let err = (v - std.f64.round(v)).abs()
+    if scale.is_finite() { err * std.f64.max(scale, 1.0) <= 1e-12 } else { err == 0.0 }
+}
+
+/// Marks continuous columns as integer for the cuts, as `mark_implied_integers`; the search does
+/// not branch on them. In an equality row whose other columns are integer, with ratios to its own
+/// coefficient that are integral, a column is integral at every feasible point. With `dual`, so
+/// is a column with one such row of any type and integral bounds, but only at some optimum: its
+/// cost is best at an end of an interval with integral ends.
+pub fn CutRows.mark_implied(mut w: CutRows, lb: [f64], ub: [f64], dual: bool) -> u64 {
+    let marked: u64 = 0
+    for pass in 0..3u64 {
+        let found: u64 = 0
+        for j in 0..w.n {
+            if w.integer[j] || w.cols[j].is_empty() || std.f64.ceil(lb[j] - 1e-6) > std.f64.floor(ub[j] + 1e-6) { continue }
+            let hit = false
+            for (i, a) in w.cols[j] {
+                if a != 0.0 && w.lb[i] == w.ub[i] && w.implied_fits(i, j, a, lb, ub) { hit = true }
+            }
+            if !hit && dual && w.cols[j].len() == 1 && cut_near_whole(lb[j], 1.0) && cut_near_whole(ub[j], 1.0) {
+                let (i, a) = w.cols[j][0]
+                hit = a != 0.0 && w.implied_fits(i, j, a, lb, ub)
+            }
+            if hit {
+                w.integer[j] = true
+                found += 1
+            }
+        }
+        marked += found
+        if found == 0 { break }
+    }
+    marked
+}
+
+/// Whether row `i`, divided by the coefficient `a` of column `j`, has integral sides and integral
+/// coefficients on other columns that are all integer.
+priv fn CutRows.implied_fits(w: CutRows, i: u64, j: u64, a: f64, lb: [f64], ub: [f64]) -> bool {
+    if !cut_near_whole(w.lb[i] / a, 1.0) || !cut_near_whole(w.ub[i] / a, 1.0) { return false }
+    for (k, b) in w.rows[i] {
+        if k == j { continue }
+        if !w.integer[k] || !cut_near_whole(b / a, std.f64.max(lb[k].abs(), ub[k].abs())) { return false }
+    }
+    true
+}

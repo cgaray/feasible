@@ -83,11 +83,17 @@ pub struct Simplex {
 /// Copies the model, scaling rows and columns by powers of two. Integer columns keep unit
 /// scale, so their bounds and values are the model's own.
 pub fn Simplex.new(p: Lp, scale: bool) -> Simplex {
+    let r: Vec<f64> = Vec.filled(p.m, 1.0)
+    let s: Vec<f64> = Vec.filled(p.n, 1.0)
+    if scale { scale_factors(p, mut r, mut s) }
+    Simplex.scaled(p, r, s)
+}
+
+/// Copies the model with the given scale factors, which must be powers of two and 1 for integer
+/// columns.
+fn Simplex.scaled(p: Lp, r: Vec<f64>, s: Vec<f64>) -> Simplex {
     let m = p.m
     let n = p.n
-    let r: Vec<f64> = Vec.filled(m, 1.0)
-    let s: Vec<f64> = Vec.filled(n, 1.0)
-    if scale { scale_factors(p, mut r, mut s) }
     let vs = p.vals.clone()
     let lb = p.row_lb.clone()
     let ub = p.row_ub.clone()
@@ -122,7 +128,7 @@ pub fn Simplex.new(p: Lp, scale: bool) -> Simplex {
     let z = Simplex {
         m: m, n: n, nt: nt
         cs: p.col_start.clone(), ri: p.row_idx.clone(), vs: vs, rs: rs, ci: ci, rv: rv
-        rscale: r, cscale: s
+        rscale: r.clone(), cscale: s.clone()
         lb0: lb.clone(), ub0: ub.clone(), c0: c.clone(), lb: lb, ub: ub, c: c
         stat: Vec.filled(nt, LOWER), head: Vec.filled(m, 0), x: Vec.filled(nt, 0.0), d: Vec.filled(nt, 0.0)
         lu: Lu.new(m)
