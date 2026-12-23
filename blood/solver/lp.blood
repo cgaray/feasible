@@ -56,6 +56,8 @@ pub struct Limits {
     pub time_ns: u64 = 0
     pub nodes: u64 = 0
     pub gap: f64 = 0.000001
+    /// How to solve an LP. Branch and bound always uses the simplex method.
+    pub method: Method = .Auto
 }
 
 pub const INF: f64 = std.f64.INFINITY

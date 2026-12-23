@@ -1,6 +1,6 @@
 namespace feasible
 
-const USAGE: str = "feasible (Blood): solve linear and mixed-integer programs\n\nUSAGE:\n    feasible FILE [OPTIONS]\n\nFILE is a free-format MPS file, optionally gzip-compressed.\n\nOPTIONS:\n    -t, --time-limit SECS   stop after SECS seconds and report the best solution\n        --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)\n        --node-limit N      stop the MIP search after N nodes\n    -o, --output FILE       write the solution to FILE (`name value` lines)\n        --relax             ignore integrality (solve the LP relaxation)\n    -h, --help              print this help\n"
+const USAGE: str = "feasible (Blood): solve linear and mixed-integer programs\n\nUSAGE:\n    feasible FILE [OPTIONS]\n\nFILE is a free-format MPS file, optionally gzip-compressed.\n\nOPTIONS:\n    -t, --time-limit SECS   stop after SECS seconds and report the best solution\n        --mip-gap GAP       relative MIP gap at which to stop (default 1e-6)\n        --node-limit N      stop the MIP search after N nodes\n    -o, --output FILE       write the solution to FILE (`name value` lines)\n        --relax             ignore integrality (solve the LP relaxation)\n        --barrier           solve LPs by interior point, crossover and simplex\n        --pdlp              solve LPs by first-order steps, crossover and simplex\n    -h, --help              print this help\n"
 
 pub struct UsageError { pub message: str }
 
@@ -8,6 +8,7 @@ pub struct Args {
     pub file: str = ""
     pub output: str = ""
     pub relax: bool = false
+    pub method: Method = .Auto
     pub help: bool = false
     pub time: f64 = 0.0
     pub nodes: u64 = 0
@@ -24,6 +25,8 @@ pub fn Args.parse(argv: Vec<str>) -> Args fails { UsageError } {
         match opt {
             "-h" | "--help" => a.help = true
             "--relax" => a.relax = true
+            "--barrier" => a.method = .Barrier
+            "--pdlp" => a.method = .Pdlp
             "-t" | "--time-limit" | "--mip-gap" | "--node-limit" | "-o" | "--output" => {
                 if i >= argv.len() { fail UsageError { message: "$opt needs a value" } }
                 let v = argv[i].clone()
@@ -106,7 +109,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
         for j in 0..p.n { p.integer[j] = false }
     }
     let t1 = std.sys.Clock.now()
-    let r = solve_core(p, Limits { time_ns: (a.time * 1e9).to_u64(), nodes: a.nodes, gap: a.gap })
+    let r = solve_core(p, Limits { time_ns: (a.time * 1e9).to_u64(), nodes: a.nodes, gap: a.gap, method: a.method })
     let t2 = std.sys.Clock.now()
     let out = "status: ${r.status.label()}\n"
     if r.has_point { out.push("objective: ${r.objective}\n") }

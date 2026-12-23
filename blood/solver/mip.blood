@@ -39,7 +39,13 @@ pub fn solve_core(p: Lp, limits: Limits) -> Answer needs { std.sys.Clock } {
     for j in 0..p.n {
         if p.col_lb[j] > p.col_ub[j] { return Answer.none(.Infeasible, 0) }
     }
-    if p.num_int() == 0 { return solve_lp(p, deadline) }
+    if p.num_int() == 0 {
+        return match limits.method {
+            .Barrier => solve_barrier(p, deadline)
+            .Pdlp => solve_pdlp(p, deadline)
+            .Auto | .Primal => solve_lp(p, deadline)
+        }
+    }
     solve_mip(p, limits, deadline)
 }
 

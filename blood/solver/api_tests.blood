@@ -83,3 +83,19 @@ test "a warm start of the wrong size is an error" {
         assert try { let _ = p.solve(o)?; false } catch { feasible.Error.InvalidModel { .. } => true, _ => false }
     }
 }
+
+test "each LP method gives the same optimum, and an unported one is an error" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(true)
+        let x = p.add_var(0.0, 3.0, 3.0)?
+        let y = p.add_var(0.0, feasible.INF, 2.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), std.f64.NEG_INFINITY, 4.0)?
+        let methods: Vec<feasible.Method> = [.Auto, .Barrier, .Pdlp]
+        for m in methods {
+            let out = p.solve(feasible.Options { method: m })?
+            let .Optimal { sol } = out else { assert false; return }
+            assert (sol.objective - 11.0).abs() <= 1e-9 && sol.basis.is_some()
+        }
+        assert try { let _ = p.solve(feasible.Options { method: .Primal })?; false } catch { feasible.Error.Unsupported { .. } => true, _ => false }
+    }
+}
