@@ -167,7 +167,8 @@ fn one_line(s: str) -> str { s.replace("\n", " ").replace("\r", " ") }
 /// The largest file to unpack, against zip bombs.
 pub const MAX_UNPACKED: u64 = 536870912
 
-/// Unpacks gzip data, of one or more members.
+/// Unpacks gzip data, of one or more members. Zero padding after the last one is ignored, as the
+/// `gzip` tool does; the Rust version refuses it.
 pub fn unpack_gzip(data: [u8]) -> Vec<u8> fails { Error } {
     if data.len() < 2 || data[0] != 0x1f || data[1] != 0x8b { fail parse_error(0, "gzip: not a gzip stream") }
     std.compress.gzip.decompress(data, MAX_UNPACKED) catch {
