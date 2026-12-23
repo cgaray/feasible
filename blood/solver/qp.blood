@@ -1,0 +1,401 @@
+/// Continuous convex quadratic programs, as in `src/qp/mod.rs`: a light presolve of rows that fix
+/// their columns, equilibration by powers of two, the interior-point method of `QpForm.solve`,
+/// and duals and a proven bound in the model's own units.
+namespace feasible
+
+/// Solves a model with a quadratic objective and no indicators, ordered sets or quadratic
+/// constraints. Fails for an objective that is not convex. The caller still has to check the
+/// answer against the model.
+pub fn Problem.solve_quadratic(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
+    if p.has_integers() && !opts.relax_integrality { fail Error.Unsupported { msg: "integer variables with a quadratic objective" } }
+    qp_solve_bounds(p, qp_lower(p), qp_upper(p), true, qp_deadline(opts.time_limit_ns), opts.iteration_limit)?
+}
+
+pub fn qp_lower(p: Problem) -> Vec<f64> { p.cols.map { c => c.lb } }
+
+pub fn qp_upper(p: Problem) -> Vec<f64> { p.cols.map { c => c.ub } }
+
+/// The clock time a limit from now on ends at; 0 for none.
+pub fn qp_deadline(limit: Option<u64>) -> u64 needs { std.sys.Clock } {
+    let .Some(t) = limit else { return 0 }
+    let now = std.sys.Clock.now()
+    if t > NONE - now { NONE } else { std.num.max(now + t, 1) }
+}
+
+/// The limit that ends at `deadline`.
+pub fn qp_time_left(deadline: u64) -> Option<u64> needs { std.sys.Clock } {
+    if deadline == 0 { return .None }
+    let now = std.sys.Clock.now()
+    .Some(if now >= deadline { 0 } else { deadline - now })
+}
+
+pub fn qp_not_convex() -> Error { Error.Unsupported { msg: "quadratic objective is not convex (Hessian is not positive semidefinite)" } }
+
+/// The objective's Hessian as `(i, j, value)`, `i <= j`, times `sign`, without zeros.
+pub fn qp_hessian(p: Problem, sign: f64) -> Vec<(u64, u64, f64)> {
+    let out: Vec<(u64, u64, f64)> = Vec.with_capacity(p.quad.len())
+    for h in p.quad {
+        let v = sign * h.sum.value()
+        if v != 0.0 { out.push((h.i, h.j, v)) }
+    }
+    out
+}
+
+/// The nonzeros of each row as `(column, value)`.
+pub fn qp_rows(p: Problem) -> Vec<Vec<(u64, f64)>> {
+    let rows: Vec<Vec<(u64, f64)>> = Vec.filled(p.rows.len(), [])
+    for j in 0..p.cols.len() {
+        for (i, a) in p.cols[j].coefs {
+            if a != 0.0 { rows[i].push((j, a)) }
+        }
+    }
+    rows
+}
+
+/// The power of two nearest to `v`, within `2^-30..2^30`: scaling by it does not round.
+priv fn qp_pow2(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 { return 1.0 }
+    two_to(std.f64.clamp(std.f64.round(std.f64.log2(v)), -30.0, 30.0).to_i64())
+}
+
+priv struct QpScales { col: Vec<f64>, row: Vec<f64>, obj: f64 }
+
+/// Ruiz equilibration: afterwards `x = col * x'` and `y = row / obj * y'`, and the rows, columns
+/// and objective have largest entries near 1.
+priv fn QpForm.equilibrate(mut p: QpForm) -> QpScales {
+    let s = QpScales { col: Vec.filled(p.n, 1.0), row: Vec.filled(p.m, 1.0), obj: 1.0 }
+    if p.n == 0 { return s }
+    for pass in 0..10u64 {
+        let r: Vec<f64> = Vec.filled(p.m, 0.0)
+        let c: Vec<f64> = Vec.filled(p.n, 0.0)
+        for j in 0..p.n {
+            for e in p.cs[j]..p.cs[j + 1] {
+                let a = p.cv[e].abs()
+                r[p.ri[e]] = std.f64.max(r[p.ri[e]], a)
+                c[j] = std.f64.max(c[j], a)
+            }
+        }
+        // Q scales with the product of two column factors, so its root counts as a column entry.
+        for (i, j, q) in p.q {
+            let a = q.abs().sqrt()
+            c[i] = std.f64.max(c[i], a)
+            c[j] = std.f64.max(c[j], a)
+        }
+        let changed = false
+        for i in 0..p.m {
+            r[i] = if r[i] > 0.0 { qp_pow2(1.0 / r[i].sqrt()) } else { 1.0 }
+            if r[i] != 1.0 {
+                s.row[i] *= r[i]
+                p.b[i] *= r[i]
+                changed = true
+            }
+        }
+        for j in 0..p.n {
+            c[j] = if c[j] > 0.0 { qp_pow2(1.0 / c[j].sqrt()) } else { 1.0 }
+            if c[j] != 1.0 {
+                s.col[j] *= c[j]
+                p.c[j] *= c[j]
+                if p.lb[j].is_finite() { p.lb[j] /= c[j] }
+                if p.ub[j].is_finite() { p.ub[j] /= c[j] }
+                changed = true
+            }
+        }
+        if !changed { break }
+        for j in 0..p.n {
+            for e in p.cs[j]..p.cs[j + 1] { p.cv[e] *= r[p.ri[e]] * c[j] }
+        }
+        for t in mut p.q { t.2 *= c[t.0] * c[t.1] }
+    }
+    let top = 0.0
+    for v in p.c { top = std.f64.max(top, v.abs()) }
+    for (_, _, q) in p.q { top = std.f64.max(top, q.abs()) }
+    if top > 0.0 { s.obj = qp_pow2(1.0 / top) }
+    if s.obj != 1.0 {
+        for j in 0..p.n { p.c[j] *= s.obj }
+        for t in mut p.q { t.2 *= s.obj }
+    }
+    s
+}
+
+@derive(Copy, Eq)
+priv enum QpElimKind { Singleton, AtMin, AtMax }
+
+/// A row taken out because it fixes the columns `fixed`.
+priv struct QpElim { row: u64, kind: QpElimKind, fixed: Vec<(u64, f64)> }
+
+/// The rows and bounds after the presolve.
+priv struct QpReduced {
+    lb: Vec<f64>
+    ub: Vec<f64>
+    gone: Vec<bool>
+    stack: Vec<QpElim>
+}
+
+/// The value a column takes when its row is at its least (`low`) or greatest activity.
+priv fn qp_end(a: f64, l: f64, u: f64, low: bool) -> f64 { if (a > 0.0) == low { l } else { u } }
+
+/// Fixes the columns of rows with one free column, and of rows that hold only with every column at
+/// the bound that makes the activity least or greatest. Such rows leave the feasible set without
+/// an interior, which the interior-point method needs. False when a row can't be met.
+priv fn QpReduced.run(mut r: QpReduced, p: Problem, rows: Vec<Vec<(u64, f64)>>) -> bool {
+    for i in 0..p.rows.len() {
+        if p.rows[i].lb > p.rows[i].ub { return false }
+        if !p.rows[i].lb.is_finite() && !p.rows[i].ub.is_finite() { r.gone[i] = true }
+    }
+    let progress = true
+    while progress {
+        progress = false
+        for i in 0..p.rows.len() {
+            if r.gone[i] { continue }
+            let rl = p.rows[i].lb
+            let ru = p.rows[i].ub
+            let fixed_sum = 0.0
+            let free: u64 = 0
+            let last = (0u64, 0.0f64)
+            let lo = 0.0
+            let hi = 0.0
+            for (j, a) in rows[i] {
+                if r.lb[j] == r.ub[j] {
+                    fixed_sum += a * r.lb[j]
+                    continue
+                }
+                free += 1
+                last = (j, a)
+                lo += a * qp_end(a, r.lb[j], r.ub[j], true)
+                hi += a * qp_end(a, r.lb[j], r.ub[j], false)
+            }
+            if free == 0 {
+                let tol = 1e-7 * (1.0 + fixed_sum.abs())
+                if fixed_sum < rl - tol || fixed_sum > ru + tol { return false }
+                r.gone[i] = true
+                continue
+            }
+            if free == 1 && rl == ru {
+                let (j, a) = last
+                let v = (rl - fixed_sum) / a
+                let tol = 1e-8 * (1.0 + v.abs())
+                if v < r.lb[j] - tol || v > r.ub[j] + tol { return false }
+                v = std.f64.clamp(v, r.lb[j], r.ub[j])
+                r.lb[j] = v
+                r.ub[j] = v
+                r.gone[i] = true
+                r.stack.push(QpElim { row: i, kind: .Singleton, fixed: [last] })
+                progress = true
+                continue
+            }
+            lo += fixed_sum
+            hi += fixed_sum
+            if lo.is_finite() && ru.is_finite() && lo > ru + 1e-9 * (1.0 + ru.abs()) { return false }
+            if hi.is_finite() && rl.is_finite() && hi < rl - 1e-9 * (1.0 + rl.abs()) { return false }
+            for low in [true, false] {
+                let side = if low { ru } else { rl }
+                let act = if low { lo } else { hi }
+                if r.gone[i] || !act.is_finite() || !side.is_finite() { continue }
+                let slack = if low { side - act } else { act - side }
+                if !(slack <= 1e-12 * (1.0 + side.abs())) { continue }
+                slack = std.f64.max(slack, 0.0)
+                // The slack must be nothing for each column on its own, too.
+                let tight = true
+                for (j, a) in rows[i] {
+                    if r.lb[j] == r.ub[j] { continue }
+                    if !(slack <= 1e-12 * a.abs() * (1.0 + qp_end(a, r.lb[j], r.ub[j], low).abs())) { tight = false }
+                }
+                if !tight { continue }
+                let fixed: Vec<(u64, f64)> = []
+                for (j, a) in rows[i] {
+                    if r.lb[j] == r.ub[j] { continue }
+                    let v = qp_end(a, r.lb[j], r.ub[j], low)
+                    r.lb[j] = v
+                    r.ub[j] = v
+                    fixed.push((j, a))
+                }
+                r.gone[i] = true
+                r.stack.push(QpElim { row: i, kind: if low { .AtMin } else { .AtMax }, fixed })
+                progress = true
+            }
+        }
+    }
+    true
+}
+
+/// Minimizes or maximizes the model's objective over its rows and the box `init_lb..init_ub`,
+/// ignoring integrality. With `check_psd`, fails unless the objective is convex over the columns
+/// that are not fixed; without it the caller knows that it is.
+pub fn qp_solve_bounds(p: Problem, init_lb: Vec<f64>, init_ub: Vec<f64>, check_psd: bool, deadline: u64, iterations: Option<u64>) -> Outcome needs { std.sys.Clock } fails { Error } {
+    let start = std.sys.Clock.now()
+    let sign = if p.maximize { -1.0 } else { 1.0 }
+    let n = p.cols.len()
+    let m = p.rows.len()
+    for j in 0..n {
+        if init_lb[j] > init_ub[j] { return .Infeasible }
+    }
+    let rows = qp_rows(p)
+    let red = QpReduced { lb: init_lb.clone(), ub: init_ub.clone(), gone: Vec.filled(m, false), stack: [] }
+    if !red.run(p, rows) { return .Infeasible }
+
+    // Free columns first, then a slack for each row that is not an equation: a'x - s = 0.
+    let col_at: Vec<u64> = Vec.filled(n, NONE)
+    let act: u64 = 0
+    for j in 0..n {
+        if red.lb[j] != red.ub[j] {
+            col_at[j] = act
+            act += 1
+        }
+    }
+    let row_at: Vec<u64> = Vec.filled(m, NONE)
+    let used: u64 = 0
+    for i in 0..m {
+        if !red.gone[i] {
+            row_at[i] = used
+            used += 1
+        }
+    }
+    let f = QpForm { m: used, n: act, cs: [0], ri: [], cv: [], b: Vec.filled(used, 0.0), c: [], q: [], lb: [], ub: [], obj_scale: 1.0, obj_offset: 0.0 }
+    let fixed_obj = sign * p.obj_offset
+    for i in 0..m {
+        if row_at[i] != NONE && p.rows[i].lb == p.rows[i].ub { f.b[row_at[i]] = p.rows[i].lb }
+    }
+    for j in 0..n {
+        if col_at[j] == NONE {
+            let v = red.lb[j]
+            fixed_obj += sign * p.cols[j].obj * v
+            if v == 0.0 { continue }
+            for (i, a) in p.cols[j].coefs {
+                if row_at[i] != NONE { f.b[row_at[i]] -= a * v }
+            }
+            continue
+        }
+        f.c.push(sign * p.cols[j].obj)
+        f.lb.push(red.lb[j])
+        f.ub.push(red.ub[j])
+        for (i, a) in p.cols[j].coefs {
+            if row_at[i] != NONE && a != 0.0 {
+                f.ri.push(row_at[i])
+                f.cv.push(a)
+            }
+        }
+        f.cs.push(f.ri.len())
+    }
+    for i in 0..m {
+        if row_at[i] == NONE || p.rows[i].lb == p.rows[i].ub { continue }
+        f.c.push(0.0)
+        f.lb.push(p.rows[i].lb)
+        f.ub.push(p.rows[i].ub)
+        f.ri.push(row_at[i])
+        f.cv.push(-1.0)
+        f.cs.push(f.ri.len())
+        f.n += 1
+    }
+    for (i, j, v) in qp_hessian(p, sign) {
+        let a = col_at[i]
+        let b = col_at[j]
+        if a != NONE && b != NONE {
+            f.q.push((a, b, v))
+        } else {
+            if a != NONE { f.c[a] += v * red.lb[j] }
+            if b != NONE { f.c[b] += v * red.lb[i] }
+            if a == NONE && b == NONE { fixed_obj += (if i == j { 0.5 } else { 1.0 }) * v * red.lb[i] * red.lb[j] }
+        }
+    }
+    // Only the free columns have to be convex: the rest has become linear.
+    if check_psd && !qp_is_psd(act, f.q, 1.0) { fail qp_not_convex() }
+    let scale = f.equilibrate()
+    f.obj_scale = scale.obj
+    f.obj_offset = scale.obj * fixed_obj
+    let r = f.solve(deadline, iterations)
+    match r.state {
+        .Time => return .Stopped { limit: .Time, best: .None }
+        .Iterations => return .Stopped { limit: .Iterations, best: .None }
+        .Numerical | .Unbounded => return qp_classify(p, red.lb, red.ub, sign, deadline)?
+        .Infeasible => {
+            let y: Vec<f64> = Vec.from_fn(m) { i => if row_at[i] == NONE { 0.0 } else { scale.row[row_at[i]] * r.y[row_at[i]] } }
+            if safe_farkas_problem(p, red.lb, red.ub, y) { return .Infeasible }
+            return qp_classify(p, red.lb, red.ub, sign, deadline)?
+        }
+        .Optimal => {}
+    }
+    let x: Vec<f64> = Vec.from_fn(n) { j => if col_at[j] == NONE { red.lb[j] } else { std.f64.clamp(scale.col[col_at[j]] * r.x[col_at[j]], red.lb[j], red.ub[j]) } }
+    let duals: Vec<f64> = Vec.from_fn(m) { i => if row_at[i] == NONE { 0.0 } else { sign * (scale.row[row_at[i]] / scale.obj) * r.y[row_at[i]] } }
+    // Reduced costs in the minimization sense, then the multipliers of the rows that were taken
+    // out, last one first, so that the signs also fit on the columns those rows fixed.
+    let rc = p.eval_gradient(x)
+    for j in 0..n {
+        rc[j] *= sign
+        for (i, a) in p.cols[j].coefs { rc[j] -= a * (sign * duals[i]) }
+    }
+    let at = red.stack.len()
+    while at > 0 {
+        at -= 1
+        let i = red.stack[at].row
+        let kind = red.stack[at].kind
+        let y = rc[red.stack[at].fixed[0].0] / red.stack[at].fixed[0].1
+        if kind != .Singleton {
+            let equal = p.rows[i].lb == p.rows[i].ub
+            let low = kind == .AtMin
+            y = if equal { if low { INF } else { NEG_INF } } else { 0.0 }
+            for (j, a) in red.stack[at].fixed { y = if low { std.f64.min(y, rc[j] / a) } else { std.f64.max(y, rc[j] / a) } }
+            if !y.is_finite() { y = 0.0 }
+        }
+        duals[i] = sign * y
+        for (j, a) in rows[i] { rc[j] -= a * y }
+    }
+    for j in 0..n { rc[j] *= sign }
+    let objective = p.eval_objective(x)
+    let bound = safe_qp_dual_bound_min(p, x, duals, init_lb, init_ub)
+    .Optimal { sol: Solution {
+        objective
+        activities: p.eval_activities(x)
+        duals: .Some(duals)
+        reduced_costs: .Some(rc)
+        certified: if bound.is_finite() { .Some(sign * bound) } else { .None }
+        stats: Stats { iterations: r.iterations, solve_ns: std.sys.Clock.now() - start, best_bound: objective }
+        pool: [(objective, x.clone())]
+        x
+    } }
+}
+
+/// Settles with linear programs whether a convex model is infeasible or unbounded. Infeasible when
+/// its rows and bounds are, which the simplex method proves; unbounded when there is a direction
+/// `r` that stays inside them with `Q r = 0` and falling cost. Otherwise fails.
+///
+/// Rust also reports a model as unbounded when the interior-point method guessed so and the first
+/// linear program failed. That is not a proof, so here it is an error.
+priv fn qp_classify(p: Problem, lb: Vec<f64>, ub: Vec<f64>, sign: f64, deadline: u64) -> Outcome needs { std.sys.Clock } fails { Error } {
+    let feas = Problem { rows: p.rows.clone() }
+    for j in 0..p.cols.len() { feas.cols.push(Column { lb: lb[j], ub: ub[j], obj: 0.0, integer: false, coefs: p.cols[j].coefs.clone() }) }
+    match feas.solve_presolved(Options { time_limit_ns: qp_time_left(deadline) })? {
+        .Infeasible => return .Infeasible
+        .Stopped { limit, best } => return .Stopped { limit, best: .None }
+        _ => {}
+    }
+    let rec = Problem {}
+    for r in p.rows { rec.rows.push(Row { lb: if r.lb.is_finite() { 0.0 } else { NEG_INF }, ub: if r.ub.is_finite() { 0.0 } else { INF } }) }
+    for j in 0..p.cols.len() {
+        rec.cols.push(Column {
+            lb: if lb[j].is_finite() { 0.0 } else { -1.0 }
+            ub: if ub[j].is_finite() { 0.0 } else { 1.0 }
+            obj: sign * p.cols[j].obj
+            integer: false
+            coefs: p.cols[j].coefs.clone()
+        })
+    }
+    let q_rows: Vec<Vec<(u64, f64)>> = Vec.filled(p.cols.len(), [])
+    for (i, j, v) in qp_hessian(p, sign) {
+        q_rows[i].push((j, v))
+        if i != j { q_rows[j].push((i, v)) }
+    }
+    // Each row with its largest entry near 1, so that a tiny curvature is not taken for none.
+    for terms in mut q_rows {
+        let top = 0.0
+        for (_, v) in terms { top = std.f64.max(top, v.abs()) }
+        for k in 0..terms.len() { terms[k].1 /= top }
+        if !terms.is_empty() { let _ = rec.add_constr(Expr.of(terms), 0.0, 0.0)? }
+    }
+    let out = rec.solve_presolved(Options { time_limit_ns: qp_time_left(deadline) })?
+    if out is .Optimal { sol } {
+        let fall = 0.0
+        for j in 0..p.cols.len() { fall += sign * p.cols[j].obj * sol.x[j] }
+        if fall < -1e-7 { return .Unbounded }
+    }
+    fail Error.Numerical { msg: "QP interior-point solver failed to converge" }
+}

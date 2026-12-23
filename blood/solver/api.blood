@@ -13,7 +13,7 @@ const CHECK_OBJ: f64 = 1e-6
 pub fn Problem.solve(p: Problem, opts: Options) -> Outcome needs { std.sys.Clock } fails { Error } {
     if opts.warm_start is .Some(b) { b.check_dimensions(p.rows.len(), p.cols.len())? }
     if p.has_extensions() { fail Error.Unsupported { msg: "indicators, ordered sets and quadratic constraints" } }
-    if p.has_quadratic() { fail Error.Unsupported { msg: "a quadratic objective" } }
+    if p.has_quadratic() { return checked(p, opts, p.solve_quadratic(opts)?)? }
     if opts.method == .Primal { fail Error.Unsupported { msg: "the primal simplex method as a choice" } }
     if opts.iteration_limit.is_some() { fail Error.Unsupported { msg: "an iteration limit" } }
     if !p.has_integers() || opts.relax_integrality { return p.solve_presolved(opts)? }

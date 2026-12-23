@@ -1,0 +1,379 @@
+/// Continuous convex QPs, checked against closed forms and the KKT conditions.
+namespace feasible.qp_tests
+
+/// The xorshift generator of the Rust tests.
+@derive(Copy)
+pub struct Rng { pub s: u64 }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.s = r.s ^ (r.s << 13)
+    r.s = r.s ^ (r.s >> 7)
+    r.s = r.s ^ (r.s << 17)
+    r.s
+}
+
+/// A whole number in `lo..=hi`.
+pub fn Rng.int(mut r: Rng, lo: i64, hi: i64) -> f64 { (lo + (r.next() % (hi - lo + 1).to_u64()).to_i64()).to_f64() }
+
+pub fn Rng.chance(mut r: Rng, p: f64) -> bool { (r.next() >> 11).to_f64() / 9007199254740992.0 < p }
+
+/// The optimal solution, or one without values for any other outcome.
+pub fn best(p: feasible.Problem, o: feasible.Options) -> feasible.Solution needs { std.sys.Clock } fails { feasible.Error } {
+    let out = p.solve(o)?
+    if out is .Optimal { sol } { return sol }
+    feasible.Solution { objective: std.f64.NAN, x: [], activities: [] }
+}
+
+pub fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+/// Whether the multiplier `d` (minimization sense) fits a value at `v` in `l..u`.
+priv fn sign_ok(v: f64, l: f64, u: f64, d: f64, tol: f64, scale: f64) -> bool {
+    let at_l = l.is_finite() && (v - l).abs() <= tol * 10.0 * (1.0 + l.abs())
+    let at_u = u.is_finite() && (v - u).abs() <= tol * 10.0 * (1.0 + u.abs())
+    let most = tol * 100.0 * (1.0 + scale)
+    (at_l || d <= most) && (at_u || d >= -most)
+}
+
+/// Whether the solution meets the KKT conditions, which prove a convex model's optimum.
+pub fn kkt(p: feasible.Problem, s: feasible.Solution, tol: f64) -> bool {
+    if s.x.len() != p.cols.len() { return false }
+    let sgn = if p.maximize { -1.0 } else { 1.0 }
+    let z = p.eval_objective(s.x)
+    if !near(z, s.objective, tol * (1.0 + z.abs())) { return false }
+    let act = p.eval_activities(s.x)
+    let y = s.duals ?? []
+    let rc = s.reduced_costs ?? []
+    if y.len() != p.rows.len() || rc.len() != p.cols.len() { return false }
+    let grad = p.eval_gradient(s.x)
+    let y_scale = 0.0
+    for v in y { y_scale = std.f64.max(y_scale, v.abs()) }
+    let g_scale = 0.0
+    for v in grad { g_scale = std.f64.max(g_scale, v.abs()) }
+    for i in 0..p.rows.len() {
+        let l = p.rows[i].lb
+        let u = p.rows[i].ub
+        if !(act[i] >= l - tol * (1.0 + l.abs()) && act[i] <= u + tol * (1.0 + u.abs())) { return false }
+        if !sign_ok(act[i], l, u, sgn * y[i], tol, y_scale) { return false }
+    }
+    for j in 0..p.cols.len() {
+        let l = p.cols[j].lb
+        let u = p.cols[j].ub
+        if !(s.x[j] >= l - tol * (1.0 + l.abs()) && s.x[j] <= u + tol * (1.0 + u.abs())) { return false }
+        let d = grad[j]
+        for (i, a) in p.cols[j].coefs { d -= a * y[i] }
+        if !near(d, rc[j], tol * 10.0 * (1.0 + d.abs())) { return false }
+        if !sign_ok(s.x[j], l, u, sgn * rc[j], tol, g_scale) { return false }
+    }
+    // The proven bound may not be better than the optimum, nor far below it.
+    let .Some(b) = s.certified else { return true }
+    sgn * b <= sgn * s.objective + 1e-9 * (1.0 + z.abs())
+}
+
+test "closed forms" {
+    provide { std.sys.Clock.Fixed } {
+        let inf = feasible.INF
+        let o = feasible.Options {}
+        // (x - 3)^2 + (y + 2)^2
+        let m = feasible.Problem.new(false)
+        let x = m.add_var(-inf, inf, -6.0)?
+        let y = m.add_var(-inf, inf, 4.0)?
+        m.obj_offset = 13.0
+        m.add_quad_term(x, x, 1.0)?
+        m.add_quad_term(y, y, 1.0)?
+        let s = best(m, o)?
+        assert near(s.x[x], 3.0, 1e-6) && near(s.x[y], -2.0, 1e-6) && near(s.objective, 0.0, 1e-6) && kkt(m, s, 1e-5)
+
+        // (x^2 + y^2) / 2 on x + y = 2
+        m = feasible.Problem.new(false)
+        let _ = m.add_var(-inf, inf, 0.0)?
+        let _ = m.add_var(-inf, inf, 0.0)?
+        m.add_quad_term(x, x, 0.5)?
+        m.add_quad_term(y, y, 0.5)?
+        let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), 2.0, 2.0)?
+        s = best(m, o)?
+        assert near(s.x[x], 1.0, 1e-6) && near(s.x[y], 1.0, 1e-6) && near(s.objective, 1.0, 1e-6)
+        assert near((s.duals ?? [9.0])[0], 1.0, 1e-6) && kkt(m, s, 1e-5)
+
+        // Maximize 1 + 2x + 8y - x^2 - 2y^2 on x + y <= 2: 9 + 1/3 at (1/3, 5/3).
+        m = feasible.Problem.new(true)
+        let _ = m.add_var(0.0, inf, 2.0)?
+        let _ = m.add_var(0.0, inf, 8.0)?
+        m.obj_offset = 1.0
+        m.add_quad_term(x, x, -1.0)?
+        m.add_quad_term(y, y, -2.0)?
+        let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), -inf, 2.0)?
+        s = best(m, o)?
+        assert near(s.x[x], 1.0 / 3.0, 1e-5) && near(s.x[y], 5.0 / 3.0, 1e-5) && near(s.objective, 28.0 / 3.0, 1e-5) && kkt(m, s, 1e-5)
+
+        // A fixed column, a free row, a range, and an equation stated twice.
+        m = feasible.Problem.new(false)
+        let _ = m.add_var(0.0, 5.0, -1.0)?
+        let _ = m.add_var(0.0, 5.0, -2.0)?
+        let f = m.add_var(2.0, 2.0, 0.5)?
+        m.add_quad_term(x, x, 1.0)?
+        m.add_quad_term(y, y, 2.0)?
+        m.add_quad_term(x, y, 1.0)?
+        m.add_quad_term(x, f, 0.5)?
+        let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0), (f, 1.0)]), -inf, inf)?
+        let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), 1.0, 3.0)?
+        let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, -1.0)]), 0.0, 0.0)?
+        let _ = m.add_constr(feasible.Expr.of([(x, 2.0), (y, -2.0)]), 0.0, 0.0)?
+        s = best(m, o)?
+        assert s.x[f] == 2.0 && near(s.x[x], s.x[y], 1e-5) && kkt(m, s, 1e-4)
+    }
+}
+
+/// A feasible model with a positive definite objective, as in the Rust test; some rows and
+/// columns are scaled by up to `10^spread`.
+priv fn random_qp(mut r: Rng, maximize: bool, spread: i64) -> feasible.Problem fails { feasible.Error } {
+    let sgn = if maximize { -1.0 } else { 1.0 }
+    let m = feasible.Problem.new(maximize)
+    let n = r.int(3, 12).to_u64()
+    let rows = r.int(2, 8).to_u64()
+    let scale: Vec<f64> = Vec.filled(n, 1.0)
+    let x0: Vec<f64> = Vec.filled(n, 0.0)
+    for j in 0..n {
+        scale[j] = power(10.0, r.int(-spread, spread))
+        x0[j] = (r.int(-2, 4) + 0.5) * scale[j]
+        let c = r.int(-5, 5) / scale[j]
+        let kind = r.next() % 4
+        let l = if kind < 2 { x0[j] - r.int(1, 4) * scale[j] } else { feasible.NEG_INF }
+        let u = if kind % 2 == 0 { x0[j] + r.int(1, 4) * scale[j] } else { feasible.INF }
+        let _ = m.add_var(l, u, c)?
+    }
+    let rank = r.int(2, n.to_i64()).to_u64()
+    let b: Vec<f64> = Vec.filled(rank * n, 0.0)
+    for k in 0..rank * n {
+        if r.chance(0.45) { b[k] = r.int(-3, 3) / 2.0 / scale[k % n] }
+    }
+    let size = sgn * power(10.0, r.int(-spread, spread))
+    for i in 0..n {
+        for j in i..n {
+            let q = if i == j { 0.25 / (scale[i] * scale[i]) } else { 0.0 }
+            for k in 0..rank { q += b[k * n + i] * b[k * n + j] }
+            if q != 0.0 { m.add_hessian_entry(i, j, size * q)? }
+        }
+    }
+    for i in 0..rows {
+        let e = feasible.Expr.new()
+        let row = power(10.0, r.int(-spread, spread))
+        let at = 0.0
+        for j in 0..n {
+            let a = r.int(-3, 3)
+            if a == 0.0 || r.chance(0.5) { continue }
+            a = a * row / scale[j]
+            e.add_term(j, a)
+            at += a * x0[j]
+        }
+        if e.terms.is_empty() { continue }
+        let kind = r.next() % 4
+        let l = if kind == 1 || kind == 3 { at - r.int(1, 3) * row } else { if kind == 2 { at } else { feasible.NEG_INF } }
+        let u = if kind == 0 || kind == 3 { at + r.int(1, 3) * row } else { if kind == 2 { at } else { feasible.INF } }
+        let _ = m.add_constr(e, l, u)?
+    }
+    m
+}
+
+priv fn power(b: f64, e: f64) -> f64 {
+    let v = 1.0
+    let k = e.abs()
+    while k > 0.0 {
+        v *= b
+        k -= 1.0
+    }
+    if e < 0.0 { 1.0 / v } else { v }
+}
+
+test "random convex models meet the KKT conditions" {
+    provide { std.sys.Clock.Fixed } {
+        let r = Rng { s: 0x9e3779b97f4a7c15 }
+        let bounds: u64 = 0
+        for trial in 0..200u64 {
+            let m = random_qp(mut r, r.chance(0.5), 0)?
+            let s = best(m, feasible.Options {})?
+            assert !s.x.is_empty()
+            assert kkt(m, s, 1e-4)
+            // A finite proven bound comes within a small distance of the optimum.
+            if s.certified is .Some(b) {
+                bounds += 1
+                assert near(b, s.objective, 1e-4 * (1.0 + b.abs()))
+            }
+        }
+        assert bounds > 20
+        // Badly scaled ones may fail (Rust fails on some too), but never with another status.
+        let solved: u64 = 0
+        for trial in 0..60u64 {
+            let m = random_qp(mut r, false, 3)?
+            let v = verdict(m, feasible.Options {})
+            assert v == "optimal" || v == "failed"
+            if v == "failed" { continue }
+            solved += 1
+            assert kkt(m, best(m, feasible.Options {})?, 1e-3)
+        }
+        assert solved >= 57
+    }
+}
+
+test "a factor model of 150 assets" {
+    provide { std.sys.Clock.Fixed } {
+        let r = Rng { s: 0x5eed123456789abc }
+        let m = feasible.Problem.new(false)
+        for j in 0..150u64 { let _ = m.add_var(0.0, 0.05, -r.int(1, 20) / 100.0)? }
+        for k in 0..10u64 { let _ = m.add_var(feasible.NEG_INF, feasible.INF, 0.0)? }
+        for j in 0..150u64 { m.add_quad_term(j, j, 0.5 + r.int(1, 10) / 10.0)? }
+        for k in 150..160u64 { m.add_quad_term(k, k, 1.0)? }
+        let budget = feasible.Expr.new()
+        for j in 0..150u64 { budget.add_term(j, 1.0) }
+        let _ = m.add_constr(budget, 1.0, 1.0)?
+        for k in 150..160u64 {
+            let e = feasible.Expr.of([(k, 1.0)])
+            for j in 0..150u64 {
+                if r.chance(0.2) { e.add_term(j, -r.int(-3, 3) / 10.0) }
+            }
+            let _ = m.add_constr(e, 0.0, 0.0)?
+        }
+        for sector in 0..5u64 {
+            let e = feasible.Expr.new()
+            for j in sector * 30..sector * 30 + 30 { e.add_term(j, 1.0) }
+            let _ = m.add_constr(e, feasible.NEG_INF, 0.35)?
+        }
+        assert kkt(m, best(m, feasible.Options {})?, 1e-4)
+    }
+}
+
+test "rows that fix their columns get multipliers too" {
+    provide { std.sys.Clock.Fixed } {
+        // z0 + z1 = 0 with both nonnegative leaves no interior; z2 = 2 follows from it.
+        let inf = feasible.INF
+        let m = feasible.Problem.new(false)
+        let x = m.add_var(0.0, 10.0, -4.0)?
+        let y = m.add_var(0.0, 10.0, -6.0)?
+        let z0 = m.add_var(0.0, inf, -5.0)?
+        let z1 = m.add_var(0.0, inf, -3.0)?
+        let z2 = m.add_var(0.0, 5.0, 1.0)?
+        m.add_quad_term(x, x, 1.0)?
+        m.add_quad_term(y, y, 1.0)?
+        m.add_quad_term(x, z0, 0.5)?
+        m.add_quad_term(z0, z0, 1.0)?
+        m.add_quad_term(z2, z2, 1.0)?
+        m.obj_offset = 7.0
+        let _ = m.add_constr(feasible.Expr.of([(z0, 1.0), (z1, 1.0)]), 0.0, 0.0)?
+        let _ = m.add_constr(feasible.Expr.of([(z0, 1.0), (z2, 1.0)]), 2.0, 2.0)?
+        let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), -inf, 10.0)?
+        let s = best(m, feasible.Options {})?
+        assert kkt(m, s, 1e-5)
+        assert s.x[z0] == 0.0 && s.x[z1] == 0.0 && s.x[z2] == 2.0
+        assert near(s.x[x], 2.0, 1e-6) && near(s.x[y], 3.0, 1e-6) && near(s.objective, 0.0, 1e-6)
+    }
+}
+
+/// The outcome's name, with refusals and failures.
+pub fn verdict(p: feasible.Problem, o: feasible.Options) -> str needs { std.sys.Clock } {
+    try {
+        match p.solve(o)? {
+            .Optimal { .. } => "optimal"
+            .Infeasible => "infeasible"
+            .Unbounded => "unbounded"
+            .Stopped { limit, .. } => if limit == .Time { "time" } else { "stopped" }
+        }
+    } catch {
+        feasible.Error.Unsupported { .. } => "refused"
+        _ => "failed"
+    }
+}
+
+test "infeasible, unbounded and nonconvex models" {
+    provide { std.sys.Clock.Fixed } {
+        let inf = feasible.INF
+        let o = feasible.Options {}
+        // x + y <= 1 and x + y >= 3
+        let m = feasible.Problem.new(false)
+        let x = m.add_var(0.0, inf, 1.0)?
+        let y = m.add_var(0.0, inf, 1.0)?
+        m.add_quad_term(x, x, 1.0)?
+        m.add_quad_term(y, y, 1.0)?
+        let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), -inf, 1.0)?
+        let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), 3.0, inf)?
+        assert verdict(m, o) == "infeasible"
+
+        // x^2 / 2 - y falls along y, also with a row; but not with y <= 1e6.
+        m = feasible.Problem.new(false)
+        let _ = m.add_var(0.0, inf, 0.0)?
+        let _ = m.add_var(0.0, inf, -1.0)?
+        m.add_quad_term(x, x, 0.5)?
+        assert verdict(m, o) == "unbounded"
+        let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), 1.0, inf)?
+        assert verdict(m, o) == "unbounded"
+        m.set_bounds(y, 0.0, 1e6)?
+        assert near(best(m, o)?.objective, -1e6, 1.0)
+
+        // A curvature of 1e-20 still bounds the objective, and a long row does too.
+        m = feasible.Problem.new(false)
+        let _ = m.add_var(0.0, inf, -1.0)?
+        let _ = m.add_var(0.0, inf, 0.0)?
+        m.add_quad_term(x, x, 0.5e-20)?
+        assert verdict(m, o) != "unbounded"
+        let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), 1e11, 1e11)?
+        assert verdict(m, o) != "unbounded"
+
+        // Eigenvalues 3 and -1.
+        m = feasible.Problem.new(false)
+        let _ = m.add_var(0.0, 5.0, 0.0)?
+        let _ = m.add_var(0.0, 5.0, 0.0)?
+        m.add_hessian_entry(x, x, 1.0)?
+        m.add_hessian_entry(y, y, 1.0)?
+        m.add_hessian_entry(x, y, 2.0)?
+        assert verdict(m, o) == "refused"
+        // A small negative curvature, alone and next to a large one.
+        for big in [0.0f64, 1e6] {
+            m = feasible.Problem.new(false)
+            let _ = m.add_var(0.0, 10.0, 0.0)?
+            let _ = m.add_var(0.0, 10.0, 0.0)?
+            m.add_quad_term(x, x, -1e-9)?
+            if big > 0.0 { m.add_quad_term(y, y, big)? }
+            assert verdict(m, o) == "refused"
+        }
+        // The same objective is convex the other way round.
+        m.maximize = true
+        assert verdict(m, o) == "refused"
+        m = feasible.Problem.new(true)
+        let _ = m.add_var(0.0, 10.0, 1.0)?
+        m.add_quad_term(x, x, -1.0)?
+        assert near(best(m, o)?.objective, 0.25, 1e-7)
+        // Bounds near the largest number.
+        m = feasible.Problem.new(false)
+        let _ = m.add_var(-1e308, 1e308, -2.0)?
+        m.add_quad_term(x, x, 1.0)?
+        let _ = m.add_constr(feasible.Expr.of([(x, 1.0)]), -inf, 5.0)?
+        assert verdict(m, o) != "infeasible" && verdict(m, o) != "unbounded"
+    }
+}
+
+test "limits stop the method" {
+    provide { std.sys.Clock.Live } {
+        let m = random_qp(mut Rng { s: 5 }, false, 0)?
+        assert verdict(m, feasible.Options { time_limit_ns: .Some(0) }) == "time"
+        assert verdict(m, feasible.Options { iteration_limit: .Some(1) }) == "stopped"
+    }
+}
+
+test "the same optimum after a round trip through each file format" {
+    provide { std.sys.Clock.Fixed } {
+        let p = feasible.Problem.new(false)
+        let x = p.add_var(0.0, 10.0, -4.0)?
+        let y = p.add_var(0.0, 10.0, -2.0)?
+        p.add_quad_term(x, x, 2.0)?
+        p.add_quad_term(x, y, 1.0)?
+        p.add_quad_term(y, y, 3.0)?
+        let _ = p.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), 1.0, 4.0)?
+        // 4x + y = 4 and x + 6y = 2 give x = 22/23 and y = 4/23, but x + y >= 1 cuts nothing off:
+        // the value is -(4x + 2y) / 2 = -48/23.
+        let m = feasible.Model.from_problem(move p)
+        let back = [feasible.parse_lp(m.to_lp())?, feasible.parse_mps(m.to_mps(.Free), .Free)?, feasible.parse_mps(m.to_mps(.Fixed), .Fixed)?]
+        for b in back {
+            let s = best(b.prob, feasible.Options {})?
+            assert kkt(b.prob, s, 1e-5) && near(s.x[x], 22.0 / 23.0, 1e-6) && near(s.objective, -48.0 / 23.0, 1e-6)
+        }
+    }
+}
