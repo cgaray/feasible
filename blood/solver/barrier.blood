@@ -1,0 +1,85 @@
+/// The interior-point method with crossover, as `solve` in `src/lp/ipm/mod.rs`. The point it
+/// finds only picks the basis the simplex method starts from; the simplex method and its
+/// certificates decide the status. (Rust also reports infeasible straight from the multipliers
+/// when they pass its Farkas check.)
+namespace feasible
+
+/// Solves the LP `p` by the interior-point method, crossover and simplex. `deadline` is a
+/// `Clock` time, or 0. A model with integer columns goes to branch and bound instead.
+pub fn solve_barrier(p: Lp, deadline: u64) -> Answer needs { std.sys.Clock } {
+    if lp_direct(p, deadline) is .Some(r) { return r.clone() }
+    let s = Simplex.new(p, true)
+    s.deadline = deadline
+    let form = IpmForm.dual(s, false)
+    if form.is_none() { form = IpmForm.primal(s) }
+    let spent: u64 = 0
+    if form is .Some(f) {
+        let bounded = false
+        for j in 0..f.n {
+            if f.l[j].is_finite() || f.u[j].is_finite() { bounded = true }
+        }
+        if f.m > 0 && bounded {
+            let r = ipm_run(f, deadline)
+            spent = r.iterations
+            if r.end == .TimeLimit { return Answer.none(.TimeLimit, spent) }
+            if r.end == .Optimal || r.end == .Imprecise {
+                let x: Vec<f64> = []
+                let d: Vec<f64> = []
+                f.expand(s, r.x, r.y, mut x, mut d)
+                s.set_basis(crossover(s, move x, move d, deadline))
+            }
+        }
+    }
+    lp_finish(p, mut s, spent, deadline)
+}
+
+/// Answers without a method of this file: crossed bounds and integer columns.
+pub fn lp_direct(p: Lp, deadline: u64) -> Option<Answer> needs { std.sys.Clock } {
+    for i in 0..p.m {
+        if p.row_lb[i] > p.row_ub[i] { return .Some(Answer.none(.Infeasible, 0)) }
+    }
+    for j in 0..p.n {
+        if p.col_lb[j] > p.col_ub[j] { return .Some(Answer.none(.Infeasible, 0)) }
+    }
+    if p.num_int() == 0 { return .None }
+    let limits = Limits {}
+    if deadline != 0 {
+        let now = std.sys.Clock.now()
+        limits.time_ns = if deadline > now { deadline - now } else { 1 }
+    }
+    .Some(solve_core(p, limits))
+}
+
+/// Runs the simplex method from the basis in `s` and checks an optimum against the unscaled
+/// model. If that fails, solves again from scratch. `spent` counts earlier iterations.
+pub fn lp_finish(p: Lp, mut s: Simplex, spent: u64, deadline: u64) -> Answer needs { std.sys.Clock } {
+    let st = s.run(p, NONE / 4)
+    let iters = spent + s.iters
+    match st {
+        .Infeasible => return Answer.none(.Infeasible, iters)
+        .Unbounded => return Answer.none(.Unbounded, iters)
+        .Limit => return Answer.none(.TimeLimit, iters)
+        .Cutoff | .Failed => {}
+        .Optimal => {
+            let x = s.solution()
+            for j in 0..p.n { x[j] = snap(x[j], p.col_lb[j], p.col_ub[j]) }
+            let y = s.duals()
+            let z = p.objective(x)
+            let lb = p.row_lb.clone()
+            let ub = p.row_ub.clone()
+            lb.append_copy(p.col_lb)
+            ub.append_copy(p.col_ub)
+            let sign = if p.maximize { -1.0 } else { 1.0 }
+            let bound = p.offset + sign * dual_bound(p, lb, ub, y, 1e-6)
+            if violation(p, x, false) <= FEAS_TOL && (z - bound).abs() <= 1e-6 * (1.0 + z.abs()) {
+                if p.maximize {
+                    for i in 0..p.m { y[i] = 0.0 - y[i] }
+                }
+                return Answer { status: .Optimal, has_point: true, objective: z, bound: z, x, y, stat: s.stat.clone(), iterations: iters, nodes: 0 }
+            }
+        }
+    }
+    let r = solve_lp(p, deadline)
+    r.iterations += iters
+    r
+}

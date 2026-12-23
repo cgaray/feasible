@@ -1,0 +1,428 @@
+/// Tests of the interior-point method, crossover and PDLP, most of them from the Rust crate:
+/// `src/lp/ipm/`, `tests/correctness.rs` and `tests/regressions.rs`.
+namespace feasible.barrier_tests
+
+const INF: f64 = std.f64.INFINITY
+const FREE: f64 = std.f64.NEG_INFINITY
+
+/// The xorshift generator of the Rust tests.
+priv struct Rng { s: u64 }
+
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.s = r.s ^ (r.s << 13)
+    r.s = r.s ^ (r.s >> 7)
+    r.s = r.s ^ (r.s << 17)
+    r.s
+}
+
+priv fn Rng.unif(mut r: Rng) -> f64 { (r.next() >> 11).to_f64() / 9007199254740992.0 }
+
+priv fn Rng.range(mut r: Rng, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * r.unif() }
+
+/// A whole number from `lo` to `lo + span`.
+priv fn Rng.int(mut r: Rng, lo: f64, span: u64) -> f64 { lo + (r.next() % (span + 1)).to_f64() }
+
+priv fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+/// A random LP with a known feasible point, as `random_lp` in `tests/correctness.rs`.
+priv fn random_lp(mut r: Rng, m: u64, n: u64, density: f64) -> feasible.Lp {
+    let maximize = r.unif() >= 0.5
+    let boxed = r.unif() < 0.5
+    let rows = if boxed { m + 1 } else { m }
+    let p = feasible.Lp.new(rows)
+    p.maximize = maximize
+    let act: Vec<f64> = Vec.filled(rows, 0.0)
+    for j in 0..n {
+        let obj = if r.unif() < 0.8 { r.int(-10.0, 20) } else { 0.0 }
+        let kind = r.below(10)
+        let l = FREE
+        let u = INF
+        if kind == 1 { l = r.int(-5.0, 5) }
+        if kind == 2 { u = r.int(0.0, 5) }
+        if kind == 3 {
+            l = r.int(-3.0, 6)
+            u = l
+        }
+        if kind > 3 {
+            l = r.int(-5.0, 7)
+            u = l + r.int(1.0, 7)
+        }
+        let lo = if l.is_finite() { l } else { -5.0 }
+        let hi = if u.is_finite() { u } else { lo + 10.0 }
+        let x0 = r.range(lo, hi)
+        let idx: Vec<u64> = []
+        let val: Vec<f64> = []
+        for i in 0..m {
+            if r.unif() < density {
+                idx.push(i)
+                val.push(r.int(-9.0, 18))
+            }
+        }
+        if boxed {
+            idx.push(m)
+            val.push(1.0)
+        }
+        for k in 0..idx.len() { act[idx[k]] += val[k] * x0 }
+        let _ = p.add_col(obj, l, u, false, idx, val)
+    }
+    for i in 0..m {
+        let slack = r.range(0.0, 5.0)
+        let kind = r.below(6)
+        let lo = if kind == 0 || kind == 3 { act[i] - slack } else { FREE }
+        let hi = if kind == 1 || kind == 3 || kind == 5 { act[i] + slack } else { INF }
+        if kind == 2 {
+            lo = act[i]
+            hi = act[i]
+        }
+        p.set_row(i, lo, hi)
+    }
+    if boxed { p.set_row(m, act[m] - 1000.0, act[m] + 1000.0) }
+    p
+}
+
+/// Whether multiplier `d` (of the minimization) fits value `v` in `l..u`.
+priv fn sign_ok(v: f64, l: f64, u: f64, d: f64) -> bool {
+    let at_l = l.is_finite() && (v - l).abs() <= 1e-7 * (1.0 + l.abs())
+    let at_u = u.is_finite() && (v - u).abs() <= 1e-7 * (1.0 + u.abs())
+    (at_u || d >= -1e-5) && (at_l || d <= 1e-5)
+}
+
+priv fn inside(v: f64, l: f64, u: f64) -> bool { v >= l - 1e-7 * (1.0 + l.abs()) && v <= u + 1e-7 * (1.0 + u.abs()) }
+
+/// The optimality conditions, computed here from the model alone.
+priv fn kkt(p: feasible.Lp, r: feasible.Answer) -> bool {
+    let sign = if p.maximize { -1.0 } else { 1.0 }
+    let act: Vec<f64> = Vec.filled(p.m, 0.0)
+    let ok = r.has_point && r.stat.len() == p.m + p.n
+    for j in 0..p.n {
+        let d = p.obj[j]
+        for e in p.col_start[j]..p.col_start[j + 1] {
+            act[p.row_idx[e]] += p.vals[e] * r.x[j]
+            d -= p.vals[e] * r.y[p.row_idx[e]]
+        }
+        let l = p.col_lb[j]
+        let u = p.col_ub[j]
+        // An infinite bound makes `inside` compare with NaN on its side, so leave it out.
+        let v = r.x[j]
+        if !inside(v, if l.is_finite() { l } else { v }, if u.is_finite() { u } else { v }) { ok = false }
+        if !sign_ok(v, l, u, sign * d) { ok = false }
+    }
+    for i in 0..p.m {
+        let l = p.row_lb[i]
+        let u = p.row_ub[i]
+        let v = act[i]
+        if !inside(v, if l.is_finite() { l } else { v }, if u.is_finite() { u } else { v }) { ok = false }
+        if !sign_ok(v, l, u, sign * r.y[i]) { ok = false }
+    }
+    ok
+}
+
+priv fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-6 * (1.0 + b.abs()) }
+
+/// Solves with the interior-point method, or with PDLP.
+priv fn solve(p: feasible.Lp, pdlp: bool) -> feasible.Answer needs { std.sys.Clock } {
+    if pdlp { feasible.solve_pdlp(p, 0) } else { feasible.solve_barrier(p, 0) }
+}
+
+/// A model from its columns: `rows[i]` holds the bounds of row `i`, `a` the matrix by column.
+priv fn model(rows: [(f64, f64)], cols: [(f64, f64, f64)], a: [f64]) -> feasible.Lp {
+    let m = rows.len()
+    let p = feasible.Lp.new(m)
+    for i in 0..m { p.set_row(i, rows[i].0, rows[i].1) }
+    let idx: Vec<u64> = Vec.from_fn(m) { i => i }
+    for j in 0..cols.len() {
+        let _ = p.add_col(cols[j].0, cols[j].1, cols[j].2, false, idx, a[j * m..(j + 1) * m])
+    }
+    p
+}
+
+test "minimum degree gives a permutation on a grid" {
+    provide { std.sys.Clock.Fixed } {
+        let k: u64 = 15
+        let ptr: Vec<u64> = [0]
+        let idx: Vec<u64> = []
+        for r in 0..k {
+            for c in 0..k {
+                if r > 0 { idx.push((r - 1) * k + c) }
+                if r + 1 < k { idx.push((r + 1) * k + c) }
+                if c > 0 { idx.push(r * k + c - 1) }
+                if c + 1 < k { idx.push(r * k + c + 1) }
+                ptr.push(idx.len())
+            }
+        }
+        let .Some(perm) = feasible.ipm_amd(k * k, ptr, idx, 0) else {
+            assert false
+            return
+        }
+        assert perm.len() == k * k
+        let seen: Vec<bool> = Vec.filled(k * k, false)
+        for t in 0..perm.len() {
+            assert !seen[perm[t]]
+            seen[perm[t]] = true
+        }
+    }
+}
+
+test "the factorization solves random positive definite systems" {
+    provide { std.sys.Clock.Fixed } {
+        let r = Rng { s: 12345 }
+        for trial in 0..30u64 {
+            let n = 5 + trial * 7
+            let cs: Vec<u64> = [0]
+            let ri: Vec<u64> = []
+            let cv: Vec<f64> = []
+            let dense: Vec<f64> = Vec.filled(n * n, 0.0)
+            for j in 0..2 * n {
+                for i in 0..n {
+                    if r.unif() < 3.0 / n.to_f64() {
+                        ri.push(i)
+                        cv.push(r.unif() - 0.5)
+                    }
+                }
+                for e in cs[j]..ri.len() {
+                    for f in cs[j]..ri.len() { dense[ri[e] * n + ri[f]] += cv[e] * cv[f] }
+                }
+                cs.push(ri.len())
+            }
+            for i in 0..n { dense[i * n + i] += 1.0 }
+            let ptr: Vec<u64> = [0]
+            let idx: Vec<u64> = []
+            for j in 0..n {
+                for i in 0..n {
+                    if i != j && dense[i * n + j] != 0.0 { idx.push(i) }
+                }
+                ptr.push(idx.len())
+            }
+            let .Some(first) = feasible.ipm_amd(n, ptr, idx, 0) else {
+            assert false
+            return
+        }
+            let sym = feasible.CholSym.analyze(n, ptr, idx, first)
+            let perm = sym.perm.clone()
+            let a = feasible.CholInput.new(n, cs, ri, cv, sym.iperm, Vec.filled(2 * n, false))
+            let f = feasible.Chol.new(move sym)
+            assert f.factorize(a, Vec.filled(2 * n, 1.0), 1.0, 1e-14, 0)
+            assert f.huge == 0
+            let b: Vec<f64> = Vec.from_fn(n) { _ => r.unif() }
+            let y: Vec<f64> = Vec.from_fn(n) { k => b[perm[k]] }
+            let t: Vec<f64> = Vec.filled(n, 0.0)
+            f.forward(mut y, mut t)
+            f.backward(mut y, mut t)
+            let x: Vec<f64> = Vec.filled(n, 0.0)
+            for k in 0..n { x[perm[k]] = y[k] }
+            for i in 0..n {
+                let s = 0.0 - b[i]
+                for j in 0..n { s += dense[i * n + j] * x[j] }
+                assert s.abs() < 1e-9
+            }
+        }
+    }
+}
+
+/// Every kind of row and column in one model.
+priv fn every_kind(maximize: bool) -> feasible.Lp {
+    let p = model([(5.0, 12.0), (FREE, 6.0), (1.0, INF), (4.0, 4.0), (FREE, 8.0), (-2.0, 7.0)],
+        [(2.0, 0.0, 5.0), (-3.0, 1.0, INF), (1.5, FREE, 4.0), (0.5, FREE, INF), (4.0, 2.0, 2.0)],
+        [1.0, 2.0, 1.0, 1.0, 0.0, 1.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 2.0, -1.0, 1.0, -1.0,
+         1.0, 1.0, -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    p.maximize = maximize
+    p
+}
+
+test "the interior-point method agrees on the primal and the dual form" {
+    provide { std.sys.Clock.Fixed } {
+        for pass in 0..2u64 {
+            let p = every_kind(pass == 1)
+            let s = feasible.Simplex.new(p, true)
+            let .Some(a) = feasible.IpmForm.primal(s) else {
+            assert false
+            return
+        }
+            let .Some(b) = feasible.IpmForm.dual(s, true) else {
+            assert false
+            return
+        }
+            assert b.dualized && !a.dualized
+            let ra = feasible.ipm_run(a, 0)
+            let rb = feasible.ipm_run(b, 0)
+            assert ra.end == .Optimal && rb.end == .Optimal
+            let xa: Vec<f64> = []
+            let da: Vec<f64> = []
+            let xb: Vec<f64> = []
+            let db: Vec<f64> = []
+            a.expand(s, ra.x, ra.y, mut xa, mut da)
+            b.expand(s, rb.x, rb.y, mut xb, mut db)
+            let za = 0.0
+            let zb = 0.0
+            for k in 0..s.m + s.n {
+                za += s.c0[k] * xa[k]
+                zb += s.c0[k] * xb[k]
+            }
+            assert close(za, zb)
+            let want = feasible.solve_core(p, feasible.Limits {})
+            assert want.status == .Optimal
+            for k in 0..2u64 {
+                let r = solve(p, k == 1)
+                assert r.status == .Optimal && close(r.objective, want.objective) && kkt(p, r)
+            }
+        }
+    }
+}
+
+test "dense linking columns" {
+    provide { std.sys.Clock.Fixed } {
+        let m: u64 = 240
+        let p = feasible.Lp.new(m)
+        for i in 0..m {
+            p.set_row(i, 2.0 + (i % 5).to_f64(), INF)
+            let _ = p.add_col(1.0 + (i % 7).to_f64(), 0.0, 10.0, false, [i], [1.0])
+        }
+        for k in 0..8u64 {
+            let idx: Vec<u64> = []
+            let val: Vec<f64> = []
+            for i in 0..m {
+                if (i + k) % 3 == 0 {
+                    idx.push(i)
+                    val.push(1.0 + 0.1 * k.to_f64())
+                }
+            }
+            let _ = p.add_col(0.5 + k.to_f64(), 0.0, 20.0, false, idx, val)
+        }
+        let s = feasible.Simplex.new(p, true)
+        let .Some(f) = feasible.IpmForm.primal(s) else {
+            assert false
+            return
+        }
+        assert feasible.ipm_run(f, 0).end == .Optimal
+        let want = feasible.solve_core(p, feasible.Limits {})
+        for k in 0..2u64 {
+            let r = solve(p, k == 1)
+            assert r.status == .Optimal && close(r.objective, want.objective) && kkt(p, r)
+        }
+    }
+}
+
+/// Compares both methods with the simplex method on `trials` random models.
+priv fn random_models(seed: u64, trials: u64, pdlp: bool) -> u64 needs { std.sys.Clock } {
+    let r = Rng { s: seed }
+    let solved: u64 = 0
+    for trial in 0..trials {
+        let large = trial % 10 == 9
+        let m = if large { 50 + r.below(151) } else { 1 + r.below(30) }
+        let n = if large { 50 + r.below(151) } else { 1 + r.below(30) }
+        let density = if m > 30 { r.range(0.02, 0.2) } else { r.range(0.1, 0.6) }
+        let p = random_lp(mut r, m, n, density)
+        let a = feasible.solve_core(p, feasible.Limits {})
+        let b = solve(p, pdlp)
+        assert a.status == b.status
+        assert a.status == .Optimal || a.status == .Unbounded
+        if a.status == .Optimal {
+            assert close(b.objective, a.objective) && kkt(p, b)
+            solved += 1
+        }
+    }
+    solved
+}
+
+test "random models: interior-point method" {
+    provide { std.sys.Clock.Fixed } { assert random_models(0x5DEECE66D1234567, 300, false) > 100 }
+}
+
+test "random models: PDLP" {
+    provide { std.sys.Clock.Fixed } { assert random_models(0x0DDB1A5E5BAD5EED, 200, true) > 75 }
+}
+
+test "infeasible and unbounded models, by both methods" {
+    provide { std.sys.Clock.Fixed } {
+        for k in 0..2u64 {
+            let pdlp = k == 1
+            // x >= 2 and x <= 1 as rows.
+            assert solve(model([(2.0, INF), (FREE, 1.0)], [(1.0, 0.0, INF)], [1.0, 1.0]), pdlp).status == .Infeasible
+            // x + y >= 8 with both at most 3.
+            assert solve(model([(8.0, INF)], [(1.0, 0.0, 3.0), (1.0, 0.0, 3.0)], [1.0, 1.0]), pdlp).status == .Infeasible
+            let p = model([(2.0, INF), (FREE, -3.0), (FREE, 1.0)], [(1.0, 0.0, INF), (1.0, 0.0, 4.0)], [1.0, 1.0, 1.0, 1.0, -1.0, 2.0])
+            assert solve(p, pdlp).status == .Infeasible
+            // Maximize x with x - y <= 1 and y free.
+            let q = model([(FREE, 1.0), (0.0, INF)], [(1.0, 0.0, INF), (0.0, FREE, INF)], [1.0, 1.0, -1.0, 1.0])
+            q.maximize = true
+            assert solve(q, pdlp).status == .Unbounded
+            // A ray for x0 next to an infeasible cycle of the others is infeasible, not unbounded.
+            let c = model([(1.0, INF), (0.0, INF), (0.0, INF)], [(-1.0, 0.0, INF), (0.0, 0.0, INF), (0.0, 0.0, INF), (0.0, 0.0, INF)],
+                [0.0, 0.0, 0.0, 1.0, 0.0, -1.0, -1.0, 1.0, 0.0, 0.0, -1.0, 1.0])
+            assert solve(c, pdlp).status == .Infeasible
+            // Crossed bounds.
+            assert solve(model([(0.0, 1.0)], [(1.0, 2.0, 1.0)], [1.0]), pdlp).status == .Infeasible
+            assert solve(model([(1.0, 0.0)], [(1.0, 0.0, 1.0)], [1.0]), pdlp).status == .Infeasible
+        }
+    }
+}
+
+test "dependent rows, empty rows and columns, by both methods" {
+    provide { std.sys.Clock.Fixed } {
+        for k in 0..2u64 {
+            let pdlp = k == 1
+            // u + v = 4 twice, the second time doubled: 2u + 3v is least at u = 4.
+            let p = model([(4.0, 4.0), (8.0, 8.0)], [(2.0, 0.0, 10.0), (3.0, 0.0, 10.0)], [1.0, 2.0, 1.0, 2.0])
+            let r = solve(p, pdlp)
+            assert r.status == .Optimal && close(r.objective, 8.0) && kkt(p, r)
+            // The same with a contradiction.
+            p.set_row(1, 9.0, 9.0)
+            assert solve(p, pdlp).status == .Infeasible
+            // An empty row, and empty columns at their cheap bound.
+            let e = model([(-1.0, 1.0), (3.0, INF)], [(1.0, 0.0, INF), (-2.0, 0.0, 5.0), (3.0, -4.0, INF), (0.0, FREE, INF)],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            let s = solve(e, pdlp)
+            assert s.status == .Optimal && close(s.objective, -19.0) && kkt(e, s)
+            // An empty row that excludes zero, and an empty column that falls forever.
+            e.set_row(0, 1.0, 2.0)
+            assert solve(e, pdlp).status == .Infeasible
+            e.set_row(0, -1.0, 1.0)
+            e.col_ub[1] = INF
+            assert solve(e, pdlp).status == .Unbounded
+            // No rows, and no columns.
+            let n = solve(model([], [(1.0, -2.0, 3.0), (-1.0, 0.0, 7.0)], []), pdlp)
+            assert n.status == .Optimal && close(n.objective, -9.0)
+            assert solve(model([(-1.0, 1.0)], [], []), pdlp).status == .Optimal
+            assert solve(model([(1.0, 2.0)], [], []), pdlp).status == .Infeasible
+        }
+    }
+}
+
+test "large and touching bounds" {
+    provide { std.sys.Clock.Fixed } {
+        for k in 0..2u64 {
+            let pdlp = k == 1
+            let a = model([(2.0, INF)], [(1.0, 1.0, feasible.ipm_next_up(1.0)), (2.0, 0.0, 5.0)], [1.0, 1.0])
+            let r = solve(a, pdlp)
+            assert r.status == .Optimal && close(r.objective, 3.0)
+            // Bounds at powers of two.
+            let b = model([(FREE, 5.0), (2.0, INF)], [(1.0, 1.0, 2.0), (-1.0, -2.0, -1.0), (1.0, 1.0, 1.0 + 1e-12)], [1.0, 1.0, 1.0, -1.0, 1.0, 0.0])
+            let s = solve(b, pdlp)
+            assert s.status == .Optimal && close(s.objective, 3.0)
+        }
+        let h = solve(model([(1e155, INF)], [(1.0, 0.0, INF)], [1.0]), true)
+        assert h.status == .Optimal && (h.x[0] - 1e155).abs() <= 1e148
+    }
+}
+
+test "integer columns go to branch and bound" {
+    provide { std.sys.Clock.Fixed } {
+        let p = model([(FREE, 7.0)], [(-1.0, 0.0, 10.0), (-1.0, 0.0, 10.0)], [2.0, 2.0])
+        p.integer[0] = true
+        p.integer[1] = true
+        for k in 0..2u64 {
+            let r = solve(p, k == 1)
+            assert r.status == .Optimal && close(r.objective, -3.0)
+        }
+    }
+}
+
+test "a passed deadline claims nothing" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(5))
+        let p = every_kind(false)
+        assert feasible.solve_barrier(p, 5).status == .TimeLimit
+        assert feasible.solve_pdlp(p, 5).status == .TimeLimit
+    }
+}

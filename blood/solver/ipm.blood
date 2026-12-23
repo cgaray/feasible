@@ -1,0 +1,468 @@
+/// The primal-dual interior-point iteration, as in `src/lp/ipm/ipm.rs`: Mehrotra's predictor and
+/// corrector, Gondzio's centrality correctors, and primal and dual regularization.
+namespace feasible
+
+/// How the iteration ended. None of these is a claim about the model: the simplex method
+/// settles the status.
+@derive(Copy, Eq)
+pub enum IpmEnd {
+    Optimal
+    /// The multipliers look like a proof that there is no feasible point.
+    Infeasible
+    /// The point runs off to infinity.
+    Unbounded
+    /// Stopped early, but accurate enough to cross over from.
+    Imprecise
+    Failed
+    TimeLimit
+}
+
+pub struct IpmPoint { pub end: IpmEnd, pub x: Vec<f64>, pub y: Vec<f64>, pub iterations: u64 }
+
+const IPM_FEAS: f64 = 1e-8
+const IPM_GAP: f64 = 1e-9
+const IPM_ITERS: u64 = 300
+// Regularization of bounded variables follows `mu` within these limits: large values early keep
+// the iterates bounded on unbounded optimal faces, small ones late let the dual residual fall.
+const IPM_REG_MAX: f64 = 1e-10
+const IPM_REG_MIN: f64 = 1e-14
+const IPM_REG_MU: f64 = 1e-8
+const IPM_REG_FREE: f64 = 1e-8
+const IPM_REG_DUAL: f64 = 1e-10
+
+priv struct IpmDir { dx: Vec<f64>, dy: Vec<f64>, dzl: Vec<f64>, dzu: Vec<f64> }
+
+priv fn IpmDir.new(m: u64, n: u64) -> IpmDir {
+    IpmDir { dx: Vec.filled(n, 0.0), dy: Vec.filled(m, 0.0), dzl: Vec.filled(n, 0.0), dzu: Vec.filled(n, 0.0) }
+}
+
+priv struct Ipm {
+    x: Vec<f64>
+    y: Vec<f64>
+    zl: Vec<f64>
+    zu: Vec<f64>
+    // Whether each variable has a lower and an upper bound.
+    hl: Vec<bool>
+    hu: Vec<bool>
+    theta: Vec<f64>
+    // Right-hand sides: rows, columns, and the complementarity of each bound.
+    rb: Vec<f64>
+    rc: Vec<f64>
+    rl: Vec<f64>
+    ru: Vec<f64>
+    rhs: Vec<f64>
+    wn: Vec<f64>
+    // The worst relative residual of a linear solve so far. Rust resets it each iteration only
+    // when it logs, so there too one bad solve keeps the regularization up from then on.
+    max_res: f64
+    // Set after the point was thrown off by rounding once.
+    careful: bool
+    best: f64
+    best_x: Vec<f64>
+    best_y: Vec<f64>
+    best_zl: Vec<f64>
+    best_zu: Vec<f64>
+}
+
+/// The next number above and below a finite one.
+pub fn ipm_next_up(x: f64) -> f64 {
+    if x == 0.0 { return std.f64.from_bits(1) }
+    if !(x < INF) { return x }
+    if x > 0.0 { std.f64.from_bits(x.to_bits() + 1) } else { std.f64.from_bits(x.to_bits() - 1) }
+}
+
+pub fn ipm_next_down(x: f64) -> f64 { 0.0 - ipm_next_up(0.0 - x) }
+
+/// An interval, rounded outwards by each operation.
+@derive(Copy)
+pub struct IpmIv { pub lo: f64, pub hi: f64 }
+
+/// `v + s a b`.
+pub fn IpmIv.add_product(v: IpmIv, s: f64, a: f64, b: f64) -> IpmIv {
+    if a == 0.0 || b == 0.0 { return v }
+    let p = s * a * b
+    IpmIv { lo: ipm_next_down(v.lo + ipm_next_down(p)), hi: ipm_next_up(v.hi + ipm_next_up(p)) }
+}
+
+/// A lower bound on `d x` for `d` in the interval and `x` in `l..u`; minus infinity if none.
+pub fn IpmIv.min_product(v: IpmIv, l: f64, u: f64) -> f64 {
+    let lo = INF
+    for z in 0..4u64 {
+        let d = if z < 2 { v.lo } else { v.hi }
+        let x = if z % 2 == 0 { l } else { u }
+        let p = if d == 0.0 || x == 0.0 { 0.0 } else { d * x }
+        if p != p { return std.f64.NEG_INFINITY }
+        lo = std.f64.min(lo, p)
+    }
+    if lo == std.f64.NEG_INFINITY { lo } else { ipm_next_down(lo) }
+}
+
+/// Runs the method on `p`.
+pub fn ipm_run(p: IpmForm, deadline: u64) -> IpmPoint needs { std.sys.Clock } {
+    let m = p.m
+    let n = p.n
+    let .Some(ne) = IpmNormal.new(p, deadline) else { return IpmPoint { end: .TimeLimit, x: [], y: [], iterations: 0 } }
+    let z: Vec<f64> = Vec.filled(n, 0.0)
+    let w: Vec<f64> = Vec.filled(m, 0.0)
+    let s = Ipm {
+        x: z.clone(), y: w.clone(), zl: z.clone(), zu: z.clone()
+        hl: Vec.from_fn(n) { j => p.l[j].is_finite() }, hu: Vec.from_fn(n) { j => p.u[j].is_finite() }
+        theta: Vec.filled(n, 1.0), rb: w.clone(), rc: z.clone(), rl: z.clone(), ru: z.clone()
+        rhs: w.clone(), wn: z.clone(), max_res: 0.0, careful: false, best: INF, best_x: z.clone(), best_y: w, best_zl: z.clone(), best_zu: z
+    }
+    if !s.start(p, mut ne, deadline) { return IpmPoint { end: .TimeLimit, x: [], y: [], iterations: 0 } }
+    let (end, iterations) = s.iterate(p, mut ne, deadline)
+    if end == .Imprecise { return IpmPoint { end, x: s.best_x.clone(), y: s.best_y.clone(), iterations } }
+    IpmPoint { end, x: s.x.clone(), y: s.y.clone(), iterations }
+}
+
+/// Mehrotra's starting point, adapted to bounds. False when out of time.
+priv fn Ipm.start(mut s: Ipm, p: IpmForm, mut ne: IpmNormal, deadline: u64) -> bool needs { std.sys.Clock } {
+    let m = p.m
+    let n = p.n
+    if !ne.factor(p, s.theta, 1e-8, deadline) { return false }
+    // x = x0 + A'(A A')^-1 (b - A x0) for a point x0 within the bounds.
+    let x0: Vec<f64> = Vec.from_fn(n) { j =>
+        if p.l[j].is_finite() && p.u[j].is_finite() { 0.5 * (p.l[j] + p.u[j]) } else {
+            if p.l[j].is_finite() { p.l[j] } else { if p.u[j].is_finite() { p.u[j] } else { 0.0 } }
+        }
+    }
+    let r: Vec<f64> = Vec.filled(m, 0.0)
+    p.times(x0, mut r)
+    for i in 0..m { r[i] = p.b[i] - r[i] }
+    let w: Vec<f64> = Vec.filled(m, 0.0)
+    let _ = ne.solve(p, s.theta, r, mut w)
+    for j in 0..n { s.x[j] = x0[j] + p.col_dot(j, w) }
+    // y = (A A')^-1 A c, z = c - A'y.
+    p.times(p.c, mut r)
+    let _ = ne.solve(p, s.theta, r, mut s.y)
+    let minp = INF
+    let mind = INF
+    for j in 0..n {
+        let z = p.c[j] - p.col_dot(j, s.y)
+        let both = s.hl[j] && s.hu[j]
+        if s.hl[j] {
+            s.zl[j] = if both { std.f64.max(z, 0.0) } else { z }
+            minp = std.f64.min(minp, s.x[j] - p.l[j])
+            mind = std.f64.min(mind, s.zl[j])
+        }
+        if s.hu[j] {
+            s.zu[j] = if both { std.f64.max(0.0 - z, 0.0) } else { 0.0 - z }
+            minp = std.f64.min(minp, p.u[j] - s.x[j])
+            mind = std.f64.min(mind, s.zu[j])
+        }
+    }
+    let dp = std.f64.max(-1.5 * minp, 0.0)
+    let dd = std.f64.max(-1.5 * mind, 0.0)
+    let sxz = 0.0
+    let sx = 0.0
+    let sz = 0.0
+    for j in 0..n {
+        if s.hl[j] {
+            let a = s.x[j] - p.l[j] + dp
+            let b = s.zl[j] + dd
+            sxz += a * b
+            sx += a
+            sz += b
+        }
+        if s.hu[j] {
+            let a = p.u[j] - s.x[j] + dp
+            let b = s.zu[j] + dd
+            sxz += a * b
+            sx += a
+            sz += b
+        }
+    }
+    let dp2 = dp + (if sz > 0.0 { 0.5 * sxz / sz } else { 0.0 })
+    let dd2 = dd + (if sx > 0.0 { 0.5 * sxz / sx } else { 0.0 })
+    let scale = 1.0 + std.f64.max(ipm_norm(p.b), ipm_norm(p.c)) * 1e-3
+    if !(dp2 > 1e-2) { dp2 = 1e-2 * scale }
+    if !(dd2 > 1e-2) { dd2 = 1e-2 * scale }
+    for j in 0..n {
+        let l = p.l[j]
+        let u = p.u[j]
+        if s.hl[j] && s.hu[j] {
+            let lo = l + dp2
+            let hi = u - dp2
+            s.x[j] = if 2.0 * dp2 >= u - l || lo >= hi { 0.5 * (l + u) } else { std.f64.min(std.f64.max(s.x[j], lo), hi) }
+            s.zl[j] += dd2
+            s.zu[j] += dd2
+            continue
+        }
+        if s.hl[j] {
+            s.x[j] = l + std.f64.max(s.x[j] - l, 0.0) + dp2
+            s.zl[j] = std.f64.max(s.zl[j], 0.0) + dd2
+        }
+        if s.hu[j] {
+            s.x[j] = u - std.f64.max(u - s.x[j], 0.0) - dp2
+            s.zu[j] = std.f64.max(s.zu[j], 0.0) + dd2
+        }
+    }
+    true
+}
+
+priv fn Ipm.update_theta(mut s: Ipm, p: IpmForm, mu: f64, boost: f64) {
+    let reg = std.f64.min(std.f64.max(IPM_REG_MU * mu * boost, IPM_REG_MIN), std.f64.min(IPM_REG_MAX * boost, 1e-7))
+    for j in 0..p.n {
+        let d = 0.0
+        if s.hl[j] { d += std.f64.min(s.zl[j] / (s.x[j] - p.l[j]), 1e18) }
+        if s.hu[j] { d += std.f64.min(s.zu[j] / (p.u[j] - s.x[j]), 1e18) }
+        d += if s.hl[j] || s.hu[j] { reg } else { IPM_REG_FREE }
+        s.theta[j] = 1.0 / d
+    }
+}
+
+/// Whether `y` proves `A x = b, l <= x <= u` infeasible: every `x` has `b'y - (A'y)'x = 0`, and
+/// the left side can't be as small as zero. Rounded outwards.
+priv fn Ipm.farkas(s: Ipm, p: IpmForm, yn: f64, bnorm: f64) -> bool {
+    if !yn.is_finite() || yn == 0.0 { return false }
+    for pass in 0..2u64 {
+        let sg = if pass == 0 { 1.0 } else { -1.0 }
+        let sum = IpmIv { lo: 0.0, hi: 0.0 }
+        for i in 0..p.m { sum = sum.add_product(sg, s.y[i], p.b[i]) }
+        let ok = true
+        for j in 0..p.n {
+            let g = IpmIv { lo: 0.0, hi: 0.0 }
+            for e in p.cp[j]..p.cp[j + 1] { g = g.add_product(0.0 - sg, s.y[p.ri[e]], p.cv[e]) }
+            let t = g.min_product(p.l[j], p.u[j])
+            if !t.is_finite() {
+                ok = false
+                break
+            }
+            sum = IpmIv { lo: ipm_next_down(sum.lo + t), hi: sum.hi }
+        }
+        if ok && sum.lo > 1e-6 * yn * (1.0 + bnorm) { return true }
+    }
+    false
+}
+
+/// Solves the Newton system for the right-hand sides `rl`, `ru` and, with `full`, `rb`, `rc`
+/// (zero otherwise).
+priv fn Ipm.newton(mut s: Ipm, p: IpmForm, mut ne: IpmNormal, full: bool, mut d: IpmDir) {
+    for j in 0..p.n {
+        let r = if full { s.rc[j] } else { 0.0 }
+        if s.hl[j] { r -= s.rl[j] / (s.x[j] - p.l[j]) }
+        if s.hu[j] { r += s.ru[j] / (p.u[j] - s.x[j]) }
+        d.dx[j] = r
+        s.wn[j] = s.theta[j] * r
+    }
+    p.times(s.wn, mut s.rhs)
+    if full {
+        for i in 0..p.m { s.rhs[i] += s.rb[i] }
+    }
+    let res = ne.solve(p, s.theta, s.rhs, mut d.dy)
+    s.max_res = std.f64.max(s.max_res, res)
+    for j in 0..p.n {
+        let aty = p.col_dot(j, d.dy)
+        let dx = s.theta[j] * (aty - d.dx[j])
+        d.dx[j] = dx
+        d.dzl[j] = if s.hl[j] { (s.rl[j] - s.zl[j] * dx) / (s.x[j] - p.l[j]) } else { 0.0 }
+        d.dzu[j] = if s.hu[j] { (s.ru[j] + s.zu[j] * dx) / (p.u[j] - s.x[j]) } else { 0.0 }
+        if s.careful && (s.hl[j] || s.hu[j]) {
+            // Very close to a bound the quotient is mostly rounding. The multiplier of the nearer
+            // bound takes what the dual equation asks for instead.
+            let e = (if full { s.rc[j] } else { 0.0 }) - aty - d.dzl[j] + d.dzu[j]
+            if s.hl[j] && (!s.hu[j] || s.x[j] - p.l[j] <= p.u[j] - s.x[j]) { d.dzl[j] += e } else { d.dzu[j] -= e }
+        }
+    }
+}
+
+/// The longest primal and dual steps that keep the point within its bounds.
+priv fn Ipm.max_steps(s: Ipm, p: IpmForm, d: IpmDir) -> (f64, f64) {
+    let ap = INF
+    let ad = INF
+    for j in 0..p.n {
+        let dx = d.dx[j]
+        if s.hl[j] {
+            if dx < 0.0 { ap = std.f64.min(ap, (s.x[j] - p.l[j]) / (0.0 - dx)) }
+            if d.dzl[j] < 0.0 { ad = std.f64.min(ad, s.zl[j] / (0.0 - d.dzl[j])) }
+        }
+        if s.hu[j] {
+            if dx > 0.0 { ap = std.f64.min(ap, (p.u[j] - s.x[j]) / dx) }
+            if d.dzu[j] < 0.0 { ad = std.f64.min(ad, s.zu[j] / (0.0 - d.dzu[j])) }
+        }
+    }
+    (ap, ad)
+}
+
+/// How far the product `v` lies outside `lo..hi`, limited to `hi` from above.
+priv fn ipm_centrality(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo - v }
+    if v > hi { std.f64.max(hi - v, 0.0 - hi) } else { 0.0 }
+}
+
+priv fn Ipm.iterate(mut s: Ipm, p: IpmForm, mut ne: IpmNormal, deadline: u64) -> (IpmEnd, u64) needs { std.sys.Clock } {
+    let m = p.m
+    let n = p.n
+    let ncomp: f64 = 0.0
+    for j in 0..n {
+        if s.hl[j] { ncomp += 1.0 }
+        if s.hu[j] { ncomp += 1.0 }
+    }
+    let bnorm = ipm_norm(p.b)
+    let cnorm = ipm_norm(p.c)
+    let aff = IpmDir.new(m, n)
+    let dir = IpmDir.new(m, n)
+    let corr = IpmDir.new(m, n)
+    let small: u64 = 0
+    let improved: u64 = 0
+    let boost = 1.0
+    for iter in 0..IPM_ITERS {
+        if ipm_late(deadline) { return (.TimeLimit, iter) }
+        p.times(s.x, mut s.rb)
+        for i in 0..m { s.rb[i] = p.b[i] - s.rb[i] }
+        let mu = 0.0
+        let pobj = 0.0
+        let dobj = ipm_dot(p.b, 0, s.y, 0, m)
+        for j in 0..n {
+            s.rc[j] = p.c[j] - p.col_dot(j, s.y) - s.zl[j] + s.zu[j]
+            pobj += p.c[j] * s.x[j]
+            if s.hl[j] {
+                mu += (s.x[j] - p.l[j]) * s.zl[j]
+                dobj += p.l[j] * s.zl[j]
+            }
+            if s.hu[j] {
+                mu += (p.u[j] - s.x[j]) * s.zu[j]
+                dobj -= p.u[j] * s.zu[j]
+            }
+        }
+        mu /= ncomp
+        let pinf = ipm_norm(s.rb) / (1.0 + bnorm)
+        let dinf = ipm_norm(s.rc) / (1.0 + cnorm)
+        let gap = (pobj - dobj).abs() / (1.0 + pobj.abs())
+        if !pobj.is_finite() || !dobj.is_finite() || !mu.is_finite() { return (s.stopped(), iter) }
+        let merit = std.f64.max(std.f64.max(pinf, dinf), gap)
+        if merit < s.best {
+            if merit < 0.5 * s.best { improved = iter }
+            s.best = merit
+            for j in 0..n {
+                s.best_x[j] = s.x[j]
+                s.best_zl[j] = s.zl[j]
+                s.best_zu[j] = s.zu[j]
+            }
+            for i in 0..m { s.best_y[i] = s.y[i] }
+        } else {
+            // Not in Rust, which wanders off here: one bad solve has thrown the point far away.
+            // Go back to the best one, and take safer steps in the multipliers from there.
+            if s.best < 0.1 && merit > 100.0 * s.best && !s.careful {
+                s.careful = true
+                for j in 0..n {
+                    s.x[j] = s.best_x[j]
+                    s.zl[j] = s.best_zl[j]
+                    s.zu[j] = s.best_zu[j]
+                }
+                for i in 0..m { s.y[i] = s.best_y[i] }
+                improved = iter
+                continue
+            }
+        }
+        // No real progress for several iterations.
+        if (iter >= improved + 6 && s.best < 1e-5) || (iter >= improved + 3 && s.best < 1e-7) { return (s.stopped(), iter) }
+        if s.careful && iter >= improved + 3 { return (s.stopped(), iter) }
+        if pinf < IPM_FEAS && dinf < IPM_FEAS && gap < IPM_GAP { return (.Optimal, iter) }
+        let xn = ipm_norm(s.x)
+        let yn = ipm_norm(s.y)
+        if iter >= 6 {
+            if pinf > 1e-6 && yn > 1e6 * (1.0 + cnorm) && s.farkas(p, yn, bnorm) { return (.Infeasible, iter) }
+            if xn > 1e8 * (1.0 + bnorm) && pinf < 1e-3 && pobj < -1e7 * (1.0 + cnorm) * (1.0 + bnorm) { return (.Unbounded, iter) }
+        }
+        if xn > 1e30 || yn > 1e30 || small >= 5 { return (s.stopped(), iter) }
+
+        s.update_theta(p, mu, boost)
+        let reg = IPM_REG_DUAL * std.f64.min(std.f64.max(mu, 1e-4), 1.0) * boost
+        if !ne.factor(p, s.theta, std.f64.min(std.f64.max(reg, 1e-12), 1e-6), deadline) { return (.TimeLimit, iter) }
+
+        // Predictor.
+        for j in 0..n {
+            s.rl[j] = if s.hl[j] { 0.0 - (s.x[j] - p.l[j]) * s.zl[j] } else { 0.0 }
+            s.ru[j] = if s.hu[j] { 0.0 - (p.u[j] - s.x[j]) * s.zu[j] } else { 0.0 }
+        }
+        s.newton(p, mut ne, true, mut aff)
+        let (pa, da) = s.max_steps(p, aff)
+        pa = std.f64.min(pa, 1.0)
+        da = std.f64.min(da, 1.0)
+        let after = 0.0
+        for j in 0..n {
+            if s.hl[j] { after += (s.x[j] + pa * aff.dx[j] - p.l[j]) * (s.zl[j] + da * aff.dzl[j]) }
+            if s.hu[j] { after += (p.u[j] - s.x[j] - pa * aff.dx[j]) * (s.zu[j] + da * aff.dzu[j]) }
+        }
+        after /= ncomp
+        let ratio = after / mu
+        let sigma = if mu > 0.0 && after.is_finite() { std.f64.min(std.f64.max(ratio * ratio * ratio, 0.0), 1.0) } else { 0.0 }
+
+        // Corrector.
+        let smu = sigma * mu
+        for j in 0..n {
+            if s.hl[j] { s.rl[j] = smu - (s.x[j] - p.l[j]) * s.zl[j] - aff.dx[j] * aff.dzl[j] }
+            if s.hu[j] { s.ru[j] = smu - (p.u[j] - s.x[j]) * s.zu[j] + aff.dx[j] * aff.dzu[j] }
+        }
+        s.newton(p, mut ne, true, mut dir)
+        let (ap, ad) = s.max_steps(p, dir)
+
+        // Up to two centrality correctors, kept while they lengthen the step.
+        for round in 0..2u64 {
+            let ap0 = std.f64.min(ap, 1.0)
+            let ad0 = std.f64.min(ad, 1.0)
+            if ap0 >= 1.0 && ad0 >= 1.0 { break }
+            let atp = std.f64.min(1.5 * ap0 + 0.1, 1.0)
+            let atd = std.f64.min(1.5 * ad0 + 0.1, 1.0)
+            for j in 0..n {
+                s.rl[j] = 0.0
+                s.ru[j] = 0.0
+                if s.hl[j] {
+                    let v = (s.x[j] + atp * dir.dx[j] - p.l[j]) * (s.zl[j] + atd * dir.dzl[j])
+                    s.rl[j] = ipm_centrality(v, 0.1 * smu, 10.0 * smu)
+                }
+                if s.hu[j] {
+                    let v = (p.u[j] - s.x[j] - atp * dir.dx[j]) * (s.zu[j] + atd * dir.dzu[j])
+                    s.ru[j] = ipm_centrality(v, 0.1 * smu, 10.0 * smu)
+                }
+            }
+            s.newton(p, mut ne, false, mut corr)
+            for j in 0..n {
+                corr.dx[j] += dir.dx[j]
+                corr.dzl[j] += dir.dzl[j]
+                corr.dzu[j] += dir.dzu[j]
+            }
+            for i in 0..m { corr.dy[i] += dir.dy[i] }
+            let (cp, cd) = s.max_steps(p, corr)
+            if !(std.f64.min(cp, 1.0) + std.f64.min(cd, 1.0) >= 1.01 * (ap0 + ad0)) { break }
+            std.mem.swap(mut dir, mut corr)
+            ap = cp
+            ad = cd
+        }
+
+        ap = std.f64.min(0.9995 * ap, 1.0)
+        ad = std.f64.min(0.9995 * ad, 1.0)
+        if ap < 1e-8 && ad < 1e-8 { small += 1 } else { small = 0 }
+        if ne.huge() > 0 || s.max_res > 1e-6 || (ap < 1e-3 && ad < 1e-3) {
+            boost = std.f64.min(boost * 10.0, 1e4)
+        } else {
+            if ap > 0.1 && ad > 0.1 { boost = std.f64.max(boost * 0.5, 1.0) }
+        }
+        for j in 0..n {
+            let l = p.l[j]
+            let u = p.u[j]
+            let x = s.x[j] + ap * dir.dx[j]
+            if s.hl[j] { s.zl[j] = std.f64.max(s.zl[j] + ad * dir.dzl[j], 1e-300) }
+            if s.hu[j] { s.zu[j] = std.f64.max(s.zu[j] + ad * dir.dzu[j], 1e-300) }
+            // Stay strictly inside.
+            if s.hl[j] && x <= l {
+                x = ipm_next_up(l)
+                if s.hu[j] && !(x < u) { x = 0.5 * (l + u) }
+            } else {
+                if s.hu[j] && x >= u {
+                    x = ipm_next_down(u)
+                    if s.hl[j] && !(x > l) { x = 0.5 * (l + u) }
+                }
+            }
+            s.x[j] = x
+        }
+        for i in 0..m { s.y[i] += ad * dir.dy[i] }
+    }
+    (s.stopped(), IPM_ITERS)
+}
+
+/// The verdict on an iteration that got stuck: its best point may still do.
+/// After it was thrown off once, even a rough point beats starting the simplex method cold.
+priv fn Ipm.stopped(s: Ipm) -> IpmEnd { if s.best < (if s.careful { 1e-2 } else { 1e-5 }) { .Imprecise } else { .Failed } }

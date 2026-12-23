@@ -1,0 +1,446 @@
+/// Crossover from a nearly optimal point to a basis, as in `src/lp/crossover.rs`.
+///
+/// The point is first made complementary for a slightly perturbed model: each variable is
+/// either fixed at a bound or has its reduced cost set to zero (Andersen and Ye, Management
+/// Sci. 42, 1996). Then a triangular crash basis is built, nonbasic variables between their
+/// bounds are pushed to one (Megiddo; Bixby and Saltzman), basic variables with a reduced cost
+/// are pushed out, and a short primal simplex cleans up. The basis is only a good start: the
+/// simplex method decides what is true of the model.
+///
+/// Everything is in the scaled model of a `Simplex`, whose basis columns are those of `[-I A]`.
+namespace feasible
+
+const CROSS_PIV: f64 = 1e-7
+const CROSS_PIV_REL: f64 = 1e-5
+/// Reduced costs at most this large count as zero.
+const CROSS_DFIX: f64 = 1e-9
+
+priv struct Cross {
+    x: Vec<f64>
+    d: Vec<f64>
+    stat: Vec<u8>
+    head: Vec<u64>
+    pos: Vec<u64>
+    /// 1 and -1: fixed at the lower and the upper bound. 0: free to move.
+    fixed: Vec<i8>
+    lu: Lu
+    // Work vectors by row, position, row, and variable.
+    a: Vec<f64>
+    alpha: Vec<f64>
+    rho: Vec<f64>
+    row: Vec<f64>
+}
+
+/// Statuses of a basis (rows first) near the point `x` with reduced costs `d`.
+pub fn crossover(s: Simplex, move x: Vec<f64>, move d: Vec<f64>, deadline: u64) -> Vec<u8> needs { std.sys.Clock } {
+    let z: Vec<f64> = Vec.filled(s.m, 0.0)
+    let c = Cross {
+        x, d, stat: Vec.filled(s.nt, LOWER), head: [], pos: Vec.filled(s.nt, NONE), fixed: Vec.filled(s.nt, 0), lu: Lu.new(s.m)
+        a: z.clone(), alpha: z.clone(), rho: z, row: Vec.filled(s.nt, 0.0)
+    }
+    c.classify(s)
+    c.crash(s)
+    c.primal_push(s, deadline)
+    c.dual_push(s, deadline)
+    c.cleanup(s, deadline)
+    c.stat.clone()
+}
+
+priv fn cross_tol(bound: f64) -> f64 { 1e-9 * (1.0 + bound.abs()) }
+
+/// Distance to the nearest bound; infinite for a free variable.
+priv fn Cross.dist(c: Cross, s: Simplex, k: u64) -> f64 {
+    std.f64.min(std.f64.max(c.x[k] - s.lb0[k], 0.0), std.f64.max(s.ub0[k] - c.x[k], 0.0))
+}
+
+/// The value of `k` at the bound its status names.
+priv fn Cross.rest(c: Cross, s: Simplex, k: u64) -> f64 {
+    if c.stat[k] == LOWER { return s.lb0[k] }
+    if c.stat[k] == UPPER { return s.ub0[k] }
+    if c.stat[k] == FREE { 0.0 } else { c.x[k] }
+}
+
+/// Snaps fixed variables to their bounds and drops the reduced costs of the others.
+priv fn Cross.classify(mut c: Cross, s: Simplex) {
+    for k in 0..s.nt {
+        let l = s.lb0[k]
+        let u = s.ub0[k]
+        if l == u || (c.d[k] > CROSS_DFIX && l.is_finite() && c.x[k] - l <= c.d[k]) {
+            c.fixed[k] = 1
+            c.x[k] = l
+        } else {
+            if c.d[k] < 0.0 - CROSS_DFIX && u.is_finite() && u - c.x[k] <= 0.0 - c.d[k] {
+                c.fixed[k] = -1
+                c.x[k] = u
+            } else {
+                c.d[k] = 0.0
+                c.x[k] = std.f64.min(std.f64.max(c.x[k], l), u)
+            }
+        }
+    }
+}
+
+/// Factorizes the basis, putting row activities in place of dependent columns.
+priv fn Cross.factor(mut c: Cross, s: Simplex) {
+    // A column without a pivot leaves a row without one, so the second attempt succeeds unless
+    // rounding interferes.
+    for attempt in 0..5u64 {
+        c.lu.bs.clear()
+        c.lu.bi.clear()
+        c.lu.bv.clear()
+        c.lu.bs.push(0)
+        for p in 0..s.m {
+            let k = c.head[p]
+            if k < s.m {
+                c.lu.bi.push(k)
+                c.lu.bv.push(-1.0)
+            } else {
+                for e in s.cs[k - s.m]..s.cs[k - s.m + 1] {
+                    c.lu.bi.push(s.ri[e])
+                    c.lu.bv.push(s.vs[e])
+                }
+            }
+            c.lu.bs.push(c.lu.bi.len())
+        }
+        if c.lu.factorize() { return }
+        for q in 0..c.lu.bad_pos.len() {
+            let k = c.head[c.lu.bad_pos[q]]
+            c.stat[k] = s.rest_status(k, if s.ub0[k] - c.x[k] < c.x[k] - s.lb0[k] { UPPER } else { LOWER })
+            c.pos[k] = NONE
+        }
+        for q in 0..c.lu.bad_pos.len() {
+            let r = c.lu.bad_row[q]
+            c.head[c.lu.bad_pos[q]] = r
+            c.stat[r] = BASIC
+            c.pos[r] = c.lu.bad_pos[q]
+        }
+    }
+}
+
+/// A triangular basis of the free variables furthest from their bounds, completed by row
+/// activities. A column is taken for a large entry in a row that no earlier column touches.
+priv fn Cross.crash(mut c: Cross, s: Simplex) {
+    let cand: Vec<(f64, u64)> = []
+    for k in 0..s.nt {
+        if c.fixed[k] == 0 && c.dist(s, k) > cross_tol(c.x[k]) { cand.push((c.dist(s, k), k)) }
+    }
+    cand.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else { if a.0 < b.0 { Ordering.Greater } else { a.1.cmp(b.1) } } }
+    let covered: Vec<bool> = Vec.filled(s.m, false)
+    let pivot: Vec<bool> = Vec.filled(s.m, false)
+    let basic: Vec<bool> = Vec.filled(s.nt, false)
+    for (_, k) in cand {
+        if k < s.m {
+            if !covered[k] {
+                covered[k] = true
+                pivot[k] = true
+                basic[k] = true
+            }
+            continue
+        }
+        let top = 0.0
+        for e in s.cs[k - s.m]..s.cs[k - s.m + 1] { top = std.f64.max(top, s.vs[e].abs()) }
+        if top == 0.0 { continue }
+        let r = NONE
+        let best = 0.0
+        for e in s.cs[k - s.m]..s.cs[k - s.m + 1] {
+            let v = s.vs[e].abs()
+            if !covered[s.ri[e]] && v >= 0.5 * top && v > best {
+                best = v
+                r = s.ri[e]
+            }
+        }
+        if r == NONE { continue }
+        pivot[r] = true
+        basic[k] = true
+        for e in s.cs[k - s.m]..s.cs[k - s.m + 1] { covered[s.ri[e]] = true }
+    }
+    for i in 0..s.m {
+        if !pivot[i] { basic[i] = true }
+    }
+    for k in 0..s.nt {
+        if basic[k] {
+            c.stat[k] = BASIC
+            c.pos[k] = c.head.len()
+            c.head.push(k)
+        } else {
+            let up = c.fixed[k] == -1 || (c.fixed[k] == 0 && s.ub0[k] - c.x[k] < c.x[k] - s.lb0[k])
+            c.stat[k] = s.rest_status(k, if up { UPPER } else { LOWER })
+        }
+    }
+    c.factor(s)
+}
+
+/// `alpha = B^-1 a_q`.
+priv fn Cross.column(mut c: Cross, s: Simplex, q: u64) {
+    for i in 0..s.m { c.a[i] = 0.0 }
+    s.add_col(q, 1.0, mut c.a)
+    c.lu.ftran(mut c.a, mut c.alpha)
+}
+
+/// Puts `q`, whose column is in `alpha`, in the basis at `p`; the leaving variable rests at a bound.
+priv fn Cross.exchange(mut c: Cross, s: Simplex, p: u64, q: u64, rest: u8) {
+    let k = c.head[p]
+    c.stat[k] = rest
+    c.x[k] = c.rest(s, k)
+    c.pos[k] = NONE
+    c.head[p] = q
+    c.pos[q] = p
+    c.stat[q] = BASIC
+    let weak = c.alpha[p].abs() < 1e-9
+    if !weak { c.lu.update(p, c.alpha) }
+    if weak || c.lu.stale() { c.factor(s) }
+}
+
+/// The smallest pivot to accept among `alpha`.
+priv fn Cross.pivot_tol(c: Cross) -> f64 { std.f64.max(CROSS_PIV, CROSS_PIV_REL * ipm_norm(c.alpha)) }
+
+/// How far basic variable `k` can move at `rate`; infinite without a bound in the way. Fixed
+/// variables don't move. `slack` is the tolerance as a multiple of the usual one.
+priv fn Cross.room(c: Cross, s: Simplex, k: u64, rate: f64, slack: f64) -> f64 {
+    if c.fixed[k] != 0 { return 0.0 }
+    if rate < 0.0 && s.lb0[k].is_finite() {
+        return (std.f64.max(c.x[k] - s.lb0[k], 0.0) + slack * cross_tol(s.lb0[k])) / (0.0 - rate)
+    }
+    if rate > 0.0 && s.ub0[k].is_finite() {
+        return (std.f64.max(s.ub0[k] - c.x[k], 0.0) + slack * cross_tol(s.ub0[k])) / rate
+    }
+    INF
+}
+
+/// Moves nonbasic variables that lie between their bounds to a bound.
+priv fn Cross.primal_push(mut c: Cross, s: Simplex, deadline: u64) needs { std.sys.Clock } {
+    let list: Vec<(f64, u64)> = []
+    for k in 0..s.nt {
+        if c.stat[k] == BASIC { continue }
+        let to = c.rest(s, k)
+        let tol = if c.stat[k] == FREE { 1e-9 } else { cross_tol(to) }
+        if (c.x[k] - to).abs() <= tol { c.x[k] = to } else { list.push((c.dist(s, k), k)) }
+    }
+    list.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else { if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) } } }
+    for (_, j) in list {
+        if ipm_late(deadline) { return }
+        if c.stat[j] == BASIC { continue }
+        c.stat[j] = s.rest_status(j, if s.ub0[j] - c.x[j] < c.x[j] - s.lb0[j] { UPPER } else { LOWER })
+        let to = c.rest(s, j)
+        if to == c.x[j] { continue }
+        let dir = if to > c.x[j] { 1.0 } else { -1.0 }
+        let full = (to - c.x[j]).abs()
+        c.column(s, j)
+        // Harris: the longest step within the tolerance, then the largest pivot before it.
+        let tol = c.pivot_tol()
+        let lim = INF
+        for p in 0..s.m {
+            let a = c.alpha[p]
+            if a.abs() > tol { lim = std.f64.min(lim, c.room(s, c.head[p], 0.0 - dir * a, 1.0)) }
+        }
+        let out = NONE
+        let step = full
+        let best = 0.0
+        if lim < full {
+            for p in 0..s.m {
+                let a = c.alpha[p]
+                if a.abs() <= tol || a.abs() <= best { continue }
+                let t = c.room(s, c.head[p], 0.0 - dir * a, 0.0)
+                if t <= lim {
+                    best = a.abs()
+                    out = p
+                    step = std.f64.min(t, full)
+                }
+            }
+        }
+        c.x[j] += dir * step
+        for p in 0..s.m {
+            if c.alpha[p] != 0.0 { c.x[c.head[p]] -= dir * step * c.alpha[p] }
+        }
+        if out == NONE {
+            c.x[j] = to
+            continue
+        }
+        let k = c.head[out]
+        let up = c.fixed[k] == -1 || (c.fixed[k] == 0 && 0.0 - dir * c.alpha[out] > 0.0)
+        c.exchange(s, out, j, s.rest_status(k, if up { UPPER } else { LOWER }))
+    }
+}
+
+/// How far the reduced cost of nonbasic `j` can fall at `rate` before its sign is wrong.
+/// Without limit for a fixed variable.
+priv fn Cross.dual_room(c: Cross, s: Simplex, j: u64, rate: f64, slack: f64) -> f64 {
+    if s.lb0[j] == s.ub0[j] { return INF }
+    let t = c.stat[j]
+    if t == FREE { return 0.0 }
+    if t == LOWER && rate > 0.0 { return (std.f64.max(c.d[j], 0.0) + slack) / rate }
+    if t == UPPER && rate < 0.0 { return (std.f64.max(0.0 - c.d[j], 0.0) + slack) / (0.0 - rate) }
+    INF
+}
+
+/// Drives the reduced costs of basic variables to zero.
+priv fn Cross.dual_push(mut c: Cross, s: Simplex, deadline: u64) needs { std.sys.Clock } {
+    let list: Vec<(f64, u64)> = []
+    for k in c.head {
+        if c.d[k] != 0.0 { list.push((c.d[k].abs(), k)) }
+    }
+    list.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else { if a.0 < b.0 { Ordering.Greater } else { a.1.cmp(b.1) } } }
+    for (_, k) in list {
+        if ipm_late(deadline) { return }
+        if c.stat[k] != BASIC || c.d[k] == 0.0 { continue }
+        let p = c.pos[k]
+        for i in 0..s.m { c.a[i] = 0.0 }
+        c.a[p] = 1.0
+        c.lu.btran(mut c.a, mut c.rho)
+        // The basis row times the nonbasic columns.
+        for j in 0..s.nt { c.row[j] = 0.0 }
+        for i in 0..s.m {
+            let r = c.rho[i]
+            if r == 0.0 { continue }
+            c.row[i] = 0.0 - r
+            for e in s.rs[i]..s.rs[i + 1] { c.row[s.m + s.ci[e]] += r * s.rv[e] }
+        }
+        for i in 0..s.m { c.row[c.head[i]] = 0.0 }
+        let sg = if c.d[k] < 0.0 { -1.0 } else { 1.0 }
+        let full = c.d[k].abs()
+        let tol = std.f64.max(CROSS_PIV, CROSS_PIV_REL * ipm_norm(c.row))
+        let lim = INF
+        for j in 0..s.nt {
+            if c.row[j].abs() > tol { lim = std.f64.min(lim, c.dual_room(s, j, sg * c.row[j], CROSS_DFIX)) }
+        }
+        let q = NONE
+        let step = full
+        let best = 0.0
+        if lim < full {
+            for j in 0..s.nt {
+                let a = c.row[j].abs()
+                if a <= tol || a <= best { continue }
+                let t = c.dual_room(s, j, sg * c.row[j], 0.0)
+                if t <= lim {
+                    best = a
+                    q = j
+                    step = std.f64.min(t, full)
+                }
+            }
+        }
+        if q != NONE {
+            c.column(s, q)
+            // A pivot that disagrees with the row: drop the reduced cost instead.
+            if c.alpha[p].abs() <= CROSS_PIV {
+                q = NONE
+                step = full
+            }
+        }
+        for j in 0..s.nt {
+            if c.row[j] != 0.0 { c.d[j] -= step * sg * c.row[j] }
+        }
+        c.d[k] -= step * sg
+        if q == NONE {
+            c.d[k] = 0.0
+            continue
+        }
+        c.d[q] = 0.0
+        let up = c.fixed[k] == -1 || (c.fixed[k] == 0 && c.d[k] < 0.0)
+        c.exchange(s, p, q, s.rest_status(k, if up { UPPER } else { LOWER }))
+    }
+}
+
+/// The step to the bound in `lo..hi` that a variable at `x` moving at `rate` reaches first.
+priv fn cross_step(x: f64, lo: f64, hi: f64, rate: f64, tol: f64) -> f64 {
+    if rate < 0.0 && lo.is_finite() { return (std.f64.max(x - lo, 0.0) + tol) / (0.0 - rate) }
+    if rate > 0.0 && hi.is_finite() { return (std.f64.max(hi - x, 0.0) + tol) / rate }
+    INF
+}
+
+/// A primal simplex on the true costs, with the bounds of slightly infeasible basic variables
+/// relaxed, until the basis is dual feasible.
+priv fn Cross.cleanup(mut c: Cross, s: Simplex, deadline: u64) needs { std.sys.Clock } {
+    if ipm_late(deadline) { return }
+    // The tolerance in the model's own units where scaling shrank it.
+    let dtol: Vec<f64> = Vec.from_fn(s.nt) { k =>
+        0.5 * TOL_DJ * std.f64.min(if k < s.m { 1.0 / s.rscale[k] } else { s.cscale[k - s.m] }, 1.0)
+    }
+    c.factor(s)
+    for i in 0..s.m { c.a[i] = 0.0 }
+    for k in 0..s.nt {
+        if c.stat[k] == BASIC { continue }
+        c.x[k] = c.rest(s, k)
+        if c.x[k] != 0.0 { s.add_col(k, 0.0 - c.x[k], mut c.a) }
+    }
+    c.lu.ftran(mut c.a, mut c.alpha)
+    for p in 0..s.m { c.x[c.head[p]] = c.alpha[p] }
+    let wl = s.lb0.clone()
+    let wu = s.ub0.clone()
+    for k in c.head {
+        wl[k] = std.f64.min(wl[k], c.x[k])
+        wu[k] = std.f64.max(wu[k], c.x[k])
+    }
+    let taboo: Vec<bool> = Vec.filled(s.nt, false)
+    let d_ok = false
+    for it in 0..2 * s.m + 1000 {
+        if ipm_late(deadline) { return }
+        if !d_ok {
+            for p in 0..s.m { c.a[p] = s.c0[c.head[p]] }
+            c.lu.btran(mut c.a, mut c.rho)
+            for k in 0..s.nt { c.d[k] = if c.stat[k] == BASIC { 0.0 } else { s.c0[k] - s.dot_col(k, c.rho) } }
+            d_ok = true
+        }
+        let q = NONE
+        let best = 0.0
+        for k in 0..s.nt {
+            let t = c.stat[k]
+            if t == BASIC || taboo[k] || s.lb0[k] == s.ub0[k] { continue }
+            let bad = if t == LOWER { 0.0 - c.d[k] } else { if t == UPPER { c.d[k] } else { c.d[k].abs() } }
+            if bad > dtol[k] && bad / dtol[k] > best {
+                best = bad / dtol[k]
+                q = k
+            }
+        }
+        if q == NONE { return }
+        let dir = if c.stat[q] == LOWER { 1.0 } else { if c.stat[q] == UPPER { -1.0 } else { if c.d[q] > 0.0 { -1.0 } else { 1.0 } } }
+        c.column(s, q)
+        let tol = c.pivot_tol()
+        let lim = INF
+        for p in 0..s.m {
+            let a = c.alpha[p]
+            let k = c.head[p]
+            if a.abs() > tol { lim = std.f64.min(lim, cross_step(c.x[k], wl[k], wu[k], 0.0 - dir * a, 0.5 * TOL_BND)) }
+        }
+        let out = NONE
+        let step = INF
+        let big = 0.0
+        for p in 0..s.m {
+            let a = c.alpha[p]
+            if a.abs() <= tol || a.abs() <= big { continue }
+            let k = c.head[p]
+            let t = cross_step(c.x[k], wl[k], wu[k], 0.0 - dir * a, 0.0)
+            if t < INF && t <= lim {
+                big = a.abs()
+                out = p
+                step = t
+            }
+        }
+        let range = s.ub0[q] - s.lb0[q]
+        if !(step < range) {
+            if !range.is_finite() {
+                // No end in this direction, perhaps only because of relaxed bounds: leave it to
+                // the simplex method.
+                taboo[q] = true
+                continue
+            }
+            step = range
+            out = NONE
+        }
+        c.x[q] += dir * step
+        for p in 0..s.m {
+            if c.alpha[p] != 0.0 { c.x[c.head[p]] -= dir * step * c.alpha[p] }
+        }
+        if out == NONE {
+            c.stat[q] = if dir > 0.0 { UPPER } else { LOWER }
+            c.x[q] = c.rest(s, q)
+            continue
+        }
+        let k = c.head[out]
+        wl[k] = s.lb0[k]
+        wu[k] = s.ub0[k]
+        c.exchange(s, out, q, s.rest_status(k, if 0.0 - dir * c.alpha[out] > 0.0 { UPPER } else { LOWER }))
+        wl[q] = std.f64.min(wl[q], c.x[q])
+        wu[q] = std.f64.max(wu[q], c.x[q])
+        d_ok = false
+    }
+}

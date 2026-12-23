@@ -1,0 +1,241 @@
+/// Dense vector and matrix kernels of the interior-point and first-order methods. They stand in
+/// for `src/lp/simd.rs` and for the products the Rust crate takes from `faer`. Matrices are
+/// column-major; `ao`, `yo` and the like are offsets of the first element.
+namespace feasible
+
+/// `sum_i a[ao + i] * b[bo + i]` over `n` elements.
+@overflow(wrap)
+pub fn ipm_dot(a: [f64], ao: u64, b: [f64], bo: u64, n: u64) -> f64 {
+    let s0 = std.simd.f64x4.splat(0.0)
+    let s1 = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, ao + i), std.simd.f64x4.load_slice(b, bo + i), s0)
+        s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, ao + i + 4), std.simd.f64x4.load_slice(b, bo + i + 4), s1)
+        i += 8
+    }
+    let s = std.simd.f64x4.reduce_add(std.simd.f64x4.add(s0, s1))
+    while i < n {
+        s += a[ao + i] * b[bo + i]
+        i += 1
+    }
+    s
+}
+
+/// `y[yo + i] += t * x[xo + i]` over `n` elements.
+@overflow(wrap)
+pub fn ipm_axpy(mut y: [f64], yo: u64, t: f64, x: [f64], xo: u64, n: u64) {
+    let v = std.simd.f64x4.splat(t)
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(x, xo + i), std.simd.f64x4.load_slice(y, yo + i)), mut y, yo + i)
+        i += 4
+    }
+    while i < n {
+        y[yo + i] += t * x[xo + i]
+        i += 1
+    }
+}
+
+/// `max_i |v[i]|`, or NaN when an element is NaN.
+pub fn ipm_norm(v: [f64]) -> f64 {
+    let m = 0.0
+    for i in 0..v.len() {
+        let a = v[i].abs()
+        if !(a <= m) {
+            if a != a { return a }
+            m = a
+        }
+    }
+    m
+}
+
+/// Rows and columns of the inner kernel, and the cache blocks of the packed product.
+const GEMM_MR: u64 = 12
+const GEMM_NR: u64 = 4
+const GEMM_KC: u64 = 256
+const GEMM_MC: u64 = 120
+
+/// Buffers for packed copies, kept between calls.
+pub struct GemmPack { a: Vec<f64>, b: Vec<f64>, edge: Vec<f64> }
+
+pub fn GemmPack.new() -> GemmPack { GemmPack { a: [], b: [], edge: Vec.filled(GEMM_MR * GEMM_NR, 0.0) } }
+
+/// `C -= A B^T` for the packed blocks at `pa` and `pb`, 12 by 4.
+@overflow(wrap)
+priv fn gemm_kernel(kd: u64, a: [f64], pa: u64, b: [f64], pb: u64, mut c: [f64], co: u64, ldc: u64) {
+    let z = std.simd.f64x4.splat(0.0)
+    let c00 = z
+    let c01 = z
+    let c02 = z
+    let c10 = z
+    let c11 = z
+    let c12 = z
+    let c20 = z
+    let c21 = z
+    let c22 = z
+    let c30 = z
+    let c31 = z
+    let c32 = z
+    let x = pa
+    let y = pb
+    for k in 0..kd {
+        let a0 = std.simd.f64x4.load_slice(a, x)
+        let a1 = std.simd.f64x4.load_slice(a, x + 4)
+        let a2 = std.simd.f64x4.load_slice(a, x + 8)
+        let b0 = std.simd.f64x4.splat(b[y])
+        c00 = std.simd.f64x4.fma(a0, b0, c00)
+        c01 = std.simd.f64x4.fma(a1, b0, c01)
+        c02 = std.simd.f64x4.fma(a2, b0, c02)
+        let b1 = std.simd.f64x4.splat(b[y + 1])
+        c10 = std.simd.f64x4.fma(a0, b1, c10)
+        c11 = std.simd.f64x4.fma(a1, b1, c11)
+        c12 = std.simd.f64x4.fma(a2, b1, c12)
+        let b2 = std.simd.f64x4.splat(b[y + 2])
+        c20 = std.simd.f64x4.fma(a0, b2, c20)
+        c21 = std.simd.f64x4.fma(a1, b2, c21)
+        c22 = std.simd.f64x4.fma(a2, b2, c22)
+        let b3 = std.simd.f64x4.splat(b[y + 3])
+        c30 = std.simd.f64x4.fma(a0, b3, c30)
+        c31 = std.simd.f64x4.fma(a1, b3, c31)
+        c32 = std.simd.f64x4.fma(a2, b3, c32)
+        x += 12
+        y += 4
+    }
+    gemm_take(mut c, co, c00, c01, c02)
+    gemm_take(mut c, co + ldc, c10, c11, c12)
+    gemm_take(mut c, co + 2 * ldc, c20, c21, c22)
+    gemm_take(mut c, co + 3 * ldc, c30, c31, c32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gemm_take(mut c: [f64], at: u64, x: simd<f64, 4>, y: simd<f64, 4>, z: simd<f64, 4>) {
+    std.simd.f64x4.store_slice(std.simd.f64x4.sub(std.simd.f64x4.load_slice(c, at), x), mut c, at)
+    std.simd.f64x4.store_slice(std.simd.f64x4.sub(std.simd.f64x4.load_slice(c, at + 4), y), mut c, at + 4)
+    std.simd.f64x4.store_slice(std.simd.f64x4.sub(std.simd.f64x4.load_slice(c, at + 8), z), mut c, at + 8)
+}
+
+/// `C[co + i + j ldc] -= sum_k A[ao + i + k lda] * A[bo + j + k lda]` for `i < mr`, `j < q`,
+/// `k < kd`. Only the part `i >= j` is promised; elements above it may or may not be updated.
+@overflow(wrap)
+pub fn ipm_gemm_sub(mut w: GemmPack, a: [f64], lda: u64, ao: u64, bo: u64, mr: u64, q: u64, kd: u64, mut c: [f64], co: u64, ldc: u64) {
+    if mr == 0 || q == 0 || kd == 0 { return }
+    if mr < 8 || q * kd < 16 {
+        // Too small to repay the packing.
+        for j in 0..q {
+            for k in 0..kd {
+                let t = a[bo + j + k * lda]
+                if t != 0.0 && mr > j { ipm_axpy(mut c, co + j + j * ldc, 0.0 - t, a, ao + j + k * lda, mr - j) }
+            }
+        }
+        return
+    }
+    let k0: u64 = 0
+    while k0 < kd {
+        let kc = std.num.min(GEMM_KC, kd - k0)
+        let nb = (q + GEMM_NR - 1) / GEMM_NR
+        let need = nb * GEMM_NR * kc
+        while w.b.len() < need { w.b.push(0.0) }
+        for j in 0..nb {
+            for r in 0..GEMM_NR {
+                let to = j * GEMM_NR * kc + r
+                let row = j * GEMM_NR + r
+                if row < q {
+                    for k in 0..kc { w.b[to + k * GEMM_NR] = a[bo + row + (k0 + k) * lda] }
+                } else {
+                    for k in 0..kc { w.b[to + k * GEMM_NR] = 0.0 }
+                }
+            }
+        }
+        let i0: u64 = 0
+        while i0 < mr {
+            let mc = std.num.min(GEMM_MC, mr - i0)
+            let ma = (mc + GEMM_MR - 1) / GEMM_MR
+            while w.a.len() < ma * GEMM_MR * kc { w.a.push(0.0) }
+            for i in 0..ma {
+                let from = ao + i0 + i * GEMM_MR
+                let have = std.num.min(GEMM_MR, mc - i * GEMM_MR)
+                let to = i * GEMM_MR * kc
+                for k in 0..kc {
+                    let src = from + (k0 + k) * lda
+                    if have == GEMM_MR {
+                        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a, src), mut w.a, to)
+                        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a, src + 4), mut w.a, to + 4)
+                        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a, src + 8), mut w.a, to + 8)
+                    } else {
+                        for r in 0..GEMM_MR { w.a[to + r] = if r < have { a[src + r] } else { 0.0 } }
+                    }
+                    to += GEMM_MR
+                }
+            }
+            for j in 0..nb {
+                let col = j * GEMM_NR
+                let cols = std.num.min(GEMM_NR, q - col)
+                for i in 0..ma {
+                    let row = i0 + i * GEMM_MR
+                    if row + GEMM_MR <= col { continue }
+                    let rows = std.num.min(GEMM_MR, mr - row)
+                    let at = co + row + col * ldc
+                    if rows == GEMM_MR && cols == GEMM_NR {
+                        gemm_kernel(kc, w.a, i * GEMM_MR * kc, w.b, j * GEMM_NR * kc, mut c, at, ldc)
+                        continue
+                    }
+                    for r in 0..w.edge.len() { w.edge[r] = 0.0 }
+                    gemm_kernel(kc, w.a, i * GEMM_MR * kc, w.b, j * GEMM_NR * kc, mut w.edge, 0, GEMM_MR)
+                    for y in 0..cols {
+                        for x in 0..rows { c[at + x + y * ldc] += w.edge[x + y * GEMM_MR] }
+                    }
+                }
+            }
+            i0 += mc
+        }
+        k0 += kc
+    }
+}
+
+test "the packed product matches the plain one at every edge" {
+    let w = GemmPack.new()
+    let lda: u64 = 330
+    let a: Vec<f64> = Vec.from_fn(lda * 270) { i => ((i * 7919 + 13) % 101).to_f64() / 50.0 - 1.0 }
+    let sizes: Vec<(u64, u64, u64)> = [(1, 1, 1), (12, 4, 8), (13, 5, 3), (31, 31, 17), (150, 9, 48), (260, 48, 261), (7, 7, 9), (24, 3, 270)]
+    for (mr, q, kd) in sizes {
+        let ldc = mr + 3
+        let c: Vec<f64> = Vec.filled(ldc * q + 5, 1.0)
+        ipm_gemm_sub(mut w, a, lda, 2, 4, mr, q, kd, mut c, 1, ldc)
+        for j in 0..q {
+            for i in j..mr {
+                let t = 1.0
+                for k in 0..kd { t -= a[2 + i + k * lda] * a[4 + j + k * lda] }
+                assert (c[1 + i + j * ldc] - t).abs() < 1e-11
+            }
+            // The gap between columns stays untouched.
+            assert c[1 + mr + j * ldc] == 1.0
+        }
+    }
+}
+
+test "dot, axpy and the norm" {
+    let a: Vec<f64> = Vec.from_fn(23) { i => i.to_f64() }
+    let b: Vec<f64> = Vec.filled(23, 2.0)
+    assert ipm_dot(a, 1, b, 0, 22) == 506.0
+    ipm_axpy(mut b, 2, -1.0, a, 0, 21)
+    assert b[1] == 2.0 && b[2] == 2.0 && b[22] == -18.0
+    assert ipm_norm(b) == 18.0
+    b[3] = std.f64.NAN
+    let n = ipm_norm(b)
+    assert n != n
+}
+
+/// A 1000 by 48 update of depth 200: 9.6 million multiply-adds per step.
+pub fn bench_ipm_gemm(mut b: std.perf.Bencher) -> u64 {
+    let w = GemmPack.new()
+    let a: Vec<f64> = Vec.filled(1010 * 200, 0.5)
+    let c: Vec<f64> = Vec.filled(1000 * 48, 0.0)
+    let n: u64 = 0
+    while b.step() {
+        ipm_gemm_sub(mut w, a, 1010, 0, 5, 1000, 48, 200, mut c, 0, 1000)
+        n += 1
+    }
+    if c[0] < 0.0 { n } else { 0 }
+}
