@@ -1,0 +1,400 @@
+/// Quadratic and cone constraints, indicators and ordered sets, against closed forms and
+/// enumeration.
+namespace feasible.qp_qcp_tests
+
+priv fn best(p: feasible.Problem) -> feasible.Solution needs { std.sys.Clock } fails { feasible.Error } { feasible.qp_tests.best(p, feasible.Options {})? }
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+priv fn holds(p: feasible.Problem, s: feasible.Solution) -> bool { feasible.Residuals.measure(p, s, false).violations.max_primal() < 1e-6 }
+
+test "a disk and a cone" {
+    provide { std.sys.Clock.Fixed } {
+        let inf = feasible.INF
+        // -x - 2y over x^2 + y^2 <= 5 is least at (1, 2).
+        let m = feasible.Problem.new(false)
+        let x = m.add_var(-inf, inf, -1.0)?
+        let y = m.add_var(-inf, inf, -2.0)?
+        m.add_quad_constr([(x, x, 1.0), (y, y, 1.0)], feasible.Expr.new(), 5.0)?
+        let s = best(m)?
+        assert near(s.objective, -5.0, 1e-5) && near(s.x[x], 1.0, 1e-3) && near(s.x[y], 2.0, 1e-3) && holds(m, s)
+        let cert = s.certified ?? 0.0
+        assert cert <= -5.0 && cert > -5.0 - 1e-6
+
+        // t - 3x - 4y over |(x, y)| <= t <= 2 is t - 5t at t = 2.
+        m = feasible.Problem.new(false)
+        let _ = m.add_var(-inf, inf, -3.0)?
+        let _ = m.add_var(-inf, inf, -4.0)?
+        let t = m.add_var(-inf, 2.0, 1.0)?
+        m.add_soc_constr([(x, 1.0), (y, 1.0)], t, 1.0)?
+        s = best(m)?
+        assert near(s.objective, -8.0, 1e-5) && holds(m, s)
+        cert = s.certified ?? 0.0
+        assert cert <= -8.0 && cert > -8.0 - 1e-6
+
+        // The same cone written as x^2 + y^2 - t^2 <= 0 needs t >= 0 to be convex.
+        m = feasible.Problem.new(false)
+        let _ = m.add_var(-inf, inf, -3.0)?
+        let _ = m.add_var(-inf, inf, -4.0)?
+        let _ = m.add_var(0.0, 2.0, 1.0)?
+        m.add_quad_constr([(x, x, 1.0), (y, y, 1.0), (t, t, -1.0)], feasible.Expr.new(), 0.0)?
+        assert near(best(m)?.objective, -8.0, 1e-5)
+        m.set_bounds(t, -1.0, 2.0)?
+        assert feasible.qp_tests.verdict(m, feasible.Options {}) == "refused"
+
+        // y over y >= x^2 + 4x with a linear part that no square absorbs: -4 at x = -2.
+        m = feasible.Problem.new(false)
+        let _ = m.add_var(-inf, inf, 0.0)?
+        let _ = m.add_var(-inf, inf, 1.0)?
+        m.add_quad_constr([(x, x, 1.0)], feasible.Expr.of([(x, 4.0), (y, -1.0)]), 0.0)?
+        s = best(m)?
+        assert near(s.objective, -4.0, 1e-6) && near(s.x[x], -2.0, 1e-3) && holds(m, s)
+        // Without that constraint's help from below, the objective falls forever.
+        m.maximize = true
+        assert feasible.qp_tests.verdict(m, feasible.Options {}) == "unbounded"
+    }
+}
+
+test "the least of a linear function over a shifted ball" {
+    provide { std.sys.Clock.Fixed } {
+        for n in [2u64, 5, 20, 80, 1000] {
+            let m = feasible.Problem.new(false)
+            let q: Vec<(u64, u64, f64)> = []
+            let lin = feasible.Expr.new()
+            let want = 0.0
+            let aa = 0.0
+            let cc = 0.0
+            for j in 0..n {
+                let c = ((7 * j + 3) % 11).to_f64() / 5.0 - 1.0
+                let a = ((5 * j + 1) % 13).to_f64() / 2.0 - 3.0
+                let _ = m.add_var(feasible.NEG_INF, feasible.INF, c)?
+                q.push((j, j, 1.0))
+                lin.add_term(j, -2.0 * a)
+                want += c * a
+                aa += a * a
+                cc += c * c
+            }
+            // |x - a| <= 2
+            m.add_quad_constr(q, lin, 4.0 - aa)?
+            want -= 2.0 * cc.sqrt()
+            let s = best(m)?
+            let tol = 1e-6 * (1.0 + want.abs())
+            assert near(s.objective, want, tol) && s.stats.best_bound <= want + tol && holds(m, s)
+        }
+    }
+}
+
+test "infeasible and nonconvex constraints" {
+    provide { std.sys.Clock.Fixed } {
+        let inf = feasible.INF
+        let o = feasible.Options {}
+        // x^2 + y^2 <= 1 with x + y >= 2; at x + y >= 1.4 it has points.
+        for rhs in [2.0f64, 1.4] {
+            let m = feasible.Problem.new(false)
+            let x = m.add_var(-inf, inf, 1.0)?
+            let y = m.add_var(-inf, inf, 1.0)?
+            let _ = m.add_constr(feasible.Expr.of([(x, 1.0), (y, 1.0)]), rhs, inf)?
+            m.add_quad_constr([(x, x, 1.0), (y, y, 1.0)], feasible.Expr.new(), 1.0)?
+            assert feasible.qp_tests.verdict(m, o) == (if rhs == 2.0 { "infeasible" } else { "optimal" })
+        }
+        // -x^2 <= -1 has a hole; so has x*y <= 1.
+        let m = feasible.Problem.new(false)
+        let x = m.add_var(-5.0, 5.0, 1.0)?
+        m.add_quad_constr([(x, x, -1.0)], feasible.Expr.new(), -1.0)?
+        assert feasible.qp_tests.verdict(m, o) == "refused"
+        m = feasible.Problem.new(false)
+        let _ = m.add_var(-5.0, 5.0, 1.0)?
+        let y = m.add_var(-5.0, 5.0, 1.0)?
+        m.add_quad_constr([(x, y, 1.0)], feasible.Expr.new(), 1.0)?
+        assert feasible.qp_tests.verdict(m, o) == "refused"
+        // A convex constraint does not make up for an objective that is not.
+        m = feasible.Problem.new(false)
+        let _ = m.add_var(-5.0, 5.0, 1.0)?
+        m.add_quad_term(x, x, -1.0)?
+        m.add_quad_constr([(x, x, 1.0)], feasible.Expr.new(), 4.0)?
+        assert feasible.qp_tests.verdict(m, o) == "refused"
+        // (x - a)^2 <= 0 holds at one point only, and rounding must not lose it.
+        for a in [0.1f64, 0.3, 0.7, 1.1, 1e3 / 3.0] {
+            let z = feasible.Problem.new(false)
+            let _ = z.add_var(-inf, inf, 1.0)?
+            z.add_quad_constr([(x, x, 1.0)], feasible.Expr.of([(x, -2.0 * a)]), -(a * a))?
+            assert feasible.qp_tests.verdict(z, o) != "infeasible"
+        }
+    }
+}
+
+test "indicators and sets without a big M" {
+    provide { std.sys.Clock.Fixed } {
+        let inf = feasible.INF
+        // z = 0 => x >= 3 and z = 1 => x >= -20 with x free: -20 + 10.
+        let m = feasible.Problem.new(false)
+        let x = m.add_var(-inf, inf, 1.0)?
+        let z = m.add_bin_var(10.0)?
+        m.add_indicator(z, false, feasible.Expr.of([(x, 1.0)]), 3.0, inf)?
+        m.add_indicator(z, true, feasible.Expr.of([(x, 1.0)]), -20.0, inf)?
+        let s = best(m)?
+        assert near(s.objective, -10.0, 1e-6) && near(s.x[z], 1.0, 1e-9) && holds(m, s)
+
+        // A piecewise linear function through (0, 0), (1, 4), (2, 1), (3, 5) for x <= 2.5: 4 at 1.
+        // Without the set it would be 4.75.
+        m = feasible.Problem.new(true)
+        for y in [0.0f64, 4.0, 1.0, 5.0] { let _ = m.add_var(0.0, 1.0, y)? }
+        let _ = m.add_constr(feasible.Expr.of([(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0)]), 1.0, 1.0)?
+        let _ = m.add_constr(feasible.Expr.of([(1, 1.0), (2, 2.0), (3, 3.0)]), -inf, 2.5)?
+        assert near(best(m)?.objective, 4.75, 1e-7)
+        m.add_sos(.Sos2, [(0, 0.0), (1, 1.0), (2, 2.0), (3, 3.0)])?
+        s = best(m)?
+        assert near(s.objective, 4.0, 1e-6) && holds(m, s)
+
+        // -x - y over x^2 + y^2 <= 10 and the integers is -4, not -2 sqrt(5).
+        m = feasible.Problem.new(false)
+        let _ = m.add_int_var(0.0, 5.0, -1.0)?
+        let y = m.add_int_var(0.0, 5.0, -1.0)?
+        m.add_quad_constr([(x, x, 1.0), (y, y, 1.0)], feasible.Expr.new(), 10.0)?
+        s = best(m)?
+        assert near(s.objective, -4.0, 1e-5) && holds(m, s)
+        s = feasible.qp_tests.best(m, feasible.Options { relax_integrality: true })?
+        assert near(s.objective, -(20.0f64.sqrt()), 1e-5)
+    }
+}
+
+test "a set with two members apart is still open" {
+    provide { std.sys.Clock.Fixed } {
+        // The relaxation is unbounded in the free x2 until the set is branched on, also after x3 = 0.
+        let inf = feasible.INF
+        let m = feasible.Problem.new(false)
+        let x0 = m.add_var(0.0, 2.0, -5.0)?
+        let x1 = m.add_var(0.5, 3.5, -5.0)?
+        let x2 = m.add_var(-inf, inf, 3.0)?
+        let x3 = m.add_var(0.0, 0.0, 5.0)?
+        let _ = m.add_constr(feasible.Expr.of([(x2, 4.0), (x3, 2.0)]), -inf, 4.0)?
+        let _ = m.add_constr(feasible.Expr.of([(x2, 1.0)]), -inf, 2.0)?
+        let _ = m.add_constr(feasible.Expr.of([(x0, -3.0), (x1, -4.0)]), -inf, -6.0)?
+        m.add_sos(.Sos2, [(x2, 1.0), (x3, 2.0), (x1, 3.0)])?
+        m.add_sos(.Sos1, [(x3, 1.0), (x1, 2.0), (x0, 3.0)])?
+        assert near(best(m)?.objective, -17.5, 1e-7)
+    }
+}
+
+test "an indicator that the bounds imply, and one with its own binary in the row" {
+    provide { std.sys.Clock.Fixed } {
+        let inf = feasible.INF
+        let options = [feasible.Options { pool_limit: 3 }, feasible.Options { presolve: false }]
+        for o in options {
+            let m = feasible.Problem.new(true)
+            let x = m.add_var(-2.0, -1.5, 2.0)?
+            let z = m.add_bin_var(0.0)?
+            m.add_indicator(z, true, feasible.Expr.of([(x, -3.0)]), -inf, 6.0)?
+            assert near(feasible.qp_tests.best(m, o)?.objective, -3.0, 1e-9)
+
+            m = feasible.Problem.new(true)
+            let a = m.add_var(-1.0, -1.0, 4.0)?
+            let b = m.add_var(-2.0, -1.5, 2.0)?
+            let _ = m.add_var(-0.5, 3.0, -4.0)?
+            let w = m.add_bin_var(-2.0)?
+            m.add_indicator(w, false, feasible.Expr.of([(a, 2.0), (b, 1.0), (w, -2.0)]), -inf, -4.0)?
+            m.add_indicator(w, true, feasible.Expr.of([(a, -1.0), (b, -1.0), (w, -1.0)]), 2.0, 2.0)?
+            assert near(feasible.qp_tests.best(m, o)?.objective, -6.0, 1e-7)
+        }
+    }
+}
+
+test "a cone survives a round trip through a file" {
+    provide { std.sys.Clock.Fixed } {
+        // |(x, y)| <= t says t >= 0, which x^2 + y^2 - t^2 <= 0 does not.
+        let inf = feasible.INF
+        let p = feasible.Problem.new(false)
+        let x = p.add_var(-inf, inf, 1.0)?
+        let y = p.add_var(-inf, inf, 1.0)?
+        let t = p.add_var(-inf, 2.0, 0.0)?
+        p.add_soc_constr([(x, 1.0), (y, 1.0)], t, 1.0)?
+        let want = -(8.0f64.sqrt())
+        assert near(best(p)?.objective, want, 1e-6)
+        let m = feasible.Model.from_problem(move p)
+        assert near(best(feasible.parse_lp(m.to_lp())?.prob)?.objective, want, 1e-6)
+        assert near(best(feasible.parse_mps(m.to_mps(.Free), .Free)?.prob)?.objective, want, 1e-6)
+        assert near(best(feasible.parse_mps(m.to_mps(.Fixed), .Fixed)?.prob)?.objective, want, 1e-6)
+        assert m.prob.cols[t].lb == -inf
+    }
+}
+
+test "proven bounds hold on random convex models" {
+    provide { std.sys.Clock.Fixed } {
+        let r = feasible.qp_tests.Rng { s: 0x2545f4914f6cdd1d }
+        let solved: u64 = 0
+        let proven: u64 = 0
+        for trial in 0..200u64 {
+            let m = feasible.Problem.new(r.chance(0.5))
+            let sgn = if m.maximize { -1.0 } else { 1.0 }
+            let n = 2 + r.next() % 5
+            for j in 0..n {
+                let c = r.int(-2, 2)
+                if r.chance(0.3) { let _ = m.add_var(feasible.NEG_INF, feasible.INF, c)? } else { let _ = m.add_var(-1.0 - r.int(0, 30) / 10.0, 1.0 + r.int(0, 30) / 10.0, c)? }
+            }
+            if r.chance(0.5) { for j in 0..n { m.add_quad_term(j, j, sgn * r.int(0, 2))? } }
+            // A ball keeps every model bounded.
+            let ball: Vec<(u64, u64, f64)> = []
+            for j in 0..n { ball.push((j, j, 1.0 + r.int(0, 9) / 10.0)) }
+            m.add_quad_constr(ball, feasible.Expr.new(), 10.0 + r.int(0, 10))?
+            if r.chance(0.5) { m.add_quad_constr([(1, 1, 1.0), (0, 1, r.int(0, 5) / 10.0), (0, 0, 1.0)], feasible.Expr.of([(0, r.int(-9, 9) / 10.0)]), 2.0 + r.int(0, 3))? }
+            if n >= 3 && r.chance(0.5) {
+                let t = m.add_var(feasible.NEG_INF, 3.0 + r.int(0, 9) / 10.0, r.int(-1, 1))?
+                m.add_soc_constr([(0, 1.0), (2, 0.5 + r.int(0, 9) / 10.0)], t, 1.0)?
+            }
+            if r.chance(0.5) {
+                let e = feasible.Expr.new()
+                for j in 0..n { e.add_term(j, r.int(-2, 2)) }
+                let _ = m.add_constr(e, feasible.NEG_INF, 1.0 + r.int(0, 9) / 10.0)?
+            }
+            let s = best(m)?
+            if s.x.is_empty() { continue }
+            solved += 1
+            assert holds(m, s)
+            let .Some(cert) = s.certified else { continue }
+            proven += 1
+            let gap = sgn * (s.objective - cert) / (1.0 + s.objective.abs())
+            assert gap >= -1e-7
+        }
+        assert solved >= 150 && proven * 10 >= solved * 9
+    }
+}
+
+/// The best objective over all choices: every value of the integer columns, and for each set
+/// which members may be nonzero. The rest is a linear program, solved without this file's code.
+/// NaN when nothing is feasible.
+priv fn enumerate(p: feasible.Problem, set: u64) -> f64 needs { std.sys.Clock } fails { feasible.Error } {
+    if set < p.sos.len() {
+        let width: u64 = if p.sos[set].kind == .Sos1 { 1 } else { 2 }
+        let len = p.sos[set].members.len()
+        let out = std.f64.NAN
+        for at in 0..len {
+            let q = p.clone()
+            let ok = true
+            for k in 0..len {
+                if k >= at && k < at + width { continue }
+                let j = p.sos[set].members[k].0
+                if q.cols[j].lb > 0.0 || q.cols[j].ub < 0.0 {
+                    ok = false
+                    break
+                }
+                q.cols[j].lb = 0.0
+                q.cols[j].ub = 0.0
+            }
+            if ok { out = better(p, out, enumerate(q, set + 1)?) }
+        }
+        return out
+    }
+    for j in 0..p.cols.len() {
+        if !p.cols[j].integer || p.cols[j].lb == p.cols[j].ub { continue }
+        let out = std.f64.NAN
+        let v = p.cols[j].lb
+        while v <= p.cols[j].ub {
+            let q = p.clone()
+            q.cols[j].lb = v
+            q.cols[j].ub = v
+            out = better(p, out, enumerate(q, set)?)
+            v += 1.0
+        }
+        return out
+    }
+    let q = p.clone()
+    q.sos = []
+    q.indicators = []
+    for c in mut q.cols { c.integer = false }
+    for i in p.indicators {
+        if (p.cols[i.bin].lb == 1.0) == i.active_val { let _ = q.add_constr(feasible.Expr.of(i.terms), i.lb, i.ub)? }
+    }
+    feasible.qp_tests.best(q, feasible.Options {})?.objective
+}
+
+priv fn better(p: feasible.Problem, a: f64, b: f64) -> f64 {
+    if a.is_nan() { return b }
+    if b.is_nan() { return a }
+    if p.maximize { std.f64.max(a, b) } else { std.f64.min(a, b) }
+}
+
+test "indicators and sets match enumeration" {
+    provide { std.sys.Clock.Fixed } {
+        let r = feasible.qp_tests.Rng { s: 0x51ed270b27b4f3cf }
+        let infeasible: u64 = 0
+        for trial in 0..250u64 {
+            let m = feasible.Problem.new(r.chance(0.5))
+            let n = 2 + r.next() % 4
+            for j in 0..n {
+                let l = r.int(-3, 0)
+                if r.chance(0.3) { let _ = m.add_int_var(std.f64.max(l, -1.0), 2.0, r.int(-5, 5))? } else { let _ = m.add_var(l, l + r.int(1, 5), r.int(-5, 5))? }
+            }
+            for i in 0..1 + r.next() % 3 {
+                let e = feasible.Expr.new()
+                for j in 0..n { if r.chance(0.6) { e.add_term(j, r.int(-4, 4)) } }
+                let u = r.int(-3, 8)
+                let _ = m.add_constr(e, if r.chance(0.2) { u - r.int(0, 3) } else { feasible.NEG_INF }, u)?
+            }
+            for i in 0..r.next() % 3 {
+                let b = m.add_bin_var(r.int(-4, 4))?
+                let e = feasible.Expr.new()
+                for j in 0..n { if r.chance(0.6) { e.add_term(j, r.int(-4, 4)) } }
+                if r.chance(0.2) { e.add_term(b, r.int(-2, 2)) }
+                let u = r.int(-4, 5)
+                let kind = r.next() % 3
+                m.add_indicator(b, r.chance(0.5), e, if kind == 0 { feasible.NEG_INF } else { u }, if kind == 1 { feasible.INF } else { u })?
+            }
+            for i in 0..r.next() % 3 {
+                let members: Vec<(u64, f64)> = []
+                for j in 0..n { if r.chance(0.8) { members.push((j, (j * (i + 2) % 7).to_f64() + j.to_f64() / 10.0)) } }
+                if members.len() >= 2 { m.add_sos(if r.chance(0.5) { .Sos1 } else { .Sos2 }, members)? }
+            }
+            // The sets were put in the order of their weights.
+            let want = enumerate(m, 0)?
+            let o = feasible.Options { pool_limit: 1 + 2 * (trial % 2) }
+            if want.is_nan() {
+                infeasible += 1
+                assert feasible.qp_tests.verdict(m, o) == "infeasible"
+                continue
+            }
+            let s = feasible.qp_tests.best(m, o)?
+            assert near(s.objective, want, 1e-5 * (1.0 + want.abs())) && holds(m, s)
+        }
+        assert infeasible > 5 && infeasible < 150
+    }
+}
+
+test "integer points in a random ellipsoid match enumeration" {
+    provide { std.sys.Clock.Fixed } {
+        let r = feasible.qp_tests.Rng { s: 0x91a73c55d20144ef }
+        let infeasible: u64 = 0
+        for trial in 0..60u64 {
+            let m = feasible.Problem.new(r.chance(0.5))
+            for j in 0..3u64 { let _ = m.add_int_var(-3.0, 3.0, r.int(-5, 5))? }
+            // (x - c)' B'B (x - c) <= u
+            let b: Vec<f64> = Vec.from_fn(9) { k => 0.0 }
+            for k in 0..9u64 { b[k] = r.int(-2, 2) }
+            let c: Vec<f64> = [r.int(-3, 3) / 2.0, r.int(-3, 3) / 2.0, r.int(-3, 3) / 2.0]
+            let terms: Vec<(u64, u64, f64)> = []
+            let lin = feasible.Expr.new()
+            let size = 0.0
+            for k in 0..3u64 {
+                let bc = b[3 * k] * c[0] + b[3 * k + 1] * c[1] + b[3 * k + 2] * c[2]
+                for i in 0..3u64 {
+                    for j in 0..3u64 { terms.push((i, j, b[3 * k + i] * b[3 * k + j])) }
+                    lin.add_term(i, -2.0 * b[3 * k + i] * bc)
+                }
+                size += bc * bc
+            }
+            m.add_quad_constr(terms, lin, r.int(0, 12) + 0.25 - size)?
+            let want = std.f64.NAN
+            for code in 0..343u64 {
+                let x: Vec<f64> = [(code % 7).to_f64() - 3.0, (code / 7 % 7).to_f64() - 3.0, (code / 49).to_f64() - 3.0]
+                if m.qconstrs[0].eval(x) <= m.qconstrs[0].ub + 1e-9 { want = better(m, want, m.eval_objective(x)) }
+            }
+            if want.is_nan() {
+                infeasible += 1
+                assert feasible.qp_tests.verdict(m, feasible.Options {}) == "infeasible"
+                continue
+            }
+            let s = best(m)?
+            assert near(s.objective, want, 1e-5 * (1.0 + want.abs())) && holds(m, s)
+        }
+        assert infeasible < 40
+    }
+}
