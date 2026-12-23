@@ -105,13 +105,6 @@ fn cut_merge(move t: Vec<(u64, f64)>) -> Vec<(u64, f64)> {
     out
 }
 
-/// The same inequality with every coefficient's sign changed.
-fn cut_negated(c: [(u64, f64)]) -> Vec<(u64, f64)> {
-    let out: Vec<(u64, f64)> = Vec.with_capacity(c.len())
-    for (j, a) in c { out.push((j, -a)) }
-    out
-}
-
 /// Keeps the `max` most violated cuts, best first.
 fn cut_best(mut cuts: Vec<Cut>, max: u64) {
     cuts.sort_by { a, b => cut_descending(a.efficacy, b.efficacy) }

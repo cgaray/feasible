@@ -475,7 +475,20 @@ priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Answer needs { std.sy
                 break
             }
             .Failed => {
-                t.lost = std.f64.min(t.lost, cur.bound)
+                // Nothing is known of this box, but its halves may have LPs that can be solved.
+                l.set_active(store, [])
+                let i = l.split_column(t.ints, cur)
+                if i == NONE {
+                    t.lost = std.f64.min(t.lost, cur.bound)
+                    continue
+                }
+                let v = std.f64.clamp(std.f64.floor(l.s.x[l.s.m + t.ints[i]]), cur.lb[i], cur.ub[i] - 1.0)
+                l.s.slack_basis()
+                for side in [false, true] {
+                    let half = Node { bound: cur.bound, lb: cur.lb.clone(), ub: cur.ub.clone(), stat: l.s.stat.clone(), cuts: [], depth: cur.depth + 1 }
+                    if side { half.lb[i] = v + 1.0 } else { half.ub[i] = v }
+                    if t.shrink(l.base, l.s, mut lb, mut ub, mut half) { t.push(half) }
+                }
                 continue
             }
             .Optimal => {}
@@ -566,6 +579,24 @@ priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Answer needs { std.sy
     }
     for e in t.pool { r.pool.push((p.objective(e.1), e.1.clone())) }
     r
+}
+
+/// The column that isn't fixed in `cur` with the most fractional value at the LP's last point,
+/// NONE if all are fixed or a value is not a number.
+priv fn CutLp.split_column(l: CutLp, ints: Vec<u64>, cur: Node) -> u64 {
+    let best = NONE
+    let most = -1.0
+    for i in 0..ints.len() {
+        if cur.lb[i] >= cur.ub[i] { continue }
+        let v = l.s.x[l.s.m + ints[i]]
+        if !v.is_finite() { return NONE }
+        let f = (v - std.f64.round(v)).abs()
+        if f > most {
+            most = f
+            best = i
+        }
+    }
+    best
 }
 
 /// How many of the integer columns are not integral at the LP's point.
