@@ -1,0 +1,182 @@
+/// `feasible mcp`: a Model Context Protocol server on standard input and output, after
+/// `src/bin/feasible/mcp.rs`. The tools are in `mcp_tools.blood`.
+namespace feasible
+
+/// The longest request line accepted.
+const MCP_LINE: u64 = 67108864
+
+/// The largest result text a call returns.
+const MCP_TEXT: u64 = 65536
+
+/// The tools one server shows. Hidden ones are left out of `tools/list` and the instructions, and
+/// calls to them are refused.
+pub struct McpScope { pub read_only: bool, pub sets: Vec<str> }
+
+/// The groups of tools that `--toolsets` turns on. The `verify` group of the Rust server goes
+/// here once certificates are ported, with its tool in `mcp_tools` and `mcp_run`.
+pub fn mcp_toolsets() -> Vec<str> { ["solve", "diagnose", "convert"] }
+
+/// Reads the options that follow `feasible mcp`.
+pub fn McpScope.parse(args: [str]) -> McpScope fails { CliError } {
+    let known = mcp_toolsets()
+    let scope = McpScope { read_only: false, sets: known.clone() }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--read-only" {
+            scope.read_only = true
+            continue
+        }
+        let list = ""
+        if arg == "--toolsets" {
+            if i >= args.len() { fail CliError.Args { msg: "--toolsets needs a list, such as --toolsets solve,diagnose" } }
+            list = args[i].clone()
+            i += 1
+        } else {
+            if !arg.starts_with("--toolsets=") { fail CliError.Args { msg: "unknown option '$arg' for feasible mcp" } }
+            list = arg["--toolsets=".len()..].clone()
+        }
+        scope.sets = []
+        for part in std.text.split(list, ",") {
+            let (from, to) = trim_span(part, 0, part.len())
+            let name: str = part[from..to].clone()
+            if name.is_empty() { continue }
+            if !known.contains(name) { fail CliError.Args { msg: "unknown toolset '$name': expected ${std.text.join(known, ", ")}" } }
+            scope.sets.push(name)
+        }
+        if scope.sets.is_empty() { fail CliError.Args { msg: "--toolsets names no toolset" } }
+    }
+    scope
+}
+
+priv fn McpScope.allows(s: McpScope, t: McpTool) -> bool { s.sets.contains(t.set) && !(s.read_only && t.writes) }
+
+/// `feasible mcp [--read-only] [--toolsets LIST]`: serves until the input ends.
+pub fn mcp_command(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+    let scope = McpScope.parse(args) catch { e => fail CliError.Args { msg: "${e.message()}\nusage: feasible mcp [--read-only] [--toolsets LIST]" } }
+    mcp_serve(scope, MCP_LINE) catch { std.sys.IoError { kind, .. } => fail CliError.Runtime { msg: cli_io_text(kind) } }
+}
+
+/// Answers the requests on standard input, one a line, of at most `max` bytes each.
+pub fn mcp_serve(scope: McpScope, max: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let reader = LineReader.new()
+    while true {
+        let reply: Option<str> = .None
+        match reader.next(max)? {
+            .Eof => return
+            .TooLong => reply = .Some(rpc_error(.Null, -32600, "Invalid Request: line exceeds ${max / 1048576} MiB"))
+            .Message { data } => {
+                let (from, to) = trim_span(data, 0, data.len())
+                let body = data[from..to].to_vec()
+                if cli_utf8_trouble(data).is_some() { reply = .Some(rpc_error(.Null, -32700, "Parse error: invalid UTF-8")) } else {
+                    if !body.is_empty() { reply = mcp_answer(scope, std.text.from_utf8_lossy(body)) }
+                }
+            }
+        }
+        if reply is .Some(text) { std.sys.Stdio.write_out("$text\n")? }
+    }
+}
+
+/// Answers one message; `.None` for a notification.
+pub fn mcp_answer(scope: McpScope, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    match rpc_read(line) {
+        .Nothing => .None
+        .Reply { text } => .Some(text)
+        .Call { c } => .Some(mcp_dispatch(scope, c))
+    }
+}
+
+priv fn mcp_dispatch(scope: McpScope, c: RpcCall) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let params: Option<JsonObject> = .None
+    if c.params is .Some(v) && v is .Object { o } { params = .Some(o.clone()) }
+    match c.method {
+        "initialize" => {
+            let versions: Vec<str> = ["2024-11-05", "2025-03-26", "2025-06-18"]
+            // The client's version if it is one of ours, and our latest if not.
+            let version = versions[2].clone()
+            if params is .Some(p) && p.text_of("protocolVersion") is .Some(v) && versions.contains(v) { version = v }
+            let about = JsonObject.of([("name", json_str("feasible")), ("version", json_str(CLI_VERSION))])
+            let abilities = JsonObject.of([("tools", JsonObject.new().value())])
+            rpc_result(c.id, JsonObject.of([
+                ("protocolVersion", json_str(version)), ("capabilities", (move abilities).value())
+                ("serverInfo", (move about).value()), ("instructions", json_str(mcp_instructions(scope)))
+            ]).value())
+        }
+        "ping" => rpc_result(c.id, JsonObject.new().value())
+        "tools/list" => {
+            let tools: Vec<Json> = []
+            for t in mcp_tools() {
+                if scope.allows(t) { tools.push(t.schema()) }
+            }
+            rpc_result(c.id, JsonObject.of([("tools", Json.List { items: tools })]).value())
+        }
+        "tools/call" => {
+            let .Some(p) = params else { return rpc_error(c.id, -32602, "Invalid params: expected object") }
+            let .Some(asked) = p.text_of("name") else { return rpc_error(c.id, -32602, "Invalid params: missing tool name") }
+            let given = match p.get("arguments") {
+                .None | .Some(.Null) => JsonObject.new()
+                .Some(.Object { o }) => o
+                .Some(_) => return rpc_error(c.id, -32602, "Invalid params: arguments must be an object")
+            }
+            let (name, args) = mcp_legacy(asked, given)
+            for t in mcp_tools() {
+                if t.name == name && scope.allows(t) { return rpc_result(c.id, mcp_call(scope, t, args)) }
+            }
+            rpc_error(c.id, -32602, "Unknown tool: $name")
+        }
+        _ => rpc_error(c.id, -32601, "Method not found: ${c.method}")
+    }
+}
+
+/// The server's instructions, naming only the tools it shows.
+priv fn mcp_instructions(scope: McpScope) -> str {
+    let hints: Vec<str> = []
+    for t in mcp_tools() {
+        if scope.allows(t) { hints.push(t.hint.clone()) }
+    }
+    "feasible solves and inspects optimization models. Give a model as text in `model` (CPLEX LP unless `format` says otherwise) or as a file in `path` (format from its extension). Use ${std.text.join(hints, "; ")}."
+}
+
+/// Old tool names, still accepted but no longer listed, as the tool and arguments they stand for.
+priv fn mcp_legacy(name: str, args: JsonObject) -> (str, JsonObject) {
+    let new = match name {
+        "solve_lp_text" | "solve_file" => "solve_model"
+        "model_info" => "inspect_model"
+        "explain_infeasible" => "explain_infeasibility"
+        "sensitivity_analysis" => "analyze_sensitivity"
+        "convert_model" => {
+            if args.has("output_path") { "write_model" } else {
+                if !args.has("input_path") && !args.has("input_format") && !args.has("fixed_mps") { return (name.clone(), args.clone()) }
+                "convert_model"
+            }
+        }
+        _ => return (name.clone(), args.clone())
+    }
+    let a = args.clone()
+    if a.take("input_path") is .Some(v) { a.set("path", v) }
+    if a.take("input_format") is .Some(v) { a.set("format", v) }
+    // A format used to apply to inline text only, and `fixed_mps` to files only.
+    if a.has("path") { let _ = a.take("format") }
+    if a.take("fixed_mps") is .Some(.Bool { b: true }) && a.has("path") { a.set("format", json_str("fixed_mps")) }
+    (new, a)
+}
+
+priv fn mcp_text(text: str, is_error: bool) -> Json {
+    let part = JsonObject.of([("type", json_str("text")), ("text", json_str(text))])
+    JsonObject.of([("content", Json.List { items: [(move part).value()] }), ("isError", json_bool(is_error))]).value()
+}
+
+/// Checks the arguments against the tool's schema and runs it. Nothing is read or solved until
+/// every argument is known and well typed.
+priv fn mcp_call(scope: McpScope, t: McpTool, args: JsonObject) -> Json needs { std.sys.Fs, std.sys.Clock } {
+    let payload = try {
+        t.validate(args)?
+        mcp_run(t.name, args)?
+    } catch { e => return mcp_text(e.message(), true) }
+    let text = payload.text()
+    if text.len() <= MCP_TEXT { return mcp_text(text, false) }
+    let msg = "the result is ${(text.len() + 1023) / 1024} KiB, over the ${MCP_TEXT / 1024} KiB limit for returned text"
+    if t.name == "convert_model" && !scope.read_only { msg.push("; write it to a file with write_model instead") }
+    mcp_text(msg, true)
+}

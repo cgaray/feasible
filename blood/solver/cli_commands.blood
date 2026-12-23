@@ -1,4 +1,5 @@
-/// The commands of the command line other than `solve` and `mcp`, after
+/// The commands of the command line other than `solve` (`cli_solve.blood`) and `mcp`
+/// (`mcp_server.blood`), after
 /// `src/bin/feasible/main.rs`.
 namespace feasible
 
@@ -35,6 +36,7 @@ priv fn cli_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
         "iis" => cli_iis(rest)?
         "verify" => return cli_verify(rest)?
         "completions" => cli_completions(rest)?
+        "mcp" => mcp_command(rest)?
         "solve" => return cli_solve(rest)?
         _ => return cli_solve(args)?
     }
@@ -79,12 +81,7 @@ priv fn cli_info(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } f
     let s = Style.of(1)
     let out = "${s.bold(m.name() ?? "model")} ${s.dim("· ${cli_label(args[0])}")}\n  ${ModelSummary.of(m.prob).line(s)}\n"
     out.push("  ${cli_pad("objective", 12, false)}${if m.maximize() { "maximize" } else { "minimize" }}\n")
-    // Rows by kind: equality, upper side, lower side, both sides, none.
-    let kinds: Vec<u64> = Vec.filled(5, 0)
-    for r in m.prob.rows {
-        let k: u64 = if r.lb.is_finite() { if r.ub.is_finite() { if r.lb == r.ub { 0 } else { 3 } } else { 2 } } else { if r.ub.is_finite() { 1 } else { 4 } }
-        kinds[k] += 1
-    }
+    let kinds = cli_row_kinds(m.prob)
     let parts: Vec<str> = []
     let labels: Vec<str> = ["=", "≤", "≥", "ranged", "free"]
     for k in 0..5u64 {

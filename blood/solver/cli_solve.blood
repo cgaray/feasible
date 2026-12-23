@@ -139,13 +139,13 @@ pub fn SolveArgs.parse(args: [str]) -> SolveArgs fails { CliError } {
 
 /// The one list of options that `Problem.solve` would pass over on this model without a word, as
 /// the error to report. Options it refuses itself are not here.
-priv fn SolveArgs.unsupported(a: SolveArgs, p: Problem) -> Option<Error> {
-    let search = p.has_integers() && !a.opts.relax_integrality && !p.has_extensions() && !p.has_quadratic()
+pub fn cli_unsupported(p: Problem, o: Options, seeded: bool) -> Option<Error> {
+    let search = p.has_integers() && !o.relax_integrality && !p.has_extensions() && !p.has_quadratic()
     let msg = ""
-    if a.seed { msg = "--seed (this build has no random choices to seed)" }
-    if search && a.opts.method != .Auto { msg = "${a.method} for a model with integer variables" }
-    if search && a.opts.node_limit == .Some(0) { msg = "--node-limit 0 for a linear model with integer variables" }
-    if a.start.is_some() && (search || !p.indicators.is_empty() || !p.sos.is_empty()) { msg = "--start for this class of model" }
+    if seeded { msg = "a seed (this build makes no random choices)" }
+    if search && (o.method == .Barrier || o.method == .Pdlp) { msg = "the ${if o.method == .Barrier { "barrier" } else { "pdlp" }} method for a model with integer variables" }
+    if search && o.node_limit == .Some(0) { msg = "a node limit of 0 for a linear model with integer variables" }
+    if o.mip_start.is_some() && (search || !p.indicators.is_empty() || !p.sos.is_empty()) { msg = "a start for this class of model" }
     if msg.is_empty() { .None } else { .Some(Error.Unsupported { msg }) }
 }
 
@@ -163,6 +163,9 @@ const CLI_JUMP: u64 = 4611686018427387904
 /// The limit of a solve that has none, so that it looks at the clock.
 const CLI_FOREVER: u64 = 2305843009213693952
 
+/// The limit to solve with: at least 1, as some solvers take 0 for none.
+pub fn cli_limit(ns: Option<u64>) -> u64 { std.num.clamp(ns ?? CLI_FOREVER, 1, CLI_FOREVER) }
+
 /// The clock with `skip` added to it.
 priv layer CliClock(skip: std.sync.Atomic<u64>): std.sys.Clock needs { std.sys.Clock } {
     fn now() -> u64 { std.sys.Clock.now() + skip.load(.Relaxed) }
@@ -171,8 +174,8 @@ priv layer CliClock(skip: std.sync.Atomic<u64>): std.sys.Clock needs { std.sys.C
     fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
 }
 
-/// Solves, exactly or not.
-priv fn cli_answer(p: Problem, opts: Options, exact: bool) -> CliAnswer needs { std.sys.Clock } {
+/// Solves, exactly or not. The one place that calls the solver, for the MCP server too.
+pub fn cli_answer(p: Problem, opts: Options, exact: bool) -> CliAnswer needs { std.sys.Clock } {
     try {
         if exact { CliAnswer.Exact { out: p.solve_exact(opts)? } } else { CliAnswer.Float { out: p.solve(opts)? } }
     } catch { e => .Failed { e } }
@@ -186,8 +189,7 @@ priv fn cli_answer_until(p: Problem, opts: Options, exact: bool, skip: std.sync.
 /// ends the program. Answers with the time taken.
 pub fn cli_answer_stoppable(p: Problem, given: Options, exact: bool) -> (CliAnswer, f64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } {
     let opts = given.clone()
-    // At least one: some solvers take 0 for no limit.
-    opts.time_limit_ns = .Some(std.num.clamp(opts.time_limit_ns ?? CLI_FOREVER, 1, CLI_FOREVER))
+    opts.time_limit_ns = .Some(cli_limit(opts.time_limit_ns))
     let t0 = std.sys.Clock.now()
     let watcher = std.sys.Signals.open([.Int]) catch { _ => {
         let a = cli_answer(p, opts, exact)
@@ -279,7 +281,7 @@ pub fn cli_solve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         let s = Style.of(1)
         cli_out("${s.bold("feasible")} ${s.dim("$CLI_VERSION · $label")}\n  ${sum.line(s)}\n")?
     }
-    let refused = run.a.unsupported(run.m.prob)
+    let refused = cli_unsupported(run.m.prob, run.a.opts, run.a.seed)
     // Certificates are not ported: this is the place to solve with one instead of below.
     if run.a.certificate.is_some() { refused = .Some(Error.Unsupported { msg: "--certificate isn't ported to Blood yet" }) }
     if decimal is .Some(d) && refused.is_none() {
@@ -308,7 +310,7 @@ pub fn cli_solve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
 }
 
 /// The solution of an outcome.
-priv fn Outcome.point(move o: Outcome) -> Option<Solution> {
+pub fn Outcome.point(move o: Outcome) -> Option<Solution> {
     match move o {
         .Optimal { sol } => .Some(move sol)
         .Stopped { best, .. } => move best
@@ -358,11 +360,16 @@ priv fn CliRun.report(r: CliRun, move out: Outcome) -> u8 needs { std.sys.Fs, st
     0
 }
 
+/// The feasible points found with their objectives, best first: at least the solution itself.
+pub fn Solution.points(s: Solution) -> Vec<(f64, Vec<f64>)> {
+    if s.pool.is_empty() { [(s.objective, s.x.clone())] } else { s.pool.clone() }
+}
+
 priv fn CliRun.kv(r: CliRun, status: str, best: Option<Solution>) -> str {
     let out = "status: $status\n"
     if best is .Some(sol) {
         out.push("objective: ${cli_sci(sol.objective, 12)}\niterations: ${sol.stats.iterations}\nnodes: ${sol.stats.nodes}\n")
-        if r.a.opts.pool_limit > 1 { out.push("pool_count: ${sol.pool.len()}\n") }
+        if r.a.opts.pool_limit > 1 { out.push("pool_count: ${sol.points().len()}\n") }
     }
     out.push("time: ${cli_fixed(r.secs, 6)}\nparse_time: ${cli_fixed(r.parse, 6)}\n")
     out
@@ -394,7 +401,7 @@ priv fn CliRun.human(r: CliRun, status: str, best: Option<Solution>, s: Style) -
     if st.nodes > 0 { facts.push("${cli_group(st.nodes)} nodes") }
     let quad = r.m.has_quadratic() || r.m.num_quad_constrs() > 0
     facts.push("${cli_group(st.iterations)} ${if quad { "iterations" } else { "simplex iterations" }}")
-    if r.a.opts.pool_limit > 1 && sol.pool.len() > 1 { facts.push("${cli_group(sol.pool.len())} pool solutions") }
+    if r.a.opts.pool_limit > 1 && sol.points().len() > 1 { facts.push("${cli_group(sol.points().len())} pool solutions") }
     if !proven && st.best_bound.is_finite() {
         let z = sol.objective
         let gap = (z - st.best_bound).abs() / std.f64.max(std.f64.max(z.abs(), st.best_bound.abs()), 1e-10)
@@ -441,7 +448,7 @@ priv fn CliRun.json(r: CliRun, status: str, best: Option<Solution>, sens: Option
         let names = r.m.unique_var_names()
         if r.a.opts.pool_limit > 1 {
             let pool: Vec<Json> = []
-            for (z, x) in sol.pool {
+            for (z, x) in sol.points() {
                 let entry: Vec<(str, Json)> = [("objective", json_num(z))]
                 if r.a.print { entry.push(("solution", json_point(names, x))) }
                 pool.push(JsonObject.of(move entry).value())

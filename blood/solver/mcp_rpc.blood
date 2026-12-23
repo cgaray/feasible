@@ -1,0 +1,94 @@
+/// JSON-RPC 2.0 messages, checked before any tool runs, and the reading of lines of bounded
+/// length. After `src/bin/feasible/rpc.rs` and `mcp.rs`.
+namespace feasible
+
+/// A request to answer.
+pub struct RpcCall { pub id: Json, pub method: str, pub params: Option<Json> }
+
+pub enum RpcMessage {
+    /// A notification, which gets no answer.
+    Nothing
+    /// The answer to a message that is not a valid request.
+    Reply { text: str }
+    Call { c: RpcCall }
+}
+
+pub fn rpc_error(id: Json, code: i64, message: str) -> str {
+    let e = JsonObject.of([("code", Json.Int { n: code }), ("message", json_str(message))])
+    JsonObject.of([("jsonrpc", json_str("2.0")), ("id", id.clone()), ("error", (move e).value())]).value().text()
+}
+
+pub fn rpc_result(id: Json, move result: Json) -> str {
+    JsonObject.of([("jsonrpc", json_str("2.0")), ("id", id.clone()), ("result", move result)]).value().text()
+}
+
+/// Reads one message.
+pub fn rpc_read(line: str) -> RpcMessage {
+    let msg = Json.parse(line) catch { e => return .Reply { text: rpc_error(.Null, -32700, "Parse error: ${e.message}") } }
+    let .Object { o } = msg else { return .Reply { text: rpc_error(.Null, -32600, "Invalid Request: expected JSON object") } }
+    let id = o.get("id")
+    let shown: Json = .Null
+    if id is .Some(v) {
+        if v is .Bool { .. } || v is .List { .. } || v is .Object { .. } { return .Reply { text: rpc_error(.Null, -32600, "Invalid Request: invalid id") } }
+        shown = v.clone()
+    }
+    if o.text_of("jsonrpc") != .Some("2.0") { return .Reply { text: rpc_error(shown, -32600, "Invalid Request: expected jsonrpc '2.0'") } }
+    let .Some(method) = o.text_of("method") else { return .Reply { text: rpc_error(shown, -32600, "Invalid Request: missing method") } }
+    if id.is_none() { return .Nothing }
+    .Call { c: RpcCall { id: shown, method, params: o.get("params") } }
+}
+
+/// The member `key` if it is a string.
+pub fn JsonObject.text_of(o: JsonObject, key: str) -> Option<str> {
+    let .Some(v) = o.get(key) else { return .None }
+    v.as_str()
+}
+
+pub enum RpcLine {
+    /// The input has ended.
+    Eof
+    /// A line of at most the limit, without its newline.
+    Message { data: Vec<u8> }
+    /// A longer line, read past and dropped.
+    TooLong
+}
+
+/// Standard input by lines.
+pub struct LineReader {
+    /// Bytes read but not yet given out, from `at` on.
+    have: Vec<u8>
+    at: u64
+}
+
+pub fn LineReader.new() -> LineReader { LineReader { have: [], at: 0 } }
+
+/// The next line, or past it if it is longer than `max` bytes. Never holds much more than `max`.
+pub fn LineReader.next(mut r: LineReader, max: u64) -> RpcLine needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line: Vec<u8> = []
+    let long = false
+    let any = false
+    while true {
+        let from = r.at
+        while r.at < r.have.len() && r.have[r.at] != '\n' { r.at += 1 }
+        any = any || from < r.have.len()
+        if !long {
+            if line.len() + (r.at - from) > max {
+                long = true
+                line = []
+            } else {
+                for k in from..r.at { line.push(r.have[k]) }
+            }
+        }
+        if r.at < r.have.len() {
+            r.at += 1
+            break
+        }
+        let chunk = std.bytes.Bytes.with_capacity(65536)
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        r.have = std.bytes.Bytes.into_vec(move chunk)
+        r.at = 0
+        if n == 0 { break }
+    }
+    if !any { return .Eof }
+    if long { .TooLong } else { .Message { data: line } }
+}

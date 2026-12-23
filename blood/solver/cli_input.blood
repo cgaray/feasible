@@ -1,34 +1,31 @@
 /// Reading the files the command line is given, with the messages of the Rust one.
 namespace feasible
 
-/// Why `data` is not UTF-8 text, whose first bad character starts at byte `at`.
-priv fn utf8_trouble(data: [u8], at: u64) -> str {
-    let lead = data[at]
-    let need: u64 = if lead >= 0xc2 && lead <= 0xdf { 2 } else { if lead >= 0xe0 && lead <= 0xef { 3 } else { if lead >= 0xf0 && lead <= 0xf4 { 4 } else { 1 } } }
-    let n: u64 = 1
-    while n < need {
-        if at + n >= data.len() { return "incomplete utf-8 byte sequence from index $at" }
-        let c = data[at + n]
-        let lo: u8 = 0x80
-        let hi: u8 = 0xbf
-        // The second byte of some characters is limited further, against long forms,
-        // surrogates and numbers past the last one.
-        if n == 1 {
-            if lead == 0xe0 { lo = 0xa0 }
-            if lead == 0xed { hi = 0x9f }
-            if lead == 0xf0 { lo = 0x90 }
-            if lead == 0xf4 { hi = 0x8f }
+/// Why `data` is not UTF-8 text, `None` if it is.
+pub fn cli_utf8_trouble(data: [u8]) -> Option<str> {
+    let at: u64 = 0
+    while at < data.len() {
+        let lead = data[at]
+        let need: u64 = if lead >= 0xc2 && lead <= 0xdf { 2 } else { if lead >= 0xe0 && lead <= 0xef { 3 } else { if lead >= 0xf0 && lead <= 0xf4 { 4 } else { 1 } } }
+        if need == 1 && lead >= 0x80 { return .Some("invalid utf-8 sequence of 1 bytes from index $at") }
+        for n in 1..need {
+            if at + n >= data.len() { return .Some("incomplete utf-8 byte sequence from index $at") }
+            let c = data[at + n]
+            let lo: u8 = 0x80
+            let hi: u8 = 0xbf
+            // The second byte of some characters is limited further, against long forms,
+            // surrogates and numbers past the last one.
+            if n == 1 {
+                if lead == 0xe0 { lo = 0xa0 }
+                if lead == 0xed { hi = 0x9f }
+                if lead == 0xf0 { lo = 0x90 }
+                if lead == 0xf4 { hi = 0x8f }
+            }
+            if c < lo || c > hi { return .Some("invalid utf-8 sequence of $n bytes from index $at") }
         }
-        if c < lo || c > hi { break }
-        n += 1
+        at += need
     }
-    "invalid utf-8 sequence of $n bytes from index $at"
-}
-
-/// `data` as text, or what is wrong with it.
-pub fn cli_text(move data: Vec<u8>) -> str fails { CliError } {
-    let bytes = data.clone()
-    Vec.into_str(move data) catch { std.Malformed { at, .. } => fail CliError.Runtime { msg: utf8_trouble(bytes, at) } }
+    .None
 }
 
 /// The file's bytes, or the reason it cannot be read, after its path.
@@ -69,17 +66,23 @@ priv fn looks_like_mps(text: str) -> bool {
     false
 }
 
-/// A model file's text and its format, `.None` for LP. `-` reads standard input.
-pub fn cli_read_text(file: str, fixed: bool) -> (str, Option<MpsFormat>) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
-    let stdin = file == "-"
-    let data = if stdin { cli_read_stdin()? } else { cli_read_file(file)? }
-    let label = if stdin { "stdin" } else { file.clone() }
+/// `data`, unpacked if it is gzipped, as text. `label` names it in errors, and `place` says where
+/// bad text was found.
+priv fn cli_unpack_text(move data: Vec<u8>, label: str, place: str) -> str fails { CliError } {
     if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
         data = unpack_gzip(data) catch { e => fail CliError.Runtime { msg: "$label: ${e.message()}" } }
     }
-    let text = cli_text(move data) catch {
-        CliError.Args { msg } | CliError.Runtime { msg } => fail CliError.Runtime { msg: "$label: ${if stdin { "" } else { "line 0: " }}not UTF-8 text: $msg" }
-    }
+    if cli_utf8_trouble(data) is .Some(msg) { fail CliError.Runtime { msg: "$label: ${place}not UTF-8 text: $msg" } }
+    Vec.into_str(move data) catch { std.Malformed { .. } => fail CliError.Runtime { msg: "$label: ${place}not UTF-8 text" } }
+}
+
+/// A model file's text.
+pub fn cli_file_text(path: str) -> str needs { std.sys.Fs } fails { CliError } { cli_unpack_text(cli_read_file(path)?, path, "line 0: ")? }
+
+/// A model's text and its format, `.None` for LP. `-` reads standard input.
+pub fn cli_read_text(file: str, fixed: bool) -> (str, Option<MpsFormat>) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let stdin = file == "-"
+    let text = if stdin { cli_unpack_text(cli_read_stdin()?, "stdin", "")? } else { cli_file_text(file)? }
     let mps = if stdin { fixed || looks_like_mps(text) } else { !is_lp_path(file) }
     let format: Option<MpsFormat> = .None
     if mps { format = .Some(if fixed { MpsFormat.Fixed } else { MpsFormat.Free }) }
@@ -89,12 +92,15 @@ pub fn cli_read_text(file: str, fixed: bool) -> (str, Option<MpsFormat>) needs {
 /// A model for the commands that do not solve it.
 pub fn cli_read_model(file: str, fixed: bool) -> Model needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     let (text, format) = cli_read_text(file, fixed)?
-    try {
-        match format {
-            .Some(f) => parse_mps(text, f)?
-            .None => parse_lp(text)?
-        }
-    } catch { e => fail CliError.Runtime { msg: "$file: ${e.message()}" } }
+    cli_parse(text, format) catch { e => fail CliError.Runtime { msg: "$file: ${e.message()}" } }
+}
+
+/// Reads a model without the checks that solving it needs.
+pub fn cli_parse(text: str, format: Option<MpsFormat>) -> Model fails { Error } {
+    match format {
+        .Some(f) => parse_mps(text, f)?
+        .None => parse_lp(text)?
+    }
 }
 
 /// The name of a model file in reports.
@@ -103,7 +109,8 @@ pub fn cli_label(file: str) -> str { if file == "-" { "stdin" } else { file.clon
 /// A solution file: `name value` lines; comments and other lines are skipped, and variables it
 /// does not list are 0.
 pub fn cli_read_start(m: Model, path: str) -> Vec<f64> needs { std.sys.Fs } fails { CliError } {
-    let text = Vec.into_str(cli_read_file(path)?) catch { _ => fail CliError.Runtime { msg: "$path: stream did not contain valid UTF-8" } }
+    let data = cli_read_file(path)?
+    let text = Vec.into_str(move data) catch { _ => fail CliError.Runtime { msg: "$path: stream did not contain valid UTF-8" } }
     let index: Map<str, u64> = Map.new()
     for j in 0..m.num_vars() {
         if m.var_name(j) is .Some(name) { index.insert(name, j) }

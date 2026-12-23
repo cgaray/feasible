@@ -10,6 +10,12 @@ pub enum CliError {
     Runtime { msg: str }
 }
 
+pub fn CliError.message(e: CliError) -> str {
+    match e {
+        .Args { msg } | .Runtime { msg } => msg.clone()
+    }
+}
+
 pub fn Outcome.status(o: Outcome) -> str {
     match o {
         .Optimal { .. } => "optimal"
@@ -94,6 +100,16 @@ pub fn ModelSummary.of(p: Problem) -> ModelSummary {
         rows: p.rows.len(), cols: p.cols.len(), nnz: p.num_nonzeros(), qnnz: p.quad.len(), qconstrs: p.qconstrs.len()
         indicators: p.indicators.len(), sos: p.sos.len(), ints, bins
     }
+}
+
+/// How many rows are of each kind: equality, upper side only, lower side only, ranged, free.
+pub fn cli_row_kinds(p: Problem) -> Vec<u64> {
+    let kinds: Vec<u64> = Vec.filled(5, 0)
+    for r in p.rows {
+        let k: u64 = if r.lb.is_finite() { if r.ub.is_finite() { if r.lb == r.ub { 0 } else { 3 } } else { 2 } } else { if r.ub.is_finite() { 1 } else { 4 } }
+        kinds[k] += 1
+    }
+    kinds
 }
 
 /// The class of the model, such as `MIQP`.
