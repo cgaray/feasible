@@ -488,26 +488,36 @@ priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Answer needs { std.sy
         let nfrac = l.fractional(t.ints)
         let obj = std.f64.max(z, l.s.obj())
         let x: Vec<f64> = Vec.from_fn(ni) { i => l.s.x[l.s.m + t.ints[i]] }
-        // Whether the box is split at an integral point already dealt with.
-        let settled = false
+        // A column that isn't fixed, for a split at an integral point.
+        let loose = NONE
+        for i in 0..ni {
+            if cur.lb[i] < cur.ub[i] { loose = i }
+        }
         let pick = Pick { col: NONE, down: std.f64.NEG_INFINITY, up: std.f64.NEG_INFINITY }
         if nfrac == 0 || t.nodes == 1 || t.nodes % 50 == 0 {
             let got = try_round(p, l.s, mut fix, mut t, sign)
             l.s.cutoff = t.target()
             if z >= t.target() { continue }
-            if nfrac == 0 && got <= obj + 1e-9 * (1.0 + obj.abs()) {
-                if t.pool_limit <= 1 { continue }
-                // Other points of this box are wanted too: split it at this one.
-                for i in 0..ni {
-                    if cur.lb[i] < cur.ub[i] { pick.col = i }
+            if nfrac == 0 {
+                // With every integer column fixed, `got` is the optimum of the box.
+                if loose == NONE && got < INF { continue }
+                if got <= obj + 1e-9 * (1.0 + obj.abs()) {
+                    if t.pool_limit <= 1 { continue }
+                    // Other points of this box are wanted too: split it at this one.
+                    pick.col = loose
                 }
-                if pick.col == NONE { continue }
-                settled = true
             }
         }
-        if pick.col == NONE { pick = pick_branch(l.lp, mut l.s, mut t, cur, x, if nfrac == 0 { 1e-12 } else { INT_TOL }) }
+        let at_point = pick.col != NONE
+        if !at_point {
+            pick = pick_branch(l.lp, mut l.s, mut t, cur, x, if nfrac == 0 { 1e-12 } else { INT_TOL })
+            if pick.col == NONE {
+                pick.col = loose
+                at_point = true
+            }
+        }
         if pick.col == NONE {
-            // Integral, but rounding it off didn't give a feasible point as good as the bound.
+            // One integer point is left, and rounding to it didn't give a feasible one.
             t.lost = std.f64.min(t.lost, z)
             continue
         }
@@ -517,8 +527,9 @@ priv fn solve_mip(p: Lp, limits: Limits, deadline: u64) -> Answer needs { std.sy
         cur.cuts = l.active.clone()
         let down = Node { bound: std.f64.max(z, pick.down), lb: cur.lb.clone(), ub: cur.ub.clone(), stat: cur.stat.clone(), cuts: cur.cuts.clone(), depth: cur.depth + 1 }
         let up = Node { bound: std.f64.max(z, pick.up), lb: cur.lb.clone(), ub: cur.ub.clone(), stat: cur.stat.clone(), cuts: cur.cuts.clone(), depth: cur.depth + 1 }
-        // Both sides must be smaller boxes, also where `x` is integral.
-        let split = if settled { std.f64.min(std.f64.round(x[i]), cur.ub[i] - 1.0) } else { std.f64.floor(x[i]) }
+        // Both sides must be smaller boxes, or the search need not end.
+        let split = std.f64.floor(x[i])
+        if at_point { split = std.f64.min(std.f64.clamp(std.f64.round(x[i]), cur.lb[i], cur.ub[i]), cur.ub[i] - 1.0) }
         down.ub[i] = split
         up.lb[i] = split + 1.0
         let f = x[i] - split
@@ -625,6 +636,8 @@ priv fn pick_branch(p: Lp, mut s: Simplex, mut t: Search, cur: Node, x: Vec<f64>
     for i in 0..ni {
         let f = x[i] - std.f64.floor(x[i])
         if std.f64.min(f, 1.0 - f) <= tol { continue }
+        // Slightly outside its bounds: a split there would leave the box as it is.
+        if std.f64.floor(x[i]) < cur.lb[i] || std.f64.floor(x[i]) >= cur.ub[i] { continue }
         let d = if t.count[2 * i] > 0.0 { t.gain[2 * i] / t.count[2 * i] } else { avg[0] }
         let u = if t.count[2 * i + 1] > 0.0 { t.gain[2 * i + 1] / t.count[2 * i + 1] } else { avg[1] }
         cand.push((std.f64.max(d * f, 1e-6) * std.f64.max(u * (1.0 - f), 1e-6), i))
