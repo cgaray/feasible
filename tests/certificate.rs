@@ -308,6 +308,49 @@ DER 0
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `tools/vipr_check.py` built `10**exponent` for any exponent, so a 46-byte certificate could use
+/// all of the CPU and memory. Both checkers now accept the same exponents.
+#[test]
+fn checkers_reject_large_exponents() {
+    if !python() {
+        eprintln!("python3 not found: skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("feasible-vipr-exponents-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("exponent.vipr");
+    let cases = [
+        ("1e999999999", false),
+        ("1E-999999999", false),
+        ("1e1000001", false),
+        ("1.5e-1000000", false),
+        ("1.5e1000001", true),
+        ("1e-1000000", true),
+        ("2.5e3", true),
+    ];
+    for (tok, valid) in cases {
+        let text = format!("VER 1.0\nVAR 1\nx0\nINT 0\nOBJ min\n 1 0 {tok}\nCON 0 0\nRTP range -inf inf\nSOL 0\nDER 0\n");
+        std::fs::write(&path, &text).unwrap();
+        let mut child =
+            Command::new("python3").arg("tools/vipr_check.py").arg(&path).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed().as_secs() >= 20 {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("vipr_check.py was still reading {tok} after 20 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(status.success(), valid, "vipr_check.py on {tok}");
+        assert_eq!(feasible::verify_vipr(std::io::Cursor::new(text.as_bytes())).is_ok(), valid, "verify_vipr on {tok}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Integer columns with fractional bounds: the search overflowed the stack on the first model
 /// and gave up on the second. The last one has no integer between its bounds.
 #[test]
