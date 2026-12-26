@@ -154,6 +154,16 @@ fn tool_result(text: String, is_error: bool) -> Value {
 /// Check `args` against the tool's schema, then run it; nothing is read or
 /// solved until every argument is known and well typed.
 fn call_tool(scope: Scope, tool: &Tool, args: &JsonObj) -> Value {
+    let can_write = TOOLS.iter().any(|t| t.name == "write_model" && scope.allows(t));
+    // It used to write a file when given this. It is listed as read-only, so a client may run it
+    // without asking the user.
+    if tool.name == "convert_model" && args.contains_key("output_path") {
+        let mut msg = String::from("convert_model returns the model as text and does not take 'output_path'");
+        if can_write {
+            msg.push_str("; use write_model to write a file");
+        }
+        return tool_result(msg, true);
+    }
     let props = props_obj((tool.props)());
     let run = validate(&props, tool.required, args).and_then(|()| (tool.run)(args));
     match run {
@@ -167,7 +177,7 @@ fn call_tool(scope: Scope, tool: &Tool, args: &JsonObj) -> Value {
                 text.len().div_ceil(1024),
                 MAX_RESPONSE_BYTES / 1024
             );
-            if tool.name == "convert_model" && TOOLS.iter().any(|t| t.name == "write_model" && scope.allows(t)) {
+            if tool.name == "convert_model" && can_write {
                 msg.push_str("; write it to a file with write_model instead");
             }
             tool_result(msg, true)
@@ -384,19 +394,13 @@ static TOOLS: &[Tool] = &[
 /// Old tool names, still accepted but no longer listed, as the tool and
 /// arguments they now stand for.
 fn legacy<'a>(name: &'a str, args: &JsonObj) -> Option<(&'a str, JsonObj)> {
-    let legacy_convert = args.keys().any(|k| matches!(k.as_str(), "input_path" | "input_format" | "fixed_mps" | "output_path"));
+    let legacy_convert = args.keys().any(|k| matches!(k.as_str(), "input_path" | "input_format" | "fixed_mps"));
     let new = match name {
         "solve_lp_text" | "solve_file" => "solve_model",
         "model_info" => "inspect_model",
         "explain_infeasible" => "explain_infeasibility",
         "sensitivity_analysis" => "analyze_sensitivity",
-        "convert_model" if legacy_convert => {
-            if args.contains_key("output_path") {
-                "write_model"
-            } else {
-                "convert_model"
-            }
-        }
+        "convert_model" if legacy_convert => "convert_model",
         _ => return None,
     };
     let mut args = args.clone();

@@ -202,11 +202,16 @@ and
 with
 .BR input_path ,
 .BR input_format ,
-.BR fixed_mps ,
 or
-.B output_path
+.B fixed_mps
 are still accepted with their old arguments, but are not listed and will be
 removed in a later release.
+.B convert_model
+no longer accepts
+.BR output_path :
+use
+.B write_model
+to write a file.
 .SH EXAMPLES
 Verify the server responds to
 .B initialize
