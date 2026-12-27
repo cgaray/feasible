@@ -415,18 +415,29 @@ fn old_tool_names_still_work_unlisted() {
 
     let conv = server.ok("convert_model", json!({ "model": LP, "input_format": "lp", "output_format": "mps" }));
     assert!(conv["model"].as_str().unwrap().contains("ROWS"));
-    let out = dir.join("legacy.mps");
-    let wrote = server.ok("convert_model", json!({ "input_path": path, "output_format": "mps", "output_path": out }));
-    assert!(out.exists(), "{wrote}");
+    let conv = server.ok("convert_model", json!({ "input_path": path, "output_format": "mps" }));
+    assert!(conv["model"].as_str().unwrap().contains("ROWS"));
     server.finish();
+    std::fs::remove_dir_all(dir).unwrap();
+}
 
-    // the old write form of convert_model is a write, and hidden when read-only
-    let mut read_only = Server::start(&["--read-only"]);
-    let out2 = dir.join("legacy2.mps");
-    let reply = read_only.call_raw("convert_model", json!({ "model": LP, "output_format": "mps", "output_path": out2 }));
-    assert_eq!(reply["error"]["code"], -32602, "{reply}");
-    assert!(!out2.exists());
-    read_only.finish();
+/// `convert_model` is listed with `readOnlyHint`, so a client may run it without asking the user.
+/// It used to write a file when given `output_path`.
+#[test]
+fn convert_model_does_not_write_files() {
+    let dir = scratch("convert-writes");
+    let path = write(&dir, "in.lp", LP);
+    let out = write(&dir, "out.mps", "keep");
+    for (flags, can_write) in [(&[][..], true), (&["--read-only"][..], false)] {
+        let mut server = Server::start(flags);
+        for source in ["path", "input_path"] {
+            let err = server.err("convert_model", json!({ source: path, "output_format": "mps", "output_path": out }));
+            assert!(err.contains("'output_path'"), "{err}");
+            assert_eq!(err.contains("write_model"), can_write, "{err}");
+        }
+        server.finish();
+    }
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "keep");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

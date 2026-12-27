@@ -27,10 +27,20 @@ class Invalid(Exception):
     pass
 
 
+# The largest power of ten accepted in a decimal token, as in src/exact/vipr_check.rs.
+# Fraction would otherwise build 10**exponent for any exponent in the file.
+MAX_POW10 = 1_000_000
+
+
 def rat(tok):
     if tok.lower() in ("inf", "+inf", "-inf", "nan", "+nan", "-nan"):
         raise Invalid(f"non-finite rational {tok}")
     try:
+        mantissa, e, exponent = tok.lower().partition("e")
+        if e:
+            places = len(mantissa.partition(".")[2])
+            if abs(int(exponent) - places) > MAX_POW10:
+                raise Invalid(f"exponent out of range in {tok}")
         return Fraction(tok)
     except (ValueError, ZeroDivisionError) as e:
         raise Invalid(f"invalid rational {tok}") from e
